@@ -13,6 +13,12 @@ import { findAssistant } from "./lookup";
 import { retireAssistant } from "./retire";
 import { runUsernameAvailableRoute } from "./profile";
 import {
+  runAssistantAdminAccessRoute,
+  runAssistantBackupCreateRoute,
+  runAssistantBackupsListRoute,
+  runAssistantBackupRestoreRoute,
+} from "./management";
+import {
   runDoctorHistoryListRoute,
   runDoctorHistoryRetrieveRoute,
   runDoctorSessionsCreateRoute,
@@ -786,6 +792,31 @@ export const OPERATOR_ROUTES: readonly OperatorRoute[] = [
     method: "GET",
     pattern: scopedAssistant(/^avatar\/get$/),
     run: runAvatarRoute,
+  },
+  // The assistants-management account surface's rows: the operator layer's
+  // own backups machinery (the roots archives the CLI writes under the
+  // backups dir) and the admin-access opt-in on the assistant's lockfile
+  // entry. Health needs no row — the scoped catch-all already proxies the
+  // gateway's runtime-health answer verbatim.
+  {
+    method: "GET",
+    pattern: scopedAssistant(/^backups$/),
+    run: runAssistantBackupsListRoute,
+  },
+  {
+    method: "POST",
+    pattern: scopedAssistant(/^backups$/),
+    run: runAssistantBackupCreateRoute,
+  },
+  {
+    method: "POST",
+    pattern: scopedAssistant(/^backups\/[^\/?#]+\/restore$/),
+    run: runAssistantBackupRestoreRoute,
+  },
+  {
+    method: "PATCH",
+    pattern: scopedAssistant(/^admin-access$/),
+    run: runAssistantAdminAccessRoute,
   },
   // Channel webhooks: the tunnel fronts the serving hosts only and the
   // gateway owns webhook ingress (gateway-only mode), so the subtree rides
