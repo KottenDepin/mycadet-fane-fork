@@ -36,8 +36,11 @@ export interface ResolvedSkillEntry {
   platforms?: SkillPlatform[];
   /** True for locally installed skills; false for remote catalog entries. */
   installed: boolean;
-  /** Where the installed skill comes from. Unset for remote catalog entries. */
-  source?: SkillSource;
+  /**
+   * Where the skill lives locally, or — for remote catalog entries — where
+   * it installs to (always the workspace).
+   */
+  source: SkillSource;
   /**
    * Resolved availability:
    * - `enabled` / `disabled` — installed, per config and source defaults.
@@ -122,6 +125,8 @@ export async function listCatalogSkills(): Promise<ResolvedSkillEntry[]> {
       avoidWhen: entry.metadata?.cadet?.["avoid-when"],
       platforms: entry.platforms,
       installed: false,
+      // Catalog entries install into the workspace skills dir.
+      source: "workspace",
       state: incompatible ? "unavailable" : "available",
     };
   });
