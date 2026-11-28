@@ -515,7 +515,6 @@ export function useComposerConfiguration(
     selectMode: (name: string) => select("mode", name),
     selectAutonomy: (value: Autonomy) => select("autonomy", value),
     newMode,
-    requireOwnProviderAndModel,
   };
 }
 export type ComposerConfiguration = ReturnType<typeof useComposerConfiguration>;
