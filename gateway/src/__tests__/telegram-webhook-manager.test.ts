@@ -36,13 +36,12 @@ mock.module("../db/webhook-ingress-route-store.js", () => ({
 
 const { reconcileTelegramWebhook } =
   await import("../telegram/webhook-manager.js");
-const {
-  applyCloudIdentityIds,
-  bindCloudIdentityCredentialCache,
-  _resetCloudIdentityForTests,
-} = await import("../cloud-identity.js");
+const { applyCloudIdentityIds, _resetCloudIdentityForTests } =
+  await import("../cloud-identity.js");
+const { _setCredentialsForTests } = await import("../credential-cache.js");
 
 afterEach(() => {
+  _setCredentialsForTests(undefined);
   fetchMock = mock(async () => new Response());
   claimedRoutes = [];
   claimError = undefined;
@@ -102,10 +101,9 @@ function makeCaches(
     get: async (key: string) => credentialMap[key],
     invalidate: () => {},
   } as unknown as CredentialCache;
-  // Mirror index.ts: the cloud-identity resolver reads the api key through
-  // the gateway credential cache. Without the binding, managed mode dials
-  // the real CES socket path.
-  bindCloudIdentityCredentialCache(credentials);
+  // cloud-identity reads the process-wide cache singleton; seed it with
+  // the same fixture the manager gets.
+  _setCredentialsForTests(credentials);
   if (cloudAssistantId) {
     applyCloudIdentityIds({
       assistantId: cloudAssistantId,
