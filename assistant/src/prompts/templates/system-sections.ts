@@ -23,7 +23,6 @@
  * string bodies; this TS-registry shape exists purely to satisfy the
  * `--compile` bundling constraint above.
  */
-
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -165,6 +164,21 @@ function renderConnectedServices(): string | null {
   return lines.join("\n");
 }
 
+/**
+ * Render context passed by the caller of `renderWorkspaceSections`. Sections
+ * declare their `enabled` predicate as a context key (or `!key`), and the
+ * predicate is evaluated against fields on this object.
+ *
+ * An open record with a typed onboarding context for the first-run section.
+ * Callers (currently `buildSystemPrompt`) hand in the same options object
+ * they received, so any field on `BuildSystemPromptOptions` can be
+ * referenced by name in a section's `enabled` predicate or `{{variable}}`
+ * interpolation.
+ */
+export type SectionRenderContext = Record<string, unknown> & {
+  onboardingContext?: OnboardingContext;
+};
+
 export interface BundledSection {
   /**
    * Stable identifier and sort key.  The `NN-name` numeric prefix is
@@ -247,7 +261,7 @@ export interface BundledSection {
    * interpolation can express (e.g. `08-identity` needs to detect
    * unmodified templates and strip onboarding placeholder lines).
    */
-  transform?: (content: string, ctx: Record<string, unknown>) => string | null;
+  transform?: (content: string, ctx: SectionRenderContext) => string | null;
 }
 
 export const BUNDLED_SYSTEM_SECTIONS: readonly BundledSection[] = [
@@ -518,9 +532,7 @@ You can still be genuinely helpful — answer general questions, do research, an
       if (!content.trim()) {
         return null;
       }
-      const onboarding = ctx["onboardingContext"] as
-        | OnboardingContext
-        | undefined;
+      const onboarding = ctx.onboardingContext;
       const parts: string[] = [
         "# First-Run Ritual\n\nBOOTSTRAP.md is present — this is your first conversation. Follow its instructions.",
       ];
