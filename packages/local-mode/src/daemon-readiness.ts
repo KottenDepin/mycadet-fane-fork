@@ -116,6 +116,41 @@ export async function probeDaemonReadiness(
 }
 
 /**
+ * Ask the gateway's `/readyz` whether the assistant behind it can answer.
+ * `/healthz` only tells you the gateway is up, even if the assistant is dead.
+ * The gateway answers 503 `upstream_unreachable` when its upstream's socket
+ * is dead, and forwards the assistant's own readiness body otherwise.
+ */
+const GatewayReadyzSchema = z.object({
+  status: z.string().optional(),
+  ready: z.boolean().optional(),
+  dbMigrations: z
+    .object({
+      state: z.string().optional(),
+    })
+    .optional(),
+});
+
+export async function probeGatewayReadiness(
+  gatewayUrl: string,
+): Promise<DaemonReadiness> {
+  try {
+    const response = await loopbackSafeFetch(`${gatewayUrl}/readyz`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    const parsed = GatewayReadyzSchema.safeParse(
+      await response.json().catch(() => null),
+    );
+    if (parsed.success && parsed.data.status === "upstream_unreachable") {
+      return "unreachable";
+    }
+    return classifyReadyzResponse(response.ok, parsed.success ? parsed.data : null);
+  } catch {
+    return "unreachable";
+  }
+}
+
+/**
  * `probeDaemonReadiness` with one retry on a transient timeout: a single
  * probe's 1.5s budget can elapse while a synchronous migration step blocks
  * the daemon's event loop, misreporting a live daemon as unreachable.
