@@ -15,6 +15,7 @@ import {
   describe,
   expect,
   it,
+  jest,
   mock,
 } from "bun:test";
 
@@ -54,7 +55,7 @@ mock.module("../db/webhook-ingress-route-store.js", () => ({
   },
 }));
 
-const { startPluginIngressWebhookRouteWatcher } =
+const { pollPluginWebhookRoutes, startPluginIngressWebhookRouteWatcher } =
   await import("../channels/plugin-webhook-route-sync.js");
 
 const PATH = "/webhooks/telegram";
@@ -205,13 +206,21 @@ describe("unregister_webhook_route", () => {
     // poll only runs a settle while armed, so settle invocations are the
     // observable. A non-namespace removal is the control: it must arm nothing.
     const pollSettles = async (arm: () => void): Promise<number> => {
-      const unwatch = startPluginIngressWebhookRouteWatcher(10);
+      const unwatch = startPluginIngressWebhookRouteWatcher();
       // The watcher reconciles once at startup; measure only what the poll
       // does from here, so the arm has to happen after that.
-      await new Promise((r) => setTimeout(r, 5));
       const baseline = settles;
       arm();
-      await new Promise((r) => setTimeout(r, 30));
+      // The deferred settle is a zero-delay timer: advance a faked clock over
+      // it rather than waiting one out. The fake window opens and closes here,
+      // so the rest of the file never runs against a faked clock.
+      jest.useFakeTimers();
+      try {
+        pollPluginWebhookRoutes();
+        jest.advanceTimersByTime(1);
+      } finally {
+        jest.useRealTimers();
+      }
       unwatch();
       return settles - baseline;
     };
