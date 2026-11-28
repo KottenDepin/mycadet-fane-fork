@@ -125,7 +125,13 @@ function executorKindForType(
   return null;
 }
 
-function dispatchMessage(
+/**
+ * Route one frame to its executor, posting the result (or a stub error) so
+ * the daemon doesn't hang. Exported for the renderer-forward path — the
+ * shared UI's event stream hands it frames targeted at its client id, and
+ * the host-proxy feature feeds them here with a poster of its own.
+ */
+export function dispatchMessage(
   message: HostProxySseMessage,
   poster: HostProxyPoster,
 ): void {
