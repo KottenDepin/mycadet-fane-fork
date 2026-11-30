@@ -69,10 +69,6 @@ import {
 import { registerCompanionSurfaceSync } from "./companion-menu";
 import { install as installShare } from "./features/share";
 import { install as installVoiceModeChord } from "./features/voice-mode-chord";
-import {
-  provisionCliForCurrentUser,
-  resolveCliPathFlowOptions,
-} from "./win32-cli/cli-path-flow";
 import { provisionCliForWrapper } from "./cli-path-installer";
 import { writeCliLocator } from "./cli-installer";
 import log from "./app-logger";
@@ -162,27 +158,12 @@ const applyUserDataSuffix = (environmentName: string): void => {
 };
 
 /**
- * The packaged CLI provisioning every shell shipped: the locator write plus
- * the eager provision, gated on packaged builds. The wrapper family
- * (macOS + Linux) rewrites the locator every launch so app moves and version
- * bumps self-heal; macOS also refreshes the menu's CLI rows. Windows runs the
- * launcher flow instead.
+ * Startup CLI provisioning: rewrite the locator so app moves and version
+ * bumps self-heal on the next shell invocation, and eagerly provision the
+ * runtime when the wrapper is already ours (absent/foreign wrappers keep the
+ * lazy install path). Also refreshes the menu's CLI rows.
  */
 const provisionPackagedCli = (): void => {
-  if (!app.isPackaged) {
-    return;
-  }
-  if (process.platform === "win32") {
-    try {
-      const result = provisionCliForCurrentUser(resolveCliPathFlowOptions());
-      if (["foreign", "shadowed"].includes(result.launcherState)) {
-        log.warn(`[cli] Windows launcher is ${result.launcherState}`);
-      }
-    } catch (error) {
-      log.error("[cli] Failed to provision the Windows CLI:", error);
-    }
-    return;
-  }
   writeCliLocator();
   void provisionCliForWrapper().catch((err: unknown) => {
     log.error("[app] startup CLI provisioning failed:", err);
