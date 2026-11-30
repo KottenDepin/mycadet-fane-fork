@@ -1,0 +1,738 @@
+# Cadet Tasks — design (Track A, phase T0)
+
+Status: draft for review · Branch: `Fane-Work-tasks` · Scope: T0 only (no code yet)
+
+Cadet keeps its own task store. The assistant reads and writes it from chat.
+The guardian edits it in a Tasks view in the app, and sees it on a read-only
+widget where tasks can be ticked off. The design borrows from Skedpal and
+Sunsama: an outline you can expand (summary tasks with nested tasks), kanban
+boards by project, a "do date" separate from the deadline, estimates, and
+later time-boxing on Google Calendar plus a morning review.
+
+Decisions already made, which this doc does not reopen:
+
+- No sync with Google Tasks, Apple Reminders, Todoist or other task apps.
+- The widget is read-only (Today, Next 7 days, per project) and can tick
+  tasks off through App Intents. macOS first, then iPhone.
+- The editable outline and boards live in a Tasks view in the Cadet app, not
+  in the widget.
+- MVP is T0 design, T1 chat tools, T2 Tasks view on desktop, T5 macOS
+  widget. After the MVP come the iPhone view and widget, T3 capture, T4
+  planning and T6 automations.
+
+---
+
+## 1. What exists today (findings that shape the design)
+
+| Area | What the repo does | Consequence for Tasks |
+| --- | --- | --- |
+| Catalog plugins (`plugins/mcp-catalog/<name>/`) | Each one is `plugin.json` + `mcp.json` (+ `integration.json`) that points at a **remote MCP server**, usually behind OAuth (see `todoist`, `linear`). The bundler (`assistant/scripts/generate-bundled-plugin-packages.ts`) requires a valid `mcp.json`. | Wrong place for a store that Cadet owns. It would need a separate server process, a separate database and no route into the app UI. |
+| Default plugins (`assistant/src/plugins/defaults/<name>/`) | First-party plugins that ship in the assistant binary. They contribute `hooks/`, `tools`, `injectors`, `skills/` and `routes/` (see `memory`, `task-progress`, `cloud-hosted`). Each can be disabled through a `.disabled` sentinel keyed `default-<name>`. | **Home for Tasks:** `assistant/src/plugins/defaults/tasks/` → plugin `default-tasks`. |
+| Bundled-skill tools (`assistant/src/config/bundled-skills/*/TOOLS.json`) | A JSON-schema manifest plus executor files. Zod `safeParse` happens inside the tool (e.g. `tools/followups/followup_create.ts`). | Use the same schema style and the same validation pattern for the Tasks tools. |
+| Persistence | Bun SQLite + drizzle (`persistence/db-connection.ts`, WAL). Schemas are in `persistence/schema/*.ts`, there are 379 central migrations, and memory has its own `assistant-memory.db`. | Tasks tables go in the main `assistant.db` through the central migrations (see §3). |
+| Existing "task" words | `task_progress` cards (the agent's own progress on its work), `followups` (waiting on a reply), schedules. | **Tool prefix `todo_`**, so the model never confuses guardian tasks with its own `task_progress`. The UI still says "Tasks". |
+| Live updates | Clients subscribe to SSE events with no payload, used as invalidation signals (e.g. `contacts_changed` in `assistant/src/api/events/`). Plugins emit them with `publishEvent`. | Add a new `tasks_changed` event. |
+| Web UI | `clients/web` (React, routes in `routes.tsx`, features in `domains/<x>/`). The macOS Electron app iframes this bundle. iOS (Capacitor) runs the same bundle. | The Tasks view is a web domain. Desktop gets it for free, and iPhone gets it later with a mobile layout. |
+| iOS widgets (`clients/ios/App/VoiceActivity/Widgets/`) | The extension has **no network and no auth**. The web layer pushes a versioned JSON snapshot through the `WidgetSnapshot` Capacitor plugin into App Group `UserDefaults`, then calls `reloadTimelines`. Staleness is computed in `SnapshotTimeline`. `schemaVersion` must match on both sides. | Reuse the same pattern: a versioned snapshot written by the app, no network in the widget, and an outbox for tick-offs. |
+| macOS native | Electron app. `scripts/afterPack.js` already compiles Swift `.appex` bundles (Quick Look) with `swiftc`, signs them and puts them in `PlugIns/`. **There is no macOS WidgetKit target yet** and no App Group on macOS. | T5 needs a new widget `.appex` plus App Group entitlements on the app and on the extension (see §7, open questions). |
+| Timezone | Per-turn timezone comes from `daemon/date-context.ts` (`resolveTurnTimezoneContext`). | "Today" has to work outside a turn (widget, routes), so the plugin needs a durable guardian timezone. |
+
+---
+
+## 2. Packaging: the `default-tasks` plugin
+
+```
+assistant/src/plugins/defaults/tasks/
+  package.json            name: default-tasks
+  hooks/init.ts           recurrence roll-forward on start, register job handlers (T4/T6)
+  tools/                  todo_* tools (Tool objects, zod-validated)
+  skills/tasks/SKILL.md   how and when to use the todo_* tools; conventions (do date vs deadline, outline)
+  src/
+    store.ts              CRUD, ordering, recurrence, queries (the only module that touches tables)
+    views.ts              today / upcoming / project / outline / board projections
+    snapshot.ts           widget snapshot builder (§6)
+    rrule.ts              recurrence expansion (RFC 5545 subset)
+  injectors.ts            (T4, off by default) compact "today" block for the morning review
+assistant/src/persistence/schema/todo.ts      drizzle tables
+assistant/src/persistence/migrations/NNN-create-todo-tables.ts
+assistant/src/runtime/routes/todo-routes.ts   typed REST routes (OpenAPI → web client)
+assistant/src/api/events/tasks-changed.ts     SSE invalidation event
+```
+
+Why a default plugin rather than an `mcp-catalog` entry:
+
+- The store has to sit in the assistant process, where it can share the
+  database, the events and the routes the app already uses.
+- A default plugin can be disabled per assistant, which a core feature
+  cannot.
+- Tools, skills and routes register through the same mechanisms the memory
+  plugin uses.
+
+The REST routes are registered as typed `RouteDefinition`s, like
+`schedule-routes.ts`, and not as file routes under `/x/plugins/...`. That way
+they land in the generated OpenAPI client that `clients/web` uses
+(`openapi-ts.config.ts`). See open question Q2.
+
+---
+
+## 3. Storage
+
+- **Where:** the main `assistant.db` (SQLite, WAL), in new `todo_*` tables
+  added by one central migration. This gives export, backup, cloud hosting
+  and the assistant's per-workspace isolation without extra work. The memory
+  plugin uses a separate database because its derived data can be thrown
+  away. Tasks are guardian data that cannot be recreated, so they belong
+  with conversations and contacts.
+- **IDs:** `tsk_<ulid>`, `prj_<ulid>`, `tbk_<ulid>`, `tln_<ulid>`. ULIDs sort
+  by creation time. Tools show these ids to the model.
+- **Times:** instants are stored as epoch ms (repo convention). Calendar
+  dates such as "do on" and "due on" are stored as local-date strings
+  `YYYY-MM-DD`, read in the guardian's timezone. A task due "Friday" must not
+  move when the guardian travels.
+- **Ordering:** a fractional index string `sort_key` (base-62 LexoRank
+  style). Moving an item rewrites one row, not the whole list.
+- **Deletes:** soft delete (`deleted_at`). The UI shows Undo for 30 days,
+  then a sweep purges the rows.
+- **History:** append-only `todo_events` (created, completed, moved, edited
+  fields). It drives undo, "completed yesterday" in the morning review, and
+  audit of what the assistant changed.
+
+---
+
+## 4. Data model
+
+### 4.1 Entities
+
+```
+todo_projects ──< todo_tasks ──< todo_tasks (parent_id: outline nesting, any depth)
+                     │
+                     ├──< todo_task_links        (email, calendar event, conversation, url, document)
+                     ├──< todo_time_blocks       (T4: calendar time-boxing)
+                     └──< todo_events            (history)
+todo_projects ──< todo_board_columns   (optional custom kanban columns; default = status columns)
+todo_labels >──< todo_tasks  (via todo_task_labels; cross-project tags such as @waiting or @errand)
+```
+
+**Project** (UI: "Project". A board is just a way to look at a project. An
+"Area" level is left open, see Q5.)
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `prj_…` |
+| name | text | unique among projects that are not archived (case-insensitive) |
+| color | text | canonical hex, shown in widget rows |
+| icon | text? | emoji |
+| parent_project_id | text? | for future areas or folders. Nullable, not used in MVP UI |
+| board_mode | text | `status` (default) or `custom` (uses `todo_board_columns`) |
+| sort_key | text | sidebar order |
+| is_inbox | int | exactly one system Inbox project. Tasks created without a project land here |
+| archived_at, created_at, updated_at | int | |
+
+**Task**
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `tsk_…` |
+| project_id | text fk | always set (defaults to Inbox) |
+| parent_id | text? fk→tasks | outline nesting. A child always has its parent's `project_id` |
+| title | text | one line, required |
+| notes | text? | markdown |
+| status | text | `todo` · `in_progress` · `waiting` · `done` · `cancelled` |
+| board_column_id | text? | only when the project's `board_mode = custom` |
+| priority | int | 0 none · 1 low · 2 medium · 3 high |
+| do_on | text? | `YYYY-MM-DD` "plan to work on". Drives **Today** (Sunsama-style). |
+| due_on | text? | `YYYY-MM-DD` hard deadline |
+| due_at | int? | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping |
+| estimate_minutes | int? | Skedpal/Sunsama estimate. Used by T4 planning |
+| recurrence_rule | text? | RFC 5545 RRULE subset (see 4.3) |
+| recurrence_mode | text? | `schedule` (fixed calendar) or `after_completion` |
+| recurrence_series_id | text? | ties the instances of one series together |
+| sort_key | text | position among siblings (same parent, or top level in the project) |
+| board_sort_key | text? | position inside a kanban column (kept apart so the outline order stays stable) |
+| collapsed | int | outline UI state. Server-side so it is the same on every device |
+| completed_at | int? | set when status becomes done or cancelled |
+| source | text | `chat` · `ui` · `widget` · `email` · `briefing` · `automation` |
+| created_by | text | `guardian` or `assistant` |
+| origin_conversation_id | text? | the conversation that created it (for "what was this about?") |
+| on_complete | text? (JSON) | reserved for T6 automations (see 4.5). Ignored until T6 ships |
+| deleted_at, created_at, updated_at | int | |
+
+Indexes: `(project_id, parent_id, sort_key)`, `(do_on) WHERE status IN
+('todo','in_progress','waiting') AND deleted_at IS NULL`, `(due_on) …same`,
+`(recurrence_series_id)`.
+
+**Summary tasks.** A task with children is a summary task. It does not have
+its own type. Its **progress** is derived (done children / all children, not
+counting cancelled ones) and is never stored. Rules:
+
+- Completing a parent asks whether to complete its open children. The tool
+  takes `cascade: true|false`. The UI asks in a dialog. The default is to
+  complete them.
+- Completing the last open child does **not** complete the parent
+  automatically. The UI and the tool result suggest it.
+- Moving a parent moves its subtree. Changing `project_id` cascades to
+  descendants.
+- No depth limit is enforced. The UI shows 6 levels before it indents
+  further.
+
+**Status vs kanban.** Statuses are fixed so the assistant, the widget and
+the views can all reason about them. A board in `status` mode shows one
+column per status (Cancelled is hidden). A board in `custom` mode shows
+user-defined columns (`todo_board_columns`: `id, project_id, name, sort_key,
+maps_to_status`). Each column maps to a status, so dropping a card into a
+"Shipped" column sets `status = done`.
+
+**Time block** (T4; the table is created in T1 so later phases need no
+schema change)
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `tbk_…` |
+| task_id | text fk | |
+| starts_at, ends_at | int | |
+| calendar_provider | text? | `google` |
+| calendar_id, calendar_event_id | text? | Google event created through the existing OAuth (`calendar.events`) |
+| state | text | `planned` · `synced` · `orphaned` (event deleted in Google) · `done` |
+
+**Link**
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `tln_…` |
+| task_id | text fk | |
+| kind | text | `email` · `calendar_event` · `conversation` · `url` · `document` |
+| provider | text? | `gmail`, `outlook`, `google_calendar`, … |
+| external_id | text? | e.g. Gmail message id |
+| thread_id | text? | e.g. Gmail thread id. T6 automations act on the thread |
+| account | text? | which connected account (more than one Gmail account is possible) |
+| url | text? | deep link that opens the item |
+| title | text? | snapshot of subject or name, so the UI renders without a fetch |
+| meta | text? (JSON) | e.g. `{from, receivedAt}` for email |
+
+Labels: `todo_labels(id, name, color)` and `todo_task_labels(task_id,
+label_id)`. They are in the MVP because "@waiting on X" and "@errand" filters
+are cheap and widely used.
+
+### 4.2 Views (computed in `src/views.ts`, shared by tools, routes and the widget snapshot)
+
+The calendar date is computed in the **guardian timezone**. Day start is
+configurable and defaults to 04:00, so a task ticked off at 1 a.m. still
+counts toward "today".
+
+- **Today**: open tasks where `do_on <= today` OR `due_on <= today`, plus
+  any task with a time block today. They come in three groups: *Overdue*
+  (`due_on < today`), *Today*, and *Rolled over* (`do_on < today` without a
+  deadline). Sorted by time block start, then priority, then `sort_key`.
+- **Next 7 days**: open tasks with `do_on` or `due_on` in `[today,
+  today+6]`, grouped by day.
+- **Project**: outline of a project, either full tree or filtered to open
+  tasks.
+- **Board**: tasks of a project grouped by column. Only top-level tasks by
+  default, with a "show subtasks as cards" toggle.
+- **Inbox**: tasks in the Inbox project (captured, not triaged yet).
+
+### 4.3 Recurrence
+
+- Supported subset: `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY; INTERVAL; BYDAY;
+  BYMONTHDAY; BYSETPOS; COUNT; UNTIL`. The chat tool accepts natural phrases
+  ("every weekday", "first Monday of the month") and the model converts them
+  to an RRULE. The tool result echoes back a sentence written by a
+  `describeRrule()` function, so mistakes show up.
+- **Instance model (Todoist-style, not virtual expansion):** one open
+  instance per series exists at any time. Completing it creates the next
+  instance:
+  - `schedule`: the next occurrence after the current `do_on`/`due_on`.
+  - `after_completion`: next occurrence counted from the completion date.
+  The next instance copies title, notes, project, labels, estimate and links,
+  and gets **copies of the subtasks** reset to `todo`. The completed instance
+  stays in history.
+- Skipping an instance ("skip this week") rolls the series forward without
+  completing it.
+- One instance per series keeps the widget, the board and "Today" simple.
+  The cost is that future instances do not show up in Next 7 days. Q6 asks
+  whether to show "ghost" rows there.
+
+### 4.4 Provenance and assistant autonomy
+
+- Every write records `created_by`/`source` and a `todo_events` row with the
+  conversation id. The Tasks view marks tasks the assistant created or
+  changed ("Added by Cadet") and they can be undone.
+- Risk levels: create, update and complete are `low`. Delete is `medium`.
+  Bulk changes over 20 tasks are `medium`. That way a misheard "clear
+  everything" goes through the existing approval flow.
+
+### 4.5 Reserved for T6: `on_complete`
+
+```json
+{ "actions": [
+  { "type": "email.archive_thread", "link_id": "tln_…" },
+  { "type": "email.apply_label",    "link_id": "tln_…", "label": "Done" },
+  { "type": "email.draft_reply",    "link_id": "tln_…", "instructions": "Confirm it's handled" },
+  { "type": "notify",               "message": "…" }
+], "requires_approval": true }
+```
+
+In T6, a completion hook queues a job. The job runs the actions with the
+existing Gmail skill clients, under the normal approval and trust rules. The
+column exists from T1 so T6 needs no migration and the model can already
+record the intent ("archive the thread when this is done").
+
+---
+
+## 5. Tool schema (T1)
+
+Nine tools, prefixed `todo_`. Every tool validates its input with zod
+`safeParse`, the same pattern as `followup_create`, and returns compact
+text. Each task appears on one line:
+`[ ] tsk_01J… Title · Project · do Tue 3 Dec · due Fri 6 Dec · ~30m · ↻ weekly · 2/5 subtasks`.
+Date inputs take `YYYY-MM-DD` or relative words (`today`, `tomorrow`,
+`friday`, `+3d`). They are resolved server-side in the guardian timezone, and
+the result always states the absolute date.
+
+| Tool | Risk | Purpose |
+| --- | --- | --- |
+| `todo_create` | low | Create one or more tasks, optionally with nested subtasks in one call |
+| `todo_list` | low | Query a view (today / upcoming / overdue / inbox / project / search / completed) |
+| `todo_get` | low | One task with its subtree, links, time blocks and recent history |
+| `todo_update` | low | Change fields on one or more tasks |
+| `todo_complete` | low | Complete, reopen, cancel or skip a recurrence (batch) |
+| `todo_move` | low | Reparent, reorder, change project or board column |
+| `todo_delete` | medium | Soft delete (with subtree) |
+| `todo_project_list` | low | Projects with open counts |
+| `todo_project_upsert` | low | Create, rename, recolor or archive a project, or set board mode and columns |
+
+`todo_link` (attach an email or conversation) is included in `todo_create`
+and `todo_update` as a `links` array, so the T3 capture flows need no new
+tool.
+
+### 5.1 `todo_create`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "tasks": {
+      "type": "array", "minItems": 1, "maxItems": 50,
+      "items": { "$ref": "#/$defs/newTask" }
+    },
+    "parent_id": { "type": "string", "description": "Create the tasks as children of this task." },
+    "project":   { "type": "string", "description": "Project name or id. Created if the name is new and create_project is true; otherwise Inbox." },
+    "create_project": { "type": "boolean", "default": false }
+  },
+  "required": ["tasks"],
+  "$defs": {
+    "newTask": {
+      "type": "object",
+      "properties": {
+        "title":   { "type": "string" },
+        "notes":   { "type": "string" },
+        "do_on":   { "type": "string", "description": "When the guardian plans to work on it (YYYY-MM-DD or relative)." },
+        "due_on":  { "type": "string", "description": "Hard deadline date." },
+        "due_time":{ "type": "string", "description": "HH:MM for a timed deadline." },
+        "priority":{ "type": "integer", "minimum": 0, "maximum": 3 },
+        "estimate_minutes": { "type": "integer", "minimum": 1 },
+        "status":  { "enum": ["todo", "in_progress", "waiting"] },
+        "labels":  { "type": "array", "items": { "type": "string" } },
+        "recurrence": { "type": "string", "description": "RRULE (FREQ=WEEKLY;BYDAY=MO)." },
+        "recurrence_mode": { "enum": ["schedule", "after_completion"] },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/link" } },
+        "subtasks": { "type": "array", "items": { "$ref": "#/$defs/newTask" } }
+      },
+      "required": ["title"]
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "kind": { "enum": ["email", "calendar_event", "conversation", "url", "document"] },
+        "provider": { "type": "string" }, "external_id": { "type": "string" },
+        "thread_id": { "type": "string" }, "account": { "type": "string" },
+        "url": { "type": "string" }, "title": { "type": "string" }
+      },
+      "required": ["kind"]
+    }
+  }
+}
+```
+
+When `kind = conversation` and no `external_id` is given, the tool fills in
+the current conversation.
+
+### 5.2 `todo_list`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting"], "default": "today" },
+    "project": { "type": "string" },
+    "query":   { "type": "string", "description": "Text search over title and notes (view=search)." },
+    "labels":  { "type": "array", "items": { "type": "string" } },
+    "days":    { "type": "integer", "minimum": 1, "maximum": 60, "default": 7, "description": "Window for upcoming/completed." },
+    "include_subtasks": { "type": "boolean", "default": true },
+    "include_done":     { "type": "boolean", "default": false },
+    "limit":   { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+  }
+}
+```
+
+When results are cut off, the output says so ("+37 more; narrow with
+project or labels").
+
+### 5.3 `todo_update`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ids":   { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 100 },
+    "set": {
+      "type": "object",
+      "description": "Fields to change. null clears a field.",
+      "properties": {
+        "title": {}, "notes": {}, "do_on": {}, "due_on": {}, "due_time": {},
+        "priority": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
+        "recurrence_mode": {}, "project": {}
+      }
+    },
+    "add_labels":    { "type": "array", "items": { "type": "string" } },
+    "remove_labels": { "type": "array", "items": { "type": "string" } },
+    "add_links":     { "type": "array", "items": { "$ref": "todo_create#/$defs/link" } },
+    "append_notes":  { "type": "string" }
+  },
+  "required": ["ids"]
+}
+```
+
+### 5.4 `todo_complete`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ids":     { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 100 },
+    "action":  { "enum": ["complete", "reopen", "cancel", "skip_occurrence"], "default": "complete" },
+    "cascade": { "type": "boolean", "default": true, "description": "Also complete/cancel open subtasks." }
+  },
+  "required": ["ids"]
+}
+```
+
+The result reports any recurrence instance it created and suggests
+completing a parent whose children are now all done.
+
+### 5.5 `todo_move`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "parent_id": { "type": ["string", "null"], "description": "New parent; null = top level." },
+    "project":   { "type": "string" },
+    "column":    { "type": "string", "description": "Board column name or id (custom boards)." },
+    "before_id": { "type": "string" }, "after_id": { "type": "string" }
+  },
+  "required": ["ids"]
+}
+```
+
+### 5.6 Others
+
+- `todo_get {id, history_limit?}`
+- `todo_delete {ids, cascade=true}` → reports how many rows it removed and
+  how to undo.
+- `todo_project_list {include_archived?}`
+- `todo_project_upsert {id?|name, new_name?, color?, icon?, archived?,
+  board_mode?, columns?: [{name, maps_to_status}]}`
+
+### 5.7 Skill guidance (`skills/tasks/SKILL.md`)
+
+- Capture the guardian's words. If the deadline is unclear, do not invent
+  one. Prefer `do_on` for "I'll do it tomorrow" and `due_on` for "it's due
+  Friday".
+- For a multi-step request, create one parent with subtasks, not several
+  unrelated tasks.
+- Before you create a task, search for a similar open one (`todo_list
+  view=search`) to avoid duplicates.
+- After a write, confirm with a short summary that includes absolute dates.
+
+---
+
+## 6. REST routes and the widget snapshot
+
+### 6.1 Routes (`runtime/routes/todo-routes.ts`, guardian/actor principals only)
+
+```
+GET    /todo/views/:view?project=&days=     today | upcoming | inbox | project | board | completed
+GET    /todo/tasks/:id                      task + subtree + links + blocks
+POST   /todo/tasks                          create (same body as todo_create)
+PATCH  /todo/tasks/:id                      update
+POST   /todo/tasks/batch                    [{op: complete|reopen|move|update|delete, ...}]  (UI multi-select, widget outbox drain)
+POST   /todo/tasks/:id/move                 {parentId, projectId, columnId, beforeId, afterId}
+DELETE /todo/tasks/:id                      soft delete; POST /todo/tasks/:id/restore
+GET    /todo/projects    POST /todo/projects    PATCH /todo/projects/:id
+GET    /todo/widget-snapshot?scope=macos|ios    see 6.2
+```
+
+The tools and the routes call the same `store.ts` functions. Every
+mutation publishes `{type: "tasks_changed", taskIds?: string[],
+projectIds?: string[]}`. Clients use it only to invalidate and re-fetch.
+
+### 6.2 Widget snapshot format (`TasksWidgetSnapshot`, schemaVersion 1)
+
+The **assistant builds the snapshot** (`GET /todo/widget-snapshot`), so the
+rules for "today", the timezone and the day start live in one place. The
+desktop and mobile shells only pass it on to the App Group. That differs from
+the conversations snapshot, which the web layer builds, because those rules
+are not trivial and must not drift between TypeScript and Swift.
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-30T08:02:11Z",
+  "assistantId": "…",                 // the client drops a snapshot written for a different assistant
+  "timezone": "Europe/Paris",
+  "today": "2026-11-30",              // local date the views were computed for
+  "dayRollsAt": "2026-12-01T03:00:00Z", // next "today" boundary (day start 04:00 local)
+  "counts": { "today": 7, "overdue": 2, "doneToday": 3, "next7": 18 },
+  "today":  { "groups": [
+      { "key": "overdue", "title": "Overdue", "taskIds": ["tsk_a"] },
+      { "key": "today",   "title": "Today",   "taskIds": ["tsk_b","tsk_c"] }
+  ]},
+  "next7":  { "days": [ { "date": "2026-12-01", "taskIds": ["tsk_d"] } ] },
+  "projects": [
+      { "id": "prj_1", "name": "Launch", "color": "#5B7CFA", "icon": "🚀",
+        "openCount": 12, "taskIds": ["tsk_e","tsk_f"] }
+  ],
+  "tasks": {                           // flat dictionary, each row stored once and referenced by id
+    "tsk_a": {
+      "title": "Send Q4 invoice",
+      "projectId": "prj_1",
+      "parentTitle": null,             // breadcrumb for subtasks shown out of their tree
+      "status": "todo",
+      "priority": 2,
+      "doOn": "2026-11-29", "dueOn": "2026-11-28", "dueAt": null,
+      "isOverdue": true,
+      "blockStartsAt": null,           // time-box today, if any (T4)
+      "estimateMinutes": 20,
+      "subtasks": { "done": 1, "total": 3 },
+      "recurring": false,
+      "hasEmailLink": true
+    }
+  }
+}
+```
+
+Limits, enforced by the builder and again by the native writer as in
+`WidgetSnapshotPlugin`:
+
+- Today ≤ 20 tasks.
+- Next 7 ≤ 30 tasks.
+- At most 8 projects (the most recently touched open projects, or the
+  pinned ones), each with ≤ 10 tasks.
+- Titles truncated to 120 characters.
+- Whole blob ≤ 64 KB.
+
+There are no notes, links or email subjects in the payload. The widget can be
+read on a locked screen, so only titles go there, the same rule the
+conversation widget follows. Q9 covers an option to mask titles on the lock
+screen.
+
+**Staleness:** the widget redraws at `dayRollsAt`, so "Today" never shows
+yesterday. After 12 h without a refresh it shows a quiet "Updated 12 h ago"
+line, but keeps the rows. A task list does not go stale the way "working on
+it…" does.
+
+### 6.3 Tick-off outbox (`TasksWidgetOutbox`, schemaVersion 1)
+
+The widget has no network and no auth. An App Intent therefore records the
+action locally and the app applies it:
+
+```jsonc
+{ "schemaVersion": 1,
+  "actions": [ { "id": "uuid", "taskId": "tsk_a", "op": "complete" | "reopen",
+                 "at": "2026-11-30T08:15:00Z", "snapshotGeneratedAt": "…" } ] }
+```
+
+1. `ToggleTaskIntent.perform()` appends to the outbox, then calls
+   `reloadTimelines`.
+2. The widget draws the snapshot **with the outbox applied on top**. A
+   ticked task shows a check mark, then falls out of Today on the next
+   redraw.
+3. The app drains the outbox: it watches the file (macOS) or checks on
+   foreground (iOS), sends `POST /todo/tasks/batch`, refetches the snapshot,
+   writes it, and removes only the actions it applied. Actions are
+   idempotent: completing a task that is already done does nothing.
+4. An action whose task no longer exists is dropped. One that fails for
+   another reason is retried with backoff, and dropped after 24 h with a
+   notification.
+
+Storage: on macOS, two JSON files in the App Group container
+(`~/Library/Group Containers/<TEAMID>.ai.mycadet.macos/`):
+`tasks-widget-snapshot.json` and `tasks-widget-outbox.json`. The writes are
+atomic (temp file + rename). A file is used rather than `UserDefaults`
+because Electron's main process can write a file without a native bridge.
+The outbox is changed by two processes, so both sides use an `flock` on a
+sidecar `.lock`. On iOS the same two blobs go into App Group `UserDefaults`
+through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
+
+---
+
+## 7. Surfaces
+
+### 7.1 Tasks view panel (T2, desktop first)
+
+- **Where:** new web domain `clients/web/src/domains/tasks/`, with route
+  `/assistant/home/tasks` (next to `schedules`, `inbox` and `library`) plus a
+  sidebar entry. The macOS app shows it inside the iframed web bundle, so the
+  Electron shell needs no changes. iPhone later reuses the same domain with a
+  mobile layout.
+- **Left rail:** Today · Upcoming · Inbox · Projects list (with counts) ·
+  Labels.
+- **Main pane** switches between:
+  - **List**: grouped Today and Upcoming, with drag to reschedule onto a day
+    heading.
+  - **Outline** (per project): an expandable tree with the usual outliner
+    keys. Enter adds a sibling, Tab / Shift-Tab indents and outdents,
+    ⌘↑/⌘↓ reorders, Space completes, ⌘. collapses and expands, and `/` opens
+    an inline field editor (dates, estimate, labels). Summary tasks show a
+    progress ring.
+  - **Board** (per project): status or custom columns, cards for top-level
+    tasks (with a toggle for subtasks), drag between columns. Built on the
+    same `sort_key`/`board_sort_key` move API.
+- **Detail drawer:** notes (markdown), dates, recurrence picker (shows the
+  `describeRrule` sentence), estimate, labels, links (email shows subject and
+  an "Open in Gmail" button; conversation opens the chat), history ("Added by
+  Cadet from chat · Undo").
+- **Data:** generated OpenAPI client, query cache keyed by view, optimistic
+  mutations, and invalidation on `tasks_changed` over the existing SSE
+  stream.
+- **Chat bridge:** "Ask Cadet" on a task or selection opens or prefills a
+  conversation with the task ids. Tool results in chat link to
+  `/assistant/home/tasks?task=tsk_…`.
+- **Desktop snapshot writer:** whenever the app is connected, the web layer
+  (or the Electron main process, see Q3) fetches `/todo/widget-snapshot` on
+  `tasks_changed` (debounced 2 s), at `dayRollsAt`, and on launch. It writes
+  the snapshot through a new preload IPC call `tasksWidget.write(snapshot)`
+  and drains the outbox.
+
+### 7.2 macOS widget (T5)
+
+- **New target:** `clients/macos/native/widgets/CadetTasksWidget/` (SwiftUI
+  + WidgetKit + AppIntents, macOS 14+ for interactive widgets). It is built
+  and signed in `scripts/afterPack.js`, the same path the Quick Look
+  `.appex` bundles take, then embedded in `Cadet.app/Contents/PlugIns/`.
+- **Entitlements:** the extension needs App Sandbox + App Group
+  `<TEAMID>.ai.mycadet.macos[.staging|.dev]`. The Electron app needs the
+  same App Group in `scripts/entitlements`. Each environment gets its own
+  group, as on iOS (`AppGroupID`).
+- **Widgets:**
+  - *Today* (small: count + next 3 tasks; medium: up to 6 rows with tick
+    circles; large: Overdue + Today groups).
+  - *Next 7 days* (medium/large, day headers).
+  - *Project* (configurable: `AppIntentConfiguration` with a project picker
+    fed from the snapshot's `projects`).
+- **Interactions:** the tick circle is `Button(intent: ToggleTaskIntent)`.
+  Tapping a row opens `cadet://tasks/<id>` in the Tasks view. The "+" opens
+  the Quick Input window
+  (`/assistant/quick-input`) with "Add a task: " filled in.
+- **Shared Swift:** the snapshot/outbox `Codable` models and row views go in
+  a small Swift package that both the macOS widget and the iOS VoiceActivity
+  extension use. iPhone (post-MVP) adds the same widgets to
+  `VoiceActivityBundle`.
+
+---
+
+## 8. Later phases (only the hooks this design leaves for them)
+
+- **T3 capture:** "Make this a task" from an email (Gmail skill → `todo_create`
+  with an `email` link), from a briefing item, and from a chat message
+  (message action → prefilled `todo_create`). New tasks land in Inbox unless
+  a project is clear.
+- **T4 planning:**
+  - `todo_plan_day` / `todo_timebox` tools write `todo_time_blocks` and
+    create Google Calendar events through the existing OAuth connection
+    (`calendar.events`). They read free/busy (`calendar.readonly`) to suggest
+    slots, Skedpal-style, using `estimate_minutes`.
+  - The morning review is a mode of the `daily-briefing` / `start-the-day`
+    skills. It covers yesterday's completions (from `todo_events`), the
+    rolled-over tasks, a proposed Today list and time-blocks, and one
+    confirmation.
+  - An optional injector adds a compact "Today" block to the prompt (off by
+    default, mirroring `task-progress`).
+- **T6 automations:** a completion hook reads `on_complete` and queues a
+  job. Actions run through the Gmail clients under the normal approvals
+  (§4.5).
+
+---
+
+## 9. Phase plan and acceptance
+
+| Phase | Deliverable | Done when |
+| --- | --- | --- |
+| T1 | Migration + `default-tasks` plugin + 9 tools + skill + routes + `tasks_changed` | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
+| T2 | `domains/tasks` web view (List, Outline, Board, drawer) | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories |
+| T5 | macOS widget + App Group + snapshot writer + outbox drain | Widget shows Today/Next 7/Project; tick-off reflected in widget instantly and in the app within 2 s while the app is running; no titles leak after sign-out (clear on sign-out as on iOS) |
+
+---
+
+## 10. Open questions
+
+1. **Q1 — Plugin shape.** The brief points to `plugins/mcp-catalog/<name>/`.
+   Those are remote-MCP descriptors, and the bundler requires an `mcp.json`.
+   This design uses a **default plugin** (`assistant/src/plugins/defaults/tasks`)
+   instead. Do we also want a catalog entry (e.g. a listing card in the
+   plugin store that turns the default plugin on and off), or is the
+   default-plugin toggle enough?
+2. **Q2 — Route style.** Typed core `RouteDefinition`s (in OpenAPI, typed
+   web client) or file routes under `/x/plugins/default-tasks/` (fully
+   self-contained in the plugin, but untyped)? The doc recommends typed
+   core routes.
+3. **Q3 — Who writes the macOS snapshot?** Two options:
+   - The renderer (web layer, already holds the session) through a new
+     preload IPC call.
+   - The Electron main process, by calling the assistant itself. That keeps
+     working when no window is open, but means the main process needs its
+     own authenticated connection.
+
+   Which does the shell team prefer? It also decides whether ticks from the
+   widget are applied while the app sits only in the menu bar.
+4. **Q4 — Ticks when the app is not running.** With the outbox design, a
+   tick stays optimistic until the next launch. Options:
+   - Accept this for the MVP.
+   - Have the intent wake the app (`openAppWhenRun`, which brings the window
+     forward and is bad UX).
+   - Let the extension call a local daemon over loopback with a scoped,
+     widget-only token. This works for local assistants only, and adds
+     network-client entitlement and token handling.
+5. **Q5 — Hierarchy.** Do we need an "Area" level above projects
+   (Personal / Work) for the boards and the widget picker, or are projects
+   plus labels enough for the MVP? `parent_project_id` is reserved either
+   way.
+6. **Q6 — Recurrence display.** Should Next 7 days show future instances of
+   a recurring task as "ghost" rows (computed, not stored)? Without them, a
+   daily task appears only once.
+7. **Q7 — Guardian timezone and day start outside a turn.** Is there a
+   durable per-guardian timezone setting the plugin can read? Or do we add
+   `tasks.timezone` / `tasks.dayStartHour` to the plugin config, filled in
+   from the last turn's timezone?
+8. **Q8 — macOS App Group and signing.** We need to confirm that a
+   `swiftc`-built WidgetKit `.appex` (no Xcode project) inside an Electron
+   app with Developer ID signing is found by WidgetKit and can use a
+   team-prefixed App Group without a provisioning profile. If not, T5 needs
+   an Xcode project (or `xcodebuild`) step in packaging. A spike is
+   recommended before T5.
+9. **Q9 — Privacy on the lock screen and desktop.** Do we offer "hide task
+   titles in widgets" (show counts only)? Do projects marked private stay
+   out of the snapshot altogether?
+10. **Q10 — Tool prefix.** `todo_` avoids confusion with the agent's own
+    `task_progress`. Is that acceptable, or does the product want `task_`
+    for the model as well?
+11. **Q11 — Multi-device and cloud.** For cloud-hosted assistants the store
+    lives with the assistant, so every client sees the same data. Confirm
+    that the Tasks view needs no offline editing for the MVP (no local
+    replica or conflict resolution).
+12. **Q12 — Conversation deletion.** When a conversation is deleted, should
+    tasks it created keep their `origin_conversation_id` link (dangling) or
+    have it nulled through the existing `conversation-deleted` hook? The
+    doc proposes nulling it.
