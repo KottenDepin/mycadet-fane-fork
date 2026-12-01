@@ -77,7 +77,7 @@ Why a default plugin rather than an `mcp-catalog` entry:
 The REST routes are registered as typed `RouteDefinition`s, like
 `schedule-routes.ts`, and not as file routes under `/x/plugins/...`. That way
 they land in the generated OpenAPI client that `clients/web` uses
-(`openapi-ts.config.ts`). See open question Q2.
+(`openapi-ts.config.ts`). Decided in Q2.
 
 ---
 
@@ -779,10 +779,10 @@ Electron app. Open points for that phase: Q3 and Q8.
 
 1. **Q1 — Plugin shape. Decided:** built-in default plugin
    (`assistant/src/plugins/defaults/tasks`), no catalog entry.
-2. **Q2 — How the Tasks screen talks to the assistant.** This is not
+2. **Q2 — How the Tasks screen talks to the assistant. Decided: A.** This is not
    about the chat tools. It is about the API the Tasks view calls to load
    and change tasks. Two options:
-   - **A. Core typed API (recommended).** Endpoints declared like the
+   - **A. Core typed API (chosen).** Endpoints declared like the
      Schedules ones (`runtime/routes/todo-routes.ts`). They are included in
      the API description the web app generates its client from, so the
      Tasks screen gets typed functions and a mismatch fails at build time.
