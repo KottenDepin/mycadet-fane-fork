@@ -255,9 +255,9 @@ takes a task out of normal scheduling and priority management:
 The column ships in T1 and the tools can set it. The Someday view and the
 toggle in the UI come after the MVP (see §8).
 
-**Backlog** is not a separate mechanism: it is simply a low level of the
-priority scale (e.g. ASAP / NEXT / NORM / BACKLOG), so backlog tasks stay on
-boards and in the outline, sorted last. See Q13.
+No built-in Backlog: with an adaptable priority scale and custom board
+columns, guardians who want one add it themselves (a BACKLOG level, or a
+Backlog column).
 
 Labels: `todo_labels(id, name, color)` and `todo_task_labels(task_id,
 label_id)`. They are in the MVP because "@waiting on X" and "@errand" filters
@@ -712,8 +712,7 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 ## 8. Later phases (only the hooks this design leaves for them)
 
 - **Priority scale and Someday in the UI (after the MVP):** a settings page
-  to edit the scale, the Someday view, and a quick "send to Someday /
-  ideas" action in the outline, on the board and from the widget's row menu.
+  to edit the scale, the Someday view, and a quick "send to Someday" action in the outline, on the board and from the widget's row menu.
 - **Saved views (long term):** views defined as a filter on labels,
   priority levels, the Someday toggle, projects and dates, e.g. "ASAP across all
   projects", "@errand this week", "Someday ideas tagged #product". A view is stored
@@ -814,8 +813,3 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
     tasks it created keep their `origin_conversation_id` link (dangling) or
     have it nulled through the existing `conversation-deleted` hook? The
     doc proposes nulling it.
-13. **Q13 — Backlog.** Long-term ideas are now the Someday toggle. This
-    doc treats Backlog as the lowest level of your priority scale
-    (ASAP / NEXT / NORM / BACKLOG), so backlog tasks stay visible on boards,
-    sorted last. Is that right, or should Backlog also hide tasks from
-    Today and the widget the way Someday does?
