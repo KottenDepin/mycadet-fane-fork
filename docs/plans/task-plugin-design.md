@@ -810,14 +810,14 @@ Electron app. Open points for that phase: Q3 and Q8.
    - Let the extension call a local daemon over loopback with a scoped,
      widget-only token. This works for local assistants only, and adds
      network-client entitlement and token handling.
-5. **Q5 — Hierarchy.** Do we need an "Area" level above projects
+5. **Q5 — Hierarchy. Decided: projects + labels, no Area level for now.** Do we need an "Area" level above projects
    (Personal / Work) for the boards and the widget picker, or are projects
    plus labels enough for the MVP? `parent_project_id` is reserved either
    way.
 6. **Q6 — Recurrence display.** Should Next 7 days show future instances of
    a recurring task as "ghost" rows (computed, not stored)? Without them, a
    daily task appears only once.
-7. **Q7 — Guardian timezone and day start outside a turn.** Is there a
+7. **Q7 — Guardian timezone and day start outside a turn. Decided: plugin config `tasks.timezone` / `tasks.dayStartHour`, filled in from the last turn's timezone.** Is there a
    durable per-guardian timezone setting the plugin can read? Or do we add
    `tasks.timezone` / `tasks.dayStartHour` to the plugin config, filled in
    from the last turn's timezone?
@@ -830,14 +830,14 @@ Electron app. Open points for that phase: Q3 and Q8.
 9. **Q9 — Privacy on the lock screen and desktop.** Do we offer "hide task
    titles in widgets" (show counts only)? Do projects marked private stay
    out of the snapshot altogether?
-10. **Q10 — Tool prefix.** `todo_` avoids confusion with the agent's own
+10. **Q10 — Tool prefix. Decided: `todo_`.** `todo_` avoids confusion with the agent's own
     `task_progress`. Is that acceptable, or does the product want `task_`
     for the model as well?
 11. **Q11 — Multi-device and cloud.** For cloud-hosted assistants the store
     lives with the assistant, so every client sees the same data. Confirm
     that the Tasks view needs no offline editing for the MVP (no local
     replica or conflict resolution).
-12. **Q12 — Conversation deletion.** When a conversation is deleted, should
+12. **Q12 — Conversation deletion. Decided: null the link in the `conversation-deleted` hook.** When a conversation is deleted, should
     tasks it created keep their `origin_conversation_id` link (dangling) or
     have it nulled through the existing `conversation-deleted` hook? The
     doc proposes nulling it.
