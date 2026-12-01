@@ -20,10 +20,12 @@ Decisions already made, which this doc does not reopen:
   1. Integrate Tasks into the Mac app: T1 chat tools, T2 Tasks view.
   2. Integrate Tasks into the iPhone app: T2m, the same Tasks view with a
      mobile layout.
-  3. iPhone widget: T5.
-  4. Mac widget: T7, later.
+  3. Calendars and hours: T4a, after the Tasks views (decided 2026-12-01).
+  4. iPhone widget: T5.
+  5. Mac widget: T7, later.
 
-  T3 capture, T4 planning and T6 automations come after that.
+  T4b planning (build/end your day), T3 capture and T6 automations come
+  after that.
 
 - Tasks is a **built-in (default) plugin** (Q1, decided).
 
@@ -1142,8 +1144,8 @@ Split T4 in two:
 - **T4b: planning.** Slot finding, `todo_plan_day` / `todo_timebox`,
   writing and syncing blocks, the morning review.
 
-T4a can be built right after T2, because the settings page lives in the
-Tasks view.
+T4a comes after the Tasks views (T2, T2m), because its settings page lives
+there (decided 2026-12-01).
 
 ## 9. Phase plan and acceptance
 
@@ -1236,5 +1238,5 @@ Tasks view.
     calendar creation by Cadet; each project is assigned one of the
     connected calendars on the settings page (§8b). Still open: whether the
     unattended "apply my day plan automatically" setting is offered.
-15. **Q15 — Hours below project level.** Do we need hours per label or per
-    task ("calls only 9–12"), or are project and calendar enough at first?
+15. **Q15 — Hours below project level. Decided:** hours per project for now;
+    per-label or per-task hours can come later.
