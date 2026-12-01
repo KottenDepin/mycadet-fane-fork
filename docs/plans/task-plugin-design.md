@@ -13,12 +13,18 @@ Decisions already made, which this doc does not reopen:
 
 - No sync with Google Tasks, Apple Reminders, Todoist or other task apps.
 - The widget is read-only (Today, Next 7 days, per project) and can tick
-  tasks off through App Intents. macOS first, then iPhone.
+  tasks off through App Intents. iPhone first, Mac later.
 - The editable outline and boards live in a Tasks view in the Cadet app, not
   in the widget.
-- MVP is T0 design, T1 chat tools, T2 Tasks view on desktop, T5 macOS
-  widget. After the MVP come the iPhone view and widget, T3 capture, T4
-  planning and T6 automations.
+- **Roadmap (decided 2026-12-01):**
+  1. Integrate Tasks into the Mac app: T1 chat tools, T2 Tasks view.
+  2. Integrate Tasks into the iPhone app: T2m, the same Tasks view with a
+     mobile layout.
+  3. iPhone widget: T5.
+  4. Mac widget: T7, later.
+
+  T3 capture, T4 planning and T6 automations come after that.
+- Tasks is a **built-in (default) plugin** (Q1, decided).
 
 ---
 
@@ -34,7 +40,7 @@ Decisions already made, which this doc does not reopen:
 | Live updates | Clients subscribe to SSE events with no payload, used as invalidation signals (e.g. `contacts_changed` in `assistant/src/api/events/`). Plugins emit them with `publishEvent`. | Add a new `tasks_changed` event. |
 | Web UI | `clients/web` (React, routes in `routes.tsx`, features in `domains/<x>/`). The macOS Electron app iframes this bundle. iOS (Capacitor) runs the same bundle. | The Tasks view is a web domain. Desktop gets it for free, and iPhone gets it later with a mobile layout. |
 | iOS widgets (`clients/ios/App/VoiceActivity/Widgets/`) | The extension has **no network and no auth**. The web layer pushes a versioned JSON snapshot through the `WidgetSnapshot` Capacitor plugin into App Group `UserDefaults`, then calls `reloadTimelines`. Staleness is computed in `SnapshotTimeline`. `schemaVersion` must match on both sides. | Reuse the same pattern: a versioned snapshot written by the app, no network in the widget, and an outbox for tick-offs. |
-| macOS native | Electron app. `scripts/afterPack.js` already compiles Swift `.appex` bundles (Quick Look) with `swiftc`, signs them and puts them in `PlugIns/`. **There is no macOS WidgetKit target yet** and no App Group on macOS. | T5 needs a new widget `.appex` plus App Group entitlements on the app and on the extension (see §7, open questions). |
+| macOS native | Electron app. `scripts/afterPack.js` already compiles Swift `.appex` bundles (Quick Look) with `swiftc`, signs them and puts them in `PlugIns/`. **There is no macOS WidgetKit target yet** and no App Group on macOS. | Only matters for the Mac widget (T7, later): a new widget `.appex` plus App Group entitlements on the app and on the extension (see §7.3, Q8). On Mac, T1–T2 need no native work. |
 | Timezone | Per-turn timezone comes from `daemon/date-context.ts` (`resolveTurnTimezoneContext`). | "Today" has to work outside a turn (widget, routes), so the plugin needs a durable guardian timezone. |
 
 ---
@@ -633,26 +639,31 @@ action locally and the app applies it:
    another reason is retried with backoff, and dropped after 24 h with a
    notification.
 
-Storage: on macOS, two JSON files in the App Group container
+Storage on iPhone (T5): the two blobs go into App Group `UserDefaults`
+through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
+The extension and the app use the existing per-environment `AppGroupID`.
+
+Storage on Mac (T7, later): two JSON files in the App Group container
 (`~/Library/Group Containers/<TEAMID>.ai.mycadet.macos/`):
 `tasks-widget-snapshot.json` and `tasks-widget-outbox.json`. The writes are
 atomic (temp file + rename). A file is used rather than `UserDefaults`
 because Electron's main process can write a file without a native bridge.
 The outbox is changed by two processes, so both sides use an `flock` on a
-sidecar `.lock`. On iOS the same two blobs go into App Group `UserDefaults`
-through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
+sidecar `.lock`.
 
 ---
 
 ## 7. Surfaces
 
-### 7.1 Tasks view panel (T2, desktop first)
+### 7.1 Tasks view panel (T2 on Mac, then T2m on iPhone)
 
 - **Where:** new web domain `clients/web/src/domains/tasks/`, with route
   `/assistant/home/tasks` (next to `schedules`, `inbox` and `library`) plus a
   sidebar entry. The macOS app shows it inside the iframed web bundle, so the
-  Electron shell needs no changes. iPhone later reuses the same domain with a
-  mobile layout.
+  Electron shell needs no changes. The iPhone app (Capacitor, same web
+  bundle) reuses the same domain in T2m with a mobile layout: a tab or menu
+  entry, List and Outline as full-screen views, swipe to complete or
+  reschedule, and Board scrolling sideways one column at a time.
 - **Left rail:** Today · Upcoming · Inbox · Projects list (with counts) ·
   Labels.
 - **Main pane** switches between:
@@ -676,36 +687,45 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 - **Chat bridge:** "Ask Cadet" on a task or selection opens or prefills a
   conversation with the task ids. Tool results in chat link to
   `/assistant/home/tasks?task=tsk_…`.
-- **Desktop snapshot writer:** whenever the app is connected, the web layer
-  (or the Electron main process, see Q3) fetches `/todo/widget-snapshot` on
-  `tasks_changed` (debounced 2 s), at `dayRollsAt`, and on launch. It writes
-  the snapshot through a new preload IPC call `tasksWidget.write(snapshot)`
-  and drains the outbox.
+- **Widget snapshot writer (iPhone, T5):** the web layer inside the iPhone
+  app fetches `/todo/widget-snapshot` on `tasks_changed` (debounced 2 s), at
+  `dayRollsAt`, on launch and when the app comes to the foreground. It writes
+  the snapshot through the `TasksWidget` Capacitor plugin, drains the
+  outbox, and clears both on sign-out, the same way
+  `useNativeWidgetSnapshotSync` handles the conversation widget. On Mac
+  (T7), the same hook writes through a preload IPC call instead (see Q3).
 
-### 7.2 macOS widget (T5)
+### 7.2 iPhone widget (T5)
 
-- **New target:** `clients/macos/native/widgets/CadetTasksWidget/` (SwiftUI
-  + WidgetKit + AppIntents, macOS 14+ for interactive widgets). It is built
-  and signed in `scripts/afterPack.js`, the same path the Quick Look
-  `.appex` bundles take, then embedded in `Cadet.app/Contents/PlugIns/`.
-- **Entitlements:** the extension needs App Sandbox + App Group
-  `<TEAMID>.ai.mycadet.macos[.staging|.dev]`. The Electron app needs the
-  same App Group in `scripts/entitlements`. Each environment gets its own
-  group, as on iOS (`AppGroupID`).
+- **Where:** new widgets in the existing VoiceActivity extension
+  (`clients/ios/App/VoiceActivity/Widgets/`), registered in
+  `VoiceActivityBundle` next to Catch Up, Status and Quick Actions. No new
+  extension target and no new App Group: they reuse `AppGroupID`,
+  `WidgetTheme` and `WidgetActionControls`.
 - **Widgets:**
   - *Today* (small: count + next 3 tasks; medium: up to 6 rows with tick
-    circles; large: Overdue + Today groups).
+    circles; large: Overdue + Today groups). Lock Screen accessory: count
+    of tasks left today.
   - *Next 7 days* (medium/large, day headers).
   - *Project* (configurable: `AppIntentConfiguration` with a project picker
     fed from the snapshot's `projects`).
-- **Interactions:** the tick circle is `Button(intent: ToggleTaskIntent)`.
-  Tapping a row opens `cadet://tasks/<id>` in the Tasks view. The "+" opens
-  the Quick Input window
-  (`/assistant/quick-input`) with "Add a task: " filled in.
-- **Shared Swift:** the snapshot/outbox `Codable` models and row views go in
-  a small Swift package that both the macOS widget and the iOS VoiceActivity
-  extension use. iPhone (post-MVP) adds the same widgets to
-  `VoiceActivityBundle`.
+- **Interactions:** the tick circle is `Button(intent: ToggleTaskIntent)`
+  (iOS 17+, the app's deployment target). Tapping a row opens
+  `cadet://tasks/<id>` in the Tasks view. A "+" opens the app on a new task.
+- **Timeline:** a `TasksSnapshotProvider` modeled on `SnapshotProvider`,
+  with one extra scheduled entry at `dayRollsAt` (§6.2).
+- **Code reuse for later:** the snapshot/outbox `Codable` models and row
+  views are written so they can move into a small Swift package that the
+  Mac widget (T7) shares.
+
+### 7.3 Mac widget (T7, later)
+
+The same widgets, built as a WidgetKit `.appex` in
+`clients/macos/native/widgets/CadetTasksWidget/`, compiled and signed in
+`scripts/afterPack.js` like the Quick Look extensions, and embedded in
+`Cadet.app/Contents/PlugIns/`. It needs App Sandbox + App Group
+`<TEAMID>.ai.mycadet.macos[.staging|.dev]` on both the extension and the
+Electron app. Open points for that phase: Q3 and Q8.
 
 ---
 
@@ -748,24 +768,31 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 | Phase | Deliverable | Done when |
 | --- | --- | --- |
 | T1 | Migration + `default-tasks` plugin + 10 tools + skill + routes + `tasks_changed` | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
-| T2 | `domains/tasks` web view (List, Outline, Board, drawer) | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories |
-| T5 | macOS widget + App Group + snapshot writer + outbox drain | Widget shows Today/Next 7/Project; tick-off reflected in widget instantly and in the app within 2 s while the app is running; no titles leak after sign-out (clear on sign-out as on iOS) |
+| T2 | `domains/tasks` web view (List, Outline, Board, drawer) in the Mac app | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories |
+| T2m | Same view in the iPhone app, mobile layout | Today, Outline and Board usable one-handed; swipe to complete or reschedule; live update from chat |
+| T5 | iPhone widgets + `TasksWidget` Capacitor plugin + snapshot writer + outbox drain | Widgets show Today/Next 7/Project; a tick shows in the widget at once and reaches the assistant on the next app foreground; no titles left after sign-out |
+| T7 (later) | Mac widget | Same as T5, plus packaging inside the Electron app (Q8) |
 
 ---
 
 ## 10. Open questions
 
-1. **Q1 — Plugin shape.** The brief points to `plugins/mcp-catalog/<name>/`.
-   Those are remote-MCP descriptors, and the bundler requires an `mcp.json`.
-   This design uses a **default plugin** (`assistant/src/plugins/defaults/tasks`)
-   instead. Do we also want a catalog entry (e.g. a listing card in the
-   plugin store that turns the default plugin on and off), or is the
-   default-plugin toggle enough?
-2. **Q2 — Route style.** Typed core `RouteDefinition`s (in OpenAPI, typed
-   web client) or file routes under `/x/plugins/default-tasks/` (fully
-   self-contained in the plugin, but untyped)? The doc recommends typed
-   core routes.
-3. **Q3 — Who writes the macOS snapshot?** Two options:
+1. **Q1 — Plugin shape. Decided:** built-in default plugin
+   (`assistant/src/plugins/defaults/tasks`), no catalog entry.
+2. **Q2 — How the Tasks screen talks to the assistant.** This is not
+   about the chat tools. It is about the API the Tasks view calls to load
+   and change tasks. Two options:
+   - **A. Core typed API (recommended).** Endpoints declared like the
+     Schedules ones (`runtime/routes/todo-routes.ts`). They are included in
+     the API description the web app generates its client from, so the
+     Tasks screen gets typed functions and a mismatch fails at build time.
+     The cost: this one file sits outside the plugin folder, and its
+     endpoints must answer "Tasks is disabled" when the plugin is off.
+   - **B. Plugin-local routes.** Handler files inside the plugin folder,
+     served under `/x/plugins/default-tasks/…`. Everything lives in one
+     folder, but the web app does not get a generated client, so the Tasks
+     screen hand-writes its request and response types.
+3. **Q3 — Who writes the Mac snapshot? (deferred to T7)** Two options:
    - The renderer (web layer, already holds the session) through a new
      preload IPC call.
    - The Electron main process, by calling the assistant itself. That keeps
@@ -775,7 +802,8 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
    Which does the shell team prefer? It also decides whether ticks from the
    widget are applied while the app sits only in the menu bar.
 4. **Q4 — Ticks when the app is not running.** With the outbox design, a
-   tick stays optimistic until the next launch. Options:
+   tick from the iPhone widget stays optimistic until the app next comes to
+   the foreground. Options:
    - Accept this for the MVP.
    - Have the intent wake the app (`openAppWhenRun`, which brings the window
      forward and is bad UX).
@@ -793,12 +821,12 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
    durable per-guardian timezone setting the plugin can read? Or do we add
    `tasks.timezone` / `tasks.dayStartHour` to the plugin config, filled in
    from the last turn's timezone?
-8. **Q8 — macOS App Group and signing.** We need to confirm that a
+8. **Q8 — Mac App Group and signing (deferred to T7).** We need to confirm that a
    `swiftc`-built WidgetKit `.appex` (no Xcode project) inside an Electron
    app with Developer ID signing is found by WidgetKit and can use a
-   team-prefixed App Group without a provisioning profile. If not, T5 needs
+   team-prefixed App Group without a provisioning profile. If not, T7 needs
    an Xcode project (or `xcodebuild`) step in packaging. A spike is
-   recommended before T5.
+   recommended before T7.
 9. **Q9 — Privacy on the lock screen and desktop.** Do we offer "hide task
    titles in widgets" (show counts only)? Do projects marked private stay
    out of the snapshot altogether?
