@@ -112,9 +112,11 @@ they land in the generated OpenAPI client that `clients/web` uses
 ```
 todo_projects ──< todo_tasks ──< todo_tasks (parent_id: outline nesting, any depth)
                      │
-                     ├──< todo_task_links        (email, calendar event, conversation, url, document)
+                     ├──< todo_task_links        (email, calendar event, conversation, url, document, attachment)
                      ├──< todo_time_blocks       (T4: calendar time-boxing)
                      └──< todo_events            (history)
+todo_series ──< todo_tasks  (recurring: one series, one open instance at a time)
+todo_series ──< todo_task_links  (links kept for every instance)
 todo_projects ──< todo_board_columns   (optional custom kanban columns; default = status columns)
 todo_labels >──< todo_tasks  (via todo_task_labels; cross-project tags such as @waiting or @errand)
 todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g. ASAP / NEXT / NORM)
@@ -152,9 +154,8 @@ todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g.
 | due_on | text? | `YYYY-MM-DD` hard deadline |
 | due_at | int? | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping |
 | estimate_minutes | int? | Skedpal/Sunsama estimate. Used by T4 planning |
-| recurrence_rule | text? | RFC 5545 RRULE subset (see 4.3) |
-| recurrence_mode | text? | `schedule` (fixed calendar) or `after_completion` |
-| recurrence_series_id | text? | ties the instances of one series together |
+| series_id | text? fk | set when the task is an instance of a recurring series (see 4.3) |
+| occurrence_on | text? | `YYYY-MM-DD` the occurrence this instance stands for |
 | sort_key | text | position among siblings (same parent, or top level in the project) |
 | board_sort_key | text? | position inside a kanban column (kept apart so the outline order stays stable) |
 | collapsed | int | outline UI state. Server-side so it is the same on every device |
@@ -167,7 +168,7 @@ todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g.
 
 Indexes: `(project_id, parent_id, sort_key)`, `(do_on) WHERE status IN
 ('todo','in_progress','waiting') AND deleted_at IS NULL`, `(due_on) …same`,
-`(recurrence_series_id)`.
+`(series_id, occurrence_on)`.
 
 **Summary tasks.** A task with children is a summary task. It does not have
 its own type. Its **progress** is derived (done children / all children, not
@@ -207,8 +208,9 @@ schema change)
 | column | type | notes |
 | --- | --- | --- |
 | id | text pk | `tln_…` |
-| task_id | text fk | |
-| kind | text | `email` · `calendar_event` · `conversation` · `url` · `document` |
+| task_id | text? fk | set for a link that belongs to one task or one instance |
+| series_id | text? fk | set instead of `task_id` for a link kept across every instance of a recurring series (exactly one of the two is set) |
+| kind | text | `email` · `calendar_event` · `conversation` · `url` · `document` · `attachment` |
 | provider | text? | `gmail`, `outlook`, `google_calendar`, … |
 | external_id | text? | e.g. Gmail message id |
 | thread_id | text? | e.g. Gmail thread id. T6 automations act on the thread |
@@ -216,6 +218,7 @@ schema change)
 | url | text? | deep link that opens the item |
 | title | text? | snapshot of subject or name, so the UI renders without a fetch |
 | meta | text? (JSON) | e.g. `{from, receivedAt}` for email |
+| attachment_id | text? | `kind = attachment` only: a file in the assistant's attachment store (`persistence/attachments-store.ts`). Reserved; file attachments are not designed yet (Q13) |
 
 **Priority scale** (`todo_priority_levels`). Urgency is a scale the
 guardian defines, not a fixed High / Medium / Low:
@@ -247,9 +250,9 @@ takes a task out of normal scheduling and priority management:
   the T4 planner. It is listed only in a "Someday" view and in a collapsed
   "Someday" group at the bottom of its project's outline.
 - **Scheduling and priority are paused, not erased.** `do_on`, `due_on`,
-  the priority level and recurrence stay stored but nothing uses them: no
+  the priority level and the series stay stored but nothing uses them: no
   overdue state, no time blocks (any planned blocks are removed from the
-  calendar), and no new recurring instances. The UI shows them greyed out.
+  calendar), and the series is paused (no new instances). The UI shows them greyed out.
 - **Switching it off** brings the task back with its priority. Dates that
   are now in the past are cleared, and the tool result or UI says so,
   so the task does not come back already overdue.
@@ -282,7 +285,8 @@ counts toward "today".
   `sort_key`. All views below leave out `someday` tasks unless
   they say otherwise.
 - **Next 7 days**: open tasks with `do_on` or `due_on` in `[today,
-  today+6]`, grouped by day.
+  today+6]`, grouped by day, plus one greyed preview row per recurring
+  series (see 4.3).
 - **Project**: outline of a project, either full tree or filtered to open
   tasks.
 - **Board**: tasks of a project grouped by column. Only top-level tasks by
@@ -298,19 +302,66 @@ counts toward "today".
   ("every weekday", "first Monday of the month") and the model converts them
   to an RRULE. The tool result echoes back a sentence written by a
   `describeRrule()` function, so mistakes show up.
-- **Instance model (Todoist-style, not virtual expansion):** one open
-  instance per series exists at any time. Completing it creates the next
-  instance:
-  - `schedule`: the next occurrence after the current `do_on`/`due_on`.
-  - `after_completion`: next occurrence counted from the completion date.
-  The next instance copies title, notes, project, labels, estimate and links,
-  and gets **copies of the subtasks** reset to `todo`. The completed instance
-  stays in history.
-- Skipping an instance ("skip this week") rolls the series forward without
-  completing it.
-- One instance per series keeps the widget, the board and "Today" simple.
-  The cost is that future instances do not show up in Next 7 days. Q6 asks
-  whether to show "ghost" rows there.
+
+**Series** (`todo_series`). A recurring task is a series plus one open
+instance at a time:
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `srs_…` |
+| rule | text | RRULE |
+| mode | text | `schedule` (fixed calendar) or `after_completion` |
+| template | text (JSON) | what each new instance starts from: title, project, labels, priority, estimate, subtask titles |
+| notes | text? | **series notes**: markdown shared by every instance (see below) |
+| paused_at | int? | set by Someday or by "pause this repeat" |
+| ended_at | int? | `COUNT`/`UNTIL` reached, or the guardian stopped repeating |
+| created_at, updated_at | int | |
+
+**Instances.** Completing the open instance creates the next one:
+- `schedule`: the next occurrence after the current `occurrence_on`.
+- `after_completion`: next occurrence counted from the completion date.
+
+The new instance starts from the series `template`, with fresh copies of the
+subtasks reset to `todo`. The completed instance stays in history with
+everything that was written on it. Skipping an instance ("skip this week")
+rolls the series forward without completing it.
+
+**Memory across instances (Sunsama-style).** What you write, attach or link
+on a recurring task is not lost when the next instance is created. Each
+instance shows three layers:
+
+1. **Series notes and links** (shared). Notes, linked emails, documents and
+   attachments that belong to the series. Every instance shows them and
+   can edit them, and an edit is visible on all past and future instances.
+   Typical use: the checklist for the weekly review, the email thread with
+   the accountant for the monthly invoice.
+2. **This session** (per instance). The instance's own `notes` and links:
+   what happened this time. They stay with that instance.
+3. **Previous sessions** (read-only, collapsed). The notes and links of the
+   last completed instances, newest first, with their completion dates
+   ("Last time — Mon 23 Nov: sent, waiting for payment"). It is a view over
+   past instances, not a copy.
+
+Where things go by default:
+- Links and attachments added to a recurring task go to the **series**. The
+  UI shows a "Keep for next times" toggle, on by default, so a one-off
+  link can stay on this session only.
+- Notes typed in the main notes box go to **this session**. The series
+  notes have their own box, shown above it.
+- The chat tools follow the same rule: `todo_update` takes `scope:
+  "series" | "instance"` for `notes`, `append_notes` and `add_links`. The
+  default is `series` for links and `instance` for notes. `todo_get` on an
+  instance returns all three layers.
+- When a one-off task becomes recurring, its notes and links become the
+  series notes and links.
+
+**Preview in Next 7 days (Q6, decided).** Only one instance of a series
+exists, so its future occurrences are not stored. Next 7 days shows **one
+greyed-out row per series**, on the date of its next occurrence after the
+open instance, labelled with the rule ("↻ every day"). It is display only:
+it cannot be ticked, and opening it opens the open instance. A daily task
+therefore shows once on today (real) and once greyed on tomorrow, not seven
+times. Today, boards and outlines never show preview rows.
 
 ### 4.4 Provenance and assistant autonomy
 
@@ -460,7 +511,9 @@ project or labels").
     "add_labels":    { "type": "array", "items": { "type": "string" } },
     "remove_labels": { "type": "array", "items": { "type": "string" } },
     "add_links":     { "type": "array", "items": { "$ref": "todo_create#/$defs/link" } },
-    "append_notes":  { "type": "string" }
+    "append_notes":  { "type": "string" },
+    "notes_scope":   { "enum": ["instance", "series"], "default": "instance", "description": "Recurring tasks: write notes to this session or to the series notes." },
+    "links_scope":   { "enum": ["series", "instance"], "default": "series", "description": "Recurring tasks: keep links for every instance, or this session only." }
   },
   "required": ["ids"]
 }
@@ -589,6 +642,7 @@ are not trivial and must not drift between TypeScript and Swift.
       "estimateMinutes": 20,
       "subtasks": { "done": 1, "total": 3 },
       "recurring": false,
+      "isPreview": false,              // true for the greyed next-occurrence row of a series (Next 7 only; not tickable)
       "hasEmailLink": true
     }
   }
@@ -814,9 +868,9 @@ Electron app. Open points for that phase: Q3 and Q8.
    (Personal / Work) for the boards and the widget picker, or are projects
    plus labels enough for the MVP? `parent_project_id` is reserved either
    way.
-6. **Q6 — Recurrence display.** Should Next 7 days show future instances of
-   a recurring task as "ghost" rows (computed, not stored)? Without them, a
-   daily task appears only once.
+6. **Q6 — Recurrence display. Decided:** one greyed preview row per series
+   in Next 7 days (§4.3). Notes, links and attachments carry over between
+   instances through the series (§4.3, "Memory across instances").
 7. **Q7 — Guardian timezone and day start outside a turn. Decided: plugin config `tasks.timezone` / `tasks.dayStartHour`, filled in from the last turn's timezone.** Is there a
    durable per-guardian timezone setting the plugin can read? Or do we add
    `tasks.timezone` / `tasks.dayStartHour` to the plugin config, filled in
@@ -841,3 +895,9 @@ Electron app. Open points for that phase: Q3 and Q8.
     tasks it created keep their `origin_conversation_id` link (dangling) or
     have it nulled through the existing `conversation-deleted` hook? The
     doc proposes nulling it.
+13. **Q13 — File attachments.** Attaching documents to a task (PDF, image,
+    file from chat) is not designed yet. The link table reserves
+    `kind = attachment` + `attachment_id`, pointing at the assistant's
+    existing attachment store, so series memory already covers them. To
+    decide in T2: upload from the Tasks view, size limits, and whether
+    deleting a task deletes its files.
