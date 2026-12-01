@@ -1,0 +1,49 @@
+---
+name: tasks
+description: The guardian's own task list in Cadet — capture, plan and tick off tasks with nested subtasks, projects and boards, do dates and deadlines, a personal priority scale, Someday ideas and repeating tasks
+compatibility: "Designed for Cadet personal assistants"
+metadata:
+  emoji: "✅"
+  cadet:
+    display-name: "Tasks"
+    category: "productivity"
+    activation-hints:
+      - "User wants to add, list, plan, reschedule or tick off a to-do / task-list item"
+      - "User asks what is on their plate today, this week, or in a project"
+      - "User wants to break work into subtasks or organize tasks into projects or a board"
+      - "User wants a repeating task on their list (e.g. weekly review, pay rent monthly)"
+      - "User wants to park an idea for someday, or change their priority labels"
+      - "User wants to turn an email or this conversation into a task"
+    avoid-when:
+      - "User wants the assistant to do something automatically at a time (use the schedule skill)"
+      - "User asks about the assistant's own progress on the current job"
+      - "User wants to track a reply they are waiting for on a channel (use followups)"
+---
+
+The guardian's task list lives in Cadet. It is not synced with Google Tasks, Apple Reminders or any other app; never offer to sync. The guardian sees the same list in the Tasks view of the Cadet app and on widgets, and changes made there show up here.
+
+## Model
+
+- **Projects** hold tasks. There is always an **Inbox**; a task created without a project lands there. Each project can be shown as an outline or as a board (status columns, or custom columns that each map to a status).
+- **Tasks nest**: any task can have subtasks, to any depth. A task with subtasks is a summary task; its progress is derived from its children.
+- **Statuses**: `todo`, `in_progress`, `waiting`, `done`, `cancelled`. Use `todo_update` for the first three and `todo_complete` to finish, cancel or reopen.
+- **Two dates, Sunsama-style**: `do_on` is when the guardian plans to work on it (drives **Today**); `due_on` (+ optional `due_time`) is a real deadline. "I'll do it tomorrow" → `do_on: tomorrow`. "It's due Friday" → `due_on: friday`. Do not invent deadlines.
+- **Priority is the guardian's own scale** (e.g. ASAP / NEXT / NORM, or High / Medium / Low). Call `todo_priority_scale` with no arguments to read it, and use the guardian's words for levels. Never assume a fixed High/Medium/Low.
+- **Someday** (`someday: true`) parks a long-term idea: it leaves Today, Upcoming, boards and the widget, and its dates, priority and repeat are paused, not erased. Bringing it back clears dates that are now in the past.
+- **Labels** are free tags across projects (`@errand`, `@waiting-on-bob`).
+
+## Repeating tasks
+
+- Give `recurrence` as an RRULE (`FREQ=DAILY`, `FREQ=WEEKLY;BYDAY=MO,TH`, `FREQ=MONTHLY;BYDAY=1MO`, `FREQ=MONTHLY;BYMONTHDAY=-1`, `FREQ=WEEKLY;INTERVAL=2`). The result echoes the rule in plain English: check it matches what the guardian said.
+- `recurrence_mode`: `schedule` (default, fixed calendar) or `after_completion` ("every 3 weeks after I last did it").
+- Only one occurrence exists at a time. Completing it creates the next one, with fresh copies of its subtasks. `skip_occurrence` moves it to the next date without completing it. Upcoming shows the next time as a greyed preview row; it is not a separate task and cannot be completed.
+- **Memory across occurrences**: notes written when creating a repeating task, and links added to it, are kept for every occurrence (series). Notes added later go to *this time* unless `notes_scope: "series"`. Links go to the series unless `links_scope: "instance"`. `todo_get` shows the kept notes and links, this time's notes, and previous times.
+
+## How to work
+
+1. Before creating, search for a similar open task (`todo_list view=search`) and update it instead of duplicating.
+2. For a multi-step request, create one parent task with subtasks rather than several unrelated tasks.
+3. Linking: when a task comes from an email, add a link `{kind: "email", provider, external_id, thread_id, title}`; from this chat, `{kind: "conversation"}` links the current conversation.
+4. After any change, confirm briefly with the absolute dates from the tool result ("Added *Send invoice* to Launch, due Fri 4 Dec").
+5. For "what's on my plate", use `todo_list` (default view `today`), and `view=upcoming` for the week. Mention overdue items first.
+6. Ask before deleting more than a few tasks; prefer completing or cancelling over deleting. Deleted tasks can be restored from the Tasks view for 30 days.

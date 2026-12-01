@@ -1,0 +1,530 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+
+import { drizzle } from "drizzle-orm/bun-sqlite";
+
+import { migrateCreateTodoTables } from "../../../../persistence/migrations/390-create-todo-tables.js";
+import * as schema from "../../../../persistence/schema/index.js";
+import {
+  clearOriginConversation,
+  completeTasks,
+  createTasks,
+  deleteTasks,
+  getTaskDetail,
+  listPriorityLevels,
+  moveTasks,
+  restoreTask,
+  setPriorityScale,
+  updateTasks,
+  upsertProject,
+} from "../src/store.js";
+import type { TodoActor, TodoStoreOptions } from "../src/types.js";
+import { listView, projectBoard } from "../src/views.js";
+
+const assistant: TodoActor = {
+  kind: "assistant",
+  source: "chat",
+  conversationId: "conv-1",
+};
+
+function setup(today = "2026-12-01") {
+  const sqlite = new Database(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  const db = drizzle(sqlite, { schema });
+  migrateCreateTodoTables(db);
+  const opts: TodoStoreOptions & { setToday(d: string): void } = {
+    db,
+    clock: {
+      now: Date.parse(`${today}T10:00:00Z`),
+      timeZone: "Europe/Paris",
+      dayStartHour: 4,
+      today,
+    },
+    setToday(d: string) {
+      opts.clock = {
+        ...opts.clock,
+        today: d,
+        now: Date.parse(`${d}T10:00:00Z`),
+      };
+    },
+  };
+  return opts;
+}
+
+function titles(result: ReturnType<typeof listView>, key: string): string[] {
+  return result.groups
+    .find((g) => g.key === key)!
+    .items.map((i) => (i.isPreview ? `(${i.task.title})` : i.task.title));
+}
+
+describe("tasks store", () => {
+  test("seeds Inbox and the default priority scale on first use", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "Buy milk" }] },
+      assistant,
+      opts,
+    );
+    expect(created[0]!.projectId).toBeTruthy();
+    const detail = getTaskDetail(created[0]!.id, opts);
+    expect(detail.project.name).toBe("Inbox");
+    expect(detail.task.originConversationId).toBe("conv-1");
+    expect(listPriorityLevels(opts).map((l) => l.key)).toEqual([
+      "high",
+      "medium",
+      "low",
+    ]);
+  });
+
+  test("creates a nested plan and completes it with cascade", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        project: "Launch",
+        createProject: true,
+        tasks: [
+          {
+            title: "Ship v1",
+            dueOn: "friday",
+            subtasks: [
+              { title: "Write docs" },
+              { title: "Fix bugs", subtasks: [{ title: "Bug 1" }] },
+            ],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const root = created[0]!;
+    expect(root.dueOn).toBe("2026-12-04");
+    const outline = listView({ view: "project", project: "Launch" }, opts);
+    expect(
+      outline.groups[0]!.items.map(
+        (i) => `${"  ".repeat(i.depth)}${i.task.title}`,
+      ),
+    ).toEqual(["Ship v1", "  Write docs", "  Fix bugs", "    Bug 1"]);
+    expect(outline.groups[0]!.items[0]!.progress).toEqual({
+      done: 0,
+      total: 2,
+    });
+
+    const result = completeTasks({ ids: [root.id] }, assistant, opts);
+    expect(result.changed[0]!.status).toBe("done");
+    expect(
+      listView({ view: "project", project: "Launch" }, opts).groups[0]!.items,
+    ).toEqual([]);
+  });
+
+  test("suggests completing a parent when its last child closes", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          { title: "Parent", subtasks: [{ title: "A" }, { title: "B" }] },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const kids = getTaskDetail(created[0]!.id, opts).subtree.map(
+      (d) => d.task.id,
+    );
+    const first = completeTasks({ ids: [kids[0]!] }, assistant, opts);
+    expect(first.suggestions).toEqual([]);
+    const second = completeTasks({ ids: [kids[1]!] }, assistant, opts);
+    expect(second.suggestions[0]).toContain('"Parent"');
+  });
+
+  test("today groups overdue, today and rolled-over tasks by priority", () => {
+    const opts = setup();
+    createTasks(
+      {
+        tasks: [
+          { title: "Late invoice", dueOn: "2026-11-28" },
+          { title: "Call bank", doOn: "today", priority: "low" },
+          { title: "Urgent", doOn: "today", priority: "High" },
+          { title: "Yesterday's plan", doOn: "yesterday" },
+          { title: "Next week", doOn: "+7d" },
+          { title: "Parked", doOn: "today", someday: true },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const today = listView({ view: "today" }, opts);
+    expect(titles(today, "overdue")).toEqual(["Late invoice"]);
+    expect(titles(today, "today")).toEqual(["Urgent", "Call bank"]);
+    expect(titles(today, "rolled_over")).toEqual(["Yesterday's plan"]);
+    expect(listView({ view: "today", priority: ["high"] }, opts).total).toBe(1);
+  });
+
+  test("a custom priority scale is used by name and key", () => {
+    const opts = setup();
+    setPriorityScale(
+      {
+        levels: [
+          { key: "asap", name: "ASAP", color: "#f00" },
+          { key: "next", name: "NEXT" },
+          { key: "norm", name: "NORM", isDefault: true },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const { moved } = setPriorityScale(
+      { remove: { key: "high", moveTo: "asap" } },
+      assistant,
+      opts,
+    );
+    expect(moved).toBe(0);
+    setPriorityScale({ remove: { key: "medium" } }, assistant, opts);
+    setPriorityScale({ remove: { key: "low" } }, assistant, opts);
+    expect(listPriorityLevels(opts).map((l) => l.name)).toEqual([
+      "ASAP",
+      "NEXT",
+      "NORM",
+    ]);
+    const { created } = createTasks(
+      {
+        tasks: [{ title: "Default level" }, { title: "Hot", priority: "asap" }],
+      },
+      assistant,
+      opts,
+    );
+    expect(getTaskDetail(created[0]!.id, opts).priority?.name).toBe("NORM");
+    expect(getTaskDetail(created[1]!.id, opts).priority?.name).toBe("ASAP");
+    expect(() =>
+      createTasks(
+        { tasks: [{ title: "x", priority: "High" }] },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/ASAP \(asap\)/);
+  });
+
+  test("a weekly task rolls forward, keeps series memory and shows one preview row", () => {
+    const opts = setup(); // Tue 2026-12-01
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Weekly review",
+            recurrence: "FREQ=WEEKLY;BYDAY=TU",
+            notes: "Checklist: inbox zero, calendar, projects",
+            links: [
+              {
+                kind: "email",
+                provider: "gmail",
+                externalId: "m1",
+                threadId: "t1",
+                title: "Accountant",
+              },
+            ],
+            subtasks: [{ title: "Inbox zero" }],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const first = created[0]!;
+    expect(first.doOn).toBe("2026-12-01");
+    expect(first.notes).toBeNull();
+
+    // One real row today, one greyed preview next Tuesday — not seven rows.
+    const upcoming = listView({ view: "upcoming", days: 14 }, opts);
+    expect(titles(upcoming, "2026-12-01")).toEqual(["Weekly review"]);
+    expect(titles(upcoming, "2026-12-08")).toEqual(["(Weekly review)"]);
+    expect(
+      upcoming.groups.flatMap((g) => g.items).filter((i) => i.isPreview),
+    ).toHaveLength(1);
+
+    updateTasks(
+      { ids: [first.id], appendNotes: "This time: Q4 numbers sent" },
+      assistant,
+      opts,
+    );
+    const result = completeTasks({ ids: [first.id] }, assistant, opts);
+    expect(result.createdInstances).toHaveLength(1);
+    const next = result.createdInstances[0]!;
+    expect(next.doOn).toBe("2026-12-08");
+    expect(next.notes).toBeNull();
+
+    const detail = getTaskDetail(next.id, opts);
+    expect(detail.series!.row.notes).toContain("Checklist");
+    expect(detail.series!.links.map((l) => l.title)).toEqual(["Accountant"]);
+    expect(detail.previousSessions[0]!.task.notes).toBe(
+      "This time: Q4 numbers sent",
+    );
+    expect(detail.subtree.map((d) => [d.task.title, d.task.status])).toEqual([
+      ["Inbox zero", "todo"],
+    ]);
+  });
+
+  test("a schedule series catches up; after_completion counts from completion", () => {
+    const opts = setup("2026-12-10");
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Water plants",
+            recurrence: "FREQ=DAILY",
+            doOn: "2026-12-05",
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const r1 = completeTasks({ ids: [created[0]!.id] }, assistant, opts);
+    expect(r1.createdInstances[0]!.doOn).toBe("2026-12-10");
+
+    const { created: c2 } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Haircut",
+            recurrence: "FREQ=WEEKLY;INTERVAL=4",
+            recurrenceMode: "after_completion",
+            doOn: "2026-12-01",
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const r2 = completeTasks({ ids: [c2[0]!.id] }, assistant, opts);
+    expect(r2.createdInstances[0]!.doOn).toBe("2027-01-07");
+  });
+
+  test("COUNT ends the series and skip moves the instance", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          { title: "Course", recurrence: "FREQ=DAILY;COUNT=2", doOn: "today" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const second = completeTasks({ ids: [created[0]!.id] }, assistant, opts)
+      .createdInstances[0]!;
+    expect(
+      completeTasks({ ids: [second.id] }, assistant, opts).createdInstances,
+    ).toEqual([]);
+
+    const { created: c2 } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Gym",
+            recurrence: "FREQ=WEEKLY;BYDAY=TU,TH",
+            doOn: "today",
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const skipped = completeTasks(
+      { ids: [c2[0]!.id], action: "skip_occurrence" },
+      assistant,
+      opts,
+    );
+    expect(skipped.changed[0]!.doOn).toBe("2026-12-03");
+    expect(skipped.changed[0]!.status).toBe("todo");
+  });
+
+  test("Someday hides tasks, pauses series and clears past dates on return", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Learn piano",
+            doOn: "today",
+            dueOn: "2026-12-05",
+            recurrence: "FREQ=WEEKLY",
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const id = created[0]!.id;
+    updateTasks({ ids: [id], set: { someday: true } }, assistant, opts);
+    expect(listView({ view: "today" }, opts).total).toBe(0);
+    expect(listView({ view: "upcoming" }, opts).total).toBe(0);
+    expect(
+      titles(
+        listView({ view: "someday" }, opts),
+        getTaskDetail(id, opts).project.id,
+      ),
+    ).toEqual(["Learn piano"]);
+    expect(getTaskDetail(id, opts).series!.row.pausedAt).not.toBeNull();
+    // Completing a paused instance does not create the next one.
+    opts.setToday("2026-12-20");
+    const { messages } = updateTasks(
+      { ids: [id], set: { someday: false } },
+      assistant,
+      opts,
+    );
+    expect(messages[0]).toContain(
+      "cleared past do date 2026-12-01 and due date 2026-12-05",
+    );
+    const back = getTaskDetail(id, opts);
+    expect([
+      back.task.doOn,
+      back.task.dueOn,
+      back.series!.row.pausedAt,
+    ]).toEqual([null, null, null]);
+  });
+
+  test("a one-off task that becomes repeating moves its notes and links to the series", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Pay rent",
+            notes: "IBAN in 1Password",
+            links: [{ kind: "url", url: "https://bank.example" }],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    updateTasks(
+      {
+        ids: [created[0]!.id],
+        set: { recurrence: "FREQ=MONTHLY;BYMONTHDAY=1" },
+      },
+      assistant,
+      opts,
+    );
+    const detail = getTaskDetail(created[0]!.id, opts);
+    expect(detail.task.notes).toBeNull();
+    expect(detail.task.doOn).toBe("2026-12-01");
+    expect(detail.series!.row.notes).toBe("IBAN in 1Password");
+    expect(detail.series!.links).toHaveLength(1);
+    expect(detail.links).toHaveLength(0);
+    updateTasks(
+      { ids: [created[0]!.id], set: { notes: "Paid late this month" } },
+      assistant,
+      opts,
+    );
+    updateTasks(
+      {
+        ids: [created[0]!.id],
+        appendNotes: "Landlord: Mr X",
+        notesScope: "series",
+      },
+      assistant,
+      opts,
+    );
+    const after = getTaskDetail(created[0]!.id, opts);
+    expect(after.task.notes).toBe("Paid late this month");
+    expect(after.series!.row.notes).toBe("IBAN in 1Password\n\nLandlord: Mr X");
+  });
+
+  test("moves reorder siblings, reparent with cycle checks and drive board columns", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        project: "Home",
+        createProject: true,
+        tasks: [{ title: "A" }, { title: "B" }, { title: "C" }],
+      },
+      assistant,
+      opts,
+    );
+    const [a, b, c] = created.map((t) => t.id) as [string, string, string];
+    moveTasks({ ids: [c], beforeId: a }, assistant, opts);
+    expect(
+      titles(listView({ view: "project", project: "Home" }, opts), "open"),
+    ).toEqual(["C", "A", "B"]);
+    moveTasks({ ids: [b], parentId: a }, assistant, opts);
+    expect(() => moveTasks({ ids: [a], parentId: b }, assistant, opts)).toThrow(
+      /under itself/,
+    );
+    moveTasks({ ids: [c], column: "in progress" }, assistant, opts);
+    const board = projectBoard("Home", {}, opts);
+    expect(
+      board.columns
+        .find((col) => col.status === "in_progress")!
+        .items.map((i) => i.task.title),
+    ).toEqual(["C"]);
+    moveTasks({ ids: [a], column: "done" }, assistant, opts);
+    expect(getTaskDetail(a, opts).task.status).toBe("done");
+
+    upsertProject(
+      {
+        name: "Home",
+        boardMode: "custom",
+        columns: [
+          { name: "Backlog", mapsToStatus: "todo" },
+          { name: "Shipped", mapsToStatus: "done" },
+        ],
+      },
+      opts,
+    );
+    moveTasks({ ids: [c], column: "Shipped" }, assistant, opts);
+    expect(getTaskDetail(c, opts).task.status).toBe("done");
+  });
+
+  test("delete is soft and restorable with its subtree; conversation deletion clears origin", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "Trip", subtasks: [{ title: "Book flight" }] }] },
+      assistant,
+      opts,
+    );
+    expect(
+      deleteTasks({ ids: [created[0]!.id] }, assistant, opts).deleted,
+    ).toBe(2);
+    expect(listView({ view: "inbox" }, opts).total).toBe(0);
+    expect(restoreTask(created[0]!.id, assistant, opts).restored).toBe(2);
+    expect(listView({ view: "inbox" }, opts).total).toBe(2);
+    expect(clearOriginConversation("conv-1", opts)).toBe(2);
+  });
+
+  test("invalid input gives fixable messages", () => {
+    const opts = setup();
+    expect(() =>
+      createTasks(
+        { tasks: [{ title: "x", dueOn: "someday" }] },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/not a date/);
+    expect(() =>
+      createTasks(
+        { tasks: [{ title: "x", recurrence: "FREQ=HOURLY" }] },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/Invalid recurrence/);
+    expect(() =>
+      createTasks(
+        { project: "Nope", tasks: [{ title: "x" }] },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/create_project/);
+    const { created } = createTasks(
+      { tasks: [{ title: "x" }] },
+      assistant,
+      opts,
+    );
+    expect(() =>
+      updateTasks(
+        { ids: [created[0]!.id], set: { status: "done" } },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/todo_complete/);
+  });
+});

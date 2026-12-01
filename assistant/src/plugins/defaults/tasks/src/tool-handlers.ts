@@ -1,0 +1,704 @@
+/**
+ * The `todo_*` chat tools: input schemas (the source the bundled skill's
+ * `TOOLS.json` is generated from) and executors. The executors are thin:
+ * validate, call the store, publish `tasks_changed`, render text.
+ *
+ * Exposed to the model through the bundled `tasks` skill
+ * (`config/bundled-skills/tasks/`), so the tools load on demand rather than
+ * sitting in every prompt.
+ */
+
+import { z } from "zod";
+
+import {
+  invalidToolInputResult,
+  nullAsOmitted,
+} from "../../../../tools/shared/zod-tool-schema.js";
+import type {
+  ToolContext,
+  ToolExecutionResult,
+} from "../../../../tools/types.js";
+import { isPluginDisabled } from "../../../disabled-state.js";
+import { formatDetail, formatSummaryLine, formatView } from "./format.js";
+import { notifyTasksChanged } from "./notify.js";
+import {
+  completeTasks,
+  createTasks,
+  deleteTasks,
+  getTaskDetail,
+  type LinkInput,
+  listPriorityLevels,
+  listProjects,
+  listTaskEvents,
+  moveTasks,
+  type NewTaskInput,
+  setPriorityScale,
+  updateTasks,
+  upsertProject,
+} from "./store.js";
+import {
+  LINK_KINDS,
+  TASK_STATUSES,
+  type TodoActor,
+  TodoInputError,
+  type TodoStoreOptions,
+} from "./types.js";
+import { listView, summariesFor, todayOf, VIEW_NAMES } from "./views.js";
+
+export const TASKS_PLUGIN_NAME = "default-tasks";
+
+// ─── Schemas ──────────────────────────────────────────────────────────────
+
+const optString = nullAsOmitted(z.string());
+const idList = (max: number) => z.array(z.string()).min(1).max(max);
+
+const linkSchema = z.object({
+  kind: z.enum(LINK_KINDS).describe("What the link points at."),
+  provider: optString.describe("gmail, outlook, google_calendar, …"),
+  external_id: optString.describe(
+    "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+  ),
+  thread_id: optString.describe(
+    "Thread id (email), used by later automations.",
+  ),
+  account: optString.describe(
+    "Which connected account, when there are several.",
+  ),
+  url: optString.describe("Link that opens the item."),
+  title: optString.describe("Subject or name, shown without a fetch."),
+});
+
+interface NewTaskShape {
+  title: string;
+  notes?: string;
+  do_on?: string;
+  due_on?: string;
+  due_time?: string;
+  priority?: string;
+  someday?: boolean;
+  estimate_minutes?: number;
+  status?: "todo" | "in_progress" | "waiting";
+  labels?: string[];
+  recurrence?: string;
+  recurrence_mode?: "schedule" | "after_completion";
+  links?: z.infer<typeof linkSchema>[];
+  subtasks?: NewTaskShape[];
+}
+
+const newTaskSchema: z.ZodType<NewTaskShape> = z.object({
+  title: z.string().describe("One line."),
+  notes: optString.describe(
+    "Markdown notes. For a repeating task these are kept for every occurrence.",
+  ),
+  do_on: optString.describe(
+    "When the guardian plans to work on it: YYYY-MM-DD, today, tomorrow, a weekday, +3d.",
+  ),
+  due_on: optString.describe(
+    "Hard deadline date, same formats. Only when there is a real deadline.",
+  ),
+  due_time: optString.describe("HH:MM for a deadline with a time of day."),
+  priority: optString.describe(
+    "A level key or name from the guardian's priority scale (see todo_priority_scale).",
+  ),
+  someday: nullAsOmitted(z.boolean()).describe(
+    "Long-term idea: out of scheduling and priority management.",
+  ),
+  estimate_minutes: nullAsOmitted(z.number().int().min(1)),
+  status: nullAsOmitted(z.enum(["todo", "in_progress", "waiting"])),
+  labels: nullAsOmitted(z.array(z.string())).describe(
+    "Label names, e.g. errand, waiting-on-bob.",
+  ),
+  recurrence: optString.describe(
+    "RRULE such as FREQ=WEEKLY;BYDAY=MO or FREQ=MONTHLY;BYDAY=1MO.",
+  ),
+  recurrence_mode: nullAsOmitted(
+    z.enum(["schedule", "after_completion"]),
+  ).describe(
+    "schedule (fixed calendar, default) or after_completion (counted from when it is done).",
+  ),
+  links: nullAsOmitted(z.array(linkSchema)),
+  get subtasks() {
+    return nullAsOmitted(z.array(newTaskSchema)).describe(
+      "Nested subtasks (same shape).",
+    );
+  },
+}) as z.ZodType<NewTaskShape>;
+
+export const todoCreateInputSchema = z.object({
+  tasks: z
+    .array(newTaskSchema)
+    .min(1)
+    .max(50)
+    .describe("Tasks to create, each optionally with nested subtasks."),
+  parent_id: optString.describe("Create the tasks as subtasks of this task."),
+  project: optString.describe("Project name or id. Omit for the Inbox."),
+  create_project: nullAsOmitted(z.boolean()).describe(
+    "Create the project if no project has that name.",
+  ),
+});
+
+export const todoListInputSchema = z.object({
+  view: nullAsOmitted(z.enum(VIEW_NAMES)).describe(
+    "today (default), upcoming, overdue, inbox, project, search, completed, waiting, someday.",
+  ),
+  project: optString.describe(
+    "Project name or id (required for view=project; filters other views).",
+  ),
+  query: optString.describe(
+    "Text to search in titles and notes (view=search).",
+  ),
+  labels: nullAsOmitted(z.array(z.string())).describe(
+    "Only tasks with any of these labels.",
+  ),
+  priority: nullAsOmitted(z.array(z.string())).describe(
+    "Only tasks at these priority level keys or names.",
+  ),
+  days: nullAsOmitted(z.number().int().min(1).max(60)).describe(
+    "Window for upcoming and completed (default 7).",
+  ),
+  include_subtasks: nullAsOmitted(z.boolean()),
+  include_done: nullAsOmitted(z.boolean()),
+  limit: nullAsOmitted(z.number().int().min(1).max(200)),
+});
+
+export const todoGetInputSchema = z.object({
+  id: z.string().describe("Task id (tsk_…)."),
+  history_limit: nullAsOmitted(z.number().int().min(0).max(50)).describe(
+    "How many history events to include (default 5).",
+  ),
+});
+
+const nullableString = z.string().nullable().optional();
+
+export const todoUpdateInputSchema = z.object({
+  ids: idList(100).describe("Tasks to change."),
+  set: nullAsOmitted(
+    z.object({
+      title: z.string().optional(),
+      notes: nullableString.describe(
+        "Replace the notes (null clears). Scope with notes_scope.",
+      ),
+      do_on: nullableString,
+      due_on: nullableString,
+      due_time: nullableString,
+      priority: nullableString.describe("Level key or name; null clears."),
+      someday: z
+        .boolean()
+        .optional()
+        .describe(
+          "true sends to Someday; false brings back (past dates are cleared).",
+        ),
+      estimate_minutes: z.number().int().min(1).nullable().optional(),
+      status: z
+        .enum(["todo", "in_progress", "waiting"])
+        .optional()
+        .describe("Use todo_complete for done or cancelled."),
+      recurrence: nullableString.describe(
+        "RRULE to make it repeat or change the rule; null stops repeating.",
+      ),
+      recurrence_mode: z.enum(["schedule", "after_completion"]).optional(),
+      project: z
+        .string()
+        .optional()
+        .describe("Move to this project (with subtasks)."),
+      collapsed: z.boolean().optional(),
+    }),
+  ).describe("Fields to change. null clears a field."),
+  add_labels: nullAsOmitted(z.array(z.string())),
+  remove_labels: nullAsOmitted(z.array(z.string())),
+  add_links: nullAsOmitted(z.array(linkSchema)),
+  append_notes: optString.describe("Text appended to the notes."),
+  notes_scope: nullAsOmitted(z.enum(["instance", "series"])).describe(
+    "Repeating tasks: this time (default) or the notes kept for every time.",
+  ),
+  links_scope: nullAsOmitted(z.enum(["series", "instance"])).describe(
+    "Repeating tasks: keep links for every time (default) or this time only.",
+  ),
+});
+
+export const todoCompleteInputSchema = z.object({
+  ids: idList(100),
+  action: nullAsOmitted(
+    z.enum(["complete", "reopen", "cancel", "skip_occurrence"]),
+  ).describe(
+    "complete (default), reopen, cancel, or skip_occurrence for a repeating task.",
+  ),
+  cascade: nullAsOmitted(z.boolean()).describe(
+    "Also close open subtasks (default true).",
+  ),
+});
+
+export const todoMoveInputSchema = z.object({
+  ids: idList(100),
+  parent_id: z
+    .string()
+    .nullable()
+    .optional()
+    .describe("New parent task; null moves to the top level."),
+  project: optString.describe("Target project name or id."),
+  column: optString.describe(
+    "Board column: a status (todo, in_progress, waiting, done) or a custom column name.",
+  ),
+  before_id: optString.describe("Place before this sibling."),
+  after_id: optString.describe("Place after this sibling."),
+});
+
+export const todoDeleteInputSchema = z.object({
+  ids: idList(100),
+  cascade: nullAsOmitted(z.boolean()).describe(
+    "Also delete subtasks (default true); false moves them up a level.",
+  ),
+});
+
+export const todoProjectListInputSchema = z.object({
+  include_archived: nullAsOmitted(z.boolean()),
+});
+
+export const todoProjectUpsertInputSchema = z.object({
+  id: optString.describe("Project id to change."),
+  name: optString.describe(
+    "Project name: found case-insensitively, or created.",
+  ),
+  new_name: optString,
+  color: z.string().nullable().optional().describe("Hex color, e.g. #5B7CFA."),
+  icon: z.string().nullable().optional().describe("An emoji."),
+  archived: nullAsOmitted(z.boolean()),
+  board_mode: nullAsOmitted(z.enum(["status", "custom"])).describe(
+    "status: one column per status; custom: the columns below.",
+  ),
+  columns: nullAsOmitted(
+    z.array(
+      z.object({ name: z.string(), maps_to_status: z.enum(TASK_STATUSES) }),
+    ),
+  ).describe("Custom board columns in order; each maps to a status."),
+});
+
+export const todoPriorityScaleInputSchema = z.object({
+  levels: nullAsOmitted(
+    z.array(
+      z.object({
+        key: z.string().describe("Stable slug, e.g. asap."),
+        name: z.string().describe("Label shown to the guardian, e.g. ASAP."),
+        rank: nullAsOmitted(z.number().int().min(0)).describe(
+          "0 = most urgent; defaults to list order.",
+        ),
+        color: optString,
+        is_default: nullAsOmitted(z.boolean()).describe(
+          "Applied to new tasks without a priority.",
+        ),
+      }),
+    ),
+  ).describe(
+    "Levels to add or update, most urgent first. Omit to just read the scale.",
+  ),
+  remove: nullAsOmitted(
+    z.object({
+      key: z.string(),
+      move_to: z
+        .string()
+        .nullable()
+        .optional()
+        .describe(
+          "Level its tasks move to; null leaves them without priority.",
+        ),
+    }),
+  ),
+});
+
+// ─── Plumbing ─────────────────────────────────────────────────────────────
+
+function actorOf(context: ToolContext): TodoActor {
+  return {
+    kind: "assistant",
+    source: "chat",
+    conversationId: context.conversationId,
+  };
+}
+
+async function run<S extends z.ZodType>(
+  name: string,
+  schema: S,
+  input: Record<string, unknown>,
+  body: (parsed: z.infer<S>) => string,
+): Promise<ToolExecutionResult> {
+  if (isPluginDisabled(TASKS_PLUGIN_NAME)) {
+    return {
+      content:
+        "Tasks is turned off for this assistant (plugin default-tasks is disabled).",
+      isError: true,
+    };
+  }
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    return invalidToolInputResult(name, parsed.error);
+  }
+  try {
+    return { content: body(parsed.data), isError: false };
+  } catch (err) {
+    if (err instanceof TodoInputError) {
+      return { content: err.message, isError: true };
+    }
+    throw err;
+  }
+}
+
+function toLink(l: z.infer<typeof linkSchema>): LinkInput {
+  return {
+    kind: l.kind,
+    provider: l.provider,
+    externalId: l.external_id,
+    threadId: l.thread_id,
+    account: l.account,
+    url: l.url,
+    title: l.title,
+  };
+}
+
+function toNewTask(t: NewTaskShape): NewTaskInput {
+  return {
+    title: t.title,
+    notes: t.notes,
+    doOn: t.do_on,
+    dueOn: t.due_on,
+    dueTime: t.due_time,
+    priority: t.priority,
+    someday: t.someday,
+    estimateMinutes: t.estimate_minutes,
+    status: t.status,
+    labels: t.labels,
+    recurrence: t.recurrence,
+    recurrenceMode: t.recurrence_mode,
+    links: t.links?.map(toLink),
+    subtasks: t.subtasks?.map(toNewTask),
+  };
+}
+
+function lines(ids: string[], opts: TodoStoreOptions): string {
+  const { today, timeZone } = todayOf(opts);
+  return summariesFor(ids, opts)
+    .map((s) => `  ${formatSummaryLine(s, today, { timeZone })}`)
+    .join("\n");
+}
+
+// ─── Executors ────────────────────────────────────────────────────────────
+
+export function executeTodoCreate(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_create", todoCreateInputSchema, input, (p) => {
+    const { allIds } = createTasks(
+      {
+        tasks: p.tasks.map(toNewTask),
+        parentId: p.parent_id,
+        project: p.project,
+        createProject: p.create_project,
+      },
+      actorOf(context),
+      opts,
+    );
+    notifyTasksChanged({ taskIds: allIds });
+    return `Created ${allIds.length} task(s) (today is ${todayOf(opts).today}):\n${lines(allIds, opts)}`;
+  });
+}
+
+export function executeTodoList(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_list", todoListInputSchema, input, (p) => {
+    const result = listView(
+      {
+        view: p.view ?? "today",
+        project: p.project,
+        query: p.query,
+        labels: p.labels,
+        priority: p.priority,
+        days: p.days,
+        includeSubtasks: p.include_subtasks,
+        includeDone: p.include_done,
+        limit: p.limit,
+      },
+      opts,
+    );
+    return formatView(result, todayOf(opts).timeZone);
+  });
+}
+
+export function executeTodoGet(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_get", todoGetInputSchema, input, (p) => {
+    const { today, timeZone } = todayOf(opts);
+    const detail = getTaskDetail(p.id, opts);
+    let text = formatDetail(detail, today, timeZone);
+    const limit = p.history_limit ?? 5;
+    if (limit > 0) {
+      const events = listTaskEvents(p.id, limit, opts);
+      if (events.length) {
+        text += `\nHistory:\n${events
+          .map(
+            (e) =>
+              `  ${new Date(e.createdAt).toISOString().slice(0, 16).replace("T", " ")} ${e.kind} by ${e.actor}`,
+          )
+          .join("\n")}`;
+      }
+    }
+    return text;
+  });
+}
+
+export function executeTodoUpdate(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_update", todoUpdateInputSchema, input, (p) => {
+    const s = p.set ?? {};
+    const { updated, messages } = updateTasks(
+      {
+        ids: p.ids,
+        set: {
+          title: s.title,
+          notes: s.notes,
+          doOn: s.do_on,
+          dueOn: s.due_on,
+          dueTime: s.due_time,
+          priority: s.priority,
+          someday: s.someday,
+          estimateMinutes: s.estimate_minutes,
+          status: s.status,
+          recurrence: s.recurrence,
+          recurrenceMode: s.recurrence_mode,
+          project: s.project,
+          collapsed: s.collapsed,
+        },
+        addLabels: p.add_labels,
+        removeLabels: p.remove_labels,
+        addLinks: p.add_links?.map(toLink),
+        appendNotes: p.append_notes,
+        notesScope: p.notes_scope,
+        linksScope: p.links_scope,
+      },
+      actorOf(context),
+      opts,
+    );
+    notifyTasksChanged({ taskIds: updated.map((t) => t.id) });
+    return [
+      `Updated ${updated.length} task(s):`,
+      lines(
+        updated.map((t) => t.id),
+        opts,
+      ),
+      ...messages,
+    ].join("\n");
+  });
+}
+
+export function executeTodoComplete(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_complete", todoCompleteInputSchema, input, (p) => {
+    const result = completeTasks(
+      { ids: p.ids, action: p.action, cascade: p.cascade },
+      actorOf(context),
+      opts,
+    );
+    notifyTasksChanged({
+      taskIds: [...result.changed, ...result.createdInstances].map((t) => t.id),
+    });
+    const out = [
+      `${p.action ?? "complete"}: ${result.changed.length} task(s)`,
+      lines(
+        result.changed.map((t) => t.id),
+        opts,
+      ),
+    ];
+    if (result.createdInstances.length) {
+      out.push(
+        "Next occurrence(s) created:",
+        lines(
+          result.createdInstances.map((t) => t.id),
+          opts,
+        ),
+      );
+    }
+    out.push(...result.messages, ...result.suggestions);
+    return out.join("\n");
+  });
+}
+
+export function executeTodoMove(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_move", todoMoveInputSchema, input, (p) => {
+    const { moved, completed } = moveTasks(
+      {
+        ids: p.ids,
+        parentId: p.parent_id,
+        project: p.project,
+        column: p.column,
+        beforeId: p.before_id,
+        afterId: p.after_id,
+      },
+      actorOf(context),
+      opts,
+    );
+    notifyTasksChanged({
+      taskIds: [
+        ...moved.map((t) => t.id),
+        ...(completed?.createdInstances ?? []).map((t) => t.id),
+      ],
+    });
+    const out = [
+      `Moved ${moved.length} task(s):`,
+      lines(
+        moved.map((t) => t.id),
+        opts,
+      ),
+    ];
+    if (completed?.createdInstances.length) {
+      out.push(
+        "Next occurrence(s) created:",
+        lines(
+          completed.createdInstances.map((t) => t.id),
+          opts,
+        ),
+      );
+    }
+    return out.join("\n");
+  });
+}
+
+export function executeTodoDelete(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_delete", todoDeleteInputSchema, input, (p) => {
+    const { deleted } = deleteTasks(
+      { ids: p.ids, cascade: p.cascade },
+      actorOf(context),
+      opts,
+    );
+    notifyTasksChanged({ taskIds: p.ids });
+    return `Deleted ${deleted} task(s). They can be restored from the Tasks view for 30 days.`;
+  });
+}
+
+export function executeTodoProjectList(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_project_list", todoProjectListInputSchema, input, (p) => {
+    const projects = listProjects({
+      ...opts,
+      includeArchived: p.include_archived,
+    });
+    const counts = new Map<string, number>();
+    for (const project of projects) {
+      const view = listView(
+        {
+          view: project.isInbox ? "inbox" : "project",
+          project: project.id,
+          limit: 500,
+        },
+        opts,
+      );
+      counts.set(
+        project.id,
+        view.groups.reduce((n, g) => n + g.items.length, 0),
+      );
+    }
+    return projects
+      .map(
+        (pr) =>
+          `${pr.id} ${pr.icon ? `${pr.icon} ` : ""}${pr.name}${pr.isInbox ? " (Inbox)" : ""} · ${counts.get(pr.id) ?? 0} open · board: ${pr.boardMode}${pr.archivedAt ? " · archived" : ""}`,
+      )
+      .join("\n");
+  });
+}
+
+export function executeTodoProjectUpsert(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run(
+    "todo_project_upsert",
+    todoProjectUpsertInputSchema,
+    input,
+    (p) => {
+      const { project, created } = upsertProject(
+        {
+          id: p.id,
+          name: p.name,
+          newName: p.new_name,
+          color: p.color,
+          icon: p.icon,
+          archived: p.archived,
+          boardMode: p.board_mode,
+          columns: p.columns?.map((c) => ({
+            name: c.name,
+            mapsToStatus: c.maps_to_status,
+          })),
+        },
+        opts,
+      );
+      notifyTasksChanged({ projectIds: [project.id] });
+      return `${created ? "Created" : "Updated"} project ${project.id} ${project.name}${project.archivedAt ? " (archived)" : ""} · board: ${project.boardMode}`;
+    },
+  );
+}
+
+export function executeTodoPriorityScale(
+  input: Record<string, unknown>,
+  context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run(
+    "todo_priority_scale",
+    todoPriorityScaleInputSchema,
+    input,
+    (p) => {
+      let moved = 0;
+      if (p.levels || p.remove) {
+        const result = setPriorityScale(
+          {
+            levels: p.levels?.map((l) => ({
+              key: l.key,
+              name: l.name,
+              rank: l.rank,
+              color: l.color,
+              isDefault: l.is_default,
+            })),
+            remove: p.remove
+              ? { key: p.remove.key, moveTo: p.remove.move_to }
+              : undefined,
+          },
+          actorOf(context),
+          opts,
+        );
+        moved = result.moved;
+        notifyTasksChanged();
+      }
+      const levels = listPriorityLevels(opts);
+      const scale = levels
+        .map(
+          (l) =>
+            `${l.rank}. ${l.name} (key ${l.key})${l.isDefault ? " — default for new tasks" : ""}${l.color ? ` ${l.color}` : ""}`,
+        )
+        .join("\n");
+      return `Priority scale, most urgent first:\n${scale}${p.remove ? `\n${moved} task(s) moved off "${p.remove.key}".` : ""}`;
+    },
+  );
+}

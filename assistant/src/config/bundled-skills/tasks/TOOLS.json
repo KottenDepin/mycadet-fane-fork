@@ -1,0 +1,684 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "todo_create",
+      "description": "Create tasks in the guardian's Cadet task list, optionally with nested subtasks, dates, priority, labels, links (email, conversation, url) and a repeat rule. Search first (todo_list view=search) to avoid duplicates. Returns each task with absolute dates.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "minItems": 1,
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "description": "Tasks to create, each optionally with nested subtasks."
+          },
+          "parent_id": {
+            "description": "Create the tasks as subtasks of this task.",
+            "type": "string"
+          },
+          "project": {
+            "description": "Project name or id. Omit for the Inbox.",
+            "type": "string"
+          },
+          "create_project": {
+            "description": "Create the project if no project has that name.",
+            "type": "boolean"
+          }
+        },
+        "required": ["tasks"],
+        "$defs": {
+          "__schema0": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "One line."
+              },
+              "notes": {
+                "description": "Markdown notes. For a repeating task these are kept for every occurrence.",
+                "type": "string"
+              },
+              "do_on": {
+                "description": "When the guardian plans to work on it: YYYY-MM-DD, today, tomorrow, a weekday, +3d.",
+                "type": "string"
+              },
+              "due_on": {
+                "description": "Hard deadline date, same formats. Only when there is a real deadline.",
+                "type": "string"
+              },
+              "due_time": {
+                "description": "HH:MM for a deadline with a time of day.",
+                "type": "string"
+              },
+              "priority": {
+                "description": "A level key or name from the guardian's priority scale (see todo_priority_scale).",
+                "type": "string"
+              },
+              "someday": {
+                "description": "Long-term idea: out of scheduling and priority management.",
+                "type": "boolean"
+              },
+              "estimate_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "status": {
+                "type": "string",
+                "enum": ["todo", "in_progress", "waiting"]
+              },
+              "labels": {
+                "description": "Label names, e.g. errand, waiting-on-bob.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "recurrence": {
+                "description": "RRULE such as FREQ=WEEKLY;BYDAY=MO or FREQ=MONTHLY;BYDAY=1MO.",
+                "type": "string"
+              },
+              "recurrence_mode": {
+                "description": "schedule (fixed calendar, default) or after_completion (counted from when it is done).",
+                "type": "string",
+                "enum": ["schedule", "after_completion"]
+              },
+              "links": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "email",
+                        "calendar_event",
+                        "conversation",
+                        "url",
+                        "document",
+                        "attachment"
+                      ],
+                      "description": "What the link points at."
+                    },
+                    "provider": {
+                      "description": "gmail, outlook, google_calendar, …",
+                      "type": "string"
+                    },
+                    "external_id": {
+                      "description": "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+                      "type": "string"
+                    },
+                    "thread_id": {
+                      "description": "Thread id (email), used by later automations.",
+                      "type": "string"
+                    },
+                    "account": {
+                      "description": "Which connected account, when there are several.",
+                      "type": "string"
+                    },
+                    "url": {
+                      "description": "Link that opens the item.",
+                      "type": "string"
+                    },
+                    "title": {
+                      "description": "Subject or name, shown without a fetch.",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["kind"]
+                }
+              },
+              "subtasks": {
+                "description": "Nested subtasks (same shape).",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema0"
+                }
+              }
+            },
+            "required": ["title"]
+          }
+        }
+      },
+      "executor": "tools/todo-create.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_list",
+      "description": "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox, a project outline, search, completed, waiting or someday. Filter by project, labels or priority.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "description": "today (default), upcoming, overdue, inbox, project, search, completed, waiting, someday.",
+            "type": "string",
+            "enum": [
+              "today",
+              "upcoming",
+              "overdue",
+              "inbox",
+              "project",
+              "search",
+              "completed",
+              "waiting",
+              "someday"
+            ]
+          },
+          "project": {
+            "description": "Project name or id (required for view=project; filters other views).",
+            "type": "string"
+          },
+          "query": {
+            "description": "Text to search in titles and notes (view=search).",
+            "type": "string"
+          },
+          "labels": {
+            "description": "Only tasks with any of these labels.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "priority": {
+            "description": "Only tasks at these priority level keys or names.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "days": {
+            "description": "Window for upcoming and completed (default 7).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "include_subtasks": {
+            "type": "boolean"
+          },
+          "include_done": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      },
+      "executor": "tools/todo-list.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_get",
+      "description": "Show one task in full: project path, dates, priority, labels, notes, links, subtasks and history. For a repeating task: the notes and links kept for every time, this time's notes, and previous times.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Task id (tsk_…)."
+          },
+          "history_limit": {
+            "description": "How many history events to include (default 5).",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
+          }
+        },
+        "required": ["id"]
+      },
+      "executor": "tools/todo-get.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_update",
+      "description": "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tasks to change."
+          },
+          "set": {
+            "description": "Fields to change. null clears a field.",
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "notes": {
+                "description": "Replace the notes (null clears). Scope with notes_scope.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "do_on": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "due_on": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "due_time": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "priority": {
+                "description": "Level key or name; null clears.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "someday": {
+                "description": "true sends to Someday; false brings back (past dates are cleared).",
+                "type": "boolean"
+              },
+              "estimate_minutes": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "description": "Use todo_complete for done or cancelled.",
+                "type": "string",
+                "enum": ["todo", "in_progress", "waiting"]
+              },
+              "recurrence": {
+                "description": "RRULE to make it repeat or change the rule; null stops repeating.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recurrence_mode": {
+                "type": "string",
+                "enum": ["schedule", "after_completion"]
+              },
+              "project": {
+                "description": "Move to this project (with subtasks).",
+                "type": "string"
+              },
+              "collapsed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "add_labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "remove_labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "add_links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "email",
+                    "calendar_event",
+                    "conversation",
+                    "url",
+                    "document",
+                    "attachment"
+                  ],
+                  "description": "What the link points at."
+                },
+                "provider": {
+                  "description": "gmail, outlook, google_calendar, …",
+                  "type": "string"
+                },
+                "external_id": {
+                  "description": "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+                  "type": "string"
+                },
+                "thread_id": {
+                  "description": "Thread id (email), used by later automations.",
+                  "type": "string"
+                },
+                "account": {
+                  "description": "Which connected account, when there are several.",
+                  "type": "string"
+                },
+                "url": {
+                  "description": "Link that opens the item.",
+                  "type": "string"
+                },
+                "title": {
+                  "description": "Subject or name, shown without a fetch.",
+                  "type": "string"
+                }
+              },
+              "required": ["kind"]
+            }
+          },
+          "append_notes": {
+            "description": "Text appended to the notes.",
+            "type": "string"
+          },
+          "notes_scope": {
+            "description": "Repeating tasks: this time (default) or the notes kept for every time.",
+            "type": "string",
+            "enum": ["instance", "series"]
+          },
+          "links_scope": {
+            "description": "Repeating tasks: keep links for every time (default) or this time only.",
+            "type": "string",
+            "enum": ["series", "instance"]
+          }
+        },
+        "required": ["ids"]
+      },
+      "executor": "tools/todo-update.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_complete",
+      "description": "Complete, reopen or cancel tasks (subtasks follow by default), or skip a repeating task's current occurrence. Completing a repeating task creates its next occurrence.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "action": {
+            "description": "complete (default), reopen, cancel, or skip_occurrence for a repeating task.",
+            "type": "string",
+            "enum": ["complete", "reopen", "cancel", "skip_occurrence"]
+          },
+          "cascade": {
+            "description": "Also close open subtasks (default true).",
+            "type": "boolean"
+          }
+        },
+        "required": ["ids"]
+      },
+      "executor": "tools/todo-complete.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_move",
+      "description": "Reorder tasks, nest them under another task or move them to the top level, move them to another project, or to a board column.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "parent_id": {
+            "description": "New parent task; null moves to the top level.",
+            "type": ["string", "null"]
+          },
+          "project": {
+            "description": "Target project name or id.",
+            "type": "string"
+          },
+          "column": {
+            "description": "Board column: a status (todo, in_progress, waiting, done) or a custom column name.",
+            "type": "string"
+          },
+          "before_id": {
+            "description": "Place before this sibling.",
+            "type": "string"
+          },
+          "after_id": {
+            "description": "Place after this sibling.",
+            "type": "string"
+          }
+        },
+        "required": ["ids"]
+      },
+      "executor": "tools/todo-move.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_delete",
+      "description": "Delete tasks (with their subtasks by default). Deleted tasks can be restored from the Tasks view for 30 days. Confirm with the guardian before deleting more than a few tasks.",
+      "category": "tasks",
+      "risk": "medium",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cascade": {
+            "description": "Also delete subtasks (default true); false moves them up a level.",
+            "type": "boolean"
+          }
+        },
+        "required": ["ids"]
+      },
+      "executor": "tools/todo-delete.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_project_list",
+      "description": "List the guardian's task projects (Inbox first) with open-task counts.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "include_archived": {
+            "type": "boolean"
+          }
+        }
+      },
+      "executor": "tools/todo-project-list.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_project_upsert",
+      "description": "Create, rename, recolor, archive or restore a task project, and set its board to status columns or custom columns.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Project id to change.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Project name: found case-insensitively, or created.",
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "color": {
+            "description": "Hex color, e.g. #5B7CFA.",
+            "type": ["string", "null"]
+          },
+          "icon": {
+            "description": "An emoji.",
+            "type": ["string", "null"]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "board_mode": {
+            "description": "status: one column per status; custom: the columns below.",
+            "type": "string",
+            "enum": ["status", "custom"]
+          },
+          "columns": {
+            "description": "Custom board columns in order; each maps to a status.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "maps_to_status": {
+                  "type": "string",
+                  "enum": [
+                    "todo",
+                    "in_progress",
+                    "waiting",
+                    "done",
+                    "cancelled"
+                  ]
+                }
+              },
+              "required": ["name", "maps_to_status"]
+            }
+          }
+        }
+      },
+      "executor": "tools/todo-project-upsert.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_priority_scale",
+      "description": "Read the guardian's priority scale (call with no arguments), or add, rename, reorder and remove levels (e.g. ASAP / NEXT / NORM) and choose the default level for new tasks.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "levels": {
+            "description": "Levels to add or update, most urgent first. Omit to just read the scale.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "description": "Stable slug, e.g. asap."
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Label shown to the guardian, e.g. ASAP."
+                },
+                "rank": {
+                  "description": "0 = most urgent; defaults to list order.",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "color": {
+                  "type": "string"
+                },
+                "is_default": {
+                  "description": "Applied to new tasks without a priority.",
+                  "type": "boolean"
+                }
+              },
+              "required": ["key", "name"]
+            }
+          },
+          "remove": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "move_to": {
+                "description": "Level its tasks move to; null leaves them without priority.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["key"]
+          }
+        }
+      },
+      "executor": "tools/todo-priority-scale.ts",
+      "execution_target": "host"
+    }
+  ]
+}

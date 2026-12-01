@@ -1,0 +1,189 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+
+import { drizzle } from "drizzle-orm/bun-sqlite";
+
+import { migrateCreateTodoTables } from "../../../../persistence/migrations/390-create-todo-tables.js";
+import * as schema from "../../../../persistence/schema/index.js";
+import { expectNoSchemaDrift } from "../../../../tools/__tests__/tool-schema-drift-harness.js";
+import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
+import type { ToolContext } from "../../../../tools/types.js";
+import {
+  executeTodoComplete,
+  executeTodoCreate,
+  executeTodoGet,
+  executeTodoList,
+  executeTodoPriorityScale,
+  executeTodoProjectList,
+  executeTodoUpdate,
+} from "../src/tool-handlers.js";
+import { TODO_TOOL_SPECS } from "../src/tool-specs.js";
+import type { TodoStoreOptions } from "../src/types.js";
+
+const SKILL_DIR = join(
+  import.meta.dir,
+  "../../../../config/bundled-skills/tasks",
+);
+
+function setup(): TodoStoreOptions {
+  const sqlite = new Database(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  const db = drizzle(sqlite, { schema });
+  migrateCreateTodoTables(db);
+  return {
+    db,
+    clock: {
+      now: Date.parse("2026-12-01T10:00:00Z"),
+      timeZone: "Europe/Paris",
+      dayStartHour: 4,
+      today: "2026-12-01",
+    },
+  };
+}
+
+const context = { conversationId: "conv-9" } as ToolContext;
+
+function idOf(text: string, title: string): string {
+  const line = text.split("\n").find((l) => l.includes(title));
+  const match = line && /(tsk_[0-9A-Z]+)/.exec(line);
+  if (!match) {
+    throw new Error(`no id for ${title} in:\n${text}`);
+  }
+  return match[1]!;
+}
+
+describe("todo_* tools", () => {
+  test("TOOLS.json matches the runtime schemas and every executor file exists", () => {
+    const toolsJson = JSON.parse(
+      readFileSync(join(SKILL_DIR, "TOOLS.json"), "utf8"),
+    );
+    expect(toolsJson.tools.map((t: { name: string }) => t.name)).toEqual(
+      TODO_TOOL_SPECS.map((s) => s.name),
+    );
+    for (const spec of TODO_TOOL_SPECS) {
+      expectNoSchemaDrift(
+        { name: spec.name, derived: toToolInputSchema(spec.schema) },
+        toolsJson,
+      );
+      const entry = toolsJson.tools.find(
+        (t: { name: string }) => t.name === spec.name,
+      );
+      expect(entry.risk).toBe(spec.risk);
+      expect(entry.description).toBe(spec.description);
+      readFileSync(join(SKILL_DIR, entry.executor), "utf8");
+    }
+  });
+
+  test("create, list, complete and read back through the tools", async () => {
+    const opts = setup();
+    const created = await executeTodoCreate(
+      {
+        project: "Launch",
+        create_project: true,
+        tasks: [
+          {
+            title: "Ship v1",
+            due_on: "friday",
+            due_time: "17:00",
+            priority: "high",
+            labels: ["work"],
+            subtasks: [{ title: "Write docs", estimate_minutes: 30 }],
+          },
+        ],
+      },
+      context,
+      opts,
+    );
+    expect(created.isError).toBe(false);
+    expect(created.content).toContain("Created 2 task(s)");
+    expect(created.content).toContain("due Fri 4 Dec 17:00");
+    expect(created.content).toContain("@work");
+    const shipId = idOf(created.content as string, "Ship v1");
+
+    const upcoming = await executeTodoList({ view: "upcoming" }, context, opts);
+    expect(upcoming.content).toContain("Fri 4 Dec");
+    expect(upcoming.content).toContain("Ship v1");
+
+    const done = await executeTodoComplete({ ids: [shipId] }, context, opts);
+    expect(done.content).toContain("complete: 1 task(s)");
+
+    const detail = await executeTodoGet({ id: shipId }, context, opts);
+    expect(detail.content).toContain("[x] ");
+    expect(detail.content).toContain("Project: Launch");
+    expect(detail.content).toContain("completed by assistant");
+  });
+
+  test("repeating task: series notes and previous times through the tools", async () => {
+    const opts = setup();
+    const created = await executeTodoCreate(
+      {
+        tasks: [
+          {
+            title: "Monthly invoice",
+            recurrence: "FREQ=MONTHLY;BYMONTHDAY=1",
+            notes: "Send to accounting@",
+          },
+        ],
+      },
+      context,
+      opts,
+    );
+    expect(created.content).toContain("↻ every month on day 1");
+    const id = idOf(created.content as string, "Monthly invoice");
+    await executeTodoUpdate(
+      { ids: [id], append_notes: "Sent with Q4 figures" },
+      context,
+      opts,
+    );
+    const done = await executeTodoComplete({ ids: [id] }, context, opts);
+    expect(done.content).toContain("Next occurrence(s) created:");
+    const nextId = idOf(
+      (done.content as string).split("Next occurrence(s) created:")[1]!,
+      "Monthly invoice",
+    );
+    const detail = (await executeTodoGet({ id: nextId }, context, opts))
+      .content as string;
+    expect(detail).toContain("Kept for every time (series):");
+    expect(detail).toContain("Notes: Send to accounting@");
+    expect(detail).toContain("Sent with Q4 figures");
+    expect(detail).toContain("Do: Fri 1 Jan 2027");
+  });
+
+  test("priority scale and project list", async () => {
+    const opts = setup();
+    const scale = await executeTodoPriorityScale(
+      {
+        levels: [
+          { key: "asap", name: "ASAP" },
+          { key: "next", name: "NEXT" },
+          { key: "norm", name: "NORM", is_default: true },
+        ],
+      },
+      context,
+      opts,
+    );
+    expect(scale.content).toContain("ASAP (key asap)");
+    expect(scale.content).toContain("NORM (key norm) — default for new tasks");
+    await executeTodoCreate({ tasks: [{ title: "A" }] }, context, opts);
+    const projects = await executeTodoProjectList({}, context, opts);
+    expect(projects.content).toMatch(/Inbox \(Inbox\) · 1 open/);
+  });
+
+  test("bad input is reported as a fixable tool error", async () => {
+    const opts = setup();
+    const missing = await executeTodoCreate({ tasks: [] }, context, opts);
+    expect(missing.isError).toBe(true);
+    const badDate = await executeTodoCreate(
+      { tasks: [{ title: "x", do_on: "soon" }] },
+      context,
+      opts,
+    );
+    expect(badDate.isError).toBe(true);
+    expect(badDate.content).toContain("not a date");
+    const unknown = await executeTodoGet({ id: "tsk_nope" }, context, opts);
+    expect(unknown.isError).toBe(true);
+    expect(unknown.content).toContain("No task with id tsk_nope");
+  });
+});

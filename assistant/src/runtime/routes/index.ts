@@ -15,6 +15,7 @@ import { ROUTES as MEMORY_ITEM_ROUTES } from "../../plugins/defaults/memory/src/
 import { ROUTES as MEMORY_V2_ROUTES } from "../../plugins/defaults/memory/src/memory-v2-routes.js";
 import { ROUTES as MEMORY_V3_ROUTES } from "../../plugins/defaults/memory/src/memory-v3-routes.js";
 import { ROUTES as MEMORY_WORKER_ROUTES } from "../../plugins/defaults/memory/src/memory-worker-routes.js";
+import { ROUTES as TODO_ROUTES } from "../../plugins/defaults/tasks/src/routes.js";
 import { ROUTES as ACP_CLAUDE_AUTH_ROUTES } from "./acp-claude-auth-routes.js";
 import { ROUTES as ACP_ROUTES } from "./acp-routes.js";
 import { ROUTES as ACTIVATION_ROUTES } from "./activation-routes.js";
@@ -253,6 +254,7 @@ export const ROUTES: RouteDefinition[] = [
   ...MEMORY_V2_ROUTES,
   ...MEMORY_V3_ROUTES,
   ...MEMORY_WORKER_ROUTES,
+  ...TODO_ROUTES,
   ...MESSAGES_LEXICAL_ROUTES,
   ...MIGRATION_ROLLBACK_ROUTES,
   ...NOTIFICATION_ROUTES,

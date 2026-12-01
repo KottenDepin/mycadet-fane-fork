@@ -24,46 +24,68 @@ Decisions already made, which this doc does not reopen:
   4. Mac widget: T7, later.
 
   T3 capture, T4 planning and T6 automations come after that.
+
 - Tasks is a **built-in (default) plugin** (Q1, decided).
 
 ---
 
 ## 1. What exists today (findings that shape the design)
 
-| Area | What the repo does | Consequence for Tasks |
-| --- | --- | --- |
-| Catalog plugins (`plugins/mcp-catalog/<name>/`) | Each one is `plugin.json` + `mcp.json` (+ `integration.json`) that points at a **remote MCP server**, usually behind OAuth (see `todoist`, `linear`). The bundler (`assistant/scripts/generate-bundled-plugin-packages.ts`) requires a valid `mcp.json`. | Wrong place for a store that Cadet owns. It would need a separate server process, a separate database and no route into the app UI. |
-| Default plugins (`assistant/src/plugins/defaults/<name>/`) | First-party plugins that ship in the assistant binary. They contribute `hooks/`, `tools`, `injectors`, `skills/` and `routes/` (see `memory`, `task-progress`, `cloud-hosted`). Each can be disabled through a `.disabled` sentinel keyed `default-<name>`. | **Home for Tasks:** `assistant/src/plugins/defaults/tasks/` → plugin `default-tasks`. |
-| Bundled-skill tools (`assistant/src/config/bundled-skills/*/TOOLS.json`) | A JSON-schema manifest plus executor files. Zod `safeParse` happens inside the tool (e.g. `tools/followups/followup_create.ts`). | Use the same schema style and the same validation pattern for the Tasks tools. |
-| Persistence | Bun SQLite + drizzle (`persistence/db-connection.ts`, WAL). Schemas are in `persistence/schema/*.ts`, there are 379 central migrations, and memory has its own `assistant-memory.db`. | Tasks tables go in the main `assistant.db` through the central migrations (see §3). |
-| Existing "task" words | `task_progress` cards (the agent's own progress on its work), `followups` (waiting on a reply), schedules. | **Tool prefix `todo_`**, so the model never confuses guardian tasks with its own `task_progress`. The UI still says "Tasks". |
-| Live updates | Clients subscribe to SSE events with no payload, used as invalidation signals (e.g. `contacts_changed` in `assistant/src/api/events/`). Plugins emit them with `publishEvent`. | Add a new `tasks_changed` event. |
-| Web UI | `clients/web` (React, routes in `routes.tsx`, features in `domains/<x>/`). The macOS Electron app iframes this bundle. iOS (Capacitor) runs the same bundle. | The Tasks view is a web domain. Desktop gets it for free, and iPhone gets it later with a mobile layout. |
-| iOS widgets (`clients/ios/App/VoiceActivity/Widgets/`) | The extension has **no network and no auth**. The web layer pushes a versioned JSON snapshot through the `WidgetSnapshot` Capacitor plugin into App Group `UserDefaults`, then calls `reloadTimelines`. Staleness is computed in `SnapshotTimeline`. `schemaVersion` must match on both sides. | Reuse the same pattern: a versioned snapshot written by the app, no network in the widget, and an outbox for tick-offs. |
-| macOS native | Electron app. `scripts/afterPack.js` already compiles Swift `.appex` bundles (Quick Look) with `swiftc`, signs them and puts them in `PlugIns/`. **There is no macOS WidgetKit target yet** and no App Group on macOS. | Only matters for the Mac widget (T7, later): a new widget `.appex` plus App Group entitlements on the app and on the extension (see §7.3, Q8). On Mac, T1–T2 need no native work. |
-| Timezone | Per-turn timezone comes from `daemon/date-context.ts` (`resolveTurnTimezoneContext`). | "Today" has to work outside a turn (widget, routes), so the plugin needs a durable guardian timezone. |
+| Area                                                                     | What the repo does                                                                                                                                                                                                                                                                             | Consequence for Tasks                                                                                                                                                             |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Catalog plugins (`plugins/mcp-catalog/<name>/`)                          | Each one is `plugin.json` + `mcp.json` (+ `integration.json`) that points at a **remote MCP server**, usually behind OAuth (see `todoist`, `linear`). The bundler (`assistant/scripts/generate-bundled-plugin-packages.ts`) requires a valid `mcp.json`.                                       | Wrong place for a store that Cadet owns. It would need a separate server process, a separate database and no route into the app UI.                                               |
+| Default plugins (`assistant/src/plugins/defaults/<name>/`)               | First-party plugins that ship in the assistant binary. They contribute `hooks/`, `tools`, `injectors`, `skills/` and `routes/` (see `memory`, `task-progress`, `cloud-hosted`). Each can be disabled through a `.disabled` sentinel keyed `default-<name>`.                                    | **Home for Tasks:** `assistant/src/plugins/defaults/tasks/` → plugin `default-tasks`.                                                                                             |
+| Bundled-skill tools (`assistant/src/config/bundled-skills/*/TOOLS.json`) | A JSON-schema manifest plus executor files. Zod `safeParse` happens inside the tool (e.g. `tools/followups/followup_create.ts`).                                                                                                                                                               | Use the same schema style and the same validation pattern for the Tasks tools.                                                                                                    |
+| Persistence                                                              | Bun SQLite + drizzle (`persistence/db-connection.ts`, WAL). Schemas are in `persistence/schema/*.ts`, there are 379 central migrations, and memory has its own `assistant-memory.db`.                                                                                                          | Tasks tables go in the main `assistant.db` through the central migrations (see §3).                                                                                               |
+| Existing "task" words                                                    | `task_progress` cards (the agent's own progress on its work), `followups` (waiting on a reply), schedules.                                                                                                                                                                                     | **Tool prefix `todo_`**, so the model never confuses guardian tasks with its own `task_progress`. The UI still says "Tasks".                                                      |
+| Live updates                                                             | Clients subscribe to SSE events with no payload, used as invalidation signals (e.g. `contacts_changed` in `assistant/src/api/events/`). Plugins emit them with `publishEvent`.                                                                                                                 | Add a new `tasks_changed` event.                                                                                                                                                  |
+| Web UI                                                                   | `clients/web` (React, routes in `routes.tsx`, features in `domains/<x>/`). The macOS Electron app iframes this bundle. iOS (Capacitor) runs the same bundle.                                                                                                                                   | The Tasks view is a web domain. Desktop gets it for free, and iPhone gets it later with a mobile layout.                                                                          |
+| iOS widgets (`clients/ios/App/VoiceActivity/Widgets/`)                   | The extension has **no network and no auth**. The web layer pushes a versioned JSON snapshot through the `WidgetSnapshot` Capacitor plugin into App Group `UserDefaults`, then calls `reloadTimelines`. Staleness is computed in `SnapshotTimeline`. `schemaVersion` must match on both sides. | Reuse the same pattern: a versioned snapshot written by the app, no network in the widget, and an outbox for tick-offs.                                                           |
+| macOS native                                                             | Electron app. `scripts/afterPack.js` already compiles Swift `.appex` bundles (Quick Look) with `swiftc`, signs them and puts them in `PlugIns/`. **There is no macOS WidgetKit target yet** and no App Group on macOS.                                                                         | Only matters for the Mac widget (T7, later): a new widget `.appex` plus App Group entitlements on the app and on the extension (see §7.3, Q8). On Mac, T1–T2 need no native work. |
+| Timezone                                                                 | Per-turn timezone comes from `daemon/date-context.ts` (`resolveTurnTimezoneContext`).                                                                                                                                                                                                          | "Today" has to work outside a turn (widget, routes), so the plugin needs a durable guardian timezone.                                                                             |
 
 ---
 
 ## 2. Packaging: the `default-tasks` plugin
 
+As built in T1:
+
 ```
 assistant/src/plugins/defaults/tasks/
-  package.json            name: default-tasks
-  hooks/init.ts           recurrence roll-forward on start, register job handlers (T4/T6)
-  tools/                  todo_* tools (Tool objects, zod-validated)
-  skills/tasks/SKILL.md   how and when to use the todo_* tools; conventions (do date vs deadline, outline)
+  package.json              name: default-tasks
+  hooks/init.ts             purge tasks deleted more than 30 days ago
+  hooks/conversation-deleted.ts   clear tasks' link to a deleted conversation (Q12)
   src/
-    store.ts              CRUD, ordering, recurrence, queries (the only module that touches tables)
-    views.ts              today / upcoming / project / outline / board projections
-    snapshot.ts           widget snapshot builder (§6)
-    rrule.ts              recurrence expansion (RFC 5545 subset)
-  injectors.ts            (T4, off by default) compact "today" block for the morning review
-assistant/src/persistence/schema/todo.ts      drizzle tables
-assistant/src/persistence/migrations/NNN-create-todo-tables.ts
-assistant/src/runtime/routes/todo-routes.ts   typed REST routes (OpenAPI → web client)
-assistant/src/api/events/tasks-changed.ts     SSE invalidation event
+    store.ts                the only module that touches the todo_* tables
+    views.ts                today / upcoming / overdue / inbox / project / search /
+                            completed / waiting / someday, and project boards
+    rrule.ts, dates.ts      repeat rules (RFC 5545 subset) and local-date helpers
+    sort-key.ts, ids.ts     fractional ordering keys and prefixed ULID ids
+    clock.ts, settings.ts   guardian timezone + task-day start (Q7)
+    tool-handlers.ts        todo_* input schemas and executors
+    tool-specs.ts           tool names, descriptions and risk (source of TOOLS.json)
+    routes.ts               typed REST routes (registered in runtime/routes/index.ts)
+    widget-snapshot.ts      widget snapshot builder (§6.2)
+    notify.ts               tasks_changed broadcast
+    format.ts               text rendering for tool results
+  __tests__/                utils, store, tools (incl. TOOLS.json drift), routes
+assistant/src/config/bundled-skills/tasks/   SKILL.md + TOOLS.json + thin executors
+assistant/src/persistence/schema/todo.ts     drizzle tables
+assistant/src/persistence/migrations/390-create-todo-tables.ts
+assistant/src/api/events/tasks-changed.ts    SSE invalidation event
+assistant/scripts/generate-tasks-tools-json.ts  regenerates TOOLS.json from the Zod schemas
 ```
+
+**Tools load on demand.** A default plugin's own `tools` would sit in every
+prompt, and a plugin-resident skill may not run host executors. So the
+`todo_*` tools ship as the bundled `tasks` skill, the same way Followups and
+Schedule do: the model loads the skill when the guardian talks about tasks,
+and the tool executors call into the plugin's `src/`. Every tool and route
+answers "Tasks is turned off" when the plugin is disabled.
+
+**Timezone (Q7, as built).** "Today" uses the same timezone as the agent loop
+(`ui.userTimezone`, then `ui.detectedTimezone`, then the host). The task-day
+start hour (default 04:00) is a Tasks setting in `todo_settings`.
 
 Why a default plugin rather than an `mcp-catalog` entry:
 
@@ -125,46 +147,46 @@ todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g.
 **Project** (UI: "Project". A board is just a way to look at a project. An
 "Area" level is left open, see Q5.)
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `prj_…` |
-| name | text | unique among projects that are not archived (case-insensitive) |
-| color | text | canonical hex, shown in widget rows |
-| icon | text? | emoji |
-| parent_project_id | text? | for future areas or folders. Nullable, not used in MVP UI |
-| board_mode | text | `status` (default) or `custom` (uses `todo_board_columns`) |
-| sort_key | text | sidebar order |
-| is_inbox | int | exactly one system Inbox project. Tasks created without a project land here |
-| archived_at, created_at, updated_at | int | |
+| column                              | type    | notes                                                                       |
+| ----------------------------------- | ------- | --------------------------------------------------------------------------- |
+| id                                  | text pk | `prj_…`                                                                     |
+| name                                | text    | unique among projects that are not archived (case-insensitive)              |
+| color                               | text    | canonical hex, shown in widget rows                                         |
+| icon                                | text?   | emoji                                                                       |
+| parent_project_id                   | text?   | for future areas or folders. Nullable, not used in MVP UI                   |
+| board_mode                          | text    | `status` (default) or `custom` (uses `todo_board_columns`)                  |
+| sort_key                            | text    | sidebar order                                                               |
+| is_inbox                            | int     | exactly one system Inbox project. Tasks created without a project land here |
+| archived_at, created_at, updated_at | int     |                                                                             |
 
 **Task**
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `tsk_…` |
-| project_id | text fk | always set (defaults to Inbox) |
-| parent_id | text? fk→tasks | outline nesting. A child always has its parent's `project_id` |
-| title | text | one line, required |
-| notes | text? | markdown |
-| status | text | `todo` · `in_progress` · `waiting` · `done` · `cancelled` |
-| board_column_id | text? | only when the project's `board_mode = custom` |
-| priority_level_id | text? fk | the guardian's own urgency level (see *Priority scale* below). Null means no priority set |
-| someday | int | 0/1 toggle for long-term ideas. See *Someday* below |
-| do_on | text? | `YYYY-MM-DD` "plan to work on". Drives **Today** (Sunsama-style). |
-| due_on | text? | `YYYY-MM-DD` hard deadline |
-| due_at | int? | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping |
-| estimate_minutes | int? | Skedpal/Sunsama estimate. Used by T4 planning |
-| series_id | text? fk | set when the task is an instance of a recurring series (see 4.3) |
-| occurrence_on | text? | `YYYY-MM-DD` the occurrence this instance stands for |
-| sort_key | text | position among siblings (same parent, or top level in the project) |
-| board_sort_key | text? | position inside a kanban column (kept apart so the outline order stays stable) |
-| collapsed | int | outline UI state. Server-side so it is the same on every device |
-| completed_at | int? | set when status becomes done or cancelled |
-| source | text | `chat` · `ui` · `widget` · `email` · `briefing` · `automation` |
-| created_by | text | `guardian` or `assistant` |
-| origin_conversation_id | text? | the conversation that created it (for "what was this about?") |
-| on_complete | text? (JSON) | reserved for T6 automations (see 4.5). Ignored until T6 ships |
-| deleted_at, created_at, updated_at | int | |
+| column                             | type           | notes                                                                                     |
+| ---------------------------------- | -------------- | ----------------------------------------------------------------------------------------- |
+| id                                 | text pk        | `tsk_…`                                                                                   |
+| project_id                         | text fk        | always set (defaults to Inbox)                                                            |
+| parent_id                          | text? fk→tasks | outline nesting. A child always has its parent's `project_id`                             |
+| title                              | text           | one line, required                                                                        |
+| notes                              | text?          | markdown                                                                                  |
+| status                             | text           | `todo` · `in_progress` · `waiting` · `done` · `cancelled`                                 |
+| board_column_id                    | text?          | only when the project's `board_mode = custom`                                             |
+| priority_level_id                  | text? fk       | the guardian's own urgency level (see _Priority scale_ below). Null means no priority set |
+| someday                            | int            | 0/1 toggle for long-term ideas. See _Someday_ below                                       |
+| do_on                              | text?          | `YYYY-MM-DD` "plan to work on". Drives **Today** (Sunsama-style).                         |
+| due_on                             | text?          | `YYYY-MM-DD` hard deadline                                                                |
+| due_at                             | int?           | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping     |
+| estimate_minutes                   | int?           | Skedpal/Sunsama estimate. Used by T4 planning                                             |
+| series_id                          | text? fk       | set when the task is an instance of a recurring series (see 4.3)                          |
+| occurrence_on                      | text?          | `YYYY-MM-DD` the occurrence this instance stands for                                      |
+| sort_key                           | text           | position among siblings (same parent, or top level in the project)                        |
+| board_sort_key                     | text?          | position inside a kanban column (kept apart so the outline order stays stable)            |
+| collapsed                          | int            | outline UI state. Server-side so it is the same on every device                           |
+| completed_at                       | int?           | set when status becomes done or cancelled                                                 |
+| source                             | text           | `chat` · `ui` · `widget` · `email` · `briefing` · `automation`                            |
+| created_by                         | text           | `guardian` or `assistant`                                                                 |
+| origin_conversation_id             | text?          | the conversation that created it (for "what was this about?")                             |
+| on_complete                        | text? (JSON)   | reserved for T6 automations (see 4.5). Ignored until T6 ships                             |
+| deleted_at, created_at, updated_at | int            |                                                                                           |
 
 Indexes: `(project_id, parent_id, sort_key)`, `(do_on) WHERE status IN
 ('todo','in_progress','waiting') AND deleted_at IS NULL`, `(due_on) …same`,
@@ -194,44 +216,44 @@ maps_to_status`). Each column maps to a status, so dropping a card into a
 **Time block** (T4; the table is created in T1 so later phases need no
 schema change)
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `tbk_…` |
-| task_id | text fk | |
-| starts_at, ends_at | int | |
-| calendar_provider | text? | `google` |
-| calendar_id, calendar_event_id | text? | Google event created through the existing OAuth (`calendar.events`) |
-| state | text | `planned` · `synced` · `orphaned` (event deleted in Google) · `done` |
+| column                         | type    | notes                                                                |
+| ------------------------------ | ------- | -------------------------------------------------------------------- |
+| id                             | text pk | `tbk_…`                                                              |
+| task_id                        | text fk |                                                                      |
+| starts_at, ends_at             | int     |                                                                      |
+| calendar_provider              | text?   | `google`                                                             |
+| calendar_id, calendar_event_id | text?   | Google event created through the existing OAuth (`calendar.events`)  |
+| state                          | text    | `planned` · `synced` · `orphaned` (event deleted in Google) · `done` |
 
 **Link**
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `tln_…` |
-| task_id | text? fk | set for a link that belongs to one task or one instance |
-| series_id | text? fk | set instead of `task_id` for a link kept across every instance of a recurring series (exactly one of the two is set) |
-| kind | text | `email` · `calendar_event` · `conversation` · `url` · `document` · `attachment` |
-| provider | text? | `gmail`, `outlook`, `google_calendar`, … |
-| external_id | text? | e.g. Gmail message id |
-| thread_id | text? | e.g. Gmail thread id. T6 automations act on the thread |
-| account | text? | which connected account (more than one Gmail account is possible) |
-| url | text? | deep link that opens the item |
-| title | text? | snapshot of subject or name, so the UI renders without a fetch |
-| meta | text? (JSON) | e.g. `{from, receivedAt}` for email |
-| attachment_id | text? | `kind = attachment` only: a file in the assistant's attachment store (`persistence/attachments-store.ts`). Reserved; file attachments are not designed yet (Q13) |
+| column        | type         | notes                                                                                                                                                            |
+| ------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id            | text pk      | `tln_…`                                                                                                                                                          |
+| task_id       | text? fk     | set for a link that belongs to one task or one instance                                                                                                          |
+| series_id     | text? fk     | set instead of `task_id` for a link kept across every instance of a recurring series (exactly one of the two is set)                                             |
+| kind          | text         | `email` · `calendar_event` · `conversation` · `url` · `document` · `attachment`                                                                                  |
+| provider      | text?        | `gmail`, `outlook`, `google_calendar`, …                                                                                                                         |
+| external_id   | text?        | e.g. Gmail message id                                                                                                                                            |
+| thread_id     | text?        | e.g. Gmail thread id. T6 automations act on the thread                                                                                                           |
+| account       | text?        | which connected account (more than one Gmail account is possible)                                                                                                |
+| url           | text?        | deep link that opens the item                                                                                                                                    |
+| title         | text?        | snapshot of subject or name, so the UI renders without a fetch                                                                                                   |
+| meta          | text? (JSON) | e.g. `{from, receivedAt}` for email                                                                                                                              |
+| attachment_id | text?        | `kind = attachment` only: a file in the assistant's attachment store (`persistence/attachments-store.ts`). Reserved; file attachments are not designed yet (Q13) |
 
 **Priority scale** (`todo_priority_levels`). Urgency is a scale the
 guardian defines, not a fixed High / Medium / Low:
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `prl_…` |
-| key | text | stable slug the tools use (`asap`, `next`, `norm`) |
-| name | text | label shown in the UI (`ASAP`) |
-| rank | int | ordering, 0 = most urgent. Used to sort Today and boards |
-| color | text | chip color in the UI and the widget |
-| is_default | int | at most one level is applied when a task is created without a priority |
-| archived_at | int? | a removed level stays readable on old tasks |
+| column      | type    | notes                                                                  |
+| ----------- | ------- | ---------------------------------------------------------------------- |
+| id          | text pk | `prl_…`                                                                |
+| key         | text    | stable slug the tools use (`asap`, `next`, `norm`)                     |
+| name        | text    | label shown in the UI (`ASAP`)                                         |
+| rank        | int     | ordering, 0 = most urgent. Used to sort Today and boards               |
+| color       | text    | chip color in the UI and the widget                                    |
+| is_default  | int     | at most one level is applied when a task is created without a priority |
+| archived_at | int?    | a removed level stays readable on old tasks                            |
 
 - **Shipped default (T1):** three levels named High / Medium / Low. Each
   guardian can rename them, recolor them, reorder them, or add and remove
@@ -279,13 +301,13 @@ configurable and defaults to 04:00, so a task ticked off at 1 a.m. still
 counts toward "today".
 
 - **Today**: open tasks where `do_on <= today` OR `due_on <= today`, plus
-  any task with a time block today. They come in three groups: *Overdue*
-  (`due_on < today`), *Today*, and *Rolled over* (`do_on < today` without a
+  any task with a time block today. They come in three groups: _Overdue_
+  (`due_on < today`), _Today_, and _Rolled over_ (`do_on < today` without a
   deadline). Sorted by time block start, then priority level `rank`, then
   `sort_key`. All views below leave out `someday` tasks unless
   they say otherwise.
 - **Next 7 days**: open tasks with `do_on` or `due_on` in `[today,
-  today+6]`, grouped by day, plus one greyed preview row per recurring
+today+6]`, grouped by day, plus one greyed preview row per recurring
   series (see 4.3).
 - **Project**: outline of a project, either full tree or filtered to open
   tasks.
@@ -298,7 +320,7 @@ counts toward "today".
 ### 4.3 Recurrence
 
 - Supported subset: `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY; INTERVAL; BYDAY;
-  BYMONTHDAY; BYSETPOS; COUNT; UNTIL`. The chat tool accepts natural phrases
+BYMONTHDAY; BYSETPOS; COUNT; UNTIL`. The chat tool accepts natural phrases
   ("every weekday", "first Monday of the month") and the model converts them
   to an RRULE. The tool result echoes back a sentence written by a
   `describeRrule()` function, so mistakes show up.
@@ -306,18 +328,19 @@ counts toward "today".
 **Series** (`todo_series`). A recurring task is a series plus one open
 instance at a time:
 
-| column | type | notes |
-| --- | --- | --- |
-| id | text pk | `srs_…` |
-| rule | text | RRULE |
-| mode | text | `schedule` (fixed calendar) or `after_completion` |
-| template | text (JSON) | what each new instance starts from: title, project, labels, priority, estimate, subtask titles |
-| notes | text? | **series notes**: markdown shared by every instance (see below) |
-| paused_at | int? | set by Someday or by "pause this repeat" |
-| ended_at | int? | `COUNT`/`UNTIL` reached, or the guardian stopped repeating |
-| created_at, updated_at | int | |
+| column                 | type        | notes                                                                                          |
+| ---------------------- | ----------- | ---------------------------------------------------------------------------------------------- |
+| id                     | text pk     | `srs_…`                                                                                        |
+| rule                   | text        | RRULE                                                                                          |
+| mode                   | text        | `schedule` (fixed calendar) or `after_completion`                                              |
+| template               | text (JSON) | what each new instance starts from: title, project, labels, priority, estimate, subtask titles |
+| notes                  | text?       | **series notes**: markdown shared by every instance (see below)                                |
+| paused_at              | int?        | set by Someday or by "pause this repeat"                                                       |
+| ended_at               | int?        | `COUNT`/`UNTIL` reached, or the guardian stopped repeating                                     |
+| created_at, updated_at | int         |                                                                                                |
 
 **Instances.** Completing the open instance creates the next one:
+
 - `schedule`: the next occurrence after the current `occurrence_on`.
 - `after_completion`: next occurrence counted from the completion date.
 
@@ -343,13 +366,14 @@ instance shows three layers:
    past instances, not a copy.
 
 Where things go by default:
+
 - Links and attachments added to a recurring task go to the **series**. The
   UI shows a "Keep for next times" toggle, on by default, so a one-off
   link can stay on this session only.
 - Notes typed in the main notes box go to **this session**. The series
   notes have their own box, shown above it.
 - The chat tools follow the same rule: `todo_update` takes `scope:
-  "series" | "instance"` for `notes`, `append_notes` and `add_links`. The
+"series" | "instance"` for `notes`, `append_notes` and `add_links`. The
   default is `series` for links and `instance` for notes. `todo_get` on an
   instance returns all three layers.
 - When a one-off task becomes recurring, its notes and links become the
@@ -375,12 +399,19 @@ times. Today, boards and outlines never show preview rows.
 ### 4.5 Reserved for T6: `on_complete`
 
 ```json
-{ "actions": [
-  { "type": "email.archive_thread", "link_id": "tln_…" },
-  { "type": "email.apply_label",    "link_id": "tln_…", "label": "Done" },
-  { "type": "email.draft_reply",    "link_id": "tln_…", "instructions": "Confirm it's handled" },
-  { "type": "notify",               "message": "…" }
-], "requires_approval": true }
+{
+  "actions": [
+    { "type": "email.archive_thread", "link_id": "tln_…" },
+    { "type": "email.apply_label", "link_id": "tln_…", "label": "Done" },
+    {
+      "type": "email.draft_reply",
+      "link_id": "tln_…",
+      "instructions": "Confirm it's handled"
+    },
+    { "type": "notify", "message": "…" }
+  ],
+  "requires_approval": true
+}
 ```
 
 In T6, a completion hook queues a job. The job runs the actions with the
@@ -400,18 +431,18 @@ Date inputs take `YYYY-MM-DD` or relative words (`today`, `tomorrow`,
 `friday`, `+3d`). They are resolved server-side in the guardian timezone, and
 the result always states the absolute date.
 
-| Tool | Risk | Purpose |
-| --- | --- | --- |
-| `todo_create` | low | Create one or more tasks, optionally with nested subtasks in one call |
-| `todo_list` | low | Query a view (today / upcoming / overdue / inbox / project / search / completed) |
-| `todo_get` | low | One task with its subtree, links, time blocks and recent history |
-| `todo_update` | low | Change fields on one or more tasks |
-| `todo_complete` | low | Complete, reopen, cancel or skip a recurrence (batch) |
-| `todo_move` | low | Reparent, reorder, change project or board column |
-| `todo_delete` | medium | Soft delete (with subtree) |
-| `todo_project_list` | low | Projects with open counts |
-| `todo_project_upsert` | low | Create, rename, recolor or archive a project, or set board mode and columns |
-| `todo_priority_scale` | low | Read or edit the guardian's priority levels (e.g. ASAP / NEXT / NORM) |
+| Tool                  | Risk   | Purpose                                                                          |
+| --------------------- | ------ | -------------------------------------------------------------------------------- |
+| `todo_create`         | low    | Create one or more tasks, optionally with nested subtasks in one call            |
+| `todo_list`           | low    | Query a view (today / upcoming / overdue / inbox / project / search / completed) |
+| `todo_get`            | low    | One task with its subtree, links, time blocks and recent history                 |
+| `todo_update`         | low    | Change fields on one or more tasks                                               |
+| `todo_complete`       | low    | Complete, reopen, cancel or skip a recurrence (batch)                            |
+| `todo_move`           | low    | Reparent, reorder, change project or board column                                |
+| `todo_delete`         | medium | Soft delete (with subtree)                                                       |
+| `todo_project_list`   | low    | Projects with open counts                                                        |
+| `todo_project_upsert` | low    | Create, rename, recolor or archive a project, or set board mode and columns      |
+| `todo_priority_scale` | low    | Read or edit the guardian's priority levels (e.g. ASAP / NEXT / NORM)            |
 
 `todo_link` (attach an email or conversation) is included in `todo_create`
 and `todo_update` as a `links` array, so the T3 capture flows need no new
@@ -424,11 +455,19 @@ tool.
   "type": "object",
   "properties": {
     "tasks": {
-      "type": "array", "minItems": 1, "maxItems": 50,
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
       "items": { "$ref": "#/$defs/newTask" }
     },
-    "parent_id": { "type": "string", "description": "Create the tasks as children of this task." },
-    "project":   { "type": "string", "description": "Project name or id. Created if the name is new and create_project is true; otherwise Inbox." },
+    "parent_id": {
+      "type": "string",
+      "description": "Create the tasks as children of this task."
+    },
+    "project": {
+      "type": "string",
+      "description": "Project name or id. Created if the name is new and create_project is true; otherwise Inbox."
+    },
     "create_project": { "type": "boolean", "default": false }
   },
   "required": ["tasks"],
@@ -436,17 +475,33 @@ tool.
     "newTask": {
       "type": "object",
       "properties": {
-        "title":   { "type": "string" },
-        "notes":   { "type": "string" },
-        "do_on":   { "type": "string", "description": "When the guardian plans to work on it (YYYY-MM-DD or relative)." },
-        "due_on":  { "type": "string", "description": "Hard deadline date." },
-        "due_time":{ "type": "string", "description": "HH:MM for a timed deadline." },
-        "priority":{ "type": "string", "description": "Priority level key or name from the guardian's scale (e.g. asap, next, norm)." },
-        "someday": { "type": "boolean", "default": false, "description": "Long-term idea: out of scheduling and priority management." },
+        "title": { "type": "string" },
+        "notes": { "type": "string" },
+        "do_on": {
+          "type": "string",
+          "description": "When the guardian plans to work on it (YYYY-MM-DD or relative)."
+        },
+        "due_on": { "type": "string", "description": "Hard deadline date." },
+        "due_time": {
+          "type": "string",
+          "description": "HH:MM for a timed deadline."
+        },
+        "priority": {
+          "type": "string",
+          "description": "Priority level key or name from the guardian's scale (e.g. asap, next, norm)."
+        },
+        "someday": {
+          "type": "boolean",
+          "default": false,
+          "description": "Long-term idea: out of scheduling and priority management."
+        },
         "estimate_minutes": { "type": "integer", "minimum": 1 },
-        "status":  { "enum": ["todo", "in_progress", "waiting"] },
-        "labels":  { "type": "array", "items": { "type": "string" } },
-        "recurrence": { "type": "string", "description": "RRULE (FREQ=WEEKLY;BYDAY=MO)." },
+        "status": { "enum": ["todo", "in_progress", "waiting"] },
+        "labels": { "type": "array", "items": { "type": "string" } },
+        "recurrence": {
+          "type": "string",
+          "description": "RRULE (FREQ=WEEKLY;BYDAY=MO)."
+        },
         "recurrence_mode": { "enum": ["schedule", "after_completion"] },
         "links": { "type": "array", "items": { "$ref": "#/$defs/link" } },
         "subtasks": { "type": "array", "items": { "$ref": "#/$defs/newTask" } }
@@ -456,10 +511,15 @@ tool.
     "link": {
       "type": "object",
       "properties": {
-        "kind": { "enum": ["email", "calendar_event", "conversation", "url", "document"] },
-        "provider": { "type": "string" }, "external_id": { "type": "string" },
-        "thread_id": { "type": "string" }, "account": { "type": "string" },
-        "url": { "type": "string" }, "title": { "type": "string" }
+        "kind": {
+          "enum": ["email", "calendar_event", "conversation", "url", "document"]
+        },
+        "provider": { "type": "string" },
+        "external_id": { "type": "string" },
+        "thread_id": { "type": "string" },
+        "account": { "type": "string" },
+        "url": { "type": "string" },
+        "title": { "type": "string" }
       },
       "required": ["kind"]
     }
@@ -476,15 +536,41 @@ the current conversation.
 {
   "type": "object",
   "properties": {
-    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting", "someday"], "default": "today" },
-    "priority": { "type": "array", "items": { "type": "string" }, "description": "Only these priority level keys." },
+    "view": {
+      "enum": [
+        "today",
+        "upcoming",
+        "overdue",
+        "inbox",
+        "project",
+        "search",
+        "completed",
+        "waiting",
+        "someday"
+      ],
+      "default": "today"
+    },
+    "priority": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Only these priority level keys."
+    },
     "project": { "type": "string" },
-    "query":   { "type": "string", "description": "Text search over title and notes (view=search)." },
-    "labels":  { "type": "array", "items": { "type": "string" } },
-    "days":    { "type": "integer", "minimum": 1, "maximum": 60, "default": 7, "description": "Window for upcoming/completed." },
+    "query": {
+      "type": "string",
+      "description": "Text search over title and notes (view=search)."
+    },
+    "labels": { "type": "array", "items": { "type": "string" } },
+    "days": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60,
+      "default": 7,
+      "description": "Window for upcoming/completed."
+    },
     "include_subtasks": { "type": "boolean", "default": true },
-    "include_done":     { "type": "boolean", "default": false },
-    "limit":   { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+    "include_done": { "type": "boolean", "default": false },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
   }
 }
 ```
@@ -498,22 +584,47 @@ project or labels").
 {
   "type": "object",
   "properties": {
-    "ids":   { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 100 },
+    "ids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "maxItems": 100
+    },
     "set": {
       "type": "object",
       "description": "Fields to change. null clears a field.",
       "properties": {
-        "title": {}, "notes": {}, "do_on": {}, "due_on": {}, "due_time": {},
-        "priority": {}, "someday": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
-        "recurrence_mode": {}, "project": {}
+        "title": {},
+        "notes": {},
+        "do_on": {},
+        "due_on": {},
+        "due_time": {},
+        "priority": {},
+        "someday": {},
+        "estimate_minutes": {},
+        "status": {},
+        "recurrence": {},
+        "recurrence_mode": {},
+        "project": {}
       }
     },
-    "add_labels":    { "type": "array", "items": { "type": "string" } },
+    "add_labels": { "type": "array", "items": { "type": "string" } },
     "remove_labels": { "type": "array", "items": { "type": "string" } },
-    "add_links":     { "type": "array", "items": { "$ref": "todo_create#/$defs/link" } },
-    "append_notes":  { "type": "string" },
-    "notes_scope":   { "enum": ["instance", "series"], "default": "instance", "description": "Recurring tasks: write notes to this session or to the series notes." },
-    "links_scope":   { "enum": ["series", "instance"], "default": "series", "description": "Recurring tasks: keep links for every instance, or this session only." }
+    "add_links": {
+      "type": "array",
+      "items": { "$ref": "todo_create#/$defs/link" }
+    },
+    "append_notes": { "type": "string" },
+    "notes_scope": {
+      "enum": ["instance", "series"],
+      "default": "instance",
+      "description": "Recurring tasks: write notes to this session or to the series notes."
+    },
+    "links_scope": {
+      "enum": ["series", "instance"],
+      "default": "series",
+      "description": "Recurring tasks: keep links for every instance, or this session only."
+    }
   },
   "required": ["ids"]
 }
@@ -525,9 +636,21 @@ project or labels").
 {
   "type": "object",
   "properties": {
-    "ids":     { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 100 },
-    "action":  { "enum": ["complete", "reopen", "cancel", "skip_occurrence"], "default": "complete" },
-    "cascade": { "type": "boolean", "default": true, "description": "Also complete/cancel open subtasks." }
+    "ids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "maxItems": 100
+    },
+    "action": {
+      "enum": ["complete", "reopen", "cancel", "skip_occurrence"],
+      "default": "complete"
+    },
+    "cascade": {
+      "type": "boolean",
+      "default": true,
+      "description": "Also complete/cancel open subtasks."
+    }
   },
   "required": ["ids"]
 }
@@ -543,10 +666,17 @@ completing a parent whose children are now all done.
   "type": "object",
   "properties": {
     "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-    "parent_id": { "type": ["string", "null"], "description": "New parent; null = top level." },
-    "project":   { "type": "string" },
-    "column":    { "type": "string", "description": "Board column name or id (custom boards)." },
-    "before_id": { "type": "string" }, "after_id": { "type": "string" }
+    "parent_id": {
+      "type": ["string", "null"],
+      "description": "New parent; null = top level."
+    },
+    "project": { "type": "string" },
+    "column": {
+      "type": "string",
+      "description": "Board column name or id (custom boards)."
+    },
+    "before_id": { "type": "string" },
+    "after_id": { "type": "string" }
   },
   "required": ["ids"]
 }
@@ -559,11 +689,11 @@ completing a parent whose children are now all done.
   how to undo.
 - `todo_project_list {include_archived?}`
 - `todo_priority_scale {levels?: [{key, name, rank, color, is_default}],
-  remove?: {key, move_to}}`: read the scale (no arguments) or replace it.
+remove?: {key, move_to}}`: read the scale (no arguments) or replace it.
   This is the tenth tool. Risk is `low`, except removing a level that is in
   use, which is `medium`.
 - `todo_project_upsert {id?|name, new_name?, color?, icon?, archived?,
-  board_mode?, columns?: [{name, maps_to_status}]}`
+board_mode?, columns?: [{name, maps_to_status}]}`
 
 ### 5.7 Skill guidance (`skills/tasks/SKILL.md`)
 
@@ -573,25 +703,35 @@ completing a parent whose children are now all done.
 - For a multi-step request, create one parent with subtasks, not several
   unrelated tasks.
 - Before you create a task, search for a similar open one (`todo_list
-  view=search`) to avoid duplicates.
+view=search`) to avoid duplicates.
 - After a write, confirm with a short summary that includes absolute dates.
 
 ---
 
 ## 6. REST routes and the widget snapshot
 
-### 6.1 Routes (`runtime/routes/todo-routes.ts`, guardian/actor principals only)
+### 6.1 Routes (`plugins/defaults/tasks/src/routes.ts`, actor principals; read = `settings.read`, write = `settings.write`)
+
+Request bodies reuse the tool input shapes (snake_case); responses are store
+rows (camelCase).
 
 ```
-GET    /todo/views/:view?project=&days=     today | upcoming | inbox | project | board | completed
-GET    /todo/tasks/:id                      task + subtree + links + blocks
-POST   /todo/tasks                          create (same body as todo_create)
-PATCH  /todo/tasks/:id                      update
-POST   /todo/tasks/batch                    [{op: complete|reopen|move|update|delete, ...}]  (UI multi-select, widget outbox drain)
-POST   /todo/tasks/:id/move                 {parentId, projectId, columnId, beforeId, afterId}
-DELETE /todo/tasks/:id                      soft delete; POST /todo/tasks/:id/restore
-GET    /todo/projects    POST /todo/projects    PATCH /todo/projects/:id
-GET    /todo/widget-snapshot?scope=macos|ios    see 6.2
+GET    /todo/views/:view            today | upcoming | overdue | inbox | project | search | completed | waiting | someday
+                                    ?project=&query=&labels=a,b&priority=asap&days=&includeSubtasks=&includeDone=&limit=
+GET    /todo/projects/:id/board     status or custom columns
+GET    /todo/tasks/:id              task + subtree + links + series memory + previous times + history
+POST   /todo/tasks                  create (todo_create body, + source: ui|widget)
+PATCH  /todo/tasks/:id              update (todo_update body without ids)
+POST   /todo/tasks/move             todo_move body
+POST   /todo/tasks/complete         todo_complete body
+POST   /todo/tasks/batch            {ops: [{op: complete|reopen|cancel|skip_occurrence|delete|update|move, ids, …}],
+                                     source, skip_missing}   (multi-select; widget outbox drain)
+DELETE /todo/tasks/:id?cascade=     soft delete
+POST   /todo/tasks/:id/restore
+GET    /todo/projects   POST /todo/projects (upsert)
+GET    /todo/priority-levels   PUT /todo/priority-levels
+GET    /todo/settings   PATCH /todo/settings {dayStartHour}
+GET    /todo/widget-snapshot        §6.2
 ```
 
 The tools and the routes call the same `store.ts` functions. Every
@@ -610,42 +750,54 @@ are not trivial and must not drift between TypeScript and Swift.
 {
   "schemaVersion": 1,
   "generatedAt": "2026-11-30T08:02:11Z",
-  "assistantId": "…",                 // the client drops a snapshot written for a different assistant
+  "assistantId": "…", // the client drops a snapshot written for a different assistant
   "timezone": "Europe/Paris",
-  "today": "2026-11-30",              // local date the views were computed for
+  "today": "2026-11-30", // local date the views were computed for
   "dayRollsAt": "2026-12-01T03:00:00Z", // next "today" boundary (day start 04:00 local)
   "counts": { "today": 7, "overdue": 2, "doneToday": 3, "next7": 18 },
-  "priorityLevels": [                  // the guardian's scale, in rank order
+  "priorityLevels": [
+    // the guardian's scale, in rank order
     { "key": "asap", "name": "ASAP", "color": "#E5484D" },
     { "key": "next", "name": "NEXT", "color": "#F5A524" },
-    { "key": "norm", "name": "NORM", "color": "#8B8D98" }
+    { "key": "norm", "name": "NORM", "color": "#8B8D98" },
   ],
-  "today":  { "groups": [
+  "today": {
+    "groups": [
       { "key": "overdue", "title": "Overdue", "taskIds": ["tsk_a"] },
-      { "key": "today",   "title": "Today",   "taskIds": ["tsk_b","tsk_c"] }
-  ]},
-  "next7":  { "days": [ { "date": "2026-12-01", "taskIds": ["tsk_d"] } ] },
+      { "key": "today", "title": "Today", "taskIds": ["tsk_b", "tsk_c"] },
+    ],
+  },
+  "next7": { "days": [{ "date": "2026-12-01", "taskIds": ["tsk_d"] }] },
   "projects": [
-      { "id": "prj_1", "name": "Launch", "color": "#5B7CFA", "icon": "🚀",
-        "openCount": 12, "taskIds": ["tsk_e","tsk_f"] }
+    {
+      "id": "prj_1",
+      "name": "Launch",
+      "color": "#5B7CFA",
+      "icon": "🚀",
+      "openCount": 12,
+      "taskIds": ["tsk_e", "tsk_f"],
+    },
   ],
-  "tasks": {                           // flat dictionary, each row stored once and referenced by id
+  "tasks": {
+    // flat dictionary, each row stored once and referenced by id
     "tsk_a": {
       "title": "Send Q4 invoice",
       "projectId": "prj_1",
-      "parentTitle": null,             // breadcrumb for subtasks shown out of their tree
+      "parentTitle": null, // breadcrumb for subtasks shown out of their tree
       "status": "todo",
-      "priority": "asap",               // level key; name and color come from "priorityLevels"
-      "doOn": "2026-11-29", "dueOn": "2026-11-28", "dueAt": null,
+      "priority": "asap", // level key; name and color come from "priorityLevels"
+      "doOn": "2026-11-29",
+      "dueOn": "2026-11-28",
+      "dueAt": null,
       "isOverdue": true,
-      "blockStartsAt": null,           // time-box today, if any (T4)
+      "blockStartsAt": null, // time-box today, if any (T4)
       "estimateMinutes": 20,
       "subtasks": { "done": 1, "total": 3 },
       "recurring": false,
-      "isPreview": false,              // true for the greyed next-occurrence row of a series (Next 7 only; not tickable)
-      "hasEmailLink": true
-    }
-  }
+      "isPreview": false, // true for the greyed next-occurrence row of a series (Next 7 only; not tickable)
+      "hasEmailLink": true,
+    },
+  },
 }
 ```
 
@@ -757,11 +909,11 @@ sidecar `.lock`.
   extension target and no new App Group: they reuse `AppGroupID`,
   `WidgetTheme` and `WidgetActionControls`.
 - **Widgets:**
-  - *Today* (small: count + next 3 tasks; medium: up to 6 rows with tick
+  - _Today_ (small: count + next 3 tasks; medium: up to 6 rows with tick
     circles; large: Overdue + Today groups). Lock Screen accessory: count
     of tasks left today.
-  - *Next 7 days* (medium/large, day headers).
-  - *Project* (configurable: `AppIntentConfiguration` with a project picker
+  - _Next 7 days_ (medium/large, day headers).
+  - _Project_ (configurable: `AppIntentConfiguration` with a project picker
     fed from the snapshot's `projects`).
 - **Interactions:** the tick circle is `Button(intent: ToggleTaskIntent)`
   (iOS 17+, the app's deployment target). Tapping a row opens
@@ -791,7 +943,7 @@ Electron app. Open points for that phase: Q3 and Q8.
   priority levels, the Someday toggle, projects and dates, e.g. "ASAP across all
   projects", "@errand this week", "Someday ideas tagged #product". A view is stored
   as `todo_saved_views(id, name, icon, filter JSON, sort, layout =
-  list|board|outline)`. It appears in the Tasks view's left rail, can be
+list|board|outline)`. It appears in the Tasks view's left rail, can be
   picked in the widget's Project configuration, and can be read from chat
   (`todo_list view=saved:<id>`). The T1 query layer already takes these
   filters, so this adds no schema change to tasks.
@@ -817,15 +969,133 @@ Electron app. Open points for that phase: Q3 and Q8.
 
 ---
 
+## 8b. Timeboxing settings: calendars and hours (proposal, added 2026-12-01)
+
+Before T4 can put tasks on a calendar, the guardian has to say **which
+calendar** each project's time blocks go to, and **which hours** may be used
+(e.g. Work 08:00–19:00 on weekdays, Personal 08:00–21:00 every day). The
+planner reads these settings; it never guesses.
+
+### What exists (investigation)
+
+- **Calendar skills exist** for Google (`skills/google-calendar`) and
+  Outlook (`skills/outlook-calendar`). Both offer `list`, `get`, `create`,
+  `availability` (free/busy) and `rsvp`, with `--account` for several
+  connected accounts. Both ask the guardian to confirm **each** event they
+  create, and neither can update or delete an event or list calendars from
+  its command line (the Google library has a `listCalendars` function that
+  no command exposes).
+- **The OAuth layer is reachable in-process.**
+  `oauth/connection-resolver.ts` resolves a connection by provider and
+  account (`resolveOAuthConnection("google", {account, requiredScopes})`)
+  and returns an object that makes authenticated requests.
+  `listActiveConnectionsByProvider()` lists every connected account. Scopes
+  already granted cover what timeboxing needs: Google
+  `calendar.readonly` + `calendar.events`, Microsoft `Calendars.ReadWrite`.
+- **Not covered by those scopes:** creating a new, dedicated "Cadet" calendar
+  on Google needs the broader `calendar` scope. Time blocks therefore go to a
+  calendar the guardian already has (Q14).
+
+**Consequence:** Tasks talks to calendar APIs **directly through the OAuth
+layer**, not through the calendar skills' scripts. That avoids one
+confirmation per event (the guardian confirms the whole plan once, T4) and
+gives us update and delete, which moving or finishing a time block needs.
+The calendar skills stay as they are for ordinary event management.
+
+### Settings model
+
+```
+todo_calendars ──< todo_projects.target_calendar_id
+todo_time_maps ──< todo_projects.time_map_id, todo_calendars.time_map_id
+```
+
+**Linked calendar** (`todo_calendars`): a calendar the guardian enabled for
+Tasks.
+
+| column            | type    | notes                                                             |
+| ----------------- | ------- | ----------------------------------------------------------------- |
+| id                | text pk | `cal_…`                                                           |
+| provider          | text    | `google` · `outlook`                                              |
+| account           | text    | connected account label (email), as the OAuth layer names it      |
+| external_id       | text    | provider calendar id (`primary`, or an id from the calendar list) |
+| name, color       | text    | copied from the provider for display                              |
+| use_for_busy      | int     | its events block time when finding slots (default 1)              |
+| use_for_blocks    | int     | time blocks may be written here (default 0; needs write access)   |
+| is_default_target | int     | where blocks go when a project names no calendar (at most one)    |
+| time_map_id       | text?   | hours for blocks on this calendar, if the project sets none       |
+
+**Time map** (`todo_time_maps`, Skedpal's term): named hours when blocks
+may be placed.
+
+| column     | type        | notes                                                                                                                                  |
+| ---------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| id         | text pk     | `tmp_…`                                                                                                                                |
+| name       | text        | "Work hours", "Evenings & weekends"                                                                                                    |
+| windows    | text (JSON) | `[{"days":[1,2,3,4,5],"start":"08:00","end":"19:00"}, …]` in the guardian timezone; several windows per day allowed (e.g. a lunch gap) |
+| is_default | int         | used when neither the project nor its calendar names one                                                                               |
+
+Shipped default: one time map "Default hours", every day 08:00–21:00.
+
+**Per project:** two new nullable columns on `todo_projects`:
+`target_calendar_id` and `time_map_id`.
+
+**Resolution for a task** (what the planner reads):
+
+1. **Calendar:** project's `target_calendar_id`, else the default target
+   calendar. If neither is set, the planner asks the guardian to choose one.
+2. **Hours:** project's time map, else the target calendar's time map,
+   else the default time map.
+3. **Busy time:** events on every calendar with `use_for_busy`, plus
+   existing Cadet time blocks.
+
+Task-level overrides ("this one only in the morning") are left for later
+(Q15).
+
+### Surfaces
+
+- **Tasks settings page** (in the Tasks view, T2): pick calendars from every
+  connected Google and Outlook account (with a "Connect a calendar" link to
+  the existing OAuth flow), tick busy/blocks, choose the default target, and
+  edit time maps on a weekly grid. Each project's settings drawer gets
+  "Time blocks go to [calendar]" and "Hours [time map]".
+- **Chat:** a `todo_timebox_settings` tool reads and changes the same
+  settings ("put Work blocks on my work calendar, 8 to 7 on weekdays").
+- **Routes:** `GET /todo/calendars/available` (live list from each
+  connected account), `GET/PUT /todo/calendars`, `GET/PUT /todo/time-maps`,
+  and the project upsert gains `target_calendar_id` and `time_map_id`.
+
+### Writing blocks (T4, for reference)
+
+Events carry a marker so Cadet can find its own blocks again: Google
+`extendedProperties.private.cadetTaskId`; Outlook a single-value extended
+property plus a "Cadet" category. A block whose event was moved in the
+calendar follows the move; a deleted event marks the block `orphaned`.
+
+### Phasing
+
+Split T4 in two:
+
+- **T4a: calendars and hours.** Settings tables, calendar discovery through
+  the OAuth layer, the settings tool and routes, the settings page in the
+  Tasks view. Read-only towards calendars (it lists calendars and reads
+  free/busy, writes nothing).
+- **T4b: planning.** Slot finding, `todo_plan_day` / `todo_timebox`,
+  writing and syncing blocks, the morning review.
+
+T4a can be built right after T2, because the settings page lives in the
+Tasks view.
+
 ## 9. Phase plan and acceptance
 
-| Phase | Deliverable | Done when |
-| --- | --- | --- |
-| T1 | Migration + `default-tasks` plugin + 10 tools + skill + routes + `tasks_changed` | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
-| T2 | `domains/tasks` web view (List, Outline, Board, drawer) in the Mac app | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories |
-| T2m | Same view in the iPhone app, mobile layout | Today, Outline and Board usable one-handed; swipe to complete or reschedule; live update from chat |
-| T5 | iPhone widgets + `TasksWidget` Capacitor plugin + snapshot writer + outbox drain | Widgets show Today/Next 7/Project; a tick shows in the widget at once and reaches the assistant on the next app foreground; no titles left after sign-out |
-| T7 (later) | Mac widget | Same as T5, plus packaging inside the Electron app (Q8) |
+| Phase      | Deliverable                                                                                                                                        | Done when                                                                                                                                                                                              |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| T1         | Migration + `default-tasks` plugin + 10 tools + skill + routes + `tasks_changed`                                                                   | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
+| T2         | `domains/tasks` web view (List, Outline, Board, drawer) in the Mac app                                                                             | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories                                                                                       |
+| T2m        | Same view in the iPhone app, mobile layout                                                                                                         | Today, Outline and Board usable one-handed; swipe to complete or reschedule; live update from chat                                                                                                     |
+| T5         | iPhone widgets + `TasksWidget` Capacitor plugin + snapshot writer + outbox drain                                                                   | Widgets show Today/Next 7/Project; a tick shows in the widget at once and reaches the assistant on the next app foreground; no titles left after sign-out                                              |
+| T4a        | Calendars and hours: `todo_calendars`, `todo_time_maps`, project calendar/hours, discovery through the OAuth layer, settings tool, routes and page | Guardian picks calendars across Google and Outlook accounts, sets hours per project or calendar; `todo_timebox_settings` reads back the resolved calendar and hours for any task                       |
+| T4b        | Planning: slots, time blocks on the calendar, morning review                                                                                       | A day plan is proposed, confirmed once and written; moving or deleting an event in the calendar is reflected on the block                                                                              |
+| T7 (later) | Mac widget                                                                                                                                         | Same as T5, plus packaging inside the Electron app (Q8)                                                                                                                                                |
 
 ---
 
@@ -855,6 +1125,7 @@ Electron app. Open points for that phase: Q3 and Q8.
 
    Which does the shell team prefer? It also decides whether ticks from the
    widget are applied while the app sits only in the menu bar.
+
 4. **Q4 — Ticks when the app is not running.** With the outbox design, a
    tick from the iPhone widget stays optimistic until the app next comes to
    the foreground. Options:
@@ -901,3 +1172,10 @@ Electron app. Open points for that phase: Q3 and Q8.
     existing attachment store, so series memory already covers them. To
     decide in T2: upload from the Tasks view, size limits, and whether
     deleting a task deletes its files.
+14. **Q14 — Where time blocks go.** Blocks are written to a calendar the
+    guardian already has (Google `calendar.events` scope). A dedicated
+    "Cadet" calendar would need the broader Google `calendar` scope and a
+    reconnect. Keep existing calendars only, or offer the dedicated calendar
+    as an option?
+15. **Q15 — Hours below project level.** Do we need hours per label or per
+    task ("calls only 9–12"), or are project and calendar enough at first?

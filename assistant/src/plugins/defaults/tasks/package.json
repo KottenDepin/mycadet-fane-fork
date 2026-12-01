@@ -1,0 +1,14 @@
+{
+  "name": "default-tasks",
+  "version": "1.0.0",
+  "description": "First-party default plugin owning the guardian's task store (Tasks): projects, nested tasks, repeating series, priority scale, the todo_* chat tools and the Tasks REST routes.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "peerDependencies": {
+    "@mycadet/plugin-api": "^0.12.7"
+  }
+}
