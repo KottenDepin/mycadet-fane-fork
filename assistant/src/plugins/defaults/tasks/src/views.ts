@@ -8,9 +8,9 @@
 
 import { eq } from "drizzle-orm";
 
-import { todoTaskLinks } from "../../../../persistence/schema/todo.js";
 import { addDays } from "./dates.js";
 import { describeRrule, nextOccurrence, parseRrule } from "./rrule.js";
+import { todoTaskLinks } from "./schema.js";
 import {
   isSeriesActive,
   labelsByTask,

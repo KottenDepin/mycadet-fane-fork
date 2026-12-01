@@ -11,10 +11,25 @@
 
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 
+import { resolveTodoClock } from "./clock.js";
 import {
-  type DrizzleDb,
-  getDb,
-} from "../../../../persistence/db-connection.js";
+  addDays,
+  daysBetween,
+  isValidTime,
+  localTimeAt,
+  resolveDateInput,
+  zonedToEpoch,
+} from "./dates.js";
+import { getTasksDb, type TasksDb } from "./db.js";
+import { newTodoId } from "./ids.js";
+import {
+  firstOccurrenceFrom,
+  nextOccurrence,
+  type ParsedRrule,
+  parseRrule,
+  RruleError,
+  serializeRrule,
+} from "./rrule.js";
 import {
   todoBoardColumns,
   todoEvents,
@@ -26,25 +41,7 @@ import {
   todoTaskLinks,
   todoTasks,
   todoTimeBlocks,
-} from "../../../../persistence/schema/todo.js";
-import { resolveTodoClock } from "./clock.js";
-import {
-  addDays,
-  daysBetween,
-  isValidTime,
-  localTimeAt,
-  resolveDateInput,
-  zonedToEpoch,
-} from "./dates.js";
-import { newTodoId } from "./ids.js";
-import {
-  firstOccurrenceFrom,
-  nextOccurrence,
-  type ParsedRrule,
-  parseRrule,
-  RruleError,
-  serializeRrule,
-} from "./rrule.js";
+} from "./schema.js";
 import { readSetting, writeSetting } from "./settings.js";
 import { keyBetween } from "./sort-key.js";
 import {
@@ -68,12 +65,12 @@ import {
 // ─── Context ──────────────────────────────────────────────────────────────
 
 interface Ctx {
-  db: DrizzleDb;
+  db: TasksDb;
   clock: TodoClock;
 }
 
 function ctxOf(opts: TodoStoreOptions = {}): Ctx {
-  const db = opts.db ?? getDb();
+  const db = opts.db ?? getTasksDb();
   ensureSeeded(db, opts.clock?.now ?? Date.now());
   return { db, clock: resolveTodoClock({ ...opts, db }) };
 }
@@ -94,7 +91,7 @@ export const DEFAULT_PRIORITY_LEVELS = [
  * Create the Inbox project and the default priority scale the first time the
  * store is used. Lazy so databases that never touch Tasks carry no rows.
  */
-export function ensureSeeded(db: DrizzleDb, now: number): void {
+export function ensureSeeded(db: TasksDb, now: number): void {
   if (readSetting(db, "seeded") === "1") {
     return;
   }
@@ -134,7 +131,7 @@ export function ensureSeeded(db: DrizzleDb, now: number): void {
           .run();
       });
     }
-    writeSetting(tx as unknown as DrizzleDb, "seeded", "1");
+    writeSetting(tx as unknown as TasksDb, "seeded", "1");
   });
 }
 
@@ -195,7 +192,7 @@ export function listProjects(
     .sort((a, b) => b.isInbox - a.isInbox || (a.sortKey < b.sortKey ? -1 : 1));
 }
 
-function inboxOf(db: DrizzleDb): ProjectRow {
+function inboxOf(db: TasksDb): ProjectRow {
   const inbox = db
     .select()
     .from(todoProjects)
@@ -207,7 +204,7 @@ function inboxOf(db: DrizzleDb): ProjectRow {
   return inbox;
 }
 
-function findProject(db: DrizzleDb, ref: string): ProjectRow | undefined {
+function findProject(db: TasksDb, ref: string): ProjectRow | undefined {
   const byId = db
     .select()
     .from(todoProjects)
@@ -2156,7 +2153,7 @@ export function clearOriginConversation(
   conversationId: string,
   opts: TodoStoreOptions = {},
 ): number {
-  const db = opts.db ?? getDb();
+  const db = opts.db ?? getTasksDb();
   const count = db
     .select({ id: todoTasks.id })
     .from(todoTasks)
@@ -2178,5 +2175,5 @@ export function setDayStartHour(
   if (!Number.isInteger(hour) || hour < 0 || hour > 12) {
     throw new TodoInputError("The day can start between 00:00 and 12:00.");
   }
-  writeSetting(opts.db ?? getDb(), "day_start_hour", String(hour));
+  writeSetting(opts.db ?? getTasksDb(), "day_start_hour", String(hour));
 }

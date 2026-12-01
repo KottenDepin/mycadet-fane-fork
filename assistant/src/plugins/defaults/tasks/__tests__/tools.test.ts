@@ -1,15 +1,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 
-import { drizzle } from "drizzle-orm/bun-sqlite";
-
-import { migrateCreateTodoTables } from "../../../../persistence/migrations/390-create-todo-tables.js";
-import * as schema from "../../../../persistence/schema/index.js";
 import { expectNoSchemaDrift } from "../../../../tools/__tests__/tool-schema-drift-harness.js";
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import type { ToolContext } from "../../../../tools/types.js";
+import { createTasksDb } from "../src/db.js";
 import {
   executeTodoComplete,
   executeTodoCreate,
@@ -28,10 +24,7 @@ const SKILL_DIR = join(
 );
 
 function setup(): TodoStoreOptions {
-  const sqlite = new Database(":memory:");
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  const db = drizzle(sqlite, { schema });
-  migrateCreateTodoTables(db);
+  const { db } = createTasksDb(":memory:");
   return {
     db,
     clock: {

@@ -87,6 +87,7 @@ import taskProgressNudgePostToolUse, {
 import taskProgressNudgePkg from "./task-progress-nudge/package.json" with { type: "json" };
 import tasksConversationDeleted from "./tasks/hooks/conversation-deleted.js";
 import tasksInit from "./tasks/hooks/init.js";
+import tasksShutdown from "./tasks/hooks/shutdown.js";
 import tasksPkg from "./tasks/package.json" with { type: "json" };
 import titleGenerateStop from "./title-generate/hooks/stop.js";
 import titleGenerateUserPromptSubmit from "./title-generate/hooks/user-prompt-submit.js";
@@ -451,9 +452,10 @@ export const defaultToolResultTruncatePlugin: Plugin = {
  * `tasks` — the guardian's task store (Tasks). The store, views, chat-tool
  * executors and REST routes live in `tasks/src/`; the `todo_*` tools reach the
  * model through the bundled `tasks` skill and the routes through
- * `runtime/routes/index.ts`. Hooks: `init` purges tasks deleted more than 30
- * days ago; `conversation-deleted` clears tasks' link to the deleted
- * conversation.
+ * `runtime/routes/index.ts`. Data lives in the plugin-owned `tasks.sqlite`.
+ * Hooks: `init` opens it and purges tasks deleted more than 30 days ago;
+ * `shutdown` closes it; `conversation-deleted` clears tasks' link to the
+ * deleted conversation.
  */
 const defaultTasksPlugin: Plugin = {
   manifest: {
@@ -462,6 +464,7 @@ const defaultTasksPlugin: Plugin = {
   },
   hooks: {
     init: tasksInit,
+    shutdown: tasksShutdown,
     "conversation-deleted": tasksConversationDeleted,
   },
 };

@@ -500,7 +500,6 @@ import { migrateConversationsLastReopenedAt } from "./migrations/386-conversatio
 import { migrateDropTelemetryTables } from "./migrations/387-drop-telemetry-tables.js";
 import { migrateDropConversationStarters } from "./migrations/388-drop-conversation-starters.js";
 import { migrateScheduleMaxRunCost } from "./migrations/389-schedule-max-run-cost.js";
-import { migrateCreateTodoTables } from "./migrations/390-create-todo-tables.js";
 import type { MigrationStep } from "./migrations/run-migrations.js";
 
 export const migrationSteps: MigrationStep[] = [
@@ -1674,5 +1673,4 @@ export const migrationSteps: MigrationStep[] = [
   migrateDropTelemetryTables,
   migrateDropConversationStarters,
   migrateScheduleMaxRunCost,
-  migrateCreateTodoTables,
 ];

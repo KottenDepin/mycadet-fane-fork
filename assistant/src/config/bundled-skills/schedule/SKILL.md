@@ -9,7 +9,7 @@ metadata:
     category: "productivity"
     activation-hints:
       - "User wants a reminder"
-      - "User wants a recurring automated job or nightly check"
+      - "User wants a recurring task or nightly check"
       - "User wants to monitor a page, dashboard, or status and get alerts"
       - "User wants a one-time future action"
       - "User wants to manage existing schedules"

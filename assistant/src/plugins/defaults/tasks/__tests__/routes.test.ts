@@ -1,19 +1,22 @@
 /**
- * The Tasks REST routes against the real migrated database (the full
- * migration chain, including 390-create-todo-tables), as the Tasks view
- * and the widget writers will call them.
+ * The Tasks REST routes against the plugin-owned database file, opened the
+ * way the plugin's `init` hook opens it, as the Tasks view and the widget
+ * writers will call them.
  */
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
-import { initializeDb } from "../../../../persistence/db-init.js";
 import {
   BadRequestError,
   NotFoundError,
 } from "../../../../runtime/routes/errors.js";
 import type { RouteHandlerArgs } from "../../../../runtime/routes/types.js";
+import { openTasksStore } from "../src/db.js";
 import { ROUTES } from "../src/routes.js";
 
-await initializeDb();
+openTasksStore(mkdtempSync(join(tmpdir(), "tasks-routes-")));
 
 function call(operationId: string, args: RouteHandlerArgs = {}): unknown {
   const route = ROUTES.find((r) => r.operationId === operationId);

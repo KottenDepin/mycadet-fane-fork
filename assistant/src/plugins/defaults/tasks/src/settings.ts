@@ -1,11 +1,11 @@
 import { eq } from "drizzle-orm";
 
-import type { DrizzleDb } from "../../../../persistence/db-connection.js";
-import { todoSettings } from "../../../../persistence/schema/todo.js";
+import type { TasksDb } from "./db.js";
+import { todoSettings } from "./schema.js";
 
 export type TodoSettingKey = "day_start_hour" | "seeded";
 
-export function readSetting(db: DrizzleDb, key: TodoSettingKey): string | null {
+export function readSetting(db: TasksDb, key: TodoSettingKey): string | null {
   const row = db
     .select()
     .from(todoSettings)
@@ -15,7 +15,7 @@ export function readSetting(db: DrizzleDb, key: TodoSettingKey): string | null {
 }
 
 export function writeSetting(
-  db: DrizzleDb,
+  db: TasksDb,
   key: TodoSettingKey,
   value: string,
 ): void {

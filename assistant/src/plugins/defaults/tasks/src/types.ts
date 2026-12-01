@@ -1,11 +1,11 @@
-import type { DrizzleDb } from "../../../../persistence/db-connection.js";
+import type { TasksDb } from "./db.js";
 import type {
   todoPriorityLevels,
   todoProjects,
   todoSeries,
   todoTaskLinks,
   todoTasks,
-} from "../../../../persistence/schema/todo.js";
+} from "./schema.js";
 
 export const TASK_STATUSES = [
   "todo",
@@ -59,7 +59,7 @@ export interface TodoActor {
 }
 
 export interface TodoStoreOptions {
-  db?: DrizzleDb;
+  db?: TasksDb;
   /** Overrides for tests; production resolves from config and Date.now(). */
   clock?: Partial<TodoClock>;
 }

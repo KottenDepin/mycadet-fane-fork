@@ -36,7 +36,7 @@ Decisions already made, which this doc does not reopen:
 | Catalog plugins (`plugins/mcp-catalog/<name>/`)                          | Each one is `plugin.json` + `mcp.json` (+ `integration.json`) that points at a **remote MCP server**, usually behind OAuth (see `todoist`, `linear`). The bundler (`assistant/scripts/generate-bundled-plugin-packages.ts`) requires a valid `mcp.json`.                                       | Wrong place for a store that Cadet owns. It would need a separate server process, a separate database and no route into the app UI.                                               |
 | Default plugins (`assistant/src/plugins/defaults/<name>/`)               | First-party plugins that ship in the assistant binary. They contribute `hooks/`, `tools`, `injectors`, `skills/` and `routes/` (see `memory`, `task-progress`, `cloud-hosted`). Each can be disabled through a `.disabled` sentinel keyed `default-<name>`.                                    | **Home for Tasks:** `assistant/src/plugins/defaults/tasks/` → plugin `default-tasks`.                                                                                             |
 | Bundled-skill tools (`assistant/src/config/bundled-skills/*/TOOLS.json`) | A JSON-schema manifest plus executor files. Zod `safeParse` happens inside the tool (e.g. `tools/followups/followup_create.ts`).                                                                                                                                                               | Use the same schema style and the same validation pattern for the Tasks tools.                                                                                                    |
-| Persistence                                                              | Bun SQLite + drizzle (`persistence/db-connection.ts`, WAL). Schemas are in `persistence/schema/*.ts`, there are 379 central migrations, and memory has its own `assistant-memory.db`.                                                                                                          | Tasks tables go in the main `assistant.db` through the central migrations (see §3).                                                                                               |
+| Persistence                                                              | Bun SQLite + drizzle (`persistence/db-connection.ts`, WAL). Schemas are in `persistence/schema/*.ts`, there are 379 central migrations, and memory has its own `assistant-memory.db`.                                                                                                          | Tasks keeps its own `tasks.sqlite` in the plugin storage dir; plugins may not own main-DB state (see §3).                                                                         |
 | Existing "task" words                                                    | `task_progress` cards (the agent's own progress on its work), `followups` (waiting on a reply), schedules.                                                                                                                                                                                     | **Tool prefix `todo_`**, so the model never confuses guardian tasks with its own `task_progress`. The UI still says "Tasks".                                                      |
 | Live updates                                                             | Clients subscribe to SSE events with no payload, used as invalidation signals (e.g. `contacts_changed` in `assistant/src/api/events/`). Plugins emit them with `publishEvent`.                                                                                                                 | Add a new `tasks_changed` event.                                                                                                                                                  |
 | Web UI                                                                   | `clients/web` (React, routes in `routes.tsx`, features in `domains/<x>/`). The macOS Electron app iframes this bundle. iOS (Capacitor) runs the same bundle.                                                                                                                                   | The Tasks view is a web domain. Desktop gets it for free, and iPhone gets it later with a mobile layout.                                                                          |
@@ -53,9 +53,11 @@ As built in T1:
 ```
 assistant/src/plugins/defaults/tasks/
   package.json              name: default-tasks
-  hooks/init.ts             purge tasks deleted more than 30 days ago
+  hooks/init.ts             open tasks.sqlite; purge tasks deleted more than 30 days ago
+  hooks/shutdown.ts         close tasks.sqlite
   hooks/conversation-deleted.ts   clear tasks' link to a deleted conversation (Q12)
   src/
+    db.ts, schema.ts        plugin-owned tasks.sqlite: drizzle tables + user_version schema steps
     store.ts                the only module that touches the todo_* tables
     views.ts                today / upcoming / overdue / inbox / project / search /
                             completed / waiting / someday, and project boards
@@ -70,8 +72,6 @@ assistant/src/plugins/defaults/tasks/
     format.ts               text rendering for tool results
   __tests__/                utils, store, tools (incl. TOOLS.json drift), routes
 assistant/src/config/bundled-skills/tasks/   SKILL.md + TOOLS.json + thin executors
-assistant/src/persistence/schema/todo.ts     drizzle tables
-assistant/src/persistence/migrations/390-create-todo-tables.ts
 assistant/src/api/events/tasks-changed.ts    SSE invalidation event
 assistant/scripts/generate-tasks-tools-json.ts  regenerates TOOLS.json from the Zod schemas
 ```
@@ -105,12 +105,16 @@ they land in the generated OpenAPI client that `clients/web` uses
 
 ## 3. Storage
 
-- **Where:** the main `assistant.db` (SQLite, WAL), in new `todo_*` tables
-  added by one central migration. This gives export, backup, cloud hosting
-  and the assistant's per-workspace isolation without extra work. The memory
-  plugin uses a separate database because its derived data can be thrown
-  away. Tasks are guardian data that cannot be recreated, so they belong
-  with conversations and contacts.
+- **Where (changed during T1):** a plugin-owned SQLite file,
+  `<workspace>/plugins-data/default-tasks/tasks.sqlite` (WAL), holding the
+  `todo_*` tables. The repo's rule is that plugins own their state: new
+  plugins may not use the main `assistant.db`, its schema or the global
+  migration chain (enforced by
+  `plugins/__tests__/plugin-state-boundary-guard.test.ts`; only the memory
+  plugin is exempt). The plugin applies its own schema steps with
+  `PRAGMA user_version` (`src/db.ts`), the `init` hook opens the file and the
+  `shutdown` hook closes it. The file sits in the workspace, so it travels
+  with workspace backups and cloud hosting like other plugin data.
 - **IDs:** `tsk_<ulid>`, `prj_<ulid>`, `tbk_<ulid>`, `tln_<ulid>`. ULIDs sort
   by creation time. Tools show these ids to the model.
 - **Times:** instants are stored as epoch ms (repo convention). Calendar

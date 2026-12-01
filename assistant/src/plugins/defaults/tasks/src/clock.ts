@@ -11,8 +11,8 @@
 
 import { getConfigReadOnly } from "../../../../config/loader.js";
 import { resolveTurnTimezoneContext } from "../../../../daemon/date-context.js";
-import { getDb } from "../../../../persistence/db-connection.js";
 import { taskDayAt } from "./dates.js";
+import { getTasksDb } from "./db.js";
 import { readSetting } from "./settings.js";
 import type { TodoClock, TodoStoreOptions } from "./types.js";
 
@@ -35,7 +35,7 @@ export function resolveTodoClock(opts: TodoStoreOptions = {}): TodoClock {
   const timeZone = opts.clock?.timeZone ?? configuredTimeZone();
   let dayStartHour = opts.clock?.dayStartHour;
   if (dayStartHour === undefined) {
-    const stored = readSetting(opts.db ?? getDb(), "day_start_hour");
+    const stored = readSetting(opts.db ?? getTasksDb(), "day_start_hour");
     const parsed = stored === null ? NaN : Number(stored);
     dayStartHour =
       Number.isInteger(parsed) && parsed >= 0 && parsed <= 12

@@ -1,10 +1,6 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 
-import { drizzle } from "drizzle-orm/bun-sqlite";
-
-import { migrateCreateTodoTables } from "../../../../persistence/migrations/390-create-todo-tables.js";
-import * as schema from "../../../../persistence/schema/index.js";
+import { createTasksDb } from "../src/db.js";
 import {
   clearOriginConversation,
   completeTasks,
@@ -28,10 +24,7 @@ const assistant: TodoActor = {
 };
 
 function setup(today = "2026-12-01") {
-  const sqlite = new Database(":memory:");
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  const db = drizzle(sqlite, { schema });
-  migrateCreateTodoTables(db);
+  const { db } = createTasksDb(":memory:");
   const opts: TodoStoreOptions & { setToday(d: string): void } = {
     db,
     clock: {
