@@ -1075,6 +1075,53 @@ Events carry a marker so Cadet can find its own blocks again: Google
 property plus a "Cadet" category. A block whose event was moved in the
 calendar follows the move; a deleted event marks the block `orphaned`.
 
+### Where blocks go: primary calendar or a "Cadet" calendar (Q14)
+
+A **Cadet calendar** is an extra calendar inside the guardian's own Google or
+Outlook account (next to "Personal", "Birthdays"…), named e.g. "Cadet",
+that holds only the time blocks Cadet writes. It is not a new service.
+
+|                            | Blocks on an existing calendar (e.g. primary)             | Blocks on a "Cadet" calendar                                                                                                                  |
+| -------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Colleagues see you as busy | Yes: free/busy for invitations reads the primary calendar | No: secondary calendars do not count for others' free/busy                                                                                    |
+| Clutter                    | Mixed in with meetings                                    | Separate colour; can be hidden with one click                                                                                                 |
+| Cleanup                    | Cadet finds its blocks by a marker                        | Delete the calendar to remove everything                                                                                                      |
+| Permission (Google)        | Existing `calendar.events`                                | Existing `calendar.events` if the guardian creates the calendar by hand; Cadet creating it needs the broader `calendar` scope and a reconnect |
+| Permission (Outlook)       | Existing `Calendars.ReadWrite`                            | Existing `Calendars.ReadWrite` (Cadet can create it)                                                                                          |
+
+The settings model already supports both: a project (or the default) simply
+names its target calendar.
+
+### Approvals: build your day / end your day
+
+How Cadet approves today (`permissions/`): every tool has a risk level (low,
+medium, high); each execution context (conversation, background, headless)
+has an auto-approve threshold, `low` by default; anything above the
+threshold asks the guardian, per call (allow or deny). The calendar skills
+add their own confirmation for every event they create.
+
+Timeboxing should not mean one prompt per block. Proposal:
+
+- **Narrow write tools.** Tasks only ever creates, moves or deletes **its own
+  blocks** (events carrying the Cadet marker, no attendees, on a calendar the
+  guardian enabled for blocks). It never edits other events or invites
+  anyone. Within those limits the writes are reversible, so the apply tool can
+  be `low` risk: auto-approved at the default threshold.
+- **Build your day** (morning, on demand or scheduled): Cadet reads the
+  calendars, proposes a plan (tasks for today, blocks in the time maps around
+  busy time) and shows it as one card. The guardian accepts, edits or
+  rejects once. Accepting calls `todo_plan_apply(plan_id)`, which writes
+  exactly the accepted plan. If the guardian's threshold is stricter than
+  `low`, that is still one prompt, not one per block.
+- **End your day** (evening): ticks off what was done, rolls unfinished tasks
+  to tomorrow or Someday, trims or removes today's unused Cadet blocks, and
+  notes what to carry into tomorrow's build. Same one-card, one-accept
+  pattern.
+- **Running unattended** (a schedule fires the build at 7:30): background
+  context has its own threshold. By default Cadet prepares the plan and sends
+  a notification to accept it. An "apply my day plan automatically" setting
+  lets the guardian skip that step, scoped to Cadet's own blocks only.
+
 ### Phasing
 
 Split T4 in two:
@@ -1176,10 +1223,10 @@ Tasks view.
     existing attachment store, so series memory already covers them. To
     decide in T2: upload from the Tasks view, size limits, and whether
     deleting a task deletes its files.
-14. **Q14 — Where time blocks go.** Blocks are written to a calendar the
-    guardian already has (Google `calendar.events` scope). A dedicated
-    "Cadet" calendar would need the broader Google `calendar` scope and a
-    reconnect. Keep existing calendars only, or offer the dedicated calendar
-    as an option?
+14. **Q14 — Where time blocks go, and approvals.** See "Where blocks go"
+    and "Approvals: build your day / end your day" in §8b. To decide: the
+    default target (primary vs a Cadet calendar), whether Cadet may create the
+    Cadet calendar itself (Google reconnect), and whether the unattended
+    "apply automatically" setting is offered.
 15. **Q15 — Hours below project level.** Do we need hours per label or per
     task ("calls only 9–12"), or are project and calendar enough at first?
