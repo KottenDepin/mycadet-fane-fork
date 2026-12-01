@@ -1195,7 +1195,6 @@ describe("routing invariant: only approve_once and reject are valid actions", ()
 
     const result = await applyGuardianDecision({
       requestId: req.id,
-      // @ts-expect-error - approve_always is no longer a valid action
       action: "approve_always",
       actorContext: guardianActor(),
     });
