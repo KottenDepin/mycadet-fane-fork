@@ -141,7 +141,7 @@ todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g.
 | status | text | `todo` · `in_progress` · `waiting` · `done` · `cancelled` |
 | board_column_id | text? | only when the project's `board_mode = custom` |
 | priority_level_id | text? fk | the guardian's own urgency level (see *Priority scale* below). Null means no priority set |
-| horizon | text | `active` (default) · `backlog` · `someday` (long-term ideas). See *Horizon* below |
+| someday | int | 0/1 toggle for long-term ideas. See *Someday* below |
 | do_on | text? | `YYYY-MM-DD` "plan to work on". Drives **Today** (Sunsama-style). |
 | due_on | text? | `YYYY-MM-DD` hard deadline |
 | due_at | int? | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping |
@@ -234,22 +234,30 @@ guardian defines, not a fixed High / Medium / Low:
   guardian's own words ("make it ASAP").
 - Deleting a level asks which level its tasks move to.
 
-**Horizon.** Backlog and long-term ideas say *when* to think about a task
-again, not *how urgent* it is, so they get their own field instead of
-being the lowest priority levels:
+**Someday.** Long-term ideas are a single on/off toggle, `someday`, that
+takes a task out of normal scheduling and priority management:
 
-- `active`: normal. Shows up in Today, Next 7 days, boards and the widget.
-- `backlog`: will be done, not now. Hidden from Today, Next 7 days and the
-  widget. Shown in the project outline under a collapsed "Backlog" group and
-  in a Backlog view.
-- `someday`: long-term ideas. Same hiding rules, with its own "Ideas" view.
-  These tasks usually have no dates. The morning or weekly review can bring a
-  few back up (T4).
+- **Hidden** from Today, Next 7 days, boards, overdue counts, the widget and
+  the T4 planner. It is listed only in a "Someday" view and in a collapsed
+  "Someday" group at the bottom of its project's outline.
+- **Scheduling and priority are paused, not erased.** `do_on`, `due_on`,
+  the priority level and recurrence stay stored but nothing uses them: no
+  overdue state, no time blocks (any planned blocks are removed from the
+  calendar), and no new recurring instances. The UI shows them greyed out.
+- **Switching it off** brings the task back with its priority. Dates that
+  are now in the past are cleared, and the tool result or UI says so,
+  so the task does not come back already overdue.
+- The toggle applies to a task and its whole subtree. A subtask can be sent
+  to Someday on its own; its parent's progress then ignores it.
+- The morning or weekly review (T4) can suggest a few Someday tasks to bring
+  back.
 
-Moving a task to `backlog` or `someday` keeps its priority level, so when it
-comes back to `active` it still says ASAP or NORM. Setting a `do_on` date on
-a backlog task asks whether to make it active. The column ships in T1; the
-Backlog and Ideas views come after the MVP (see §8).
+The column ships in T1 and the tools can set it. The Someday view and the
+toggle in the UI come after the MVP (see §8).
+
+**Backlog** is not a separate mechanism: it is simply a low level of the
+priority scale (e.g. ASAP / NEXT / NORM / BACKLOG), so backlog tasks stay on
+boards and in the outline, sorted last. See Q13.
 
 Labels: `todo_labels(id, name, color)` and `todo_task_labels(task_id,
 label_id)`. They are in the MVP because "@waiting on X" and "@errand" filters
@@ -265,7 +273,7 @@ counts toward "today".
   any task with a time block today. They come in three groups: *Overdue*
   (`due_on < today`), *Today*, and *Rolled over* (`do_on < today` without a
   deadline). Sorted by time block start, then priority level `rank`, then
-  `sort_key`. All views below only include `horizon = active` tasks unless
+  `sort_key`. All views below leave out `someday` tasks unless
   they say otherwise.
 - **Next 7 days**: open tasks with `do_on` or `due_on` in `[today,
   today+6]`, grouped by day.
@@ -274,8 +282,8 @@ counts toward "today".
 - **Board**: tasks of a project grouped by column. Only top-level tasks by
   default, with a "show subtasks as cards" toggle.
 - **Inbox**: tasks in the Inbox project (captured, not triaged yet).
-- **Backlog / Ideas** (after the MVP): tasks with `horizon = backlog` or
-  `someday`, across projects, grouped by project.
+- **Someday** (after the MVP): tasks with `someday = 1`, across projects,
+  grouped by project.
 
 ### 4.3 Recurrence
 
@@ -377,7 +385,7 @@ tool.
         "due_on":  { "type": "string", "description": "Hard deadline date." },
         "due_time":{ "type": "string", "description": "HH:MM for a timed deadline." },
         "priority":{ "type": "string", "description": "Priority level key or name from the guardian's scale (e.g. asap, next, norm)." },
-        "horizon": { "enum": ["active", "backlog", "someday"], "default": "active" },
+        "someday": { "type": "boolean", "default": false, "description": "Long-term idea: out of scheduling and priority management." },
         "estimate_minutes": { "type": "integer", "minimum": 1 },
         "status":  { "enum": ["todo", "in_progress", "waiting"] },
         "labels":  { "type": "array", "items": { "type": "string" } },
@@ -411,7 +419,7 @@ the current conversation.
 {
   "type": "object",
   "properties": {
-    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting", "backlog", "someday"], "default": "today" },
+    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting", "someday"], "default": "today" },
     "priority": { "type": "array", "items": { "type": "string" }, "description": "Only these priority level keys." },
     "project": { "type": "string" },
     "query":   { "type": "string", "description": "Text search over title and notes (view=search)." },
@@ -439,7 +447,7 @@ project or labels").
       "description": "Fields to change. null clears a field.",
       "properties": {
         "title": {}, "notes": {}, "do_on": {}, "due_on": {}, "due_time": {},
-        "priority": {}, "horizon": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
+        "priority": {}, "someday": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
         "recurrence_mode": {}, "project": {}
       }
     },
@@ -703,12 +711,12 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 
 ## 8. Later phases (only the hooks this design leaves for them)
 
-- **Priority scale and horizons in the UI (after the MVP):** a settings page
-  to edit the scale, Backlog and Ideas views, and a quick "send to backlog /
+- **Priority scale and Someday in the UI (after the MVP):** a settings page
+  to edit the scale, the Someday view, and a quick "send to Someday /
   ideas" action in the outline, on the board and from the widget's row menu.
 - **Saved views (long term):** views defined as a filter on labels,
-  priority levels, horizon, projects and dates, e.g. "ASAP across all
-  projects", "@errand this week", "Ideas tagged #product". A view is stored
+  priority levels, the Someday toggle, projects and dates, e.g. "ASAP across all
+  projects", "@errand this week", "Someday ideas tagged #product". A view is stored
   as `todo_saved_views(id, name, icon, filter JSON, sort, layout =
   list|board|outline)`. It appears in the Tasks view's left rail, can be
   picked in the widget's Project configuration, and can be read from chat
@@ -806,10 +814,8 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
     tasks it created keep their `origin_conversation_id` link (dangling) or
     have it nulled through the existing `conversation-deleted` hook? The
     doc proposes nulling it.
-13. **Q13 — Horizon vs priority.** This doc treats Backlog and Long-term
-    ideas as a *horizon*, separate from ASAP / NEXT / NORM. Is that how you
-    use them? Or are they the last two steps of a single scale
-    (ASAP > NEXT > NORM > Backlog > Ideas)? The separate field keeps a
-    task's urgency when it is parked. A single scale is simpler. Also: in
-    a project outline, should backlog tasks stay at their place in the tree
-    (greyed out) or move to the "Backlog" group?
+13. **Q13 — Backlog.** Long-term ideas are now the Someday toggle. This
+    doc treats Backlog as the lowest level of your priority scale
+    (ASAP / NEXT / NORM / BACKLOG), so backlog tasks stay visible on boards,
+    sorted last. Is that right, or should Backlog also hide tasks from
+    Today and the widget the way Someday does?
