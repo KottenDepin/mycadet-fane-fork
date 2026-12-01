@@ -111,6 +111,7 @@ todo_projects ──< todo_tasks ──< todo_tasks (parent_id: outline nesting,
                      └──< todo_events            (history)
 todo_projects ──< todo_board_columns   (optional custom kanban columns; default = status columns)
 todo_labels >──< todo_tasks  (via todo_task_labels; cross-project tags such as @waiting or @errand)
+todo_priority_levels ──< todo_tasks  (the guardian's own urgency scale, e.g. ASAP / NEXT / NORM)
 ```
 
 **Project** (UI: "Project". A board is just a way to look at a project. An
@@ -139,7 +140,8 @@ todo_labels >──< todo_tasks  (via todo_task_labels; cross-project tags such 
 | notes | text? | markdown |
 | status | text | `todo` · `in_progress` · `waiting` · `done` · `cancelled` |
 | board_column_id | text? | only when the project's `board_mode = custom` |
-| priority | int | 0 none · 1 low · 2 medium · 3 high |
+| priority_level_id | text? fk | the guardian's own urgency level (see *Priority scale* below). Null means no priority set |
+| horizon | text | `active` (default) · `backlog` · `someday` (long-term ideas). See *Horizon* below |
 | do_on | text? | `YYYY-MM-DD` "plan to work on". Drives **Today** (Sunsama-style). |
 | due_on | text? | `YYYY-MM-DD` hard deadline |
 | due_at | int? | when the deadline has a time of day (epoch ms). `due_on` stays filled in for grouping |
@@ -209,6 +211,46 @@ schema change)
 | title | text? | snapshot of subject or name, so the UI renders without a fetch |
 | meta | text? (JSON) | e.g. `{from, receivedAt}` for email |
 
+**Priority scale** (`todo_priority_levels`). Urgency is a scale the
+guardian defines, not a fixed High / Medium / Low:
+
+| column | type | notes |
+| --- | --- | --- |
+| id | text pk | `prl_…` |
+| key | text | stable slug the tools use (`asap`, `next`, `norm`) |
+| name | text | label shown in the UI (`ASAP`) |
+| rank | int | ordering, 0 = most urgent. Used to sort Today and boards |
+| color | text | chip color in the UI and the widget |
+| is_default | int | at most one level is applied when a task is created without a priority |
+| archived_at | int? | a removed level stays readable on old tasks |
+
+- **Shipped default (T1):** three levels named High / Medium / Low. Each
+  guardian can rename them, recolor them, reorder them, or add and remove
+  levels; for you that means ASAP / NEXT / NORM. In the MVP the scale is
+  changed from chat (`todo_priority_scale`) or config. The settings UI to
+  edit it comes after the MVP.
+- Tools and the snapshot refer to levels by `key`, so a rename never breaks
+  a tool call or the widget. The skill tells the model to use the
+  guardian's own words ("make it ASAP").
+- Deleting a level asks which level its tasks move to.
+
+**Horizon.** Backlog and long-term ideas say *when* to think about a task
+again, not *how urgent* it is, so they get their own field instead of
+being the lowest priority levels:
+
+- `active`: normal. Shows up in Today, Next 7 days, boards and the widget.
+- `backlog`: will be done, not now. Hidden from Today, Next 7 days and the
+  widget. Shown in the project outline under a collapsed "Backlog" group and
+  in a Backlog view.
+- `someday`: long-term ideas. Same hiding rules, with its own "Ideas" view.
+  These tasks usually have no dates. The morning or weekly review can bring a
+  few back up (T4).
+
+Moving a task to `backlog` or `someday` keeps its priority level, so when it
+comes back to `active` it still says ASAP or NORM. Setting a `do_on` date on
+a backlog task asks whether to make it active. The column ships in T1; the
+Backlog and Ideas views come after the MVP (see §8).
+
 Labels: `todo_labels(id, name, color)` and `todo_task_labels(task_id,
 label_id)`. They are in the MVP because "@waiting on X" and "@errand" filters
 are cheap and widely used.
@@ -222,7 +264,9 @@ counts toward "today".
 - **Today**: open tasks where `do_on <= today` OR `due_on <= today`, plus
   any task with a time block today. They come in three groups: *Overdue*
   (`due_on < today`), *Today*, and *Rolled over* (`do_on < today` without a
-  deadline). Sorted by time block start, then priority, then `sort_key`.
+  deadline). Sorted by time block start, then priority level `rank`, then
+  `sort_key`. All views below only include `horizon = active` tasks unless
+  they say otherwise.
 - **Next 7 days**: open tasks with `do_on` or `due_on` in `[today,
   today+6]`, grouped by day.
 - **Project**: outline of a project, either full tree or filtered to open
@@ -230,6 +274,8 @@ counts toward "today".
 - **Board**: tasks of a project grouped by column. Only top-level tasks by
   default, with a "show subtasks as cards" toggle.
 - **Inbox**: tasks in the Inbox project (captured, not triaged yet).
+- **Backlog / Ideas** (after the MVP): tasks with `horizon = backlog` or
+  `someday`, across projects, grouped by project.
 
 ### 4.3 Recurrence
 
@@ -281,7 +327,7 @@ record the intent ("archive the thread when this is done").
 
 ## 5. Tool schema (T1)
 
-Nine tools, prefixed `todo_`. Every tool validates its input with zod
+Ten tools, prefixed `todo_`. Every tool validates its input with zod
 `safeParse`, the same pattern as `followup_create`, and returns compact
 text. Each task appears on one line:
 `[ ] tsk_01J… Title · Project · do Tue 3 Dec · due Fri 6 Dec · ~30m · ↻ weekly · 2/5 subtasks`.
@@ -300,6 +346,7 @@ the result always states the absolute date.
 | `todo_delete` | medium | Soft delete (with subtree) |
 | `todo_project_list` | low | Projects with open counts |
 | `todo_project_upsert` | low | Create, rename, recolor or archive a project, or set board mode and columns |
+| `todo_priority_scale` | low | Read or edit the guardian's priority levels (e.g. ASAP / NEXT / NORM) |
 
 `todo_link` (attach an email or conversation) is included in `todo_create`
 and `todo_update` as a `links` array, so the T3 capture flows need no new
@@ -329,7 +376,8 @@ tool.
         "do_on":   { "type": "string", "description": "When the guardian plans to work on it (YYYY-MM-DD or relative)." },
         "due_on":  { "type": "string", "description": "Hard deadline date." },
         "due_time":{ "type": "string", "description": "HH:MM for a timed deadline." },
-        "priority":{ "type": "integer", "minimum": 0, "maximum": 3 },
+        "priority":{ "type": "string", "description": "Priority level key or name from the guardian's scale (e.g. asap, next, norm)." },
+        "horizon": { "enum": ["active", "backlog", "someday"], "default": "active" },
         "estimate_minutes": { "type": "integer", "minimum": 1 },
         "status":  { "enum": ["todo", "in_progress", "waiting"] },
         "labels":  { "type": "array", "items": { "type": "string" } },
@@ -363,7 +411,8 @@ the current conversation.
 {
   "type": "object",
   "properties": {
-    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting"], "default": "today" },
+    "view": { "enum": ["today", "upcoming", "overdue", "inbox", "project", "search", "completed", "waiting", "backlog", "someday"], "default": "today" },
+    "priority": { "type": "array", "items": { "type": "string" }, "description": "Only these priority level keys." },
     "project": { "type": "string" },
     "query":   { "type": "string", "description": "Text search over title and notes (view=search)." },
     "labels":  { "type": "array", "items": { "type": "string" } },
@@ -390,7 +439,7 @@ project or labels").
       "description": "Fields to change. null clears a field.",
       "properties": {
         "title": {}, "notes": {}, "do_on": {}, "due_on": {}, "due_time": {},
-        "priority": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
+        "priority": {}, "horizon": {}, "estimate_minutes": {}, "status": {}, "recurrence": {},
         "recurrence_mode": {}, "project": {}
       }
     },
@@ -442,6 +491,10 @@ completing a parent whose children are now all done.
 - `todo_delete {ids, cascade=true}` → reports how many rows it removed and
   how to undo.
 - `todo_project_list {include_archived?}`
+- `todo_priority_scale {levels?: [{key, name, rank, color, is_default}],
+  remove?: {key, move_to}}`: read the scale (no arguments) or replace it.
+  This is the tenth tool. Risk is `low`, except removing a level that is in
+  use, which is `medium`.
 - `todo_project_upsert {id?|name, new_name?, color?, icon?, archived?,
   board_mode?, columns?: [{name, maps_to_status}]}`
 
@@ -495,6 +548,11 @@ are not trivial and must not drift between TypeScript and Swift.
   "today": "2026-11-30",              // local date the views were computed for
   "dayRollsAt": "2026-12-01T03:00:00Z", // next "today" boundary (day start 04:00 local)
   "counts": { "today": 7, "overdue": 2, "doneToday": 3, "next7": 18 },
+  "priorityLevels": [                  // the guardian's scale, in rank order
+    { "key": "asap", "name": "ASAP", "color": "#E5484D" },
+    { "key": "next", "name": "NEXT", "color": "#F5A524" },
+    { "key": "norm", "name": "NORM", "color": "#8B8D98" }
+  ],
   "today":  { "groups": [
       { "key": "overdue", "title": "Overdue", "taskIds": ["tsk_a"] },
       { "key": "today",   "title": "Today",   "taskIds": ["tsk_b","tsk_c"] }
@@ -510,7 +568,7 @@ are not trivial and must not drift between TypeScript and Swift.
       "projectId": "prj_1",
       "parentTitle": null,             // breadcrumb for subtasks shown out of their tree
       "status": "todo",
-      "priority": 2,
+      "priority": "asap",               // level key; name and color come from "priorityLevels"
       "doOn": "2026-11-29", "dueOn": "2026-11-28", "dueAt": null,
       "isOverdue": true,
       "blockStartsAt": null,           // time-box today, if any (T4)
@@ -645,6 +703,18 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 
 ## 8. Later phases (only the hooks this design leaves for them)
 
+- **Priority scale and horizons in the UI (after the MVP):** a settings page
+  to edit the scale, Backlog and Ideas views, and a quick "send to backlog /
+  ideas" action in the outline, on the board and from the widget's row menu.
+- **Saved views (long term):** views defined as a filter on labels,
+  priority levels, horizon, projects and dates, e.g. "ASAP across all
+  projects", "@errand this week", "Ideas tagged #product". A view is stored
+  as `todo_saved_views(id, name, icon, filter JSON, sort, layout =
+  list|board|outline)`. It appears in the Tasks view's left rail, can be
+  picked in the widget's Project configuration, and can be read from chat
+  (`todo_list view=saved:<id>`). The T1 query layer already takes these
+  filters, so this adds no schema change to tasks.
+
 - **T3 capture:** "Make this a task" from an email (Gmail skill → `todo_create`
   with an `email` link), from a briefing item, and from a chat message
   (message action → prefilled `todo_create`). New tasks land in Inbox unless
@@ -670,7 +740,7 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
 
 | Phase | Deliverable | Done when |
 | --- | --- | --- |
-| T1 | Migration + `default-tasks` plugin + 9 tools + skill + routes + `tasks_changed` | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
+| T1 | Migration + `default-tasks` plugin + 10 tools + skill + routes + `tasks_changed` | From chat: create a nested plan, list Today, complete with cascade, recurring weekly task rolls forward; unit tests on store, views, rrule, ordering; tool schemas covered by a TOOLS-style drift test |
 | T2 | `domains/tasks` web view (List, Outline, Board, drawer) | Keyboard-only outline editing, drag on boards, live update when the assistant edits from chat, Storybook stories |
 | T5 | macOS widget + App Group + snapshot writer + outbox drain | Widget shows Today/Next 7/Project; tick-off reflected in widget instantly and in the app within 2 s while the app is running; no titles leak after sign-out (clear on sign-out as on iOS) |
 
@@ -736,3 +806,10 @@ through a new `TasksWidget` Capacitor plugin, next to `WidgetSnapshotPlugin`.
     tasks it created keep their `origin_conversation_id` link (dangling) or
     have it nulled through the existing `conversation-deleted` hook? The
     doc proposes nulling it.
+13. **Q13 — Horizon vs priority.** This doc treats Backlog and Long-term
+    ideas as a *horizon*, separate from ASAP / NEXT / NORM. Is that how you
+    use them? Or are they the last two steps of a single scale
+    (ASAP > NEXT > NORM > Backlog > Ideas)? The separate field keeps a
+    task's urgency when it is parked. A single scale is simpler. Also: in
+    a project outline, should backlog tasks stay at their place in the tree
+    (greyed out) or move to the "Backlog" group?
