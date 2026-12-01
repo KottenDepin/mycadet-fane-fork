@@ -1236,7 +1236,7 @@ there (decided 2026-12-01).
     deleting a task deletes its files.
 14. **Q14 — Where time blocks go. Decided:** no dedicated calendar and no
     calendar creation by Cadet; each project is assigned one of the
-    connected calendars on the settings page (§8b). Still open: whether the
-    unattended "apply my day plan automatically" setting is offered.
+    connected calendars on the settings page (§8b). The unattended "apply my day plan automatically" question, and the
+    rest of T4b, will be discussed once the task-management MVP is running.
 15. **Q15 — Hours below project level. Decided:** hours per project for now;
     per-label or per-task hours can come later.
