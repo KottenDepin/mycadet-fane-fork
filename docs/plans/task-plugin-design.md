@@ -887,7 +887,7 @@ Electron app. Open points for that phase: Q3 and Q8.
 10. **Q10 — Tool prefix. Decided: `todo_`.** `todo_` avoids confusion with the agent's own
     `task_progress`. Is that acceptable, or does the product want `task_`
     for the model as well?
-11. **Q11 — Multi-device and cloud.** For cloud-hosted assistants the store
+11. **Q11 — Multi-device and cloud. Decided: online-only editing for the MVP** (last loaded list stays readable offline; edits are blocked until reconnected; widget ticks go through the outbox). For cloud-hosted assistants the store
     lives with the assistant, so every client sees the same data. Confirm
     that the Tasks view needs no offline editing for the MVP (no local
     replica or conflict resolution).
