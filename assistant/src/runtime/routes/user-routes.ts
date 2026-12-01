@@ -57,7 +57,7 @@ const USER_HANDLER_ORIGIN = "http://localhost";
  */
 function reconstructUrl(args: RouteHandlerArgs): URL {
   const path = args.pathParams?.path ?? "";
-  const url = new URL(`${USER_HANDLER_ORIGIN}/v1/x/${path}`);
+  const url = new URL(`${USER_HANDLER_ORIGIN}/x/${path}`);
   for (const [k, v] of Object.entries(args.queryParams ?? {})) {
     url.searchParams.set(k, v);
   }
