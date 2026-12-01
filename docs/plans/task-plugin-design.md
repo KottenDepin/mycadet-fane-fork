@@ -1075,22 +1075,20 @@ Events carry a marker so Cadet can find its own blocks again: Google
 property plus a "Cadet" category. A block whose event was moved in the
 calendar follows the move; a deleted event marks the block `orphaned`.
 
-### Where blocks go: primary calendar or a "Cadet" calendar (Q14)
+### Where blocks go (Q14, decided 2026-12-01)
 
-A **Cadet calendar** is an extra calendar inside the guardian's own Google or
-Outlook account (next to "Personal", "Birthdays"…), named e.g. "Cadet",
-that holds only the time blocks Cadet writes. It is not a new service.
-
-|                            | Blocks on an existing calendar (e.g. primary)             | Blocks on a "Cadet" calendar                                                                                                                  |
-| -------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Colleagues see you as busy | Yes: free/busy for invitations reads the primary calendar | No: secondary calendars do not count for others' free/busy                                                                                    |
-| Clutter                    | Mixed in with meetings                                    | Separate colour; can be hidden with one click                                                                                                 |
-| Cleanup                    | Cadet finds its blocks by a marker                        | Delete the calendar to remove everything                                                                                                      |
-| Permission (Google)        | Existing `calendar.events`                                | Existing `calendar.events` if the guardian creates the calendar by hand; Cadet creating it needs the broader `calendar` scope and a reconnect |
-| Permission (Outlook)       | Existing `Calendars.ReadWrite`                            | Existing `Calendars.ReadWrite` (Cadet can create it)                                                                                          |
-
-The settings model already supports both: a project (or the default) simply
-names its target calendar.
+- **No dedicated calendar, and Cadet never creates calendars.** Neither the
+  Tasks plugin nor anything else in Cadet creates a "Cadet" calendar. Blocks
+  go only to calendars the guardian already has.
+- **Each project is assigned a calendar** on the Tasks settings page, which
+  lists every calendar of every connected Google and Outlook account (live
+  from the providers through the OAuth layer). The guardian can also mark
+  calendars as "counts as busy" and set the hours (time map).
+- A project with no assigned calendar uses the optional default calendar from
+  the same page; with neither, the planner asks the guardian to pick one and
+  does not write anything until it is set.
+- Existing permissions suffice: Google `calendar.events` + `calendar.readonly`,
+  Outlook `Calendars.ReadWrite`. No reconnect is needed.
 
 ### Approvals: build your day / end your day
 
@@ -1223,10 +1221,9 @@ Tasks view.
     existing attachment store, so series memory already covers them. To
     decide in T2: upload from the Tasks view, size limits, and whether
     deleting a task deletes its files.
-14. **Q14 — Where time blocks go, and approvals.** See "Where blocks go"
-    and "Approvals: build your day / end your day" in §8b. To decide: the
-    default target (primary vs a Cadet calendar), whether Cadet may create the
-    Cadet calendar itself (Google reconnect), and whether the unattended
-    "apply automatically" setting is offered.
+14. **Q14 — Where time blocks go. Decided:** no dedicated calendar and no
+    calendar creation by Cadet; each project is assigned one of the
+    connected calendars on the settings page (§8b). Still open: whether the
+    unattended "apply my day plan automatically" setting is offered.
 15. **Q15 — Hours below project level.** Do we need hours per label or per
     task ("calls only 9–12"), or are project and calendar enough at first?
