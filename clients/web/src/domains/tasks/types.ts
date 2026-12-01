@@ -1,0 +1,218 @@
+/**
+ * Wire shapes of the Tasks routes (`/todo/*`, served by the assistant's
+ * `default-tasks` plugin). The routes advertise loose response bodies, so the
+ * shapes are spelled out here, mirroring
+ * `assistant/src/plugins/defaults/tasks/src/{types,views,store}.ts`.
+ */
+
+export type TaskStatus =
+  | "todo"
+  | "in_progress"
+  | "waiting"
+  | "done"
+  | "cancelled";
+
+export const OPEN_STATUSES: readonly TaskStatus[] = [
+  "todo",
+  "in_progress",
+  "waiting",
+];
+
+export function isOpenStatus(status: string): boolean {
+  return (OPEN_STATUSES as readonly string[]).includes(status);
+}
+
+export interface TaskRow {
+  id: string;
+  projectId: string;
+  parentId: string | null;
+  title: string;
+  notes: string | null;
+  status: TaskStatus;
+  boardColumnId: string | null;
+  priorityLevelId: string | null;
+  someday: number;
+  doOn: string | null;
+  dueOn: string | null;
+  dueAt: number | null;
+  estimateMinutes: number | null;
+  seriesId: string | null;
+  occurrenceOn: string | null;
+  sortKey: string;
+  boardSortKey: string | null;
+  collapsed: number;
+  completedAt: number | null;
+  source: string;
+  createdBy: "guardian" | "assistant";
+  originConversationId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TaskSummary {
+  task: TaskRow;
+  depth: number;
+  project: {
+    id: string;
+    name: string;
+    color: string | null;
+    icon: string | null;
+  };
+  priority: {
+    key: string;
+    name: string;
+    color: string | null;
+    rank: number;
+  } | null;
+  labels: string[];
+  progress: { done: number; total: number } | null;
+  recurring: string | null;
+  isOverdue: boolean;
+  isPreview: boolean;
+  previewOn: string | null;
+  parentTitle: string | null;
+  hasEmailLink: boolean;
+}
+
+export interface ViewGroup {
+  key: string;
+  title: string;
+  date?: string;
+  items: TaskSummary[];
+}
+
+export type ViewName =
+  | "today"
+  | "upcoming"
+  | "overdue"
+  | "inbox"
+  | "project"
+  | "search"
+  | "completed"
+  | "waiting"
+  | "someday";
+
+export interface ViewResult {
+  view: ViewName;
+  today: string;
+  groups: ViewGroup[];
+  total: number;
+  truncated: number;
+}
+
+export interface BoardColumn {
+  key: string;
+  name: string;
+  status: TaskStatus;
+  items: TaskSummary[];
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  boardMode: "status" | "custom";
+  isInbox: number;
+  archivedAt: number | null;
+  sortKey: string;
+  columns: { id: string; name: string; mapsToStatus: TaskStatus }[];
+}
+
+export interface BoardResult {
+  project: Project;
+  columns: BoardColumn[];
+}
+
+export interface PriorityLevel {
+  id: string;
+  key: string;
+  name: string;
+  rank: number;
+  color: string | null;
+  isDefault: number;
+}
+
+export interface TaskLink {
+  id: string;
+  taskId: string | null;
+  seriesId: string | null;
+  kind:
+    | "email"
+    | "calendar_event"
+    | "conversation"
+    | "url"
+    | "document"
+    | "attachment";
+  provider: string | null;
+  externalId: string | null;
+  threadId: string | null;
+  account: string | null;
+  url: string | null;
+  title: string | null;
+}
+
+export interface TaskEvent {
+  id: string;
+  kind: string;
+  actor: "guardian" | "assistant";
+  conversationId: string | null;
+  createdAt: number;
+}
+
+export interface TaskDetail {
+  task: TaskRow;
+  project: Project;
+  priority: PriorityLevel | null;
+  labels: string[];
+  parentChain: TaskRow[];
+  subtree: { task: TaskRow; depth: number }[];
+  links: TaskLink[];
+  series: {
+    row: {
+      id: string;
+      rule: string;
+      mode: string;
+      notes: string | null;
+      pausedAt: number | null;
+      endedAt: number | null;
+    };
+    links: TaskLink[];
+  } | null;
+  previousSessions: { task: TaskRow; links: TaskLink[] }[];
+  history: TaskEvent[];
+}
+
+/** Body of `PATCH /todo/tasks/:id` `set` (snake_case, as the tools take it). */
+export interface TaskPatch {
+  title?: string;
+  notes?: string | null;
+  do_on?: string | null;
+  due_on?: string | null;
+  due_time?: string | null;
+  priority?: string | null;
+  someday?: boolean;
+  estimate_minutes?: number | null;
+  status?: "todo" | "in_progress" | "waiting";
+  recurrence?: string | null;
+  recurrence_mode?: "schedule" | "after_completion";
+  project?: string;
+  collapsed?: boolean;
+}
+
+export interface NewTask {
+  title: string;
+  do_on?: string;
+  due_on?: string;
+  priority?: string;
+  subtasks?: NewTask[];
+}
+
+export interface MoveRequest {
+  ids: string[];
+  parent_id?: string | null;
+  project?: string;
+  column?: string;
+  before_id?: string;
+  after_id?: string;
+}

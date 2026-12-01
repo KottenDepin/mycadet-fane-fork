@@ -567,6 +567,10 @@ export function useStreamEventHandler(
         // the contacts page refetches through its own query invalidation.
         case "contacts_changed":
           break;
+        // Task-store invalidation broadcast. The chat handler is a no-op; the
+        // Tasks view refetches through its own bus subscription.
+        case "tasks_changed":
+          break;
         // Skill state-change broadcast. The chat handler is a no-op; the skills
         // surfaces refetch through their own query invalidation.
         case "skills_state_changed":

@@ -24,6 +24,7 @@ import type { GroupMenuItemsProps } from "@/domains/chat/components/group-action
 import { SidebarSectionItem } from "@/domains/chat/components/sidebar-section-item";
 import { SideMenuBuiltInNav } from "@/domains/chat/components/side-menu-built-in-nav";
 import { SideMenuOverlayBottomColumn } from "@/domains/chat/components/side-menu-overlay-bottom-column";
+import { TasksNavItem } from "@/domains/chat/components/tasks-nav-item";
 import { SidebarBackToTop } from "@/domains/chat/components/sidebar-back-to-top";
 import { SidebarConversationError } from "@/domains/chat/components/sidebar-conversation-error";
 import { SidebarConversationSkeleton } from "@/domains/chat/components/sidebar-conversation-skeleton";
@@ -197,7 +198,9 @@ function SearchButton() {
  *
  *   Header
  *     • Your Assistant → Intelligence view, with New Chat beside it
- *   Body · one section list, in the user's own order (default shown)
+ *   Body · the Tasks shortcut, then one section list, in the user's own
+ *   order (default shown)
+ *     • Tasks          - shortcut to the Tasks view, always first
  *     • Pinned ▾       - when non-empty
  *     • Group ▾        - one collapsible section per custom group
  *     • Chats ▾        - whatever the curated sections did not claim. Present
@@ -628,6 +631,8 @@ export function AssistantSideMenu({
               {builtInNav}
             </div>
           ) : null}
+          {/* Tasks shortcut: first entry of the list, right above Pinned. */}
+          <TasksNavItem collapsed={isCollapsedRail} onNavigate={onClose} />
           {isCollapsedRail ? (
             <CollapsedRailSections
               sections={listSections}

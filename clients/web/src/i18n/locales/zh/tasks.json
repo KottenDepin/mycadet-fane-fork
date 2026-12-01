@@ -1,0 +1,127 @@
+{
+  "nav": {
+    "label": "任务视图",
+    "today": "今天",
+    "upcoming": "即将到来",
+    "inbox": "收件箱",
+    "waiting": "等待中",
+    "someday": "将来某天",
+    "completed": "已完成",
+    "projects": "项目",
+    "newProject": "新建项目",
+    "projectName": "项目名称"
+  },
+  "modes": {
+    "outline": "大纲",
+    "board": "看板"
+  },
+  "search": {
+    "placeholder": "搜索任务",
+    "title": "搜索：{query}"
+  },
+  "quickAdd": {
+    "placeholder": "添加任务后按回车"
+  },
+  "groups": {
+    "overdue": "已逾期",
+    "today": "今天",
+    "rolledOver": "顺延的任务",
+    "someday": "将来某天",
+    "waiting": "等待中"
+  },
+  "dates": {
+    "today": "今天",
+    "tomorrow": "明天",
+    "yesterday": "昨天"
+  },
+  "list": {
+    "nothingToday": "今天没有计划。",
+    "truncated": "{count, plural, other {还有 # 个任务未显示}}"
+  },
+  "empty": {
+    "title": "这里没有任务",
+    "description": "在上方添加，或让你的助理帮你添加。"
+  },
+  "errors": {
+    "load": "无法加载任务，请稍后再试。",
+    "generic": "操作未成功，请稍后再试。"
+  },
+  "row": {
+    "markDone": "标记为完成",
+    "markOpen": "标记为未完成",
+    "expand": "展开",
+    "collapse": "折叠",
+    "due": "截止 {date}",
+    "inParent": "属于 {parent}",
+    "progress": "{done}/{total}",
+    "emailLinked": "已关联邮件",
+    "label": "@{label}"
+  },
+  "outline": {
+    "label": "项目大纲",
+    "newTask": "新任务",
+    "rename": "任务标题",
+    "addTask": "添加任务",
+    "shortcuts": "回车：新任务 · F2：重命名 · 空格：完成 · Tab / Shift-Tab：缩进 · ⌘↑ ⌘↓：移动 · ⌘.：折叠 · ⌘回车：详情"
+  },
+  "board": {
+    "empty": "没有任务"
+  },
+  "status": {
+    "todo": "待办",
+    "inProgress": "进行中",
+    "waiting": "等待中",
+    "cancelled": "已取消"
+  },
+  "repeat": {
+    "none": "不重复",
+    "daily": "每天",
+    "weekdays": "每个工作日",
+    "weekly": "每周",
+    "monthly": "每月",
+    "yearly": "每年",
+    "custom": "自定义规则",
+    "modeSchedule": "按固定日程",
+    "modeAfter": "完成后再计算"
+  },
+  "detail": {
+    "title": "任务标题",
+    "close": "关闭",
+    "addedByCadet": "由你的助理添加",
+    "doOn": "计划日期",
+    "dueOn": "截止日期",
+    "priority": "优先级",
+    "noPriority": "无优先级",
+    "project": "项目",
+    "status": "状态",
+    "statusDone": "已完成",
+    "estimate": "预估时长",
+    "minutes": "分钟",
+    "someday": "将来某天",
+    "somedayHelp": "作为长期想法搁置：在你取回之前，不参与日程和优先级。",
+    "repeat": "重复",
+    "rule": "重复规则",
+    "ruleHelp": "RRULE，例如 FREQ=WEEKLY;BYDAY=MO,TH",
+    "repeatMode": "重复时机",
+    "skip": "跳过这一次",
+    "keptNotes": "每次都保留",
+    "keptNotesHelp": "每次重复都会显示的笔记，例如检查清单",
+    "thisTimeNotes": "本次笔记",
+    "notes": "笔记",
+    "links": "链接",
+    "untitledLink": "链接",
+    "openConversation": "打开对话",
+    "originConversation": "来源对话",
+    "subtasks": "子任务",
+    "addSubtask": "添加子任务",
+    "previousTimes": "以往各次",
+    "noNotes": "没有笔记",
+    "history": "历史",
+    "historyLine": "{when}：{who} {what}",
+    "byCadet": "你的助理",
+    "byYou": "你",
+    "delete": "删除任务",
+    "deleted": "已删除“{title}”",
+    "undo": "撤销"
+  }
+}

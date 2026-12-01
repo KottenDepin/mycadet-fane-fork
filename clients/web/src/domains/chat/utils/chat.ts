@@ -118,6 +118,9 @@ const GLOBAL_STREAM_EVENT_TYPE_NAMES = [
   // Contacts-table invalidation broadcast — carries no `conversationId`; clients
   // refetch their contact list on receipt.
   "contacts_changed",
+  // Task-store invalidation broadcast — carries no `conversationId`; the Tasks
+  // view refetches on receipt.
+  "tasks_changed",
   // Skill install/enable state-change broadcast — carries no `conversationId`;
   // clients refetch their skill list on receipt.
   "skills_state_changed",

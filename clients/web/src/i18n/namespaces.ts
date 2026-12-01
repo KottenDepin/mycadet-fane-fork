@@ -54,6 +54,7 @@ export const NAMESPACES = [
   "contacts",
   "intelligence",
   "assistant-inbox",
+  "tasks",
 ] as const;
 
 export type Namespace = (typeof NAMESPACES)[number];

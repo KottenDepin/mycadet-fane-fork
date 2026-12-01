@@ -20,7 +20,9 @@ import { parseBody } from "../../../../runtime/routes/parse-body.js";
 import type {
   RouteDefinition,
   RouteHandlerArgs,
+  RouteRequestBody,
 } from "../../../../runtime/routes/types.js";
+import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
 import { resolveTodoClock } from "./clock.js";
 import { notifyTasksChanged } from "./notify.js";
@@ -121,6 +123,15 @@ function pathParam(args: RouteHandlerArgs, name: string): string {
     throw new BadRequestError(`Missing ${name}.`);
   }
   return value;
+}
+
+/**
+ * Advertise a body with the JSON schema the `todo_*` tools publish. The tool
+ * schemas wrap optional fields in `nullAsOmitted` (a preprocess), which the
+ * OpenAPI generator would otherwise list as required.
+ */
+function jsonBody(schema: z.ZodType): RouteRequestBody {
+  return { contentType: "application/json", schema: toToolInputSchema(schema) };
 }
 
 const OkSchema = z.object({ ok: z.literal(true) });
@@ -290,7 +301,9 @@ export const ROUTES: RouteDefinition[] = [
     policy: WRITE,
     summary: "Create tasks (same body as the todo_create tool)",
     tags: ["tasks"],
-    requestBody: todoCreateInputSchema.extend({ source: SourceSchema }),
+    requestBody: jsonBody(
+      todoCreateInputSchema.extend({ source: SourceSchema }),
+    ),
     responseStatus: "201",
     responseBody: Loose,
     handler: guarded((args) => {
@@ -338,9 +351,11 @@ export const ROUTES: RouteDefinition[] = [
     summary: "Update a task (same body as todo_update, without ids)",
     tags: ["tasks"],
     pathParams: [{ name: "id" }],
-    requestBody: todoUpdateInputSchema
-      .omit({ ids: true })
-      .extend({ source: SourceSchema }),
+    requestBody: jsonBody(
+      todoUpdateInputSchema
+        .omit({ ids: true })
+        .extend({ source: SourceSchema }),
+    ),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(
@@ -374,7 +389,7 @@ export const ROUTES: RouteDefinition[] = [
     summary:
       "Reorder, reparent, change project or board column (same body as todo_move)",
     tags: ["tasks"],
-    requestBody: todoMoveInputSchema.extend({ source: SourceSchema }),
+    requestBody: jsonBody(todoMoveInputSchema.extend({ source: SourceSchema })),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(
@@ -408,7 +423,9 @@ export const ROUTES: RouteDefinition[] = [
     policy: WRITE,
     summary: "Complete, reopen, cancel or skip (same body as todo_complete)",
     tags: ["tasks"],
-    requestBody: todoCompleteInputSchema.extend({ source: SourceSchema }),
+    requestBody: jsonBody(
+      todoCompleteInputSchema.extend({ source: SourceSchema }),
+    ),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(
@@ -587,7 +604,7 @@ export const ROUTES: RouteDefinition[] = [
     policy: WRITE,
     summary: "Create or update a project (same body as todo_project_upsert)",
     tags: ["tasks"],
-    requestBody: todoProjectUpsertInputSchema,
+    requestBody: jsonBody(todoProjectUpsertInputSchema),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(todoProjectUpsertInputSchema, args.body);
@@ -626,7 +643,7 @@ export const ROUTES: RouteDefinition[] = [
     summary:
       "Add, rename, reorder or remove priority levels (same body as todo_priority_scale)",
     tags: ["tasks"],
-    requestBody: todoPriorityScaleInputSchema,
+    requestBody: jsonBody(todoPriorityScaleInputSchema),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(todoPriorityScaleInputSchema, args.body);

@@ -1,0 +1,127 @@
+{
+  "nav": {
+    "label": "任務視圖",
+    "today": "今天",
+    "upcoming": "即將到來",
+    "inbox": "收件匣",
+    "waiting": "等待中",
+    "someday": "將來某天",
+    "completed": "已完成",
+    "projects": "專案",
+    "newProject": "新增專案",
+    "projectName": "專案名稱"
+  },
+  "modes": {
+    "outline": "大綱",
+    "board": "看板"
+  },
+  "search": {
+    "placeholder": "搜尋任務",
+    "title": "搜尋：{query}"
+  },
+  "quickAdd": {
+    "placeholder": "新增任務后按 Enter"
+  },
+  "groups": {
+    "overdue": "已逾期",
+    "today": "今天",
+    "rolledOver": "順延的任務",
+    "someday": "將來某天",
+    "waiting": "等待中"
+  },
+  "dates": {
+    "today": "今天",
+    "tomorrow": "明天",
+    "yesterday": "昨天"
+  },
+  "list": {
+    "nothingToday": "今天沒有計畫。",
+    "truncated": "{count, plural, other {還有 # 個任務未顯示}}"
+  },
+  "empty": {
+    "title": "這裡沒有任務",
+    "description": "在上方新增，或請你的助理幫你新增。"
+  },
+  "errors": {
+    "load": "無法載入任務，請稍後再試。",
+    "generic": "操作未成功，請稍後再試。"
+  },
+  "row": {
+    "markDone": "標記為完成",
+    "markOpen": "標記為未完成",
+    "expand": "展開",
+    "collapse": "摺疊",
+    "due": "截止 {date}",
+    "inParent": "屬於 {parent}",
+    "progress": "{done}/{total}",
+    "emailLinked": "已連結郵件",
+    "label": "@{label}"
+  },
+  "outline": {
+    "label": "專案大綱",
+    "newTask": "新任務",
+    "rename": "任務標題",
+    "addTask": "新增任務",
+    "shortcuts": "Enter：新任務 · F2：重新命名 · 空白鍵：完成 · Tab / Shift-Tab：縮排 · ⌘↑ ⌘↓：移動 · ⌘.：摺疊 · ⌘Enter：詳情"
+  },
+  "board": {
+    "empty": "沒有任務"
+  },
+  "status": {
+    "todo": "待辦",
+    "inProgress": "進行中",
+    "waiting": "等待中",
+    "cancelled": "已取消"
+  },
+  "repeat": {
+    "none": "不重複",
+    "daily": "每天",
+    "weekdays": "每個工作日",
+    "weekly": "每週",
+    "monthly": "每月",
+    "yearly": "每年",
+    "custom": "自訂規則",
+    "modeSchedule": "按固定行程",
+    "modeAfter": "完成後再計算"
+  },
+  "detail": {
+    "title": "任務標題",
+    "close": "關閉",
+    "addedByCadet": "由你的助理新增",
+    "doOn": "計畫日期",
+    "dueOn": "截止日期",
+    "priority": "優先順序",
+    "noPriority": "無優先順序",
+    "project": "專案",
+    "status": "狀態",
+    "statusDone": "已完成",
+    "estimate": "預估時長",
+    "minutes": "分鐘",
+    "someday": "將來某天",
+    "somedayHelp": "作為長期想法擱置：在你取回之前，不參與行程和優先順序。",
+    "repeat": "重複",
+    "rule": "重複規則",
+    "ruleHelp": "RRULE，例如 FREQ=WEEKLY;BYDAY=MO,TH",
+    "repeatMode": "重複時機",
+    "skip": "跳過這一次",
+    "keptNotes": "每次都保留",
+    "keptNotesHelp": "每次重複都會顯示的筆記，例如檢查清單",
+    "thisTimeNotes": "本次筆記",
+    "notes": "筆記",
+    "links": "連結",
+    "untitledLink": "連結",
+    "openConversation": "開啟對話",
+    "originConversation": "來源對話",
+    "subtasks": "子任務",
+    "addSubtask": "新增子任務",
+    "previousTimes": "以往各次",
+    "noNotes": "沒有筆記",
+    "history": "歷史",
+    "historyLine": "{when}：{who} {what}",
+    "byCadet": "你的助理",
+    "byYou": "你",
+    "delete": "刪除任務",
+    "deleted": "已刪除“{title}”",
+    "undo": "復原"
+  }
+}

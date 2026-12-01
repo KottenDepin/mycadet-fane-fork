@@ -1,0 +1,127 @@
+{
+  "nav": {
+    "label": "Task views",
+    "today": "Today",
+    "upcoming": "Upcoming",
+    "inbox": "Inbox",
+    "waiting": "Waiting",
+    "someday": "Someday",
+    "completed": "Completed",
+    "projects": "Projects",
+    "newProject": "New project",
+    "projectName": "Project name"
+  },
+  "modes": {
+    "outline": "Outline",
+    "board": "Board"
+  },
+  "search": {
+    "placeholder": "Search tasks",
+    "title": "Search: {query}"
+  },
+  "quickAdd": {
+    "placeholder": "Add a task and press Enter"
+  },
+  "groups": {
+    "overdue": "Overdue",
+    "today": "Today",
+    "rolledOver": "Rolled over",
+    "someday": "Someday",
+    "waiting": "Waiting"
+  },
+  "dates": {
+    "today": "Today",
+    "tomorrow": "Tomorrow",
+    "yesterday": "Yesterday"
+  },
+  "list": {
+    "nothingToday": "Nothing planned for today.",
+    "truncated": "{count, plural, one {# more task not shown} other {# more tasks not shown}}"
+  },
+  "empty": {
+    "title": "No tasks here",
+    "description": "Add one above, or ask your assistant to add it for you."
+  },
+  "errors": {
+    "load": "Tasks could not be loaded. Try again in a moment.",
+    "generic": "That did not work. Try again in a moment."
+  },
+  "row": {
+    "markDone": "Mark as done",
+    "markOpen": "Mark as not done",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "due": "due {date}",
+    "inParent": "in {parent}",
+    "progress": "{done}/{total}",
+    "emailLinked": "Linked to an email",
+    "label": "@{label}"
+  },
+  "outline": {
+    "label": "Project outline",
+    "newTask": "New task",
+    "rename": "Task title",
+    "addTask": "Add a task",
+    "shortcuts": "Enter: new task · F2: rename · Space: done · Tab / Shift-Tab: indent · ⌘↑ ⌘↓: move · ⌘.: collapse · ⌘Enter: details"
+  },
+  "board": {
+    "empty": "No tasks"
+  },
+  "status": {
+    "todo": "To do",
+    "inProgress": "In progress",
+    "waiting": "Waiting",
+    "cancelled": "Cancelled"
+  },
+  "repeat": {
+    "none": "Does not repeat",
+    "daily": "Every day",
+    "weekdays": "Every weekday",
+    "weekly": "Every week",
+    "monthly": "Every month",
+    "yearly": "Every year",
+    "custom": "Custom rule",
+    "modeSchedule": "On a fixed schedule",
+    "modeAfter": "After I finish it"
+  },
+  "detail": {
+    "title": "Task title",
+    "close": "Close",
+    "addedByCadet": "Added by your assistant",
+    "doOn": "Do on",
+    "dueOn": "Due on",
+    "priority": "Priority",
+    "noPriority": "No priority",
+    "project": "Project",
+    "status": "Status",
+    "statusDone": "Done",
+    "estimate": "Estimate",
+    "minutes": "Minutes",
+    "someday": "Someday",
+    "somedayHelp": "Park it as a long-term idea: out of scheduling and priority until you bring it back.",
+    "repeat": "Repeat",
+    "rule": "Repeat rule",
+    "ruleHelp": "An RRULE, for example FREQ=WEEKLY;BYDAY=MO,TH",
+    "repeatMode": "Repeat timing",
+    "skip": "Skip this time",
+    "keptNotes": "Kept for every time",
+    "keptNotesHelp": "Notes shown on every occurrence, such as a checklist",
+    "thisTimeNotes": "Notes for this time",
+    "notes": "Notes",
+    "links": "Links",
+    "untitledLink": "Link",
+    "openConversation": "Open conversation",
+    "originConversation": "Conversation it came from",
+    "subtasks": "Subtasks",
+    "addSubtask": "Add a subtask",
+    "previousTimes": "Previous times",
+    "noNotes": "No notes",
+    "history": "History",
+    "historyLine": "{when}: {what} by {who}",
+    "byCadet": "your assistant",
+    "byYou": "you",
+    "delete": "Delete task",
+    "deleted": "Deleted “{title}”",
+    "undo": "Undo"
+  }
+}

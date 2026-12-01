@@ -869,6 +869,15 @@ sidecar `.lock`.
 
 ### 7.1 Tasks view panel (T2 on Mac, then T2m on iPhone)
 
+**As built (T2, 2026-12-01):** route `/assistant/tasks` (full-width page,
+outside the About Assistant chrome): `/assistant/tasks/:view` for Today,
+Upcoming, Inbox, Waiting, Someday and Completed,
+`/assistant/tasks/project/:id` (`?mode=board` for the board), `?q=` for
+search, `?task=` for the open task. A **Tasks shortcut sits at the top of
+the conversation list, right above Pinned** (pill, or icon tile on the
+collapsed rail). Code: `clients/web/src/domains/tasks/`, strings in the
+`tasks` i18n namespace (en, es, ru, zh, zh-TW).
+
 - **Where:** new web domain `clients/web/src/domains/tasks/`, with route
   `/assistant/home/tasks` (next to `schedules`, `inbox` and `library`) plus a
   sidebar entry. The macOS app shows it inside the iframed web bundle, so the

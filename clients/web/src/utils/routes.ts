@@ -146,6 +146,17 @@ export const routes = {
     root: r("/assistant/schedules"),
     detail: (scheduleId: string) => dyn(r("/assistant/schedules"), scheduleId),
   },
+  /**
+   * The Tasks view (guardian task list, `default-tasks` plugin). `view` is a
+   * fixed list (today, upcoming, inbox, waiting, someday, completed); a
+   * project opens its outline or board. The open task rides in `?task=`.
+   */
+  tasks: {
+    root: r("/assistant/tasks"),
+    view: (view: string) => dyn(r("/assistant/tasks"), view),
+    project: (projectId: string) =>
+      dyn(r("/assistant/tasks/project"), projectId),
+  },
   identity: r("/assistant/identity"),
   /**
    * Slider-based personality editor, drilled into from the assistant
@@ -330,6 +341,11 @@ export function isPathExactly(pathname: string, path: string): boolean {
 
 const isPathWithin = (pathname: string, path: string): boolean =>
   pathname === path || pathname.startsWith(`${path}/`);
+
+/** Whether `pathname` is the Tasks view or one of its sub-routes. */
+export function isTasksPath(pathname: string): boolean {
+  return isPathWithin(pathname, routes.tasks.root);
+}
 
 /**
  * The chrome section `pathname` falls inside, if any. Typed as the registry

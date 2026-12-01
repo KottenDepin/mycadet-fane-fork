@@ -1,0 +1,127 @@
+{
+  "nav": {
+    "label": "Vistas de tareas",
+    "today": "Hoy",
+    "upcoming": "Próximas",
+    "inbox": "Bandeja de entrada",
+    "waiting": "En espera",
+    "someday": "Algún día",
+    "completed": "Completadas",
+    "projects": "Proyectos",
+    "newProject": "Nuevo proyecto",
+    "projectName": "Nombre del proyecto"
+  },
+  "modes": {
+    "outline": "Esquema",
+    "board": "Tablero"
+  },
+  "search": {
+    "placeholder": "Buscar tareas",
+    "title": "Búsqueda: {query}"
+  },
+  "quickAdd": {
+    "placeholder": "Añade una tarea y pulsa Intro"
+  },
+  "groups": {
+    "overdue": "Vencidas",
+    "today": "Hoy",
+    "rolledOver": "Pendientes de días anteriores",
+    "someday": "Algún día",
+    "waiting": "En espera"
+  },
+  "dates": {
+    "today": "Hoy",
+    "tomorrow": "Mañana",
+    "yesterday": "Ayer"
+  },
+  "list": {
+    "nothingToday": "Nada planificado para hoy.",
+    "truncated": "{count, plural, one {# tarea más no se muestra} other {# tareas más no se muestran}}"
+  },
+  "empty": {
+    "title": "No hay tareas aquí",
+    "description": "Añade una arriba o pide a tu asistente que la añada por ti."
+  },
+  "errors": {
+    "load": "No se pudieron cargar las tareas. Inténtalo de nuevo en un momento.",
+    "generic": "No ha funcionado. Inténtalo de nuevo en un momento."
+  },
+  "row": {
+    "markDone": "Marcar como hecha",
+    "markOpen": "Marcar como no hecha",
+    "expand": "Expandir",
+    "collapse": "Contraer",
+    "due": "vence {date}",
+    "inParent": "en {parent}",
+    "progress": "{done}/{total}",
+    "emailLinked": "Vinculada a un correo",
+    "label": "@{label}"
+  },
+  "outline": {
+    "label": "Esquema del proyecto",
+    "newTask": "Nueva tarea",
+    "rename": "Título de la tarea",
+    "addTask": "Añadir una tarea",
+    "shortcuts": "Intro: nueva tarea · F2: renombrar · Espacio: hecha · Tab / Mayús-Tab: sangría · ⌘↑ ⌘↓: mover · ⌘.: contraer · ⌘Intro: detalles"
+  },
+  "board": {
+    "empty": "Sin tareas"
+  },
+  "status": {
+    "todo": "Por hacer",
+    "inProgress": "En curso",
+    "waiting": "En espera",
+    "cancelled": "Cancelada"
+  },
+  "repeat": {
+    "none": "No se repite",
+    "daily": "Cada día",
+    "weekdays": "Cada día laborable",
+    "weekly": "Cada semana",
+    "monthly": "Cada mes",
+    "yearly": "Cada año",
+    "custom": "Regla personalizada",
+    "modeSchedule": "Con un calendario fijo",
+    "modeAfter": "Después de terminarla"
+  },
+  "detail": {
+    "title": "Título de la tarea",
+    "close": "Cerrar",
+    "addedByCadet": "Añadida por tu asistente",
+    "doOn": "Hacer el",
+    "dueOn": "Vence el",
+    "priority": "Prioridad",
+    "noPriority": "Sin prioridad",
+    "project": "Proyecto",
+    "status": "Estado",
+    "statusDone": "Hecha",
+    "estimate": "Estimación",
+    "minutes": "Minutos",
+    "someday": "Algún día",
+    "somedayHelp": "Guárdala como idea a largo plazo: fuera de la planificación y la prioridad hasta que la recuperes.",
+    "repeat": "Repetir",
+    "rule": "Regla de repetición",
+    "ruleHelp": "Una RRULE, por ejemplo FREQ=WEEKLY;BYDAY=MO,TH",
+    "repeatMode": "Momento de la repetición",
+    "skip": "Saltar esta vez",
+    "keptNotes": "Se conserva cada vez",
+    "keptNotesHelp": "Notas que se muestran en cada repetición, como una lista de comprobación",
+    "thisTimeNotes": "Notas de esta vez",
+    "notes": "Notas",
+    "links": "Enlaces",
+    "untitledLink": "Enlace",
+    "openConversation": "Abrir conversación",
+    "originConversation": "Conversación de origen",
+    "subtasks": "Subtareas",
+    "addSubtask": "Añadir una subtarea",
+    "previousTimes": "Veces anteriores",
+    "noNotes": "Sin notas",
+    "history": "Historial",
+    "historyLine": "{when}: {what} por {who}",
+    "byCadet": "tu asistente",
+    "byYou": "ti",
+    "delete": "Eliminar tarea",
+    "deleted": "Se eliminó «{title}»",
+    "undo": "Deshacer"
+  }
+}

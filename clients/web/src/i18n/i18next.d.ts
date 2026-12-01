@@ -13,6 +13,7 @@
  * Reference: https://www.i18next.com/overview/typescript
  */
 import type assistantInbox from "@/i18n/locales/en/assistant-inbox.json";
+import type tasks from "@/i18n/locales/en/tasks.json";
 import type channels from "@/i18n/locales/en/channels.json";
 import type contacts from "@/i18n/locales/en/contacts.json";
 import type credentialRequests from "@/i18n/locales/en/credential-requests.json";
@@ -50,5 +51,6 @@ declare module "i18next" {
     contacts: typeof contacts;
     intelligence: typeof intelligence;
     "assistant-inbox": typeof assistantInbox;
+    tasks: typeof tasks;
   }
 }

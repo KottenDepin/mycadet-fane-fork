@@ -1,0 +1,224 @@
+import { ChevronRight, Mail, Repeat } from "lucide-react";
+import type { KeyboardEvent, ReactNode } from "react";
+
+import {
+  RELATIVE_DAY_KEYS,
+  relativeDay,
+  shortDate,
+} from "@/domains/tasks/utils/dates";
+import { useTranslation } from "@/i18n";
+import { Button, Checkbox, cn } from "@mycadet/design-library";
+
+import type { TaskSummary } from "@/domains/tasks/types";
+
+export interface TaskRowProps {
+  item: TaskSummary;
+  today: string;
+  selected?: boolean;
+  focused?: boolean;
+  showProject?: boolean;
+  /** Outline mode: indent by depth and show a collapse chevron. */
+  outline?: boolean;
+  hasChildren?: boolean;
+  onToggleDone?: (done: boolean) => void;
+  onSelect?: () => void;
+  onToggleCollapse?: () => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  /** Replaces the title (inline title editing). */
+  titleSlot?: ReactNode;
+}
+
+/** A date chip: "Today", "Tomorrow" or "Tue 3 Dec". */
+export function DateLabel({
+  date,
+  today,
+  kind,
+  overdue,
+}: {
+  date: string;
+  today: string;
+  kind: "do" | "due";
+  overdue?: boolean;
+}) {
+  const { t, i18n } = useTranslation("tasks");
+  const rel = relativeDay(date, today);
+  const text = rel
+    ? t(RELATIVE_DAY_KEYS[rel])
+    : shortDate(date, today, i18n.language);
+  return (
+    <span
+      className={cn(
+        "whitespace-nowrap text-body-small-default",
+        overdue
+          ? "text-[var(--system-negative-strong)]"
+          : "text-[var(--content-tertiary)]",
+      )}
+    >
+      {kind === "due" ? t("row.due", { date: text }) : text}
+    </span>
+  );
+}
+
+/**
+ * One task line: tick circle, title and the facts that matter at a glance
+ * (dates, priority, repeat, subtask progress, email link, labels). A greyed
+ * preview of a repeating task's next time has no tick circle.
+ */
+export function TaskRow({
+  item,
+  today,
+  selected,
+  focused,
+  showProject,
+  outline,
+  hasChildren,
+  onToggleDone,
+  onSelect,
+  onToggleCollapse,
+  onKeyDown,
+  titleSlot,
+}: TaskRowProps) {
+  const { t } = useTranslation("tasks");
+  const task = item.task;
+  const done = task.status === "done" || task.status === "cancelled";
+  const preview = item.isPreview;
+
+  return (
+    <div
+      data-task-id={task.id}
+      data-focused={focused ? "true" : undefined}
+      tabIndex={outline ? 0 : -1}
+      onKeyDown={onKeyDown}
+      className={cn(
+        "group flex min-h-9 items-center gap-2 rounded-[var(--app-radius-sm,6px)] px-2 py-1 outline-none",
+        selected && "bg-[var(--surface-selected,var(--surface-hover))]",
+        focused && "ring-1 ring-[var(--border-active)]",
+        !selected && "hover:bg-[var(--surface-hover)]",
+        preview && "opacity-50",
+      )}
+      style={outline ? { paddingLeft: `${8 + item.depth * 20}px` } : undefined}
+    >
+      {outline ? (
+        <span className="flex w-4 shrink-0 justify-center">
+          {hasChildren ? (
+            <Button
+              variant="ghost"
+              size="compact"
+              iconOnly={
+                <ChevronRight
+                  className={cn(
+                    "transition-transform",
+                    !task.collapsed && "rotate-90",
+                  )}
+                />
+              }
+              aria-label={task.collapsed ? t("row.expand") : t("row.collapse")}
+              onClick={onToggleCollapse}
+            />
+          ) : null}
+        </span>
+      ) : null}
+      {preview ? (
+        <Repeat
+          size={14}
+          aria-hidden
+          className="shrink-0 text-[var(--content-tertiary)]"
+        />
+      ) : (
+        <Checkbox
+          checked={done}
+          aria-label={done ? t("row.markOpen") : t("row.markDone")}
+          onCheckedChange={(value) => onToggleDone?.(value === true)}
+        />
+      )}
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+        {titleSlot ?? (
+          <Button
+            variant="link"
+            onClick={onSelect}
+            className={cn(
+              "min-w-0 truncate text-left text-body-medium-default text-[var(--content-default)] no-underline",
+              done && "text-[var(--content-tertiary)] line-through",
+            )}
+          >
+            {task.title}
+          </Button>
+        )}
+        {item.parentTitle && !outline ? (
+          <span className="truncate text-body-small-default text-[var(--content-tertiary)]">
+            {t("row.inParent", { parent: item.parentTitle })}
+          </span>
+        ) : null}
+        {showProject ? (
+          <span className="flex items-center gap-1 text-body-small-default text-[var(--content-tertiary)]">
+            <span
+              aria-hidden
+              className="inline-block size-2 rounded-full"
+              style={{
+                background: item.project.color ?? "var(--content-tertiary)",
+              }}
+            />
+            {item.project.name}
+          </span>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {item.priority ? (
+          <span
+            className="rounded-full px-2 text-body-small-default"
+            style={{
+              color: item.priority.color ?? "var(--content-secondary)",
+              background: "var(--tag-bg-neutral)",
+            }}
+          >
+            {item.priority.name}
+          </span>
+        ) : null}
+        {preview && item.previewOn ? (
+          <DateLabel date={item.previewOn} today={today} kind="do" />
+        ) : null}
+        {!preview && task.doOn ? (
+          <DateLabel date={task.doOn} today={today} kind="do" />
+        ) : null}
+        {!preview && task.dueOn ? (
+          <DateLabel
+            date={task.dueOn}
+            today={today}
+            kind="due"
+            overdue={item.isOverdue}
+          />
+        ) : null}
+        {item.recurring && !preview ? (
+          <Repeat
+            size={14}
+            aria-label={item.recurring}
+            className="text-[var(--content-tertiary)]"
+          />
+        ) : null}
+        {item.progress ? (
+          <span className="text-body-small-default text-[var(--content-tertiary)]">
+            {t("row.progress", {
+              done: item.progress.done,
+              total: item.progress.total,
+            })}
+          </span>
+        ) : null}
+        {item.hasEmailLink ? (
+          <Mail
+            size={14}
+            aria-label={t("row.emailLinked")}
+            className="text-[var(--content-tertiary)]"
+          />
+        ) : null}
+        {item.labels.map((label) => (
+          <span
+            key={label}
+            className="text-body-small-default text-[var(--content-tertiary)]"
+          >
+            {t("row.label", { label })}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}

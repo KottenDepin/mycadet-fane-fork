@@ -1,0 +1,157 @@
+import { useState, type DragEvent } from "react";
+
+import { DateLabel } from "@/domains/tasks/components/task-row";
+import { useTranslation } from "@/i18n";
+import { Button, Checkbox, cn } from "@mycadet/design-library";
+
+import type {
+  BoardResult,
+  MoveRequest,
+  TaskSummary,
+} from "@/domains/tasks/types";
+
+export interface BoardViewProps {
+  board: BoardResult;
+  today: string;
+  selectedTaskId: string | null;
+  onSelect: (taskId: string) => void;
+  onToggleDone: (taskId: string, done: boolean) => void;
+  onMove: (move: MoveRequest) => void;
+}
+
+const DRAG_TYPE = "application/x-cadet-task";
+
+/**
+ * A project's board: one column per status, or the project's custom columns.
+ * Drag a card onto a column to move it there (dropping on a card places it
+ * before that card). Moving into a "done" column completes the task, which
+ * also rolls a repeating task forward.
+ */
+export function BoardView({
+  board,
+  today,
+  selectedTaskId,
+  onSelect,
+  onToggleDone,
+  onMove,
+}: BoardViewProps) {
+  const { t } = useTranslation("tasks");
+  const [overColumn, setOverColumn] = useState<string | null>(null);
+
+  const dropOn = (event: DragEvent, column: string, beforeId?: string) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setOverColumn(null);
+    const id = event.dataTransfer.getData(DRAG_TYPE);
+    if (id && id !== beforeId) {
+      onMove({
+        ids: [id],
+        column,
+        ...(beforeId ? { before_id: beforeId } : {}),
+      });
+    }
+  };
+
+  const card = (item: TaskSummary, columnKey: string) => {
+    const task = item.task;
+    const done = task.status === "done";
+    return (
+      <div
+        key={task.id}
+        draggable
+        onDragStart={(event) => {
+          event.dataTransfer.setData(DRAG_TYPE, task.id);
+          event.dataTransfer.effectAllowed = "move";
+        }}
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => dropOn(event, columnKey, task.id)}
+        className={cn(
+          "flex cursor-grab flex-col gap-1 rounded-[var(--app-radius-md,8px)] border border-[var(--border-default)] bg-[var(--surface-base,var(--background))] p-2",
+          selectedTaskId === task.id && "border-[var(--border-active)]",
+        )}
+      >
+        <div className="flex items-start gap-2">
+          <Checkbox
+            checked={done}
+            aria-label={done ? t("row.markOpen") : t("row.markDone")}
+            onCheckedChange={(value) => onToggleDone(task.id, value === true)}
+          />
+          <Button
+            variant="link"
+            onClick={() => onSelect(task.id)}
+            className={cn(
+              "min-w-0 text-left text-body-medium-default text-[var(--content-default)] no-underline",
+              done && "text-[var(--content-tertiary)] line-through",
+            )}
+          >
+            {task.title}
+          </Button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 pl-6">
+          {item.priority ? (
+            <span
+              className="text-body-small-default"
+              style={{ color: item.priority.color ?? undefined }}
+            >
+              {item.priority.name}
+            </span>
+          ) : null}
+          {task.dueOn ? (
+            <DateLabel
+              date={task.dueOn}
+              today={today}
+              kind="due"
+              overdue={item.isOverdue}
+            />
+          ) : null}
+          {item.progress ? (
+            <span className="text-body-small-default text-[var(--content-tertiary)]">
+              {t("row.progress", {
+                done: item.progress.done,
+                total: item.progress.total,
+              })}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto pb-2">
+      {board.columns.map((column) => (
+        <section
+          key={column.key}
+          aria-label={column.name}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setOverColumn(column.key);
+          }}
+          onDragLeave={() =>
+            setOverColumn((current) =>
+              current === column.key ? null : current,
+            )
+          }
+          onDrop={(event) => dropOn(event, column.key)}
+          className={cn(
+            "flex w-64 shrink-0 flex-col gap-2 rounded-[var(--app-radius-md,8px)] bg-[var(--surface-hover)] p-2",
+            overColumn === column.key && "ring-1 ring-[var(--border-active)]",
+          )}
+        >
+          <h3 className="px-1 text-label-small-default text-[var(--content-secondary)]">
+            {column.name}
+            <span className="ml-2 text-[var(--content-tertiary)]">
+              {column.items.length}
+            </span>
+          </h3>
+          {column.items.map((item) => card(item, column.key))}
+          {column.items.length === 0 ? (
+            <p className="px-1 text-body-small-default text-[var(--content-tertiary)]">
+              {t("board.empty")}
+            </p>
+          ) : null}
+        </section>
+      ))}
+    </div>
+  );
+}

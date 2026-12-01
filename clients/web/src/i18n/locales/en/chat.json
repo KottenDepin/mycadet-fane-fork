@@ -1934,5 +1934,8 @@
     "noInputSchema": "No input schema - this tool takes no structured input.",
     "required": "required",
     "settings": "Settings"
+  },
+  "tasksNavItem": {
+    "label": "Tasks"
   }
 }
