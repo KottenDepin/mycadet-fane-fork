@@ -95,6 +95,7 @@ export function TasksSidebar({
         ))}
       {adding ? (
         <Input
+          fullWidth
           autoFocus
           value={name}
           placeholder={t("nav.projectName")}
@@ -118,6 +119,7 @@ export function TasksSidebar({
         <Button
           variant="ghost"
           size="compact"
+          className="self-start"
           leftIcon={<Plus size={14} />}
           onClick={() => setAdding(true)}
         >

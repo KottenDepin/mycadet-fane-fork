@@ -168,6 +168,7 @@ export function OutlineView({
     onCancel: () => void,
   ) => (
     <Input
+      fullWidth
       autoFocus
       value={draft}
       placeholder={placeholder}
@@ -265,6 +266,7 @@ export function OutlineView({
           )
         ) : (
           <Input
+            fullWidth
             value=""
             readOnly
             placeholder={t("outline.addTask")}

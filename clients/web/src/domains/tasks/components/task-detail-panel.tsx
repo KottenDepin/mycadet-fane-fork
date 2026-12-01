@@ -234,6 +234,7 @@ export function TaskDetailPanel({
             </div>
           ) : null}
           <Input
+            fullWidth
             aria-label={t("detail.title")}
             {...title}
             className={cn(done && "line-through")}
@@ -256,6 +257,7 @@ export function TaskDetailPanel({
         <div className="grid grid-cols-2 gap-3">
           <Field label={t("detail.doOn")}>
             <Input
+              fullWidth
               type="date"
               aria-label={t("detail.doOn")}
               value={task.doOn ?? ""}
@@ -266,6 +268,7 @@ export function TaskDetailPanel({
           </Field>
           <Field label={t("detail.dueOn")}>
             <Input
+              fullWidth
               type="date"
               aria-label={t("detail.dueOn")}
               value={task.dueOn ?? ""}
@@ -312,6 +315,7 @@ export function TaskDetailPanel({
           />
           <Field label={t("detail.estimate")}>
             <Input
+              fullWidth
               inputMode="numeric"
               aria-label={t("detail.estimate")}
               placeholder={t("detail.minutes")}
@@ -355,6 +359,7 @@ export function TaskDetailPanel({
           />
           {customRule !== null || preset === "custom" ? (
             <Input
+              fullWidth
               aria-label={t("detail.rule")}
               helperText={t("detail.ruleHelp")}
               value={customRule ?? series?.row.rule ?? ""}
@@ -403,6 +408,7 @@ export function TaskDetailPanel({
         {repeatActive ? (
           <Field label={t("detail.keptNotes")}>
             <Textarea
+              fullWidth
               aria-label={t("detail.keptNotes")}
               placeholder={t("detail.keptNotesHelp")}
               {...seriesNotes}
@@ -412,7 +418,7 @@ export function TaskDetailPanel({
         <Field
           label={repeatActive ? t("detail.thisTimeNotes") : t("detail.notes")}
         >
-          <Textarea aria-label={t("detail.notes")} {...notes} />
+          <Textarea fullWidth aria-label={t("detail.notes")} {...notes} />
         </Field>
 
         {series && series.links.length + detail.links.length > 0 ? (
@@ -487,6 +493,7 @@ export function TaskDetailPanel({
             </div>
           ))}
           <Input
+            fullWidth
             value={newSubtask}
             placeholder={t("detail.addSubtask")}
             aria-label={t("detail.addSubtask")}

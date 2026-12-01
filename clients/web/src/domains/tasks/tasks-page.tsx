@@ -339,6 +339,7 @@ export function TasksPage() {
           ) : null}
           <div className="ml-auto w-56">
             <Input
+              fullWidth
               type="search"
               value={searchDraft}
               placeholder={t("search.placeholder")}
@@ -398,6 +399,7 @@ function QuickAdd({
   const [value, setValue] = useState("");
   return (
     <Input
+      fullWidth
       value={value}
       placeholder={placeholder}
       aria-label={placeholder}
