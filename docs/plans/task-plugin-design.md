@@ -1040,8 +1040,18 @@ may be placed.
 
 Shipped default: one time map "Default hours", every day 08:00–21:00.
 
-**Per project:** two new nullable columns on `todo_projects`:
-`target_calendar_id` and `time_map_id`.
+**Per project:** three new columns on `todo_projects`:
+`target_calendar_id` and `time_map_id` (nullable), and `block_show_as`.
+
+- **`block_show_as`** (decided 2026-12-01): whether this project's blocks
+  appear to others as `busy` (default) or `free`. Written as Google
+  `transparency` (`opaque` / `transparent`) and Outlook `showAs`
+  (`busy` / `free`). Busy protects focus time from invitations; free keeps
+  blocks as a private plan that others can still book over. Per project for
+  now; per-task overrides can come later. Changing the setting updates the
+  project's future blocks already on the calendar.
+- Whatever the setting, Cadet's own blocks always count as taken when Cadet
+  plans, so it never double-books two tasks into the same slot.
 
 **Resolution for a task** (what the planner reads):
 
@@ -1061,7 +1071,8 @@ Task-level overrides ("this one only in the morning") are left for later
   connected Google and Outlook account (with a "Connect a calendar" link to
   the existing OAuth flow), tick busy/blocks, choose the default target, and
   edit time maps on a weekly grid. Each project's settings drawer gets
-  "Time blocks go to [calendar]" and "Hours [time map]".
+  "Time blocks go to [calendar]", "Hours [time map]" and "Show blocks as
+  [busy | free]".
 - **Chat:** a `todo_timebox_settings` tool reads and changes the same
   settings ("put Work blocks on my work calendar, 8 to 7 on weekdays").
 - **Routes:** `GET /todo/calendars/available` (live list from each
