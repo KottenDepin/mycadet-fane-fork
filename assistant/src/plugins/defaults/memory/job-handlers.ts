@@ -183,6 +183,12 @@ async function graphBootstrapJob(
  * worker dispatch table by the memory plugin's `init` hook.
  */
 export const memoryJobHandlers: readonly JobHandlerEntry[] = [
+  // `handler` is a get accessor rather than a plain property so each entry
+  // reads its import binding when registration reads the table — after a
+  // test's `mock.module` has patched the owning module — not when this module
+  // first loads. (The pre-wrapper-ban arrow wrappers did this same read at
+  // call time; the getter is the lazy read without being a call-forward.)
+  // See the dispatch-time-binding note on `registerMemoryPluginJobHandlers`.
   // V1 — delete with v1.
   // Segment/summary/media embedding, the Qdrant index-maintenance jobs, the
   // graph lifecycle, and PKB filing. Their stale-row guards live at dispatch
@@ -191,34 +197,63 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
   // `isMemoryV1Active` condition.
   {
     type: "embed_segment",
-    handler: embedSegmentJob,
+    get handler() {
+      return embedSegmentJob;
+    },
   },
   {
     type: "embed_summary",
-    handler: embedSummaryJob,
+    get handler() {
+      return embedSummaryJob;
+    },
   },
-  { type: "backfill", handler: backfillJob },
-  { type: "rebuild_index", handler: rebuildIndexJob },
+  {
+    type: "backfill",
+    get handler() {
+      return backfillJob;
+    },
+  },
+  {
+    type: "rebuild_index",
+    get handler() {
+      return rebuildIndexJob;
+    },
+  },
   {
     type: "delete_qdrant_vectors",
-    handler: deleteQdrantVectorsJob,
+    get handler() {
+      return deleteQdrantVectorsJob;
+    },
   },
   {
     type: "sweep_orphaned_graph_node_points",
-    handler: sweepOrphanedGraphNodePointsJob,
+    get handler() {
+      return sweepOrphanedGraphNodePointsJob;
+    },
   },
-  { type: "embed_media", handler: embedMediaJob },
+  {
+    type: "embed_media",
+    get handler() {
+      return embedMediaJob;
+    },
+  },
   {
     type: "embed_attachment",
-    handler: embedAttachmentJob,
+    get handler() {
+      return embedAttachmentJob;
+    },
   },
   {
     type: "embed_graph_node",
-    handler: embedGraphNodeJob,
+    get handler() {
+      return embedGraphNodeJob;
+    },
   },
   {
     type: "embed_pkb_file",
-    handler: embedPkbFileJob,
+    get handler() {
+      return embedPkbFileJob;
+    },
   },
   {
     type: "graph_extract",
@@ -231,30 +266,47 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
       await graphExtractJob(job, config);
     },
   },
-  { type: "graph_decay", handler: graphDecayJob },
+  {
+    type: "graph_decay",
+    get handler() {
+      return graphDecayJob;
+    },
+  },
   {
     type: "graph_consolidate",
-    handler: graphConsolidateJob,
+    get handler() {
+      return graphConsolidateJob;
+    },
   },
   {
     type: "graph_pattern_scan",
-    handler: graphPatternScanJob,
+    get handler() {
+      return graphPatternScanJob;
+    },
   },
   {
     type: "graph_narrative_refine",
-    handler: graphNarrativeRefineJob,
+    get handler() {
+      return graphNarrativeRefineJob;
+    },
   },
   {
     type: "graph_bootstrap",
-    handler: graphBootstrapJob,
+    get handler() {
+      return graphBootstrapJob;
+    },
   },
   {
     type: "pkb_filing",
-    handler: pkbFilingJob,
+    get handler() {
+      return pkbFilingJob;
+    },
   },
   {
     type: "pkb_compaction",
-    handler: pkbCompactionJob,
+    get handler() {
+      return pkbCompactionJob;
+    },
   },
 
   // SUBSTRATE (v2+v3).
@@ -265,15 +317,21 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
   // reads (locked by `__tests__/jobs-worker-v2-graph-trigger-embed.test.ts`).
   {
     type: "graph_trigger_embed",
-    handler: embedGraphTriggerJob,
+    get handler() {
+      return embedGraphTriggerJob;
+    },
   },
   {
     type: "embed_concept_page",
-    handler: embedConceptPageJob,
+    get handler() {
+      return embedConceptPageJob;
+    },
   },
   {
     type: "memory_v2_sweep",
-    handler: memoryV2SweepJob,
+    get handler() {
+      return memoryV2SweepJob;
+    },
   },
   {
     type: "memory_v2_consolidate",
@@ -284,7 +342,9 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
   },
   {
     type: "memory_v2_reembed",
-    handler: memoryV2ReembedJob,
+    get handler() {
+      return memoryV2ReembedJob;
+    },
   },
 
   // V2 ENGINE — delete with v2.
@@ -294,18 +354,24 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
   // the work is engine-local.
   {
     type: "memory_v2_migrate",
-    handler: memoryV2MigrateJob,
+    get handler() {
+      return memoryV2MigrateJob;
+    },
   },
   {
     type: "memory_v2_activation_recompute",
-    handler: memoryV2ActivationRecomputeJob,
+    get handler() {
+      return memoryV2ActivationRecomputeJob;
+    },
   },
 
   // V3.
   // Topic-tree self-maintenance; the handler no-ops when v3 is not live.
   {
     type: "memory_v3_maintain",
-    handler: memoryV3MaintainJob,
+    get handler() {
+      return memoryV3MaintainJob;
+    },
   },
 
   // RETROSPECTIVE (all tiers).
@@ -320,15 +386,21 @@ export const memoryJobHandlers: readonly JobHandlerEntry[] = [
   },
   {
     type: "memory_retrospective_sweep",
-    handler: memoryRetrospectiveSweepJob,
+    get handler() {
+      return memoryRetrospectiveSweepJob;
+    },
   },
   {
     type: "skill_card_insert",
-    handler: skillCardInsertJob,
+    get handler() {
+      return skillCardInsertJob;
+    },
   },
   {
     type: "skill_update_receipt",
-    handler: skillUpdateReceiptJob,
+    get handler() {
+      return skillUpdateReceiptJob;
+    },
   },
 ];
 
