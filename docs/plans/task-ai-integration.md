@@ -1,0 +1,117 @@
+# Tasks × assistant × calendar: how they work together (proposal)
+
+Status: proposal for discussion · Builds on `task-plugin-design.md`
+
+Goal: the task board is not a list the assistant can edit on request; it is
+the shared plan between the guardian and Cadet. Cadet keeps it tidy, uses it
+to brief, and keeps it in step with the calendar.
+
+## 1. Principles
+
+1. **One source of truth.** Tasks live in the Tasks store, events in the
+   calendar. Cadet links them, never duplicates them.
+2. **Cadet proposes, the guardian decides.** Anything that adds, plans or
+   closes several things at once is shown as one card to accept, edit or
+   reject (fits the approval model: one confirmation, not one per item).
+3. **Quiet by default.** No extra tokens or notifications unless they earn
+   their place; every proactive behaviour can be switched off.
+4. **Cadet's own writes are visible.** Every change Cadet makes shows "by
+   your assistant" in the task history and can be undone.
+
+## 2. What Cadet knows without being asked (awareness)
+
+| Signal                                                                      | How                                                                              | Cost                            |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------- |
+| Today at a glance: overdue count, today's top 3, Inbox count, next deadline | A small injector (like `task-progress`) adds 3–5 lines to each turn's context    | ~80 tokens per turn; switchable |
+| Full lists                                                                  | `todo_list` when the conversation is about work or plans                         | On demand                       |
+| Who and what a task is about                                                | Task links (email, conversation) and memory: "the deck for Brian" finds the task | On demand                       |
+
+With this, Cadet can answer "what should I do now?" or notice "you said
+you'd send the deck to Brian; it's due tomorrow and not started" in any
+conversation, not only after loading the Tasks skill.
+
+## 3. Capture (T3): getting things into the Inbox
+
+- **From chat**: when the guardian commits to something ("I'll send it on
+  Friday"), Cadet offers a task card (title, project guess, deadline);
+  accepted tasks land in the Inbox with whatever fields are known.
+- **From email**: "Make this a task" on an email (or asked in chat) creates a
+  task linked to the message and thread.
+- **From the briefing**: any briefing item can be turned into a task.
+- **From the widget/quick add**: raw capture, triaged later.
+
+## 4. Triage and planning help (the Inbox and the outline)
+
+- **Fill the gaps**: on Inbox tasks, Cadet suggests the missing project,
+  duration, deadline and priority from similar past tasks and the guardian's
+  habits; one "Accept suggestions" per task or for the whole Inbox.
+- **Break it down**: "Plan this" on a summary task proposes subtasks with
+  durations; the guardian edits and accepts.
+- **Spot problems**: overload (more planned hours than free time this week),
+  deadlines that can no longer be met, tasks stuck in Waiting, ideas parked
+  in Someday for months.
+
+## 5. The briefing
+
+The briefings get a **Tasks section** composed from the store and the
+calendar:
+
+| Briefing                                    | Tasks content                                                                                                                                       |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Morning (`start-the-day`, `daily-briefing`) | Overdue and due today; the day's plan (meetings + task blocks); Inbox count with "triage now?"; the one task to start with; yesterday's completions |
+| **Build your day** (morning, T4b)           | Proposed Today list and time blocks around meetings, inside the project hours; one accept                                                           |
+| **End your day** (evening, T4b)             | Done today; unfinished tasks to roll to tomorrow or Someday; trim unused blocks; one accept                                                         |
+| Weekly review (optional)                    | Next 7 days load vs free time, stale Waiting, Someday ideas to revisit                                                                              |
+
+The skills stay as they are; they gain a rule: "if Tasks is enabled, call
+`todo_list` (today, inbox) and include the Tasks section". The heartbeat can
+carry the nudges (deadline tomorrow and not started, overdue Waiting) within
+its active hours.
+
+## 6. Calendar sync
+
+**Read (from T4a):**
+
+- Today and Next 7 days show the day's meetings as read-only rows between
+  tasks, so the list reads as the real day.
+- Free time per day (calendars marked "counts as busy", inside the project
+  hours) drives overload warnings and planning.
+- A task can be linked to an event ("prepare for Thursday's board meeting"):
+  its deadline follows the event.
+
+**Write (T4b, Cadet's own blocks only):**
+
+- Accepted plans become events on the project's assigned calendar, busy or
+  free per project, with a hidden marker.
+- **Two-way**: moving a block in the calendar moves the task's planned time;
+  deleting it unplans the task; finishing the task early trims the block;
+  an unfinished block at day end goes to End your day.
+
+**Never:** Cadet does not edit or delete events it did not create, and does
+not invite anyone.
+
+## 7. Phasing
+
+| Step | Content                                                          | Depends on |
+| ---- | ---------------------------------------------------------------- | ---------- |
+| A1   | Awareness injector + briefing Tasks section (store only)         | T2 done    |
+| A2   | Inbox suggestions and "Plan this"                                | A1         |
+| A3   | Capture from chat and email (T3)                                 | A1         |
+| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 | T2m        |
+| T4b  | Build/End your day, time blocks, two-way sync                    | T4a        |
+| A4   | Proactive nudges through the heartbeat                           | A1, T4a    |
+
+A1 is small and immediately useful; it could come before the iPhone work.
+
+## 8. Questions
+
+1. **Awareness in every turn**: worth ~80 tokens per turn, or only when the
+   conversation is about work and plans?
+2. **Capture from chat**: offer a card each time a commitment is detected,
+   or collect them silently in the Inbox and mention them in the briefing?
+3. **Briefing**: one morning briefing that includes Build your day, or two
+   separate moments?
+4. **Meetings in Today**: show calendar events between tasks, or keep the
+   task lists pure and show meetings only in the briefing and planning?
+5. **Order**: A1 (awareness + briefing) before the iPhone Tasks view, or
+   keep the roadmap order?
