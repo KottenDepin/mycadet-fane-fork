@@ -115,7 +115,8 @@ unused blocks are removed from the calendar.
   store, not in the calendar).
 - Conflicts on save: an event added in the calendar meanwhile, a block
   edited outside Cadet; the save re-reads the calendar and flags clashes.
-- Mobile: the two columns become two tabs (tasks / day) on the iPhone.
+- Desktop only for now (decided 2026-12-02): Plan my day is not built for
+  the iPhone yet; the iPhone keeps the task lists and the briefing.
 - A task's duration is required to timebox it (the Inbox rule already asks
   for it); a task longer than the free slots can be split into several
   blocks.
