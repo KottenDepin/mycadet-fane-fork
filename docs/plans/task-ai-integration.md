@@ -59,14 +59,66 @@ calendar:
 | Briefing                                    | Tasks content                                                                                                                                       |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Morning (`start-the-day`, `daily-briefing`) | Overdue and due today; the day's plan (meetings + task blocks); Inbox count with "triage now?"; the one task to start with; yesterday's completions |
-| **Build your day** (morning, T4b)           | Proposed Today list and time blocks around meetings, inside the project hours; one accept                                                           |
-| **End your day** (evening, T4b)             | Done today; unfinished tasks to roll to tomorrow or Someday; trim unused blocks; one accept                                                         |
 | Weekly review (optional)                    | Next 7 days load vs free time, stale Waiting, Someday ideas to revisit                                                                              |
 
 The skills stay as they are; they gain a rule: "if Tasks is enabled, call
 `todo_list` (today, inbox) and include the Tasks section". The heartbeat can
 carry the nudges (deadline tomorrow and not started, overdue Waiting) within
 its active hours.
+
+## 5b. Plan my day: a dedicated planning page (decided 2026-12-02)
+
+Build your day and End your day are **active planning by the guardian**,
+not part of the briefing. They live in their own section of the Tasks view
+("Plan my day"), opened on purpose. A guardian who does not plan actively
+still gets the briefing Tasks section and Cadet's tidying, which is enough
+on its own.
+
+**Step 1: choose today's tasks**
+
+- Starts from today's list (do date today, overdue, rolled over).
+- Delay some: to tomorrow, a chosen day, or Someday (one click each).
+- Pull in more from the board: search or browse the outline and boards,
+  add to today.
+- Cadet suggests: tasks with close deadlines, quick wins that fit the free
+  time, tasks waiting for days; each suggestion can be added or dismissed,
+  with a one-line reason ("due Friday, 2 h left of 6 h").
+- A running total compares the chosen tasks' durations with today's free
+  time inside the project hours.
+
+**Step 2: timebox**
+
+- Two columns: left, the tasks chosen for today; right, today's calendar.
+- Blocking meetings (busy) are drawn solid; non-blocking ones (free or
+  tentative) in a lighter colour, and blocks may overlap them.
+- "Propose" lets Cadet place every task in the free time, respecting each
+  project's hours and calendar; the guardian then adjusts manually: drag a
+  task from the left into the calendar, move or resize a block, send it
+  back to the list. Manual placement works without the proposal too.
+- "Save the plan" writes the blocks to each project's assigned calendar,
+  busy or free per project, in one confirmation.
+
+**End your day** uses the same page in evening mode: what was done, what
+is left; each leftover goes to tomorrow, a chosen day or Someday, and
+unused blocks are removed from the calendar.
+
+**New constraints this brings**
+
+- A calendar day view component in the web app: hour grid, events drawn by
+  busy/free, drag from a list into the grid, move and resize blocks,
+  snapping (15 min), current-time line. Nothing like it exists yet in the
+  web app; it is the largest piece.
+- Reading free/busy precisely: event transparency (Google) and `showAs`
+  (Outlook), tentative and declined invitations, all-day events, events
+  across midnight, several calendars and time zones.
+- A draft plan that survives reloads until it is saved (stored in the task
+  store, not in the calendar).
+- Conflicts on save: an event added in the calendar meanwhile, a block
+  edited outside Cadet; the save re-reads the calendar and flags clashes.
+- Mobile: the two columns become two tabs (tasks / day) on the iPhone.
+- A task's duration is required to timebox it (the Inbox rule already asks
+  for it); a task longer than the free slots can be split into several
+  blocks.
 
 ## 6. Calendar sync
 
@@ -92,14 +144,14 @@ not invite anyone.
 
 ## 7. Phasing
 
-| Step | Content                                                          | Depends on |
-| ---- | ---------------------------------------------------------------- | ---------- |
-| A1   | Awareness injector + briefing Tasks section (store only)         | T2 done    |
-| A2   | Inbox suggestions and "Plan this"                                | A1         |
-| A3   | Capture from chat and email (T3)                                 | A1         |
-| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 | T2m        |
-| T4b  | Build/End your day, time blocks, two-way sync                    | T4a        |
-| A4   | Proactive nudges through the heartbeat                           | A1, T4a    |
+| Step | Content                                                                  | Depends on |
+| ---- | ------------------------------------------------------------------------ | ---------- |
+| A1   | Awareness injector + briefing Tasks section (store only)                 | T2 done    |
+| A2   | Inbox suggestions and "Plan this"                                        | A1         |
+| A3   | Capture from chat and email (T3)                                         | A1         |
+| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7         | T2m        |
+| T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync | T4a        |
+| A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
 
 A1 is small and immediately useful; it could come before the iPhone work.
 
@@ -109,8 +161,7 @@ A1 is small and immediately useful; it could come before the iPhone work.
    conversation is about work and plans?
 2. **Capture from chat**: offer a card each time a commitment is detected,
    or collect them silently in the Inbox and mention them in the briefing?
-3. **Briefing**: one morning briefing that includes Build your day, or two
-   separate moments?
+3. ~~Briefing and Build your day~~ Decided: separate (§5b).
 4. **Meetings in Today**: show calendar events between tasks, or keep the
    task lists pure and show meetings only in the briefing and planning?
 5. **Order**: A1 (awareness + briefing) before the iPhone Tasks view, or
