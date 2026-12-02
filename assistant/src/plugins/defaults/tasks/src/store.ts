@@ -2187,3 +2187,161 @@ export function setDayStartHour(
   }
   writeSetting(opts.db ?? getTasksDb(), "day_start_hour", String(hour));
 }
+
+// ─── Converting between tasks and projects ────────────────────────────────
+
+/**
+ * Turn a top-level task into a project: a project named after it is created
+ * and the task's subtasks become the project's top-level tasks. A task with
+ * notes or a repeat rule is refused, so nothing is silently lost.
+ */
+export function convertTaskToProject(
+  taskId: string,
+  actor: TodoActor,
+  opts: TodoStoreOptions = {},
+): { project: ProjectRow; moved: number } {
+  const ctx = ctxOf(opts);
+  return ctx.db.transaction(() => {
+    const task = taskRow(ctx, taskId);
+    if (task.parentId) {
+      throw new TodoInputError(
+        `"${task.title}" is a subtask; move it to the top level first.`,
+      );
+    }
+    if (task.seriesId) {
+      throw new TodoInputError(
+        `"${task.title}" repeats; a repeating task cannot become a project.`,
+      );
+    }
+    if (task.notes?.trim()) {
+      throw new TodoInputError(
+        `"${task.title}" has notes; move them to a subtask first so they are not lost.`,
+      );
+    }
+    const project = insertProject(ctx, { name: task.title });
+    const children = childrenOf(ctx, task.id);
+    for (const child of children) {
+      ctx.db
+        .update(todoTasks)
+        .set({ parentId: null, updatedAt: ctx.clock.now })
+        .where(eq(todoTasks.id, child.id))
+        .run();
+    }
+    const subtree = [
+      ...children.map((c) => c.id),
+      ...children.flatMap((c) => subtreeOf(ctx, c.id).map((d) => d.task.id)),
+    ];
+    if (subtree.length) {
+      ctx.db
+        .update(todoTasks)
+        .set({
+          projectId: project.id,
+          boardColumnId: null,
+          updatedAt: ctx.clock.now,
+        })
+        .where(inArray(todoTasks.id, subtree))
+        .run();
+    }
+    ctx.db
+      .update(todoTasks)
+      .set({ deletedAt: ctx.clock.now, updatedAt: ctx.clock.now })
+      .where(eq(todoTasks.id, task.id))
+      .run();
+    recordEvent(
+      ctx,
+      actor,
+      "converted_to_project",
+      { taskId: task.id },
+      { projectId: project.id },
+    );
+    return { project, moved: subtree.length };
+  });
+}
+
+/**
+ * Turn a project into a summary task: a top-level task named after it is
+ * created in `targetProject` (the Inbox by default), the project's tasks are
+ * nested under it, and the project is archived.
+ */
+export function convertProjectToTask(
+  projectRef: string,
+  targetProject: string | undefined,
+  actor: TodoActor,
+  opts: TodoStoreOptions = {},
+): { task: TaskRow; moved: number } {
+  const ctx = ctxOf(opts);
+  return ctx.db.transaction(() => {
+    const project = findProject(ctx.db, projectRef);
+    if (!project) {
+      throw new TodoNotFoundError(`No project "${projectRef}".`);
+    }
+    if (project.isInbox) {
+      throw new TodoInputError("The Inbox cannot become a task.");
+    }
+    const target = resolveProject(ctx, targetProject, false);
+    if (target.id === project.id) {
+      throw new TodoInputError("Choose another project to hold the new task.");
+    }
+    const parent: TaskRow = {
+      id: newTodoId("tsk", ctx.clock.now),
+      projectId: target.id,
+      parentId: null,
+      title: project.name,
+      notes: null,
+      status: "todo",
+      boardColumnId: null,
+      priorityLevelId: null,
+      someday: 0,
+      doOn: null,
+      dueOn: null,
+      dueAt: null,
+      estimateMinutes: null,
+      seriesId: null,
+      occurrenceOn: null,
+      sortKey: keyBetween(lastSiblingKey(ctx, target.id, null), null),
+      boardSortKey: null,
+      collapsed: 0,
+      completedAt: null,
+      source: actor.source,
+      createdBy: actor.kind,
+      originConversationId: actor.conversationId ?? null,
+      onComplete: null,
+      deletedAt: null,
+      createdAt: ctx.clock.now,
+      updatedAt: ctx.clock.now,
+    };
+    ctx.db.insert(todoTasks).values(parent).run();
+    const tasks = ctx.db
+      .select()
+      .from(todoTasks)
+      .where(
+        and(eq(todoTasks.projectId, project.id), isNull(todoTasks.deletedAt)),
+      )
+      .all();
+    for (const t of tasks) {
+      ctx.db
+        .update(todoTasks)
+        .set({
+          projectId: target.id,
+          parentId: t.parentId ?? parent.id,
+          boardColumnId: null,
+          updatedAt: ctx.clock.now,
+        })
+        .where(eq(todoTasks.id, t.id))
+        .run();
+    }
+    ctx.db
+      .update(todoProjects)
+      .set({ archivedAt: ctx.clock.now, updatedAt: ctx.clock.now })
+      .where(eq(todoProjects.id, project.id))
+      .run();
+    recordEvent(
+      ctx,
+      actor,
+      "converted_to_task",
+      { taskId: parent.id },
+      { projectId: project.id },
+    );
+    return { task: parent, moved: tasks.length };
+  });
+}

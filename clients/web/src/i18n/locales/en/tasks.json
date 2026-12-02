@@ -2,18 +2,12 @@
   "nav": {
     "label": "Task views",
     "today": "Today",
-    "upcoming": "Upcoming",
     "inbox": "Inbox",
-    "waiting": "Waiting",
     "someday": "Someday",
-    "completed": "Completed",
-    "projects": "Projects",
     "newProject": "New project",
-    "projectName": "Project name"
-  },
-  "modes": {
+    "next7": "Next 7 days",
     "outline": "Outline",
-    "board": "Board"
+    "boards": "Boards"
   },
   "search": {
     "placeholder": "Search tasks",
@@ -55,14 +49,18 @@
     "inParent": "in {parent}",
     "progress": "{done}/{total}",
     "emailLinked": "Linked to an email",
-    "label": "@{label}"
+    "label": "@{label}",
+    "summary": "Has subtasks",
+    "hasNotes": "Has notes"
   },
   "outline": {
     "label": "Project outline",
     "newTask": "New task",
     "rename": "Task title",
     "addTask": "Add a task",
-    "shortcuts": "Enter: new task · F2: rename · Space: done · Tab / Shift-Tab: indent · ⌘↑ ⌘↓: move · ⌘.: collapse · ⌘Enter: details"
+    "shortcuts": "Enter: new task · F2: rename · Space: done · Tab / Shift-Tab: indent · ⌘↑ ⌘↓: move · ⌘.: collapse · ⌘Enter: details",
+    "allProjects": "All projects",
+    "projectToTask": "Turn into a task"
   },
   "board": {
     "empty": "No tasks"
@@ -122,6 +120,33 @@
     "byYou": "you",
     "delete": "Delete task",
     "deleted": "Deleted “{title}”",
-    "undo": "Undo"
+    "undo": "Undo",
+    "completeAll": "Complete with its subtasks…",
+    "completeAllTitle": "Complete “{title}”?",
+    "completeAllBody": "{count, plural, one {Its # open subtask will be closed too.} other {Its # open subtasks will be closed too.}}",
+    "completeAllConfirm": "Complete all",
+    "toProject": "Turn into a project"
+  },
+  "boards": {
+    "all": "All",
+    "tabs": "Boards by project"
+  },
+  "inbox": {
+    "clearTitle": "Inbox is clear",
+    "clearDescription": "Every task has its project, duration, deadline and priority.",
+    "explain": "Tasks stay here until they have a project, a duration, a deadline and a priority. Someday ideas only need a title and a project."
+  },
+  "missing": {
+    "label": "Missing: {fields}",
+    "title": "title",
+    "project": "project",
+    "duration": "duration",
+    "deadline": "deadline",
+    "priority": "priority"
+  },
+  "duration": {
+    "hours": "{h, plural, one {# hr} other {# hrs}}",
+    "minutes": "{m} min",
+    "hoursMinutes": "{h} hr {m} min"
   }
 }

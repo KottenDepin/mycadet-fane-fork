@@ -28,6 +28,8 @@ import { resolveTodoClock } from "./clock.js";
 import { notifyTasksChanged } from "./notify.js";
 import {
   completeTasks,
+  convertProjectToTask,
+  convertTaskToProject,
   createTasks,
   deleteTasks,
   getTaskDetail,
@@ -618,6 +620,50 @@ export const ROUTES: RouteDefinition[] = [
         })),
       });
       notifyTasksChanged({ projectIds: [result.project.id] });
+      return result;
+    }),
+  },
+  {
+    operationId: "convertTodoTaskToProject",
+    endpoint: "todo/tasks/:id/to-project",
+    method: "POST",
+    policy: WRITE,
+    summary:
+      "Turn a top-level task into a project (its subtasks become the project's tasks)",
+    tags: ["tasks"],
+    pathParams: [{ name: "id" }],
+    responseBody: Loose,
+    handler: guarded((args) => {
+      const result = convertTaskToProject(
+        pathParam(args, "id"),
+        actorFor("ui"),
+      );
+      notifyTasksChanged({ projectIds: [result.project.id] });
+      return result;
+    }),
+  },
+  {
+    operationId: "convertTodoProjectToTask",
+    endpoint: "todo/projects/:id/to-task",
+    method: "POST",
+    policy: WRITE,
+    summary:
+      "Turn a project into a summary task in another project (Inbox by default)",
+    tags: ["tasks"],
+    pathParams: [{ name: "id" }],
+    requestBody: z.object({ project: z.string().optional() }),
+    responseBody: Loose,
+    handler: guarded((args) => {
+      const body = parseBody(
+        z.object({ project: z.string().optional() }),
+        args.body ?? {},
+      );
+      const result = convertProjectToTask(
+        pathParam(args, "id"),
+        body.project,
+        actorFor("ui"),
+      );
+      notifyTasksChanged({ taskIds: [result.task.id] });
       return result;
     }),
   },

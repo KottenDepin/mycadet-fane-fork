@@ -2,18 +2,12 @@
   "nav": {
     "label": "Vistas de tareas",
     "today": "Hoy",
-    "upcoming": "Próximas",
     "inbox": "Bandeja de entrada",
-    "waiting": "En espera",
     "someday": "Algún día",
-    "completed": "Completadas",
-    "projects": "Proyectos",
     "newProject": "Nuevo proyecto",
-    "projectName": "Nombre del proyecto"
-  },
-  "modes": {
+    "next7": "Próximos 7 días",
     "outline": "Esquema",
-    "board": "Tablero"
+    "boards": "Tableros"
   },
   "search": {
     "placeholder": "Buscar tareas",
@@ -55,14 +49,18 @@
     "inParent": "en {parent}",
     "progress": "{done}/{total}",
     "emailLinked": "Vinculada a un correo",
-    "label": "@{label}"
+    "label": "@{label}",
+    "summary": "Tiene subtareas",
+    "hasNotes": "Tiene notas"
   },
   "outline": {
     "label": "Esquema del proyecto",
     "newTask": "Nueva tarea",
     "rename": "Título de la tarea",
     "addTask": "Añadir una tarea",
-    "shortcuts": "Intro: nueva tarea · F2: renombrar · Espacio: hecha · Tab / Mayús-Tab: sangría · ⌘↑ ⌘↓: mover · ⌘.: contraer · ⌘Intro: detalles"
+    "shortcuts": "Intro: nueva tarea · F2: renombrar · Espacio: hecha · Tab / Mayús-Tab: sangría · ⌘↑ ⌘↓: mover · ⌘.: contraer · ⌘Intro: detalles",
+    "allProjects": "Todos los proyectos",
+    "projectToTask": "Convertir en tarea"
   },
   "board": {
     "empty": "Sin tareas"
@@ -122,6 +120,33 @@
     "byYou": "ti",
     "delete": "Eliminar tarea",
     "deleted": "Se eliminó «{title}»",
-    "undo": "Deshacer"
+    "undo": "Deshacer",
+    "completeAll": "Completar con sus subtareas…",
+    "completeAllTitle": "¿Completar «{title}»?",
+    "completeAllBody": "{count, plural, one {También se cerrará # subtarea abierta.} other {También se cerrarán # subtareas abiertas.}}",
+    "completeAllConfirm": "Completar todo",
+    "toProject": "Convertir en proyecto"
+  },
+  "boards": {
+    "all": "Todos",
+    "tabs": "Tableros por proyecto"
+  },
+  "inbox": {
+    "clearTitle": "La bandeja está vacía",
+    "clearDescription": "Todas las tareas tienen proyecto, duración, fecha límite y prioridad.",
+    "explain": "Las tareas se quedan aquí hasta tener proyecto, duración, fecha límite y prioridad. Las ideas de algún día solo necesitan título y proyecto."
+  },
+  "missing": {
+    "label": "Falta: {fields}",
+    "title": "título",
+    "project": "proyecto",
+    "duration": "duración",
+    "deadline": "fecha límite",
+    "priority": "prioridad"
+  },
+  "duration": {
+    "hours": "{h, plural, one {# h} other {# h}}",
+    "minutes": "{m} min",
+    "hoursMinutes": "{h} h {m} min"
   }
 }

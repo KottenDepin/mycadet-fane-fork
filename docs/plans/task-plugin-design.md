@@ -878,6 +878,32 @@ the conversation list, right above Pinned** (pill, or icon tile on the
 collapsed rail). Code: `clients/web/src/domains/tasks/`, strings in the
 `tasks` i18n namespace (en, es, ru, zh, zh-TW).
 
+**Revised 2026-12-02 (guardian feedback):** six sections, `/assistant/tasks/:section`:
+
+- **Today** and **Next 7 days**: lists of next steps (with the greyed
+  preview of a repeating task's next time).
+- **Inbox = triage**: open tasks still missing a project, a duration, a
+  deadline (a repeating task's schedule counts) or a priority, each row
+  saying what is missing. Summary tasks and Someday ideas only need a title
+  and a project, so a parked idea leaves the Inbox once it has a project.
+- **Outline**: every project as a first-level node, the Inbox first (it
+  plays SkedPal's "Home"), tasks nested below, SkedPal-style: duration chip,
+  first line of the notes, stacked icon for summary tasks. Drag a task onto
+  another to place it after it (any project), onto a project name to move it
+  there; Tab nests. A project name zooms in (`?focus=`).
+- **Boards**: tabs at the top, All plus one per project (`?board=`); only
+  the lowest level of tasks (no subtasks) appears, each card naming its
+  parent. Board settings come later.
+- **Someday**: parked ideas by project.
+- **Summary tasks are hard to close**: no tick box while subtasks are
+  open; "Complete with its subtasks…" asks for confirmation. The server
+  refuses to close a task with open subtasks unless `cascade: true`, for the
+  chat tools too.
+- **Projects stay a separate record** (decided): shown as first-level nodes
+  in the outline. "Turn into a project" (top-level task) and "Turn into a
+  task" (project) convert between the two. Projects as true top-level tasks
+  remains an option if inherited settings or sub-projects are needed.
+
 - **Where:** new web domain `clients/web/src/domains/tasks/`, with route
   `/assistant/home/tasks` (next to `schedules`, `inbox` and `library`) plus a
   sidebar entry. The macOS app shows it inside the iframed web bundle, so the

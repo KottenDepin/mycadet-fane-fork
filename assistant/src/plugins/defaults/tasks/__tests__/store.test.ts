@@ -4,6 +4,8 @@ import { createTasksDb } from "../src/db.js";
 import {
   clearOriginConversation,
   completeTasks,
+  convertProjectToTask,
+  convertTaskToProject,
   createTasks,
   deleteTasks,
   getTaskDetail,
@@ -246,7 +248,11 @@ describe("tasks store", () => {
       assistant,
       opts,
     );
-    const result = completeTasks({ ids: [first.id], cascade: true }, assistant, opts);
+    const result = completeTasks(
+      { ids: [first.id], cascade: true },
+      assistant,
+      opts,
+    );
     expect(result.createdInstances).toHaveLength(1);
     const next = result.createdInstances[0]!;
     expect(next.doOn).toBe("2026-12-08");
@@ -598,6 +604,44 @@ describe("tasks store", () => {
       "Numbers",
       "Outline",
       "Solo",
+    ]);
+  });
+
+  test("a top-level task becomes a project and back", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Renovation",
+            subtasks: [
+              { title: "Quotes", subtasks: [{ title: "Call plumber" }] },
+              { title: "Paint" },
+            ],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const { project, moved } = convertTaskToProject(
+      created[0]!.id,
+      assistant,
+      opts,
+    );
+    expect(moved).toBe(3);
+    const outline = listView({ view: "project", project: project.id }, opts);
+    expect(
+      outline.groups[0]!.items.map((i) => `${i.depth}:${i.task.title}`),
+    ).toEqual(["0:Quotes", "1:Call plumber", "0:Paint"]);
+    const back = convertProjectToTask(project.id, undefined, assistant, opts);
+    expect(back.moved).toBe(3);
+    const inbox = listView({ view: "outline" }, opts).groups[0]!.items;
+    expect(inbox.map((i) => `${i.depth}:${i.task.title}`)).toEqual([
+      "0:Renovation",
+      "1:Quotes",
+      "2:Call plumber",
+      "1:Paint",
     ]);
   });
 

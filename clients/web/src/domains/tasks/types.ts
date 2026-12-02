@@ -79,7 +79,12 @@ export interface TaskSummary {
   missing: MissingField[];
 }
 
-export type MissingField = "title" | "project" | "duration" | "deadline" | "priority";
+export type MissingField =
+  | "title"
+  | "project"
+  | "duration"
+  | "deadline"
+  | "priority";
 
 export interface ViewGroup {
   key: string;

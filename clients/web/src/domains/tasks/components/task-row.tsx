@@ -43,19 +43,6 @@ export const MISSING_FIELD_KEYS = {
   priority: "missing.priority",
 } as const;
 
-/** "1 hr 30 min", "45 min", "2 hrs". */
-export function formatDuration(
-  minutes: number,
-  t: (key: "duration.hours" | "duration.minutes" | "duration.hoursMinutes", values: Record<string, number>) => string,
-): string {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (!h) {
-    return t("duration.minutes", { m });
-  }
-  return m ? t("duration.hoursMinutes", { h, m }) : t("duration.hours", { h });
-}
-
 /** A date chip: "Today", "Tomorrow" or "Tue 3 Dec". */
 export function DateLabel({
   date,
@@ -113,6 +100,17 @@ export function TaskRow({
   const task = item.task;
   const done = task.status === "done" || task.status === "cancelled";
   const preview = item.isPreview;
+  /** "1 hr 30 min", "45 min", "2 hrs". */
+  const durationLabel = (minutes: number) => {
+    const h = Math.floor(minutes / 60);
+    const m = minutes % 60;
+    if (!h) {
+      return t("duration.minutes", { m });
+    }
+    return m
+      ? t("duration.hoursMinutes", { h, m })
+      : t("duration.hours", { h });
+  };
 
   return (
     <div
@@ -187,7 +185,7 @@ export function TaskRow({
         )}
         {outline && task.estimateMinutes ? (
           <span className="rounded-full bg-[var(--tag-bg-neutral)] px-2 text-body-small-default text-[var(--content-secondary)]">
-            {formatDuration(task.estimateMinutes, t)}
+            {durationLabel(task.estimateMinutes)}
           </span>
         ) : null}
         {outline && task.notes ? (
@@ -264,7 +262,9 @@ export function TaskRow({
         {showMissing && item.missing.length ? (
           <span className="text-body-small-default text-[var(--system-mid-strong,var(--content-secondary))]">
             {t("missing.label", {
-              fields: item.missing.map((f) => t(MISSING_FIELD_KEYS[f])).join(", "),
+              fields: item.missing
+                .map((f) => t(MISSING_FIELD_KEYS[f]))
+                .join(", "),
             })}
           </span>
         ) : null}

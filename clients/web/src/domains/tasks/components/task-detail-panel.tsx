@@ -1,10 +1,19 @@
-import { ExternalLink, Mail, MessageSquare, Trash2, X } from "lucide-react";
+import {
+  ExternalLink,
+  FolderInput,
+  Layers,
+  Mail,
+  MessageSquare,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useTranslation } from "@/i18n";
 import {
   Button,
   Checkbox,
+  ConfirmDialog,
   Input,
   Select,
   Textarea,
@@ -141,6 +150,7 @@ export function TaskDetailPanel({
   const { t, i18n } = useTranslation("tasks");
   const [newSubtask, setNewSubtask] = useState("");
   const [customRule, setCustomRule] = useState<string | null>(null);
+  const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const task = detail?.task;
   const id = task?.id ?? "";
   const update = (
@@ -182,6 +192,9 @@ export function TaskDetailPanel({
   }
 
   const done = task.status === "done" || task.status === "cancelled";
+  const openSubtasks = detail.subtree.filter(
+    (d) => d.task.status !== "done" && d.task.status !== "cancelled",
+  ).length;
   const series = detail.series;
   const repeatActive = series && series.row.endedAt === null;
   const preset = repeatActive ? presetOf(series.row.rule) : "none";
@@ -208,16 +221,26 @@ export function TaskDetailPanel({
   return (
     <div className="flex h-full flex-col overflow-y-auto">
       <div className="flex items-start gap-2 border-b border-[var(--border-default)] p-4">
-        <Checkbox
-          checked={done}
-          aria-label={done ? t("row.markOpen") : t("row.markDone")}
-          onCheckedChange={(value) =>
-            mutations.complete.mutate({
-              ids: [id],
-              action: value === true ? "complete" : "reopen",
-            })
-          }
-        />
+        {openSubtasks > 0 && !done ? (
+          /* No tick box on a summary task with open subtasks: closing it
+             goes through "Complete with its subtasks" and a confirmation. */
+          <Layers
+            size={18}
+            aria-label={t("row.summary")}
+            className="mt-2 shrink-0 text-[var(--content-tertiary)]"
+          />
+        ) : (
+          <Checkbox
+            checked={done}
+            aria-label={done ? t("row.markOpen") : t("row.markDone")}
+            onCheckedChange={(value) =>
+              mutations.complete.mutate({
+                ids: [id],
+                action: value === true ? "complete" : "reopen",
+              })
+            }
+          />
+        )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           {detail.parentChain.length ? (
             <div className="flex flex-wrap gap-1 text-body-small-default text-[var(--content-tertiary)]">
@@ -550,7 +573,23 @@ export function TaskDetailPanel({
           </Field>
         ) : null}
 
-        <div>
+        <div className="flex flex-wrap gap-2">
+          {openSubtasks > 0 && !done ? (
+            <Button variant="outlined" onClick={() => setConfirmCloseAll(true)}>
+              {t("detail.completeAll")}
+            </Button>
+          ) : null}
+          {!task.parentId && !task.seriesId ? (
+            <Button
+              variant="outlined"
+              leftIcon={<FolderInput size={14} />}
+              onClick={() =>
+                mutations.toProject.mutate(id, { onSuccess: onClose })
+              }
+            >
+              {t("detail.toProject")}
+            </Button>
+          ) : null}
           <Button
             variant="danger"
             leftIcon={<Trash2 size={14} />}
@@ -559,6 +598,22 @@ export function TaskDetailPanel({
             {t("detail.delete")}
           </Button>
         </div>
+        <ConfirmDialog
+          open={confirmCloseAll}
+          title={t("detail.completeAllTitle", { title: task.title })}
+          message={t("detail.completeAllBody", { count: openSubtasks })}
+          confirmLabel={t("detail.completeAllConfirm")}
+          destructive
+          onCancel={() => setConfirmCloseAll(false)}
+          onConfirm={() => {
+            setConfirmCloseAll(false);
+            mutations.complete.mutate({
+              ids: [id],
+              action: "complete",
+              cascade: true,
+            });
+          }}
+        />
       </div>
     </div>
   );

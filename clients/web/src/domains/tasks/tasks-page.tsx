@@ -1,17 +1,18 @@
-import { ListChecks } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { CheckCheck, ListChecks } from "lucide-react";
+import { useCallback, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 
 import { useActiveAssistantId } from "@/assistant/use-active-assistant-id";
 import { DetailDrawer, MobileDetailOverlay } from "@/components/detail-drawer";
 import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
-import { OutlineView } from "@/domains/tasks/components/outline-view";
+import { ProjectsOutline } from "@/domains/tasks/components/projects-outline";
 import { TaskDetailPanel } from "@/domains/tasks/components/task-detail-panel";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
 import {
+  isTaskSection,
+  type TaskSection,
   TasksSidebar,
-  type TasksLocation,
 } from "@/domains/tasks/components/tasks-sidebar";
 import {
   useBoard,
@@ -25,40 +26,34 @@ import {
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useTranslation } from "@/i18n";
 import { routes } from "@/utils/routes";
-import { Input, SegmentControl } from "@mycadet/design-library";
+import { Input, Tabs } from "@mycadet/design-library";
 import { Notice } from "@mycadet/design-library/components/notice";
 import { Skeleton } from "@mycadet/design-library/components/skeleton";
 
 import type { TaskSummary, ViewName } from "@/domains/tasks/types";
 
-const LIST_VIEWS = [
-  "today",
-  "upcoming",
-  "inbox",
-  "waiting",
-  "someday",
-  "completed",
-] as const;
-type ListView = (typeof LIST_VIEWS)[number];
-
-function isListView(value: string | undefined): value is ListView {
-  return (LIST_VIEWS as readonly string[]).includes(value ?? "");
-}
-
-const VIEW_TITLE_KEYS = {
+const SECTION_TITLE_KEYS = {
   today: "nav.today",
-  upcoming: "nav.upcoming",
   inbox: "nav.inbox",
-  waiting: "nav.waiting",
+  next7: "nav.next7",
+  outline: "nav.outline",
+  boards: "nav.boards",
   someday: "nav.someday",
-  completed: "nav.completed",
 } as const;
+
+const SECTION_VIEW: Record<Exclude<TaskSection, "boards">, ViewName> = {
+  today: "today",
+  inbox: "inbox",
+  next7: "upcoming",
+  outline: "outline",
+  someday: "someday",
+};
 
 /**
  * The Tasks view: the guardian's task list, shared with the assistant's
- * `todo_*` tools. URL-owned state: `/assistant/tasks/:view`,
- * `/assistant/tasks/project/:projectId` (`?mode=board` for the board),
- * `?q=` for search and `?task=` for the open task.
+ * `todo_*` tools. URL-owned state: `/assistant/tasks/:section`, `?q=` for
+ * search, `?task=` for the open task, `?focus=` for the project the
+ * outline is zoomed into, `?board=` for the board tab.
  */
 export function TasksPage() {
   const { t } = useTranslation("tasks");
@@ -71,58 +66,37 @@ export function TasksPage() {
 
   const query = search.get("q") ?? "";
   const selectedTaskId = search.get("task");
-  const mode = search.get("mode") === "board" ? "board" : "outline";
-  const location: TasksLocation = query
-    ? { kind: "search", query }
-    : params.projectId
-      ? { kind: "project", projectId: params.projectId }
-      : { kind: "view", view: isListView(params.view) ? params.view : "today" };
+  // The old per-project route opens the outline zoomed into that project.
+  const legacyProject = params.projectId ?? null;
+  const section: TaskSection = legacyProject
+    ? "outline"
+    : isTaskSection(params.view)
+      ? params.view
+      : "today";
+  const focusProjectId = search.get("focus") ?? legacyProject;
+  const boardTab = search.get("board") ?? "all";
 
   const projects = useProjects(assistantId);
   const priorities = usePriorityLevels(assistantId);
   const mutations = useTaskMutations(assistantId);
-  const inbox = projects.data?.find((p) => p.isInbox);
 
-  const viewName: ViewName =
-    location.kind === "search"
-      ? "search"
-      : location.kind === "project"
-        ? "project"
-        : location.view;
-  const outlineMode =
-    location.kind === "project" ||
-    (location.kind === "view" && location.view === "inbox");
+  const viewName: ViewName | null = query
+    ? "search"
+    : section === "boards"
+      ? null
+      : SECTION_VIEW[section];
   const view = useTaskView(
     assistantId,
-    viewName,
+    viewName ?? "today",
     {
-      project: location.kind === "project" ? location.projectId : undefined,
-      query: location.kind === "search" ? location.query : undefined,
-      days:
-        location.kind === "view" && location.view === "upcoming"
-          ? 14
-          : undefined,
+      query: query || undefined,
+      days: viewName === "upcoming" ? 7 : undefined,
     },
-    !(location.kind === "project" && mode === "board"),
+    viewName !== null,
   );
-  const board = useBoard(
-    assistantId,
-    location.kind === "project" && mode === "board" ? location.projectId : null,
-  );
+  const board = useBoard(assistantId, viewName === null ? boardTab : null);
   const detail = useTaskDetail(assistantId, selectedTaskId);
-
   const [searchDraft, setSearchDraft] = useState(query);
-
-  const go = useCallback(
-    (next: TasksLocation) => {
-      if (next.kind === "project") {
-        void navigate(routes.tasks.project(next.projectId));
-      } else if (next.kind === "view") {
-        void navigate(routes.tasks.view(next.view));
-      }
-    },
-    [navigate],
-  );
 
   const setParam = useCallback(
     (key: string, value: string | null) => {
@@ -136,12 +110,10 @@ export function TasksPage() {
     },
     [search, setSearch],
   );
-
   const selectTask = useCallback(
     (id: string | null) => setParam("task", id),
     [setParam],
   );
-
   const toggleDone = useCallback(
     (id: string, done: boolean) =>
       mutations.complete.mutate({
@@ -151,43 +123,30 @@ export function TasksPage() {
     [mutations.complete],
   );
 
-  const project =
-    location.kind === "project"
-      ? projects.data?.find((p) => p.id === location.projectId)
-      : undefined;
-  const title =
-    location.kind === "project"
-      ? (project?.name ?? "")
-      : location.kind === "search"
-        ? t("search.title", { query: location.query })
-        : t(VIEW_TITLE_KEYS[location.view]);
+  const title = query
+    ? t("search.title", { query })
+    : t(SECTION_TITLE_KEYS[section]);
 
-  /** Quick add: lands in the current project, or Today/Inbox. */
+  /** Quick add: Today and Next 7 days plan it for today; Inbox just captures. */
   const quickAdd = (taskTitle: string) => {
-    if (location.kind === "project") {
-      mutations.create.mutate({
-        tasks: [{ title: taskTitle }],
-        project: location.projectId,
-      });
-    } else if (
-      location.kind === "view" &&
-      (location.view === "today" || location.view === "upcoming")
-    ) {
-      mutations.create.mutate({
-        tasks: [{ title: taskTitle, do_on: "today" }],
-      });
-    } else {
-      mutations.create.mutate({ tasks: [{ title: taskTitle }] });
-    }
+    mutations.create.mutate({
+      tasks: [
+        section === "inbox"
+          ? { title: taskTitle }
+          : { title: taskTitle, do_on: "today" },
+      ],
+    });
   };
 
-  const createAfter = (taskTitle: string, after: TaskSummary | null) => {
-    const projectRef =
-      location.kind === "project" ? location.projectId : inbox?.id;
+  const createAfter = (
+    projectId: string,
+    taskTitle: string,
+    after: TaskSummary | null,
+  ) => {
     mutations.create.mutate(
       after?.task.parentId
         ? { tasks: [{ title: taskTitle }], parent_id: after.task.parentId }
-        : { tasks: [{ title: taskTitle }], project: projectRef },
+        : { tasks: [{ title: taskTitle }], project: projectId },
       {
         onSuccess: (result) => {
           if (after && result.ids[0]) {
@@ -201,83 +160,102 @@ export function TasksPage() {
     );
   };
 
-  const outlineItems = useMemo(
-    () =>
-      view.data && outlineMode
-        ? view.data.groups.flatMap((g) => (g.key === "open" ? g.items : []))
-        : [],
-    [view.data, outlineMode],
-  );
-  const somedayItems = useMemo(
-    () =>
-      view.data && outlineMode
-        ? (view.data.groups.find((g) => g.key === "someday")?.items ?? [])
-        : [],
-    [view.data, outlineMode],
+  const loading = (
+    <div className="flex flex-col gap-2">
+      <Skeleton className="h-8 w-full" />
+      <Skeleton className="h-8 w-full" />
+      <Skeleton className="h-8 w-2/3" />
+    </div>
   );
 
+  const renderBoards = () => {
+    const tabs = [
+      { value: "all", label: t("boards.all") },
+      ...(projects.data ?? [])
+        .filter((p) => p.archivedAt === null)
+        .map((p) => ({
+          value: p.id,
+          label: p.isInbox ? t("nav.inbox") : p.name,
+        })),
+    ];
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <Tabs.Root
+          value={boardTab}
+          onValueChange={(value) =>
+            setParam("board", value === "all" ? null : value)
+          }
+        >
+          <Tabs.List aria-label={t("boards.tabs")}>
+            {tabs.map((tab) => (
+              <Tabs.Trigger key={tab.value} value={tab.value}>
+                {tab.label}
+              </Tabs.Trigger>
+            ))}
+          </Tabs.List>
+        </Tabs.Root>
+        {board.isLoading ? (
+          loading
+        ) : board.isError || !board.data ? (
+          <Notice tone="error">{t("errors.load")}</Notice>
+        ) : (
+          <BoardView
+            board={board.data}
+            today={view.data?.today ?? new Date().toISOString().slice(0, 10)}
+            selectedTaskId={selectedTaskId}
+            showProject={boardTab === "all"}
+            onSelect={selectTask}
+            onToggleDone={toggleDone}
+            onMove={(move) => mutations.move.mutate(move)}
+          />
+        )}
+      </div>
+    );
+  };
+
   const renderBody = () => {
-    if (location.kind === "project" && mode === "board") {
-      if (board.isLoading) {
-        return <Skeleton className="h-64 w-full" />;
-      }
-      if (board.isError || !board.data) {
-        return <Notice tone="error">{t("errors.load")}</Notice>;
-      }
-      return (
-        <BoardView
-          board={board.data}
-          today={view.data?.today ?? new Date().toISOString().slice(0, 10)}
-          selectedTaskId={selectedTaskId}
-          onSelect={selectTask}
-          onToggleDone={toggleDone}
-          onMove={(move) => mutations.move.mutate(move)}
-        />
-      );
+    if (viewName === null) {
+      return renderBoards();
     }
     if (view.isLoading) {
-      return (
-        <div className="flex flex-col gap-2">
-          <Skeleton className="h-8 w-full" />
-          <Skeleton className="h-8 w-full" />
-          <Skeleton className="h-8 w-2/3" />
-        </div>
-      );
+      return loading;
     }
     if (view.isError || !view.data) {
       return <Notice tone="error">{t("errors.load")}</Notice>;
     }
-    if (outlineMode) {
+    if (viewName === "outline") {
       return (
-        <div className="flex flex-col gap-4">
-          <OutlineView
-            items={outlineItems}
-            today={view.data.today}
-            selectedTaskId={selectedTaskId}
-            onSelect={selectTask}
-            onToggleDone={toggleDone}
-            onToggleCollapse={(id, collapsed) =>
-              mutations.update.mutate({ id, set: { collapsed } })
-            }
-            onMove={(move) => mutations.move.mutate(move)}
-            onRename={(id, newTitle) =>
-              mutations.update.mutate({ id, set: { title: newTitle } })
-            }
-            onCreateAfter={createAfter}
-          />
-          {somedayItems.length ? (
-            <TaskListView
-              result={{
-                ...view.data,
-                groups: [{ key: "someday", title: "", items: somedayItems }],
-              }}
-              selectedTaskId={selectedTaskId}
-              showProject={false}
-              onSelect={selectTask}
-              onToggleDone={toggleDone}
-            />
-          ) : null}
-        </div>
+        <ProjectsOutline
+          result={view.data}
+          focusProjectId={focusProjectId}
+          selectedTaskId={selectedTaskId}
+          onFocus={(id) => setParam("focus", id)}
+          onSelect={selectTask}
+          onToggleDone={toggleDone}
+          onToggleCollapse={(id, collapsed) =>
+            mutations.update.mutate({ id, set: { collapsed } })
+          }
+          onMove={(move) => mutations.move.mutate(move)}
+          onRename={(id, newTitle) =>
+            mutations.update.mutate({ id, set: { title: newTitle } })
+          }
+          onCreateAfter={createAfter}
+          onCreateProject={(name) => mutations.saveProject.mutate({ name })}
+          inboxProjectId={projects.data?.find((p) => p.isInbox)?.id}
+          onProjectToTask={(id) => {
+            mutations.toTask.mutate(id);
+            setParam("focus", null);
+          }}
+        />
+      );
+    }
+    if (view.data.total === 0 && viewName === "inbox") {
+      return (
+        <PageEmptyState
+          icon={CheckCheck}
+          title={t("inbox.clearTitle")}
+          description={t("inbox.clearDescription")}
+        />
       );
     }
     if (view.data.total === 0 && viewName !== "today") {
@@ -290,33 +268,34 @@ export function TasksPage() {
       );
     }
     return (
-      <TaskListView
-        result={view.data}
-        selectedTaskId={selectedTaskId}
-        showProject
-        onSelect={selectTask}
-        onToggleDone={toggleDone}
-      />
+      <div className="flex flex-col gap-2">
+        {viewName === "inbox" ? (
+          <p className="px-2 text-body-small-default text-[var(--content-tertiary)]">
+            {t("inbox.explain")}
+          </p>
+        ) : null}
+        <TaskListView
+          result={view.data}
+          selectedTaskId={selectedTaskId}
+          showProject
+          onSelect={selectTask}
+          onToggleDone={toggleDone}
+        />
+      </div>
     );
   };
 
-  const section = (
+  const showQuickAdd =
+    !query &&
+    (section === "today" || section === "next7" || section === "inbox");
+
+  const sectionPanel = (
     <div className="flex h-full min-h-0 gap-6 p-4">
       {!isMobile ? (
-        <aside className="w-56 shrink-0 overflow-y-auto">
+        <aside className="w-48 shrink-0 overflow-y-auto">
           <TasksSidebar
-            location={location}
-            projects={projects.data ?? []}
-            onNavigate={go}
-            onCreateProject={(name) =>
-              mutations.saveProject.mutate(
-                { name },
-                {
-                  onSuccess: (result) =>
-                    go({ kind: "project", projectId: result.project.id }),
-                },
-              )
-            }
+            section={query ? null : section}
+            onNavigate={(next) => void navigate(routes.tasks.view(next))}
           />
         </aside>
       ) : null}
@@ -325,18 +304,6 @@ export function TasksPage() {
           <h1 className="text-title-small text-[var(--content-default)]">
             {title}
           </h1>
-          {location.kind === "project" ? (
-            <SegmentControl
-              items={[
-                { value: "outline", label: t("modes.outline") },
-                { value: "board", label: t("modes.board") },
-              ]}
-              value={mode}
-              onChange={(next) =>
-                setParam("mode", next === "board" ? "board" : null)
-              }
-            />
-          ) : null}
           <div className="ml-auto w-56">
             <Input
               fullWidth
@@ -353,7 +320,7 @@ export function TasksPage() {
             />
           </div>
         </header>
-        {!outlineMode && location.kind !== "search" ? (
+        {showQuickAdd ? (
           <QuickAdd onAdd={quickAdd} placeholder={t("quickAdd.placeholder")} />
         ) : null}
         {renderBody()}
@@ -381,11 +348,11 @@ export function TasksPage() {
     <DetailDrawer
       storageKey="tasksDetailDrawerWidth"
       detailKey={selectedTaskId ?? undefined}
-      section={section}
+      section={sectionPanel}
       detail={detailPanel}
     />
   ) : (
-    section
+    sectionPanel
   );
 }
 

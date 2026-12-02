@@ -2,18 +2,12 @@
   "nav": {
     "label": "任务视图",
     "today": "今天",
-    "upcoming": "即将到来",
     "inbox": "收件箱",
-    "waiting": "等待中",
     "someday": "将来某天",
-    "completed": "已完成",
-    "projects": "项目",
     "newProject": "新建项目",
-    "projectName": "项目名称"
-  },
-  "modes": {
+    "next7": "未来 7 天",
     "outline": "大纲",
-    "board": "看板"
+    "boards": "看板"
   },
   "search": {
     "placeholder": "搜索任务",
@@ -55,14 +49,18 @@
     "inParent": "属于 {parent}",
     "progress": "{done}/{total}",
     "emailLinked": "已关联邮件",
-    "label": "@{label}"
+    "label": "@{label}",
+    "summary": "有子任务",
+    "hasNotes": "有笔记"
   },
   "outline": {
     "label": "项目大纲",
     "newTask": "新任务",
     "rename": "任务标题",
     "addTask": "添加任务",
-    "shortcuts": "回车：新任务 · F2：重命名 · 空格：完成 · Tab / Shift-Tab：缩进 · ⌘↑ ⌘↓：移动 · ⌘.：折叠 · ⌘回车：详情"
+    "shortcuts": "回车：新任务 · F2：重命名 · 空格：完成 · Tab / Shift-Tab：缩进 · ⌘↑ ⌘↓：移动 · ⌘.：折叠 · ⌘回车：详情",
+    "allProjects": "所有项目",
+    "projectToTask": "转为任务"
   },
   "board": {
     "empty": "没有任务"
@@ -122,6 +120,33 @@
     "byYou": "你",
     "delete": "删除任务",
     "deleted": "已删除“{title}”",
-    "undo": "撤销"
+    "undo": "撤销",
+    "completeAll": "连同子任务一起完成…",
+    "completeAllTitle": "完成“{title}”？",
+    "completeAllBody": "{count, plural, other {它的 # 个未完成子任务也会被关闭。}}",
+    "completeAllConfirm": "全部完成",
+    "toProject": "转为项目"
+  },
+  "boards": {
+    "all": "全部",
+    "tabs": "按项目的看板"
+  },
+  "inbox": {
+    "clearTitle": "收件箱已清空",
+    "clearDescription": "每个任务都有项目、时长、截止日期和优先级。",
+    "explain": "任务会留在这里，直到有项目、时长、截止日期和优先级。将来某天的想法只需要标题和项目。"
+  },
+  "missing": {
+    "label": "缺少：{fields}",
+    "title": "标题",
+    "project": "项目",
+    "duration": "时长",
+    "deadline": "截止日期",
+    "priority": "优先级"
+  },
+  "duration": {
+    "hours": "{h} 小时",
+    "minutes": "{m} 分钟",
+    "hoursMinutes": "{h} 小时 {m} 分钟"
   }
 }

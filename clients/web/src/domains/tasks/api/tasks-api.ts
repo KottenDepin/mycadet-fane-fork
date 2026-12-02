@@ -5,6 +5,8 @@
  */
 import {
   todoPrioritylevelsGet,
+  todoProjectsByIdTotaskPost,
+  todoTasksByIdToprojectPost,
   todoProjectsByIdBoardGet,
   todoProjectsGet,
   todoProjectsPost,
@@ -171,11 +173,13 @@ export function completeTasks(
   assistantId: string,
   ids: string[],
   action: "complete" | "reopen" | "cancel" | "skip_occurrence" = "complete",
+  /** Close open subtasks too; required for a task that still has some. */
+  cascade?: boolean,
 ): Promise<{ suggestions: string[]; messages: string[] }> {
   return unwrap(
     todoTasksCompletePost({
       path: path(assistantId),
-      body: { ids, action, source: "ui" },
+      body: { ids, action, cascade, source: "ui" },
       throwOnError: false,
     }),
     "Failed to update the task.",
@@ -249,5 +253,32 @@ export function batchTasks(
       throwOnError: false,
     }),
     "Failed to update the tasks.",
+  );
+}
+
+export function convertTaskToProject(
+  assistantId: string,
+  taskId: string,
+): Promise<{ project: Project; moved: number }> {
+  return unwrap(
+    todoTasksByIdToprojectPost({
+      path: { ...path(assistantId), id: taskId },
+      throwOnError: false,
+    }),
+    "Failed to turn the task into a project.",
+  );
+}
+
+export function convertProjectToTask(
+  assistantId: string,
+  projectId: string,
+): Promise<{ task: { id: string }; moved: number }> {
+  return unwrap(
+    todoProjectsByIdTotaskPost({
+      path: { ...path(assistantId), id: projectId },
+      body: {},
+      throwOnError: false,
+    }),
+    "Failed to turn the project into a task.",
   );
 }

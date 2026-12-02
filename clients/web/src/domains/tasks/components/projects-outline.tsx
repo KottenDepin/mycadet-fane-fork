@@ -9,13 +9,19 @@ import { useTranslation } from "@/i18n";
 import { getLocalSetting, setLocalSetting } from "@/utils/local-settings";
 import { Button, Input, cn } from "@mycadet/design-library";
 
-import type { MoveRequest, TaskSummary, ViewResult } from "@/domains/tasks/types";
+import type {
+  MoveRequest,
+  TaskSummary,
+  ViewResult,
+} from "@/domains/tasks/types";
 
 const COLLAPSED_KEY = "cadet:tasksOutlineCollapsedProjects";
 
 function readCollapsed(): Set<string> {
   try {
-    return new Set(JSON.parse(getLocalSetting(COLLAPSED_KEY, "[]")) as string[]);
+    return new Set(
+      JSON.parse(getLocalSetting(COLLAPSED_KEY, "[]")) as string[],
+    );
   } catch {
     return new Set();
   }
@@ -32,8 +38,16 @@ export interface ProjectsOutlineProps {
   onToggleCollapse: (taskId: string, collapsed: boolean) => void;
   onMove: (move: MoveRequest) => void;
   onRename: (taskId: string, title: string) => void;
-  onCreateAfter: (projectId: string, title: string, after: TaskSummary | null) => void;
+  onCreateAfter: (
+    projectId: string,
+    title: string,
+    after: TaskSummary | null,
+  ) => void;
   onCreateProject: (name: string) => void;
+  /** Turn a project into a summary task (offered when zoomed in). */
+  onProjectToTask: (projectId: string) => void;
+  /** The Inbox project, which cannot be converted. */
+  inboxProjectId?: string;
 }
 
 /**
@@ -53,6 +67,8 @@ export function ProjectsOutline({
   onRename,
   onCreateAfter,
   onCreateProject,
+  onProjectToTask,
+  inboxProjectId,
 }: ProjectsOutlineProps) {
   const { t } = useTranslation("tasks");
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
@@ -80,24 +96,40 @@ export function ProjectsOutline({
   return (
     <div className="flex flex-col gap-2">
       {focused ? (
-        <Button
-          variant="ghost"
-          size="compact"
-          className="self-start"
-          leftIcon={<ChevronLeft size={14} />}
-          onClick={() => onFocus(null)}
-        >
-          {t("outline.allProjects")}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="compact"
+            leftIcon={<ChevronLeft size={14} />}
+            onClick={() => onFocus(null)}
+          >
+            {t("outline.allProjects")}
+          </Button>
+          {focused.key !== inboxProjectId ? (
+            <Button
+              variant="outlined"
+              size="compact"
+              className="ml-auto"
+              onClick={() => onProjectToTask(focused.key)}
+            >
+              {t("outline.projectToTask")}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       {groups.map((group) => {
         const isCollapsed = !focusProjectId && collapsed.has(group.key);
         return (
-          <section key={group.key} aria-label={group.title} className="flex flex-col">
+          <section
+            key={group.key}
+            aria-label={group.title}
+            className="flex flex-col"
+          >
             <div
               className={cn(
                 "flex items-center gap-2 rounded-[var(--app-radius-sm,6px)] py-1",
-                dropProject === group.key && "ring-1 ring-[var(--border-active)]",
+                dropProject === group.key &&
+                  "ring-1 ring-[var(--border-active)]",
               )}
               onDragOver={(event) => {
                 if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
@@ -112,7 +144,11 @@ export function ProjectsOutline({
                 const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
                 if (dragged) {
                   // Drop on a project: move to the end of its top level.
-                  onMove({ ids: [dragged], parent_id: null, project: group.key });
+                  onMove({
+                    ids: [dragged],
+                    parent_id: null,
+                    project: group.key,
+                  });
                 }
               }}
             >
@@ -121,7 +157,12 @@ export function ProjectsOutline({
                   variant="ghost"
                   size="compact"
                   iconOnly={
-                    <ChevronRight className={cn("transition-transform", !isCollapsed && "rotate-90")} />
+                    <ChevronRight
+                      className={cn(
+                        "transition-transform",
+                        !isCollapsed && "rotate-90",
+                      )}
+                    />
                   }
                   aria-label={isCollapsed ? t("row.expand") : t("row.collapse")}
                   onClick={() => toggleProject(group.key)}
@@ -148,7 +189,9 @@ export function ProjectsOutline({
                 onToggleCollapse={onToggleCollapse}
                 onMove={onMove}
                 onRename={onRename}
-                onCreateAfter={(title, after) => onCreateAfter(group.key, title, after)}
+                onCreateAfter={(title, after) =>
+                  onCreateAfter(group.key, title, after)
+                }
               />
             )}
           </section>

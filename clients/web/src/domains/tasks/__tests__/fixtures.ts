@@ -50,6 +50,9 @@ export function makeSummary(
     previewOn: null,
     parentTitle: null,
     hasEmailLink: false,
+    hasChildren: false,
+    openDescendants: 0,
+    missing: [],
     ...overrides,
   };
 }

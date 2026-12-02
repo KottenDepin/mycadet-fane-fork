@@ -12,6 +12,8 @@ import { useCallback } from "react";
 import {
   batchTasks,
   completeTasks,
+  convertProjectToTask,
+  convertTaskToProject,
   createTasks,
   deleteTask,
   fetchBoard,
@@ -154,7 +156,8 @@ export function useTaskMutations(assistantId: string) {
     mutationFn: (args: {
       ids: string[];
       action?: "complete" | "reopen" | "cancel" | "skip_occurrence";
-    }) => completeTasks(assistantId, args.ids, args.action),
+      cascade?: boolean;
+    }) => completeTasks(assistantId, args.ids, args.action, args.cascade),
     onSuccess: (result: { suggestions: string[]; messages: string[] }) => {
       for (const message of [
         ...(result.messages ?? []),
@@ -188,6 +191,16 @@ export function useTaskMutations(assistantId: string) {
     ...options("tasks_batch"),
   });
 
+  const toProject = useMutation({
+    mutationFn: (taskId: string) => convertTaskToProject(assistantId, taskId),
+    ...options("tasks_to_project"),
+  });
+  const toTask = useMutation({
+    mutationFn: (projectId: string) =>
+      convertProjectToTask(assistantId, projectId),
+    ...options("tasks_to_task"),
+  });
+
   return {
     create,
     update,
@@ -197,6 +210,8 @@ export function useTaskMutations(assistantId: string) {
     restore,
     saveProject,
     batch,
+    toProject,
+    toTask,
   };
 }
 

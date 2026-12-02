@@ -241,7 +241,9 @@ export function OutlineView({
                 }
               },
               onDragLeave: () =>
-                setDropOn((current) => (current === item.task.id ? null : current)),
+                setDropOn((current) =>
+                  current === item.task.id ? null : current,
+                ),
               onDrop: (event) => {
                 event.preventDefault();
                 setDropOn(null);
@@ -251,7 +253,9 @@ export function OutlineView({
                   onMove({
                     ids: [dragged],
                     parent_id: item.task.parentId,
-                    ...(item.task.parentId ? {} : { project: item.task.projectId }),
+                    ...(item.task.parentId
+                      ? {}
+                      : { project: item.task.projectId }),
                     after_id: item.task.id,
                   });
                 }
