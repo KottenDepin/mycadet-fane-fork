@@ -21,7 +21,8 @@ Decisions already made, which this doc does not reopen:
   2. Integrate Tasks into the iPhone app: T2m, the same Tasks view with a
      mobile layout.
   3. Calendars and hours: T4a, after the Tasks views (decided 2026-12-01).
-  4. iPhone widget: T5.
+  4. iPhone widget: T5, with in parallel an iPhone **Shortcut** "Add task
+     to Cadet" that drops a task into the Inbox (§7.2b, added 2026-12-02).
   5. Mac widget: T7, later.
 
   T4b planning (build/end your day), T3 capture and T6 automations come
@@ -964,6 +965,34 @@ collapsed rail). Code: `clients/web/src/domains/tasks/`, strings in the
 - **Code reuse for later:** the snapshot/outbox `Codable` models and row
   views are written so they can move into a small Swift package that the
   Mac widget (T7) shares.
+
+### 7.2b iPhone Shortcut: "Add task to Cadet" (with T5)
+
+Decided 2026-12-02: when the iPhone app ships, an Apple Shortcuts action
+creates a task card in parallel with the widget. The task always lands in
+the **Inbox** (no project, duration or deadline needed), to be triaged
+there like any quick capture.
+
+- **What the guardian gets:** an "Add task to Cadet" action in the
+  Shortcuts app, usable from Siri ("Add a task in Cadet"), the Action
+  button, Control Center, the Share sheet (shared text or a link becomes
+  the title, the URL a task link) and the guardian's own automations.
+  Parameters: title (asked if empty), optional notes. Nothing else, so it
+  stays a one-step capture.
+- **How:** an `AddTaskIntent` (App Intents, iOS 17+) exposed through an
+  `AppShortcutsProvider`, so it appears without setup. Like the widget tick
+  it does not call the assistant itself: it appends a `create` action to the
+  same App Group outbox (§6.3), shows "Added to your Cadet Inbox" and ends.
+  The app drains it on the next foreground (or background refresh) with
+  `POST /todo/tasks` (`source: "shortcut"`). It therefore works offline and
+  needs no token in the extension.
+- **Outbox change:** `op` gains `"create"` with `{ title, notes?, url? }`
+  and a client id, so a retried drain never creates the task twice.
+  `source` gains `shortcut` on tasks.
+- **Open point:** if the iPhone app's native layer later holds an
+  assistant token, the intent can post straight away instead of waiting
+  for the app to open; the outbox stays as the offline fallback.
+- The Mac gets the same action later with the Mac widget (T7), if useful.
 
 ### 7.3 Mac widget (T7, later)
 
