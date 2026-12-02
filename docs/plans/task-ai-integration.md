@@ -20,11 +20,11 @@ to brief, and keeps it in step with the calendar.
 
 ## 2. What Cadet knows without being asked (awareness)
 
-| Signal                                                                      | How                                                                              | Cost                            |
-| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------- |
-| Today at a glance: overdue count, today's top 3, Inbox count, next deadline | A small injector (like `task-progress`) adds 3–5 lines to each turn's context    | ~80 tokens per turn; switchable |
-| Full lists                                                                  | `todo_list` when the conversation is about work or plans                         | On demand                       |
-| Who and what a task is about                                                | Task links (email, conversation) and memory: "the deck for Brian" finds the task | On demand                       |
+| Signal                                                                      | How                                                                                                                      | Cost                                       |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------ |
+| Today at a glance: overdue count, today's top 3, Inbox count, next deadline | A small injector (like `task-progress`) adds 3–5 lines, **only when the conversation is about work and plans** (decided) | ~80 tokens on those turns only; switchable |
+| Full lists                                                                  | `todo_list` when the conversation is about work or plans                                                                 | On demand                                  |
+| Who and what a task is about                                                | Task links (email, conversation) and memory: "the deck for Brian" finds the task                                         | On demand                                  |
 
 With this, Cadet can answer "what should I do now?" or notice "you said
 you'd send the deck to Brian; it's due tomorrow and not started" in any
@@ -32,9 +32,13 @@ conversation, not only after loading the Tasks skill.
 
 ## 3. Capture (T3): getting things into the Inbox
 
-- **From chat**: when the guardian commits to something ("I'll send it on
-  Friday"), Cadet offers a task card (title, project guess, deadline);
-  accepted tasks land in the Inbox with whatever fields are known.
+- **From chat** (decided): when the guardian commits to something ("I'll
+  send it on Friday"), Cadet captures it silently into the Inbox as **to
+  confirm** (title, project guess, deadline, a link to the conversation), with
+  no card in the chat. In the Inbox such tasks carry Confirm and Discard;
+  until confirmed they stay out of Today, Next 7 days, boards and planning.
+  Needs one new field on tasks (`pending_confirmation`), a schema step in the
+  plugin's own database.
 - **From email**: "Make this a task" on an email (or asked in chat) creates a
   task linked to the message and thread.
 - **From the briefing**: any briefing item can be turned into a task.
@@ -158,12 +162,13 @@ A1 is small and immediately useful; it could come before the iPhone work.
 
 ## 8. Questions
 
-1. **Awareness in every turn**: worth ~80 tokens per turn, or only when the
-   conversation is about work and plans?
-2. **Capture from chat**: offer a card each time a commitment is detected,
-   or collect them silently in the Inbox and mention them in the briefing?
+1. ~~Awareness in every turn~~ Decided: only when the conversation is about
+   work and plans (§2).
+2. ~~Capture from chat~~ Decided: captured silently into the Inbox as "to
+   confirm" (§3).
 3. ~~Briefing and Build your day~~ Decided: separate (§5b).
 4. **Meetings in Today**: show calendar events between tasks, or keep the
    task lists pure and show meetings only in the briefing and planning?
-5. **Order**: A1 (awareness + briefing) before the iPhone Tasks view, or
-   keep the roadmap order?
+5. ~~Order~~ Decided: A1 (awareness + briefing) goes before the iPhone Tasks
+   view unless the Cadet iPhone app ships first; the order follows the app
+   release.
