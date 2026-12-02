@@ -229,3 +229,29 @@ export interface MoveRequest {
   before_id?: string;
   after_id?: string;
 }
+
+/** A calendar event shown beside today's tasks (read-only; not a task). */
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  /** ISO instants; null for all-day events. */
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  /** Busy (solid) vs free or tentative (lighter). */
+  blocking: boolean;
+  provider: "google" | "outlook";
+  account: string;
+}
+
+export interface CalendarDay {
+  date: string;
+  timeZone: string;
+  events: CalendarEvent[];
+  accounts: { provider: "google" | "outlook"; account: string }[];
+  errors: {
+    provider: "google" | "outlook";
+    account: string;
+    message: string;
+  }[];
+}

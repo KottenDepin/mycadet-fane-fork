@@ -6,6 +6,7 @@ import { useActiveAssistantId } from "@/assistant/use-active-assistant-id";
 import { DetailDrawer, MobileDetailOverlay } from "@/components/detail-drawer";
 import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
+import { CalendarDayView } from "@/domains/tasks/components/calendar-day-view";
 import { ProjectsOutline } from "@/domains/tasks/components/projects-outline";
 import { TaskDetailPanel } from "@/domains/tasks/components/task-detail-panel";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
@@ -16,6 +17,7 @@ import {
 } from "@/domains/tasks/components/tasks-sidebar";
 import {
   useBoard,
+  useCalendarToday,
   usePriorityLevels,
   useProjects,
   useTaskDetail,
@@ -96,6 +98,9 @@ export function TasksPage() {
   );
   const board = useBoard(assistantId, viewName === null ? boardTab : null);
   const detail = useTaskDetail(assistantId, selectedTaskId);
+  // Today shows the day's meetings beside the tasks (events, never tasks).
+  const showCalendar = section === "today" && !query;
+  const calendar = useCalendarToday(assistantId, showCalendar);
   const [searchDraft, setSearchDraft] = useState(query);
 
   const setParam = useCallback(
@@ -323,7 +328,20 @@ export function TasksPage() {
         {showQuickAdd ? (
           <QuickAdd onAdd={quickAdd} placeholder={t("quickAdd.placeholder")} />
         ) : null}
-        {renderBody()}
+        {showCalendar ? (
+          <div className="flex min-h-0 flex-col gap-6 lg:flex-row lg:items-start">
+            <div className="min-w-0 flex-1">{renderBody()}</div>
+            <aside className="w-full shrink-0 lg:w-72">
+              <CalendarDayView
+                day={calendar.data}
+                isLoading={calendar.isLoading}
+                isError={calendar.isError}
+              />
+            </aside>
+          </div>
+        ) : (
+          renderBody()
+        )}
       </main>
     </div>
   );

@@ -148,5 +148,13 @@
     "hours": "{h} 小時",
     "minutes": "{m} 分鐘",
     "hoursMinutes": "{h} 小時 {m} 分鐘"
+  },
+  "calendar": {
+    "title": "今日行事曆",
+    "notConnected": "尚未連結行事曆。連結 Google 或 Outlook 即可在此查看今天的會議。",
+    "empty": "今天沒有會議。",
+    "untitled": "（無標題）",
+    "loadError": "無法載入今日行事曆。",
+    "partialError": "部分行事曆無法讀取：{accounts}"
   }
 }

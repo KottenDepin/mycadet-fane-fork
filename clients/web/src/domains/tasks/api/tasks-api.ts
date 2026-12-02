@@ -4,6 +4,7 @@
  * on a non-2xx answer, so mutations can toast it as is.
  */
 import {
+  todoCalendarTodayGet,
   todoPrioritylevelsGet,
   todoProjectsByIdTotaskPost,
   todoTasksByIdToprojectPost,
@@ -28,6 +29,7 @@ import {
 
 import type {
   BoardResult,
+  CalendarDay,
   MoveRequest,
   NewTask,
   PriorityLevel,
@@ -102,6 +104,14 @@ export function fetchBoard(
       throwOnError: false,
     }),
     "Failed to load the board.",
+  );
+}
+
+/** Today's events from the connected calendars (read-only; not tasks). */
+export function fetchCalendarToday(assistantId: string): Promise<CalendarDay> {
+  return unwrap(
+    todoCalendarTodayGet({ path: path(assistantId), throwOnError: false }),
+    "Failed to load the calendar.",
   );
 }
 

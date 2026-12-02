@@ -24,6 +24,8 @@ import type {
 } from "../../../../runtime/routes/types.js";
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
+import { readCalendarDay } from "./calendar-day.js";
+import { isLocalDate } from "./dates.js";
 import { resolveTodoClock } from "./clock.js";
 import { notifyTasksChanged } from "./notify.js";
 import {
@@ -758,5 +760,29 @@ export const ROUTES: RouteDefinition[] = [
     tags: ["tasks"],
     responseBody: Loose,
     handler: guarded(() => buildTasksWidgetSnapshot()),
+  },
+  {
+    operationId: "getTodoCalendarToday",
+    endpoint: "todo/calendar/today",
+    method: "GET",
+    policy: READ,
+    summary:
+      "Read-only events of the task day from the primary calendar of each connected Google and Outlook account (events are not tasks)",
+    tags: ["tasks"],
+    queryParams: [
+      {
+        name: "date",
+        description: "Local date YYYY-MM-DD (default: the task day)",
+      },
+    ],
+    responseBody: Loose,
+    handler: guarded((args) => {
+      const clock = resolveTodoClock();
+      const date = args.queryParams?.date;
+      return readCalendarDay(
+        date && isLocalDate(date) ? date : clock.today,
+        clock.timeZone,
+      );
+    }),
   },
 ];

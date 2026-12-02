@@ -129,12 +129,32 @@ unused blocks are removed from the calendar.
 
 **Read (from T4a):**
 
-- Today and Next 7 days show the day's meetings as read-only rows between
-  tasks, so the list reads as the real day.
+- Events are not tasks (decided 2026-12-02): they never appear as rows in
+  the task lists. Today shows a separate, read-only **Today's calendar**
+  beside the list (built; see §6a). Next 7 days stays tasks only.
 - Free time per day (calendars marked "counts as busy", inside the project
   hours) drives overload warnings and planning.
 - A task can be linked to an event ("prepare for Thursday's board meeting"):
   its deadline follows the event.
+
+### 6a. Today's calendar (built 2026-12-02)
+
+- Route `GET todo/calendar/today` (plugin `src/calendar-day.ts`) reads the
+  primary calendar of every connected Google and Outlook account through the
+  assistant's OAuth connections, for the task day in the guardian's time
+  zone. No new scopes: Google `calendar.readonly`, Microsoft `Calendars.Read`
+  were already granted.
+- Each event is classified: **blocking** (busy, accepted) drawn solid;
+  **non-blocking** (free, tentative, not answered) drawn lighter; cancelled
+  and declined events are dropped. All-day events sit above the grid.
+- One failing account does not hide the others (a warning names it). With
+  no calendar connected, the panel says how to connect one.
+- The web app caches it apart from the task queries (task edits do not
+  re-read the calendars) and refreshes it every 5 minutes.
+- Until the calendar settings (T4a) exist, every connected account's primary
+  calendar is shown; T4a will let the guardian choose which calendars.
+- This hour grid is the read-only base for the timebox column of Plan my day
+  (§5b).
 
 **Write (T4b, Cadet's own blocks only):**
 
@@ -167,8 +187,8 @@ A1 is small and immediately useful; it could come before the iPhone work.
 2. ~~Capture from chat~~ Decided: captured silently into the Inbox as "to
    confirm" (§3).
 3. ~~Briefing and Build your day~~ Decided: separate (§5b).
-4. **Meetings in Today**: show calendar events between tasks, or keep the
-   task lists pure and show meetings only in the briefing and planning?
+4. ~~Meetings in Today~~ Decided: events are not tasks; Today shows a
+   separate read-only calendar of the day (§6a).
 5. ~~Order~~ Decided: A1 (awareness + briefing) goes before the iPhone Tasks
    view unless the Cadet iPhone app ships first; the order follows the app
    release.

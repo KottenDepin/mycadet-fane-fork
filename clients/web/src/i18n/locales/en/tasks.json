@@ -148,5 +148,13 @@
     "hours": "{h, plural, one {# hr} other {# hrs}}",
     "minutes": "{m} min",
     "hoursMinutes": "{h} hr {m} min"
+  },
+  "calendar": {
+    "title": "Today's calendar",
+    "notConnected": "No calendar connected. Connect Google or Outlook to see today's meetings here.",
+    "empty": "No meetings today.",
+    "untitled": "(No title)",
+    "loadError": "Could not load today's calendar.",
+    "partialError": "Some calendars could not be read: {accounts}"
   }
 }

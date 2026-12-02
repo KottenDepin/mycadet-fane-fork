@@ -17,6 +17,7 @@ import {
   createTasks,
   deleteTask,
   fetchBoard,
+  fetchCalendarToday,
   fetchPriorityLevels,
   fetchProjects,
   fetchTaskDetail,
@@ -62,6 +63,21 @@ export function useBoard(assistantId: string, projectId: string | null) {
     queryFn: () => fetchBoard(assistantId, projectId!),
     enabled: !!projectId,
     staleTime: 5_000,
+  });
+}
+
+/**
+ * Today's calendar events. Kept outside the Tasks query root so task edits
+ * do not refetch the calendar providers; refreshed every 5 minutes.
+ */
+export function useCalendarToday(assistantId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["todoCalendar", assistantId, "today"],
+    queryFn: () => fetchCalendarToday(assistantId),
+    enabled,
+    staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
+    retry: false,
   });
 }
 
