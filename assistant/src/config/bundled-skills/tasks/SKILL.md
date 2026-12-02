@@ -24,8 +24,9 @@ The guardian's task list lives in Cadet. It is not synced with Google Tasks, App
 
 ## Model
 
-- **Projects** hold tasks. There is always an **Inbox**; a task created without a project lands there. Each project can be shown as an outline or as a board (status columns, or custom columns that each map to a status).
-- **Tasks nest**: any task can have subtasks, to any depth. A task with subtasks is a summary task; its progress is derived from its children.
+- **Projects** hold tasks. A task created without a project lands in the **Inbox** project. The **Outline** shows every project as a tree; **Boards** show only the lowest level of tasks (tasks without subtasks), in status or custom columns.
+- **Inbox = triage.** A task stays in the Inbox view until it has a project, a duration (`estimate_minutes`), a deadline (`due_on`; a repeating task's schedule counts) and a priority. Summary tasks and Someday ideas only need a title and a project. When you create a task, fill what the guardian told you and mention what is still missing.
+- **Tasks nest**: any task can have subtasks, to any depth. A task with subtasks is a summary task; its progress is derived from its children. **Closing a summary task is deliberately hard**: `todo_complete` refuses while it has open subtasks unless `cascade: true`, which closes them all. Only pass it after the guardian explicitly confirms.
 - **Statuses**: `todo`, `in_progress`, `waiting`, `done`, `cancelled`. Use `todo_update` for the first three and `todo_complete` to finish, cancel or reopen.
 - **Two dates, Sunsama-style**: `do_on` is when the guardian plans to work on it (drives **Today**); `due_on` (+ optional `due_time`) is a real deadline. "I'll do it tomorrow" → `do_on: tomorrow`. "It's due Friday" → `due_on: friday`. Do not invent deadlines.
 - **Priority is the guardian's own scale** (e.g. ASAP / NEXT / NORM, or High / Medium / Low). Call `todo_priority_scale` with no arguments to read it, and use the guardian's words for levels. Never assume a fixed High/Medium/Low.

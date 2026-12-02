@@ -1602,7 +1602,9 @@ export function completeTasks(
 ): CompleteTasksResult {
   const ctx = ctxOf(opts);
   const action = input.action ?? "complete";
-  const cascade = input.cascade ?? true;
+  // Closing a summary task is deliberately hard: with open subtasks it
+  // needs an explicit `cascade: true` (the guardian confirmed closing them).
+  const cascade = input.cascade === true;
   return ctx.db.transaction(() => {
     const result: CompleteTasksResult = {
       changed: [],
@@ -1665,6 +1667,14 @@ export function completeTasks(
       if (!isOpenStatus(task.status)) {
         result.changed.push(task);
         continue;
+      }
+      const openBelow = subtreeOf(ctx, task.id).filter((d) =>
+        isOpenStatus(d.task.status),
+      ).length;
+      if (openBelow > 0 && !cascade) {
+        throw new TodoInputError(
+          `"${task.title}" has ${openBelow} open subtask(s). Close them first, or confirm with the guardian and call again with cascade: true to close them all.`,
+        );
       }
       ctx.db
         .update(todoTasks)

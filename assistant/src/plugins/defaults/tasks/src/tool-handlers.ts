@@ -139,7 +139,7 @@ export const todoCreateInputSchema = z.object({
 
 export const todoListInputSchema = z.object({
   view: nullAsOmitted(z.enum(VIEW_NAMES)).describe(
-    "today (default), upcoming, overdue, inbox, project, search, completed, waiting, someday.",
+    "today (default), upcoming (next days), overdue, inbox (tasks missing project, duration, deadline or priority), outline (every project with its task tree), project, search, completed, waiting, someday.",
   ),
   project: optString.describe(
     "Project name or id (required for view=project; filters other views).",
@@ -224,7 +224,7 @@ export const todoCompleteInputSchema = z.object({
     "complete (default), reopen, cancel, or skip_occurrence for a repeating task.",
   ),
   cascade: nullAsOmitted(z.boolean()).describe(
-    "Also close open subtasks (default true).",
+    "Required to close a task that still has open subtasks: closes them all. Ask the guardian first.",
   ),
 });
 
@@ -608,7 +608,7 @@ export function executeTodoProjectList(
     for (const project of projects) {
       const view = listView(
         {
-          view: project.isInbox ? "inbox" : "project",
+          view: "project",
           project: project.id,
           limit: 500,
         },

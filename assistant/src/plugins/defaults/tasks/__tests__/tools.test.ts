@@ -99,7 +99,14 @@ describe("todo_* tools", () => {
     expect(upcoming.content).toContain("Fri 4 Dec");
     expect(upcoming.content).toContain("Ship v1");
 
-    const done = await executeTodoComplete({ ids: [shipId] }, context, opts);
+    const refused = await executeTodoComplete({ ids: [shipId] }, context, opts);
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toContain("1 open subtask");
+    const done = await executeTodoComplete(
+      { ids: [shipId], cascade: true },
+      context,
+      opts,
+    );
     expect(done.content).toContain("complete: 1 task(s)");
 
     const detail = await executeTodoGet({ id: shipId }, context, opts);

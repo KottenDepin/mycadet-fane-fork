@@ -68,7 +68,7 @@ describe("tasks routes", () => {
         source: "widget",
         skip_missing: true,
         ops: [
-          { op: "complete", ids: [parentId] },
+          { op: "complete", ids: [parentId], cascade: true },
           { op: "complete", ids: ["tsk_gone"] },
         ],
       },

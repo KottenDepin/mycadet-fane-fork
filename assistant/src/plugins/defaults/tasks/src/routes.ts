@@ -269,16 +269,12 @@ export const ROUTES: RouteDefinition[] = [
     endpoint: "todo/projects/:id/board",
     method: "GET",
     policy: READ,
-    summary: "Get a project's board",
+    summary:
+      'Get a board (lowest-level tasks only); id "all" for every project',
     tags: ["tasks"],
-    pathParams: [{ name: "id" }],
-    queryParams: [{ name: "includeSubtasks", schema: { type: "boolean" } }],
+    pathParams: [{ name: "id", description: 'Project id or name, or "all"' }],
     responseBody: Loose,
-    handler: guarded((args) =>
-      projectBoard(pathParam(args, "id"), {
-        includeSubtasks: bool(args.queryParams?.includeSubtasks),
-      }),
-    ),
+    handler: guarded((args) => projectBoard(pathParam(args, "id"))),
   },
   {
     operationId: "getTodoTask",

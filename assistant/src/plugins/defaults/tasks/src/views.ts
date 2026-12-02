@@ -38,6 +38,7 @@ export const VIEW_NAMES = [
   "upcoming",
   "overdue",
   "inbox",
+  "outline",
   "project",
   "search",
   "completed",
@@ -61,7 +62,28 @@ export interface TaskSummary {
   previewOn: string | null;
   parentTitle: string | null;
   hasEmailLink: boolean;
+  /** The task has subtasks (a summary task): no tick-off from lists. */
+  hasChildren: boolean;
+  /** Open subtasks anywhere below it. */
+  openDescendants: number;
+  /** Required fields still empty; non-empty means the task is in Inbox. */
+  missing: MissingField[];
 }
+
+/**
+ * Fields a task needs before it leaves the Inbox (triage). Summary tasks and
+ * Someday ideas only need a title and a project; everything else also needs
+ * a duration, a deadline (a repeating task's schedule counts) and a
+ * priority.
+ */
+export const MISSING_FIELDS = [
+  "title",
+  "project",
+  "duration",
+  "deadline",
+  "priority",
+] as const;
+export type MissingField = (typeof MISSING_FIELDS)[number];
 
 export interface ViewGroup {
   key: string;
@@ -210,7 +232,47 @@ function summarize(s: Snapshot, t: TaskRow, depth = 0): TaskSummary {
     hasEmailLink:
       s.emailTaskIds.has(t.id) ||
       (!!t.seriesId && s.emailSeriesIds.has(t.seriesId)),
+    hasChildren: kids.length > 0,
+    openDescendants: openDescendants(s, t.id),
+    missing: missingFields(s, t),
   };
+}
+
+function openDescendants(s: Snapshot, id: string): number {
+  let n = 0;
+  for (const child of s.children.get(id) ?? []) {
+    if (isOpenStatus(child.status)) {
+      n += 1;
+    }
+    n += openDescendants(s, child.id);
+  }
+  return n;
+}
+
+function missingFields(s: Snapshot, t: TaskRow): MissingField[] {
+  const out: MissingField[] = [];
+  if (!t.title.trim()) {
+    out.push("title");
+  }
+  if (s.projects.get(t.projectId)?.isInbox) {
+    out.push("project");
+  }
+  const isSummary = (s.children.get(t.id) ?? []).length > 0;
+  if (t.someday || isSummary) {
+    return out;
+  }
+  if (t.estimateMinutes === null) {
+    out.push("duration");
+  }
+  const repeating =
+    !!t.seriesId && isSeriesActive(s.series.get(t.seriesId) ?? null);
+  if (!t.dueOn && !repeating) {
+    out.push("deadline");
+  }
+  if (!t.priorityLevelId) {
+    out.push("priority");
+  }
+  return out;
 }
 
 /** Open, scheduled-able tasks: not done, not Someday. */
@@ -429,18 +491,52 @@ export function listView(
       ];
       break;
     }
-    case "inbox":
+    case "inbox": {
+      // Triage: open tasks with a required field still empty.
+      const items = applyFilters(
+        s,
+        s.tasks.filter(
+          (t) =>
+            isOpenStatus(t.status) &&
+            keepDepth(t) &&
+            missingFields(s, t).length > 0,
+        ),
+        params,
+      ).sort((a, b) => b.createdAt - a.createdAt);
+      groups = [
+        {
+          key: "inbox",
+          title: "Inbox",
+          items: items.map((t) => summarize(s, t)),
+        },
+      ];
+      break;
+    }
+    case "outline": {
+      // Every project as a top-level node holding its task tree.
+      const projects = [...s.projects.values()]
+        .filter((p) => p.archivedAt === null)
+        .sort(
+          (a, b) => b.isInbox - a.isInbox || (a.sortKey < b.sortKey ? -1 : 1),
+        );
+      const visible = (t: TaskRow) =>
+        params.includeDone || isOpenStatus(t.status);
+      groups = projects.map((project) => ({
+        key: project.id,
+        title: project.name,
+        items: outline(
+          s,
+          s.tasks.filter((t) => t.projectId === project.id && !t.parentId),
+          visible,
+        ),
+      }));
+      break;
+    }
     case "project": {
-      const project =
-        params.view === "inbox"
-          ? [...s.projects.values()].find((p) => p.isInbox)!
-          : params.project
-            ? findProjectIn(s, params.project)
-            : (() => {
-                throw new TodoInputError(
-                  'view "project" needs a project name or id.',
-                );
-              })();
+      if (!params.project) {
+        throw new TodoInputError('view "project" needs a project name or id.');
+      }
+      const project = findProjectIn(s, params.project);
       const roots = s.tasks.filter(
         (t) => t.projectId === project.id && !t.parentId,
       );
@@ -593,19 +689,21 @@ export interface BoardColumn {
 }
 
 /**
- * A project's board: one column per status (Cancelled hidden) or the
- * project's custom columns. Top-level tasks only unless `includeSubtasks`.
- * Done cards are limited to the last 30 days.
+ * A board: one column per status (Cancelled hidden) or the project's custom
+ * columns. Only the lowest level of tasks appears (tasks without subtasks),
+ * so a card is always something to do; its parent shows as a breadcrumb.
+ * `projectRef` null (or "all") gives one board across every project, with
+ * status columns. Done cards are limited to the last 30 days.
  */
 export function projectBoard(
-  projectRef: string,
-  params: { includeSubtasks?: boolean } = {},
+  projectRef: string | null,
   opts: TodoStoreOptions = {},
-): { project: ProjectRow; columns: BoardColumn[] } {
+): { project: ProjectRow | null; columns: BoardColumn[] } {
   const s = snapshot(opts);
-  const project = findProjectIn(s, projectRef);
+  const project =
+    projectRef && projectRef !== "all" ? findProjectIn(s, projectRef) : null;
   const custom =
-    project.boardMode === "custom" ? listBoardColumns(project.id, opts) : [];
+    project?.boardMode === "custom" ? listBoardColumns(project.id, opts) : [];
   const columns: BoardColumn[] = custom.length
     ? custom.map((c) => ({
         key: c.id,
@@ -629,9 +727,9 @@ export function projectBoard(
   const cards = s.tasks
     .filter(
       (t) =>
-        t.projectId === project.id &&
+        (!project || t.projectId === project.id) &&
         !t.someday &&
-        (params.includeSubtasks || !t.parentId) &&
+        (s.children.get(t.id) ?? []).length === 0 &&
         (isOpenStatus(t.status) ||
           (t.status === "done" && (t.completedAt ?? 0) >= doneSince)),
     )

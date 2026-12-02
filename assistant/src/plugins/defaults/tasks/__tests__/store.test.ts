@@ -102,7 +102,15 @@ describe("tasks store", () => {
       total: 2,
     });
 
-    const result = completeTasks({ ids: [root.id] }, assistant, opts);
+    // A summary task with open subtasks is refused without cascade.
+    expect(() => completeTasks({ ids: [root.id] }, assistant, opts)).toThrow(
+      /3 open subtask/,
+    );
+    const result = completeTasks(
+      { ids: [root.id], cascade: true },
+      assistant,
+      opts,
+    );
     expect(result.changed[0]!.status).toBe("done");
     expect(
       listView({ view: "project", project: "Launch" }, opts).groups[0]!.items,
@@ -238,7 +246,7 @@ describe("tasks store", () => {
       assistant,
       opts,
     );
-    const result = completeTasks({ ids: [first.id] }, assistant, opts);
+    const result = completeTasks({ ids: [first.id], cascade: true }, assistant, opts);
     expect(result.createdInstances).toHaveLength(1);
     const next = result.createdInstances[0]!;
     expect(next.doOn).toBe("2026-12-08");
@@ -444,14 +452,14 @@ describe("tasks store", () => {
       /under itself/,
     );
     moveTasks({ ids: [c], column: "in progress" }, assistant, opts);
-    const board = projectBoard("Home", {}, opts);
+    const board = projectBoard("Home", opts);
     expect(
       board.columns
         .find((col) => col.status === "in_progress")!
         .items.map((i) => i.task.title),
     ).toEqual(["C"]);
-    moveTasks({ ids: [a], column: "done" }, assistant, opts);
-    expect(getTaskDetail(a, opts).task.status).toBe("done");
+    moveTasks({ ids: [b], column: "done" }, assistant, opts);
+    expect(getTaskDetail(b, opts).task.status).toBe("done");
 
     upsertProject(
       {
@@ -482,6 +490,115 @@ describe("tasks store", () => {
     expect(restoreTask(created[0]!.id, assistant, opts).restored).toBe(2);
     expect(listView({ view: "inbox" }, opts).total).toBe(2);
     expect(clearOriginConversation("conv-1", opts)).toBe(2);
+  });
+
+  test("inbox lists tasks missing project, duration, deadline or priority", () => {
+    const opts = setup();
+    upsertProject({ name: "Work" }, opts);
+    createTasks(
+      {
+        tasks: [
+          { title: "No project" },
+          { title: "Parked idea", someday: true },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    createTasks(
+      {
+        project: "Work",
+        tasks: [
+          {
+            title: "Complete",
+            dueOn: "friday",
+            priority: "high",
+            estimateMinutes: 30,
+          },
+          { title: "No duration", dueOn: "friday", priority: "high" },
+          { title: "Parked at work", someday: true },
+          {
+            title: "Weekly sync",
+            recurrence: "FREQ=WEEKLY",
+            priority: "low",
+            estimateMinutes: 15,
+          },
+          {
+            title: "Summary",
+            subtasks: [
+              {
+                title: "Leaf",
+                dueOn: "friday",
+                priority: "low",
+                estimateMinutes: 5,
+              },
+            ],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const inbox = listView({ view: "inbox" }, opts).groups[0]!.items;
+    const byTitle = new Map(inbox.map((i) => [i.task.title, i.missing]));
+    expect([...byTitle.keys()].sort()).toEqual([
+      "No duration",
+      "No project",
+      "Parked idea",
+    ]);
+    expect(byTitle.get("No project")).toEqual([
+      "project",
+      "duration",
+      "deadline",
+      "priority",
+    ]);
+    expect(byTitle.get("No duration")).toEqual(["duration"]);
+    // A Someday idea only needs a title and a project.
+    expect(byTitle.get("Parked idea")).toEqual(["project"]);
+  });
+
+  test("outline holds every project as a node; boards show only leaf tasks", () => {
+    const opts = setup();
+    createTasks(
+      {
+        project: "Launch",
+        createProject: true,
+        tasks: [
+          {
+            title: "Deck",
+            subtasks: [{ title: "Outline" }, { title: "Numbers" }],
+          },
+          { title: "Solo" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const outline = listView({ view: "outline" }, opts);
+    expect(outline.groups.map((g) => g.title)).toEqual(["Inbox", "Launch"]);
+    expect(
+      outline.groups[1]!.items.map(
+        (i) =>
+          `${i.depth}:${i.task.title}:${i.hasChildren}:${i.openDescendants}`,
+      ),
+    ).toEqual([
+      "0:Deck:true:2",
+      "1:Outline:false:0",
+      "1:Numbers:false:0",
+      "0:Solo:false:0",
+    ]);
+    const cards = (board: ReturnType<typeof projectBoard>) =>
+      board.columns.flatMap((c) => c.items.map((i) => i.task.title)).sort();
+    expect(cards(projectBoard("Launch", opts))).toEqual([
+      "Numbers",
+      "Outline",
+      "Solo",
+    ]);
+    expect(cards(projectBoard("all", opts))).toEqual([
+      "Numbers",
+      "Outline",
+      "Solo",
+    ]);
   });
 
   test("invalid input gives fixable messages", () => {

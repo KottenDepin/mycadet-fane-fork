@@ -77,12 +77,15 @@ export function formatSummaryLine(
   for (const l of item.labels) {
     parts.push(`@${l}`);
   }
+  if (item.missing.length) {
+    parts.push(`missing: ${item.missing.join(", ")}`);
+  }
   return `${"  ".repeat(item.depth)}${parts.join(" · ")}`;
 }
 
 export function formatView(result: ViewResult, timeZone?: string): string {
   const lines: string[] = [];
-  const outline = result.view === "project" || result.view === "inbox";
+  const outline = result.view === "project" || result.view === "outline";
   for (const group of result.groups) {
     if (!group.items.length && result.view !== "today") {
       continue;

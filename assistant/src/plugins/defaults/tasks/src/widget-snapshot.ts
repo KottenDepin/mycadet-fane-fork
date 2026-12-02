@@ -115,7 +115,7 @@ export function buildTasksWidgetSnapshot(
     .map((p) => {
       const view = listView(
         {
-          view: p.isInbox ? "inbox" : "project",
+          view: "project",
           project: p.id,
           includeSubtasks: false,
           limit: 500,

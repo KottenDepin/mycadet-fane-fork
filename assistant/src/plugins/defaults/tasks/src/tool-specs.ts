@@ -37,7 +37,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_list",
     description:
-      "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox, a project outline, search, completed, waiting or someday. Filter by project, labels or priority.",
+      "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox (tasks still missing a project, duration, deadline or priority), outline (all projects as a tree), a single project, search, completed, waiting or someday. Filter by project, labels or priority.",
     risk: "low",
     schema: todoListInputSchema,
   },
@@ -58,7 +58,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_complete",
     description:
-      "Complete, reopen or cancel tasks (subtasks follow by default), or skip a repeating task's current occurrence. Completing a repeating task creates its next occurrence.",
+      "Complete, reopen or cancel tasks, or skip a repeating task's current occurrence. A task with open subtasks is refused unless cascade is true, which closes them all: confirm with the guardian first. Completing a repeating task creates its next occurrence.",
     risk: "low",
     schema: todoCompleteInputSchema,
   },
