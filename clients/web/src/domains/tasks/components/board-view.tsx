@@ -17,12 +17,15 @@ export interface BoardViewProps {
   onSelect: (taskId: string) => void;
   onToggleDone: (taskId: string, done: boolean) => void;
   onMove: (move: MoveRequest) => void;
+  /** All-projects board: show each card's project. */
+  showProject?: boolean;
 }
 
 const DRAG_TYPE = "application/x-cadet-task";
 
 /**
- * A project's board: one column per status, or the project's custom columns.
+ * A board: one column per status, or the project's custom columns. Only
+ * the lowest level of tasks appears; each card names its parent task.
  * Drag a card onto a column to move it there (dropping on a card places it
  * before that card). Moving into a "done" column completes the task, which
  * also rolls a repeating task forward.
@@ -34,6 +37,7 @@ export function BoardView({
   onSelect,
   onToggleDone,
   onMove,
+  showProject,
 }: BoardViewProps) {
   const { t } = useTranslation("tasks");
   const [overColumn, setOverColumn] = useState<string | null>(null);
@@ -87,6 +91,13 @@ export function BoardView({
             {task.title}
           </Button>
         </div>
+        {item.parentTitle || showProject ? (
+          <span className="truncate pl-6 text-body-small-default text-[var(--content-tertiary)]">
+            {[showProject ? item.project.name : null, item.parentTitle]
+              .filter(Boolean)
+              .join(" › ")}
+          </span>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2 pl-6">
           {item.priority ? (
             <span

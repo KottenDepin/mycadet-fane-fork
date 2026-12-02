@@ -72,7 +72,14 @@ export interface TaskSummary {
   previewOn: string | null;
   parentTitle: string | null;
   hasEmailLink: boolean;
+  /** Has subtasks: a summary task, not ticked off from lists. */
+  hasChildren: boolean;
+  openDescendants: number;
+  /** Required fields still empty (Inbox triage). */
+  missing: MissingField[];
 }
+
+export type MissingField = "title" | "project" | "duration" | "deadline" | "priority";
 
 export interface ViewGroup {
   key: string;
@@ -86,6 +93,7 @@ export type ViewName =
   | "upcoming"
   | "overdue"
   | "inbox"
+  | "outline"
   | "project"
   | "search"
   | "completed"
@@ -120,7 +128,7 @@ export interface Project {
 }
 
 export interface BoardResult {
-  project: Project;
+  project: Project | null;
   columns: BoardColumn[];
 }
 

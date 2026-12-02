@@ -1,5 +1,5 @@
-import { ChevronRight, Mail, Repeat } from "lucide-react";
-import type { KeyboardEvent, ReactNode } from "react";
+import { ChevronRight, Layers, Mail, NotebookText, Repeat } from "lucide-react";
+import type { HTMLAttributes, KeyboardEvent, ReactNode } from "react";
 
 import {
   RELATIVE_DAY_KEYS,
@@ -26,6 +26,34 @@ export interface TaskRowProps {
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   /** Replaces the title (inline title editing). */
   titleSlot?: ReactNode;
+  /** Inbox: show which required fields are still empty. */
+  showMissing?: boolean;
+  /** Outline drag and drop handlers, spread on the row. */
+  dragProps?: HTMLAttributes<HTMLDivElement> & { draggable?: boolean };
+  /** Highlight the row as a drop target. */
+  dropTarget?: boolean;
+}
+
+/** Translation keys for missing fields (literal for the catalog check). */
+export const MISSING_FIELD_KEYS = {
+  title: "missing.title",
+  project: "missing.project",
+  duration: "missing.duration",
+  deadline: "missing.deadline",
+  priority: "missing.priority",
+} as const;
+
+/** "1 hr 30 min", "45 min", "2 hrs". */
+export function formatDuration(
+  minutes: number,
+  t: (key: "duration.hours" | "duration.minutes" | "duration.hoursMinutes", values: Record<string, number>) => string,
+): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) {
+    return t("duration.minutes", { m });
+  }
+  return m ? t("duration.hoursMinutes", { h, m }) : t("duration.hours", { h });
 }
 
 /** A date chip: "Today", "Tomorrow" or "Tue 3 Dec". */
@@ -77,6 +105,9 @@ export function TaskRow({
   onToggleCollapse,
   onKeyDown,
   titleSlot,
+  showMissing,
+  dragProps,
+  dropTarget,
 }: TaskRowProps) {
   const { t } = useTranslation("tasks");
   const task = item.task;
@@ -89,7 +120,9 @@ export function TaskRow({
       data-focused={focused ? "true" : undefined}
       tabIndex={outline ? 0 : -1}
       onKeyDown={onKeyDown}
+      {...dragProps}
       className={cn(
+        dropTarget && "border-b-2 border-[var(--border-active)]",
         "group flex min-h-9 items-center gap-2 rounded-[var(--app-radius-sm,6px)] px-2 py-1 outline-none",
         selected && "bg-[var(--surface-selected,var(--surface-hover))]",
         focused && "ring-1 ring-[var(--border-active)]",
@@ -124,6 +157,14 @@ export function TaskRow({
           aria-hidden
           className="shrink-0 text-[var(--content-tertiary)]"
         />
+      ) : item.hasChildren && !done ? (
+        /* A summary task has no tick box: it is closed from its details,
+           with a confirmation, once its subtasks are handled. */
+        <Layers
+          size={18}
+          aria-label={t("row.summary")}
+          className="shrink-0 text-[var(--content-tertiary)]"
+        />
       ) : (
         <Checkbox
           checked={done}
@@ -144,6 +185,16 @@ export function TaskRow({
             {task.title}
           </Button>
         )}
+        {outline && task.estimateMinutes ? (
+          <span className="rounded-full bg-[var(--tag-bg-neutral)] px-2 text-body-small-default text-[var(--content-secondary)]">
+            {formatDuration(task.estimateMinutes, t)}
+          </span>
+        ) : null}
+        {outline && task.notes ? (
+          <span className="w-full truncate text-body-small-default text-[var(--content-tertiary)]">
+            {task.notes.split("\n")[0]}
+          </span>
+        ) : null}
         {item.parentTitle && !outline ? (
           <span className="truncate text-body-small-default text-[var(--content-tertiary)]">
             {t("row.inParent", { parent: item.parentTitle })}
@@ -200,6 +251,20 @@ export function TaskRow({
             {t("row.progress", {
               done: item.progress.done,
               total: item.progress.total,
+            })}
+          </span>
+        ) : null}
+        {task.notes ? (
+          <NotebookText
+            size={14}
+            aria-label={t("row.hasNotes")}
+            className="text-[var(--content-tertiary)]"
+          />
+        ) : null}
+        {showMissing && item.missing.length ? (
+          <span className="text-body-small-default text-[var(--system-mid-strong,var(--content-secondary))]">
+            {t("missing.label", {
+              fields: item.missing.map((f) => t(MISSING_FIELD_KEYS[f])).join(", "),
             })}
           </span>
         ) : null}

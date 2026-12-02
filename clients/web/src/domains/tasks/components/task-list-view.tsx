@@ -91,6 +91,7 @@ export function TaskListView({
                 showProject={showProject}
                 onSelect={() => onSelect(item.task.id)}
                 onToggleDone={(done) => onToggleDone(item.task.id, done)}
+                showMissing={result.view === "inbox"}
               />
             ))
           )}

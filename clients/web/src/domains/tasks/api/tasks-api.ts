@@ -91,6 +91,7 @@ export function fetchTaskView(
 
 export function fetchBoard(
   assistantId: string,
+  /** A project id, or "all" for every project. */
   projectId: string,
 ): Promise<BoardResult> {
   return unwrap(

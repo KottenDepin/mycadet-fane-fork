@@ -20,6 +20,9 @@ import { Input } from "@mycadet/design-library";
 
 import type { MoveRequest, TaskSummary } from "@/domains/tasks/types";
 
+/** Drag payload type shared by outline rows and project headers. */
+export const OUTLINE_DRAG_TYPE = "application/x-cadet-outline-task";
+
 export interface OutlineViewProps {
   items: TaskSummary[];
   today: string;
@@ -62,6 +65,7 @@ export function OutlineView({
     undefined,
   );
   const [draft, setDraft] = useState("");
+  const [dropOn, setDropOn] = useState<string | null>(null);
   const containerId = useId();
 
   // Keep keyboard focus on the focused row across refetches.
@@ -223,6 +227,36 @@ export function OutlineView({
               onToggleCollapse(item.task.id, !item.task.collapsed)
             }
             onKeyDown={(event) => handleKeyDown(event, index)}
+            dropTarget={dropOn === item.task.id}
+            dragProps={{
+              draggable: editingId !== item.task.id,
+              onDragStart: (event) => {
+                event.dataTransfer.setData(OUTLINE_DRAG_TYPE, item.task.id);
+                event.dataTransfer.effectAllowed = "move";
+              },
+              onDragOver: (event) => {
+                if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
+                  event.preventDefault();
+                  setDropOn(item.task.id);
+                }
+              },
+              onDragLeave: () =>
+                setDropOn((current) => (current === item.task.id ? null : current)),
+              onDrop: (event) => {
+                event.preventDefault();
+                setDropOn(null);
+                const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
+                if (dragged && dragged !== item.task.id) {
+                  // Drop on a task: sit right after it, at its level, in its project.
+                  onMove({
+                    ids: [dragged],
+                    parent_id: item.task.parentId,
+                    ...(item.task.parentId ? {} : { project: item.task.projectId }),
+                    after_id: item.task.id,
+                  });
+                }
+              },
+            }}
             titleSlot={
               editingId === item.task.id
                 ? draftInput(
@@ -278,9 +312,6 @@ export function OutlineView({
           />
         )}
       </div>
-      <p className="px-2 pt-2 text-body-small-default text-[var(--content-tertiary)]">
-        {t("outline.shortcuts")}
-      </p>
     </div>
   );
 }
