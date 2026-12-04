@@ -40,40 +40,37 @@ const embedWithBackendCalls: Array<{
   options: unknown;
 }> = [];
 
-mock.module(
-  "../../../../../persistence/embeddings/embedding-backend.js",
-  () => ({
-    getMemoryBackendStatus: async () => ({
-      enabled: true,
-      degraded: false,
-      provider: "local",
-      model: "test-model",
-      reason: null,
-    }),
-    embedWithBackend: async (
-      _config: unknown,
-      inputs: unknown[],
-      options?: unknown,
-    ) => {
-      embedWithBackendCalls.push({ inputs, options });
-      // Return a dense vector matching the test config's vectorSize (4).
-      return {
-        provider: "local" as const,
-        model: "test-model",
-        vectors: inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
-      };
-    },
-    generateSparseEmbedding: (text: string) => ({
-      indices: [text.length % 100],
-      values: [1],
-    }),
-    durableEmbeddingCacheExtras: () => [],
-    // Other exports from the real module — stubbed so adjacent imports
-    // (e.g. via transitive `db.ts` → `indexer.ts`) don't crash on missing
-    // names when the mock replaces the module wholesale.
-    selectedBackendSupportsMultimodal: async () => false,
+mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
+  getMemoryBackendStatus: async () => ({
+    enabled: true,
+    degraded: false,
+    provider: "local",
+    model: "test-model",
+    reason: null,
   }),
-);
+  embedWithBackend: async (
+    _config: unknown,
+    inputs: unknown[],
+    options?: unknown,
+  ) => {
+    embedWithBackendCalls.push({ inputs, options });
+    // Return a dense vector matching the test config's vectorSize (4).
+    return {
+      provider: "local" as const,
+      model: "test-model",
+      vectors: inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
+    };
+  },
+  generateSparseEmbedding: (text: string) => ({
+    indices: [text.length % 100],
+    values: [1],
+  }),
+  durableEmbeddingCacheExtras: () => [],
+  // Other exports from the real module — stubbed so adjacent imports
+  // (e.g. via transitive `db.ts` → `indexer.ts`) don't crash on missing
+  // names when the mock replaces the module wholesale.
+  selectedBackendSupportsMultimodal: async () => false,
+}));
 
 // ── v2 qdrant stub ─────────────────────────────────────────────────
 // `embedConceptPageJob` upserts via `upsertConceptPageEmbedding` and deletes
@@ -92,7 +89,7 @@ const upsertCalls: Array<{
 
 const deleteCalls: string[] = [];
 
-mock.module("../../substrate/qdrant.js", () => ({
+mock.module("../substrate/qdrant.js", () => ({
   upsertConceptPageEmbedding: async (params: {
     slug: string;
     dense: number[];
@@ -138,23 +135,23 @@ afterAll(() => {
 
 // Imports are deferred to after the env var is set so any internal use of
 // `getWorkspaceDir()` resolves to the tmpdir.
-const { DEFAULT_CONFIG } = await import("../../../../../config/defaults.js");
+const { DEFAULT_CONFIG } = await import("../../../../config/defaults.js");
 const { getMemoryDb } =
-  await import("../../../../../persistence/db-connection.js");
+  await import("../../../../persistence/db-connection.js");
 const { resetDbForTesting } =
-  await import("../../../../../__tests__/db-test-helpers.js");
-const { initializeDb } = await import("../../../../../persistence/db-init.js");
+  await import("../../../../__tests__/db-test-helpers.js");
+const { initializeDb } = await import("../../../../persistence/db-init.js");
 const { memoryEmbeddings, memoryJobs } =
-  await import("../../../../../persistence/schema/index.js");
+  await import("../../../../persistence/schema/index.js");
 const { claimMemoryJobs, enqueueMemoryJob } =
-  await import("../../../../../persistence/jobs-store.js");
-type MemoryJobMod = typeof import("../../../../../persistence/jobs-store.js");
+  await import("../../../../persistence/jobs-store.js");
+type MemoryJobMod = typeof import("../../../../persistence/jobs-store.js");
 type MemoryJob = ReturnType<MemoryJobMod["claimMemoryJobs"]>[number];
 const { embedConceptPageJob, enqueueEmbedConceptPageJob } =
-  await import("../embed-concept-page.js");
-const { writePage } = await import("../../substrate/page-store.js");
+  await import("./embed-concept-page.js");
+const { writePage } = await import("../substrate/page-store.js");
 const { _resetQdrantBreaker, isQdrantBreakerOpen, withQdrantBreaker } =
-  await import("../../../../../persistence/embeddings/qdrant-circuit-breaker.js");
+  await import("../../../../persistence/embeddings/qdrant-circuit-breaker.js");
 
 // Use a tiny vectorSize so the cache-dim check matches our stub vector.
 const TEST_CONFIG = {
