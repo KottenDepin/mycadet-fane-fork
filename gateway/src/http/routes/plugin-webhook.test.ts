@@ -1,5 +1,4 @@
 import { createHmac } from "node:crypto";
-import * as realConfig from "../../config.js";
 import * as realIngressApprovals from "../../channels/plugin-ingress-approvals.js";
 import { setTestSigningKey } from "../../__tests__/helpers/signing-key.js";
 
@@ -21,7 +20,6 @@ import type { GatewayInboundEvent } from "../../channels/inbound-event.js";
 import type { CredentialCache } from "../../credential-cache.js";
 import type { PluginIngressResolution } from "../../channels/plugin-ingress-approvals.js";
 import type { IngressRoute } from "../../channels/plugin-ingress.js";
-import type { GatewayConfig } from "../../config.js";
 import {
   getGatewayDb,
   initGatewayDb,
@@ -48,7 +46,6 @@ import type {
  * rather than injected, so the route calls it the way production does.
  */
 let admitImpl: (
-  config: GatewayConfig,
   event: GatewayInboundEvent,
   options?: HandleInboundOptions,
 ) => Promise<InboundAdmission> = async () => ADMIT_GUARDIAN;
@@ -59,13 +56,12 @@ const gateCalls: {
 
 mock.module("../../handlers/handle-inbound.js", () => ({
   admitInbound: (
-    config: GatewayConfig,
     event: GatewayInboundEvent,
     options?: HandleInboundOptions,
   ) => {
     gateCalls.events.push(event);
     gateCalls.options.push(options);
-    return admitImpl(config, event, options);
+    return admitImpl(event, options);
   },
 }));
 
@@ -73,11 +69,6 @@ mock.module("../../handlers/handle-inbound.js", () => ({
 // ingress-resolution singletons at request time; tests swap them per test.
 let activeResolve: () => PluginIngressResolution;
 let activeCredentials: CredentialCache;
-
-mock.module("../../config.js", () => ({
-  ...realConfig,
-  getConfig: () => CONFIG,
-}));
 
 mock.module("../../credential-cache.js", () => ({
   getCredentials: () => activeCredentials,
@@ -141,10 +132,6 @@ const ADMIT_GUARDIAN = {
   admissionPolicy: "trusted_contacts",
   displayName: undefined,
 } as unknown as InboundAdmission;
-
-const CONFIG = {
-  assistantRuntimeBaseUrl: "http://runtime.test:7821",
-} as GatewayConfig;
 
 const ROUTE: IngressRoute = {
   path: "realtime",
@@ -249,7 +236,7 @@ describe("approved routes", () => {
     expect(res.status).toBe(200);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe(
-      "http://runtime.test:7821/v1/x/plugins/meeting-bot/realtime",
+      "http://127.0.0.1:7821/v1/x/plugins/meeting-bot/realtime",
     );
     expect(calls[0]!.method).toBe("POST");
     expect(calls[0]!.body).toBe('{"event":"joined"}');
@@ -283,7 +270,7 @@ describe("approved routes", () => {
 
     expect(res.status).toBe(200);
     expect(calls[0]!.url).toBe(
-      "http://runtime.test:7821/v1/x/plugins/meeting-bot/realtime",
+      "http://127.0.0.1:7821/v1/x/plugins/meeting-bot/realtime",
     );
   });
 });
@@ -1187,7 +1174,7 @@ describe("inbound delivery", () => {
 
     expect(forwards).toHaveLength(1);
     expect(forwards[0]!.url).toBe(
-      "http://runtime.test:7821/v1/x/plugins/meeting-bot/events",
+      "http://127.0.0.1:7821/v1/x/plugins/meeting-bot/events",
     );
     expect(JSON.parse(forwards[0]!.body)).toEqual(MESSAGE as never);
   });
@@ -1230,7 +1217,7 @@ describe("inbound delivery", () => {
     expect(res.status).toBe(200);
     expect(forwards).toHaveLength(1);
     expect(forwards[0]!.url).toBe(
-      `http://runtime.test:7821/v1/x/plugins/meeting-bot/${PLUGIN_ADMISSION_DENIED_NOTICE_PATH}`,
+      `http://127.0.0.1:7821/v1/x/plugins/meeting-bot/${PLUGIN_ADMISSION_DENIED_NOTICE_PATH}`,
     );
     expect(JSON.parse(forwards[0]!.body)).toEqual({
       reason: "admission_floor",

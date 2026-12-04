@@ -8,7 +8,6 @@
  */
 
 import { describe, test, expect, mock, beforeEach } from "bun:test";
-import type { GatewayConfig } from "../config.js";
 import { initSigningKey, mintToken } from "../auth/token-service.js";
 import { CURRENT_POLICY_EPOCH } from "../auth/policy.js";
 import { setTestSigningKey } from "./helpers/signing-key.js";
@@ -56,13 +55,6 @@ mock.module("../logger.js", () => ({
   }),
 }));
 
-let proxyConfig!: GatewayConfig;
-
-mock.module("../config.js", () => ({
-  getRuntimeTimeoutMs: () => 30000,
-  getConfig: () => proxyConfig,
-}));
-
 const { handleRuntimeProxy } = await import("../http/routes/runtime-proxy.js");
 
 setTestSigningKey();
@@ -75,13 +67,6 @@ const TOKEN = mintToken({
   policy_epoch: CURRENT_POLICY_EPOCH,
   ttlSeconds: 300,
 });
-
-function makeConfig(): GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-  };
-}
 
 /** Reply to the next proxied request with these exact bytes. */
 function mockUpstream(
@@ -119,8 +104,6 @@ describe("runtime proxy error bodies", () => {
       0x7b, 0xff, 0xfe, 0x80, 0x41, 0xed, 0xa0, 0x80, 0x7d,
     ]);
     mockUpstream(bytes, 402, { "content-type": "application/json" });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     expect(res.status).toBe(402);
@@ -131,8 +114,6 @@ describe("runtime proxy error bodies", () => {
     const bytes = new Uint8Array([0xff, 0xfe, 0x00, 0x41]);
     // A stale upstream length: text round-tripping these bytes would grow them.
     mockUpstream(bytes, 409, { "content-length": "99" });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     expect(res.headers.get("content-length")).toBe("4");
@@ -142,8 +123,6 @@ describe("runtime proxy error bodies", () => {
   test("returns a long multi-byte error body whole", async () => {
     const text = `{"error":"${"日本語テキスト🎉".repeat(40)}"}`;
     mockUpstream(text, 429, { "content-type": "application/json" });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     expect(await res.text()).toBe(text);
@@ -152,8 +131,6 @@ describe("runtime proxy error bodies", () => {
   test("keeps a proxied provider error body out of the log", async () => {
     const secret = "cus_9f3 alice@example.com sk_live_notatoken";
     mockUpstream(`{"error":{"message":"${secret}"}}`, 400);
-
-    proxyConfig = makeConfig();
     await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     const record = upstreamErrorLog();
@@ -168,8 +145,6 @@ describe("runtime proxy error bodies", () => {
     // Pins the decision: no route keeps the body snippet. A path allowlist
     // would leak again the next time a passthrough family is added.
     mockUpstream("assistant said no", 404);
-
-    proxyConfig = makeConfig();
     await handleRuntimeProxy(proxyRequest("/v1/conversations/abc"));
 
     const record = upstreamErrorLog();
@@ -182,8 +157,6 @@ describe("runtime proxy error bodies", () => {
 
   test("logs a 5xx at error level, still without the body", async () => {
     mockUpstream("upstream stack trace", 502);
-
-    proxyConfig = makeConfig();
     await handleRuntimeProxy(proxyRequest("/v1/conversations/abc"));
 
     const record = upstreamErrorLog();
@@ -202,8 +175,6 @@ describe("runtime proxy error bodies", () => {
       "content-encoding": "gzip",
       "content-type": "application/json",
     });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH, "HEAD"));
 
     expect(res.status).toBe(404);
@@ -217,8 +188,6 @@ describe("runtime proxy error bodies", () => {
       "content-length": "5120",
       "content-encoding": "gzip",
     });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     expect(res.headers.get("content-length")).toBe("4");
@@ -228,8 +197,6 @@ describe("runtime proxy error bodies", () => {
 
   test("leaves a successful response streaming and untouched", async () => {
     mockUpstream('{"ok":true}', 200, { "content-type": "application/json" });
-
-    proxyConfig = makeConfig();
     const res = await handleRuntimeProxy(proxyRequest(PROXY_PATH));
 
     expect(res.status).toBe(200);

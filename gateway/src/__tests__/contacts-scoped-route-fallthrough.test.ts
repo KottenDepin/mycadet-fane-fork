@@ -44,21 +44,6 @@ mock.module("../fetch.js", () => ({
   fetchImpl: (...args: Parameters<FetchFn>) => fetchMock(...args),
 }));
 
-let proxyConfig: import("../config.js").GatewayConfig;
-
-const actualConfig = await import("../config.js");
-mock.module("../config.js", () => ({
-  ...actualConfig,
-  getConfig: () => proxyConfig,
-}));
-
-function makeConfig(): import("../config.js").GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-  };
-}
-
 let capturedUrl: string | null = null;
 
 const { dispatchRoute, expandRoute } = await import("../http/router.js");
@@ -96,22 +81,20 @@ describe("scoped contact writes fall through to the runtime proxy", () => {
   test.each(SCOPED_CONTACT_WRITES)(
     "%s %s → runtime-proxy catch-all, not the control plane",
     async (method, path) => {
-      proxyConfig = makeConfig();
       captureDials();
       const res = await dispatch(method, path);
       expect(res?.status).toBe(200);
       // The catch-all flattens assistant-scoped paths onto the daemon's
       // flat surface; a control-plane route would have answered here.
-      expect(capturedUrl).toContain("localhost:7821");
+      expect(capturedUrl).toContain("127.0.0.1:7821");
     },
   );
 
   test("daemon-only subpaths fall through to the runtime proxy", async () => {
-    proxyConfig = makeConfig();
     captureDials();
     for (const path of ["/v1/contacts/search", "/v1/contacts/prompt"]) {
       await dispatch("POST", path);
-      expect(capturedUrl).toContain("localhost:7821");
+      expect(capturedUrl).toContain("127.0.0.1:7821");
       capturedUrl = null;
     }
   });

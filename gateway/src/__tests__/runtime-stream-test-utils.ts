@@ -6,7 +6,6 @@
  */
 
 import { mock } from "bun:test";
-import type { GatewayConfig } from "../config.js";
 import { initSigningKey, mintToken } from "../auth/token-service.js";
 import { CURRENT_POLICY_EPOCH } from "../auth/policy.js";
 import { setTestSigningKey } from "./helpers/signing-key.js";
@@ -42,16 +41,6 @@ export function mintServiceEdgeToken(): string {
     policy_epoch: CURRENT_POLICY_EPOCH,
     ttlSeconds: 300,
   });
-}
-
-export function makeConfig(
-  overrides: Partial<GatewayConfig> = {},
-): GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  };
 }
 
 export function makeFakeServer(upgradeResult: boolean = true) {

@@ -10,7 +10,6 @@
  * verification intercept so the test exercises only the admission gate.
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import type { GatewayConfig } from "../config.js";
 import type { RuntimeInboundPayload } from "@mycadet/gateway-client";
 import type { RuntimeInboundResponse } from "../runtime/client.js";
 import type { GatewayInboundEvent } from "../channels/inbound-event.js";
@@ -25,7 +24,6 @@ const fetchMock: ReturnType<typeof mock<FetchFn>> = mock(
 let runtimePayloads: RuntimeInboundPayload[] = [];
 const forwardToRuntimeMock = mock(
   async (
-    _config: GatewayConfig,
     payload: RuntimeInboundPayload,
   ): Promise<RuntimeInboundResponse> => {
     runtimePayloads.push(payload);
@@ -62,14 +60,6 @@ const { resetAdmissionPolicyCache } =
 const { handleInbound } = await import("../handlers/handle-inbound.js");
 
 let store: InstanceType<typeof AdmissionPolicyStore>;
-
-function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  } as GatewayConfig;
-}
 
 function makeEvent(
   overrides: Record<string, unknown> = {},
@@ -117,7 +107,7 @@ describe("handle-inbound admission policy", () => {
     resetAdmissionPolicyCache();
     resetAdmissionPolicyCache();
 
-    const result = await handleInbound(makeConfig(), makeEvent(), {
+    const result = await handleInbound(makeEvent(), {
       routingOverride: { assistantId: "asst-1", routeSource: "default" },
     });
 
@@ -128,7 +118,7 @@ describe("handle-inbound admission policy", () => {
   });
 
   test("default policy (no row) attaches `trusted_contacts` to sourceMetadata.admissionPolicy", async () => {
-    const result = await handleInbound(makeConfig(), makeEvent(), {
+    const result = await handleInbound(makeEvent(), {
       routingOverride: { assistantId: "asst-1", routeSource: "default" },
     });
 
@@ -144,7 +134,7 @@ describe("handle-inbound admission policy", () => {
     resetAdmissionPolicyCache();
     resetAdmissionPolicyCache();
 
-    await handleInbound(makeConfig(), makeEvent(), {
+    await handleInbound(makeEvent(), {
       routingOverride: { assistantId: "asst-1", routeSource: "default" },
     });
 
@@ -162,7 +152,6 @@ describe("handle-inbound admission policy", () => {
     resetAdmissionPolicyCache();
 
     const result = await handleInbound(
-      makeConfig(),
       makeEvent({ sourceChannel: "cadet" }),
       { routingOverride: { assistantId: "asst-1", routeSource: "default" } },
     );
@@ -176,7 +165,6 @@ describe("handle-inbound admission policy", () => {
 
   test("exempt channel `a2a` does not attach an admissionPolicy", async () => {
     const result = await handleInbound(
-      makeConfig(),
       makeEvent({ sourceChannel: "a2a" }),
       { routingOverride: { assistantId: "asst-1", routeSource: "default" } },
     );
@@ -193,7 +181,6 @@ describe("handle-inbound admission policy", () => {
     resetAdmissionPolicyCache();
 
     const result = await handleInbound(
-      makeConfig(),
       makeEvent({ sourceChannel: "phone" }),
       { routingOverride: { assistantId: "asst-1", routeSource: "default" } },
     );
@@ -210,7 +197,6 @@ describe("handle-inbound admission policy", () => {
     resetAdmissionPolicyCache();
 
     const result = await handleInbound(
-      makeConfig(),
       makeEvent({ sourceChannel: "phone" }),
       { routingOverride: { assistantId: "asst-1", routeSource: "default" } },
     );

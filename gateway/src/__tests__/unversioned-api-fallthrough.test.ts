@@ -22,7 +22,6 @@ mock.module("../fetch.js", () => ({
   fetchImpl: (...args: Parameters<FetchFn>) => fetchMock(...args),
 }));
 
-let proxyConfig: import("../config.js").GatewayConfig;
 
 const actualTokenExchange = await import("../auth/token-exchange.js");
 mock.module("../auth/token-exchange.js", () => ({
@@ -32,19 +31,6 @@ mock.module("../auth/token-exchange.js", () => ({
     claims: { sub: "svc:client", scope_profile: "actor_client_v1" },
   }),
 }));
-
-const actualConfig = await import("../config.js");
-mock.module("../config.js", () => ({
-  ...actualConfig,
-  getConfig: () => proxyConfig,
-}));
-
-function makeConfig(): import("../config.js").GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-  };
-}
 
 let capturedUrl: string | null = null;
 
@@ -82,35 +68,31 @@ describe("unversioned api routing (P7: the /v1 prefix is optional)", () => {
   test("both spellings of a real route reach the same handler", async () => {
     // GET /ps is a real edge-authed route; the auth mock lets it through and
     // the handler dials the daemon's canonical /v1/ps either way.
-    proxyConfig = makeConfig();
     captureDials();
     for (const path of ["/ps", "/v1/ps"]) {
       const res = await dispatch("GET", path);
       expect(res?.status).toBe(200);
-      expect(capturedUrl).toBe("http://localhost:7821/v1/ps");
+      expect(capturedUrl).toBe("http://127.0.0.1:7821/v1/ps");
       capturedUrl = null;
     }
   });
 
   test("unknown paths fall through to the runtime-proxy catch-all, dial as sent", async () => {
-    proxyConfig = makeConfig();
     captureDials();
     for (const path of ["/not-a-segment", "/v1/not-a-segment"]) {
       const res = await dispatch("GET", path);
       expect(res?.status).toBe(200);
-      expect(capturedUrl).toBe(`http://localhost:7821${path}`);
+      expect(capturedUrl).toBe(`http://127.0.0.1:7821${path}`);
       capturedUrl = null;
     }
   });
 
   test("the strip only removes one /v1 prefix", async () => {
-    proxyConfig = makeConfig();
-    proxyConfig = makeConfig();
     captureDials();
     // /v1/v1/ps strips once to /v1/ps, which no table route claims (route
     // paths read unversioned), so the catch-all dials it exactly as sent.
     const res = await dispatch("GET", "/v1/v1/ps");
     expect(res?.status).toBe(200);
-    expect(capturedUrl).toBe("http://localhost:7821/v1/v1/ps");
+    expect(capturedUrl).toBe("http://127.0.0.1:7821/v1/v1/ps");
   });
 });

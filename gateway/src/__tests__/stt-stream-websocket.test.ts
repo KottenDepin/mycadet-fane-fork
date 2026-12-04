@@ -1,7 +1,6 @@
 import { afterEach, describe, test, expect, mock } from "bun:test";
 import {
   createFakeDownstreamWs,
-  makeConfig,
   makeFakeServer,
   mintEdgeToken,
   mintServiceEdgeToken,
@@ -23,12 +22,6 @@ mock.module("../auth/guardian-bootstrap.js", () => ({
   findCadetGuardian: mockFindCadetGuardian,
 }));
 
-let testConfig = makeConfig();
-mock.module("../config.js", () => ({
-  getRuntimeTimeoutMs: () => 30000,
-  getConfig: () => testConfig,
-}));
-
 const {
   closeSttStreamWebsocket,
   handleSttStreamWs,
@@ -44,8 +37,6 @@ describe("handleSttStreamWs", () => {
   const TEST_TOKEN = mintEdgeToken();
 
   test("upgrades when token query parameter is valid and required params present", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?token=${TEST_TOKEN}&provider=deepgram&mimeType=audio/webm`,
       { headers: { upgrade: "websocket" } },
@@ -58,8 +49,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("upgrades when Authorization header is valid", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       "http://localhost:7830/v1/stt/stream?provider=deepgram&mimeType=audio/webm",
       {
@@ -77,8 +66,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("returns 401 when no token is provided", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       "http://localhost:7830/v1/stt/stream?provider=deepgram&mimeType=audio/webm",
       { headers: { upgrade: "websocket" } },
@@ -92,8 +79,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("returns 401 when token is invalid", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       "http://localhost:7830/v1/stt/stream?token=bad-token&provider=deepgram&mimeType=audio/webm",
       { headers: { upgrade: "websocket" } },
@@ -108,8 +93,6 @@ describe("handleSttStreamWs", () => {
 
   test("returns 401 for service tokens (requires actor principal)", () => {
     const serviceToken = mintServiceEdgeToken();
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?token=${serviceToken}&provider=deepgram&mimeType=audio/webm`,
       { headers: { upgrade: "websocket" } },
@@ -123,8 +106,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("upgrades successfully when provider is omitted (config-authoritative)", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?token=${TEST_TOKEN}&mimeType=audio/webm`,
       { headers: { upgrade: "websocket" } },
@@ -141,8 +122,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("returns 400 when mimeType is missing", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?token=${TEST_TOKEN}&provider=deepgram`,
       { headers: { upgrade: "websocket" } },
@@ -155,8 +134,6 @@ describe("handleSttStreamWs", () => {
   });
 
   test("passes sampleRate to socket data when provided", () => {
-    const config = makeConfig();
-    testConfig = config;
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?token=${TEST_TOKEN}&provider=deepgram&mimeType=audio/webm&sampleRate=16000`,
       { headers: { upgrade: "websocket" } },
@@ -260,9 +237,7 @@ describe("a dropped downstream frame does not end a dictation session", () => {
   });
 
   const makeViewerWs = (sendStatus?: number) => {
-    testConfig = makeConfig({
-      assistantRuntimeBaseUrl: `http://127.0.0.1:${runtime.server.port}`,
-    });
+    process.env.RUNTIME_HTTP_PORT = String(runtime.server.port);
     return createFakeDownstreamWs<SttStreamSocketData>(
       {
         wsType: "stt-stream",
@@ -394,7 +369,11 @@ describe("handleSttStreamWs: tunnel-attested managed auth", () => {
     if (bridgeProof) {
       setTunnelBridgeAuthHeader(headers);
     }
-    testConfig = makeConfig(tunnelBaseUrl ? { tunnelBaseUrl } : {});
+    if (tunnelBaseUrl) {
+      process.env.TUNNEL_BASE_URL = tunnelBaseUrl;
+    } else {
+      delete process.env.TUNNEL_BASE_URL;
+    }
     const query = token ? `&token=${token}` : "";
     const req = new Request(
       `http://localhost:7830/v1/stt/stream?mimeType=audio/pcm${query}`,

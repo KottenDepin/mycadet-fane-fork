@@ -25,9 +25,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
-import type { GatewayConfig } from "../../config.js";
-import { makeGatewayConfig } from "../../__tests__/helpers/gateway-config.js";
-
 // ---------------------------------------------------------------------------
 // Mocks — must be registered before importing the handler
 // ---------------------------------------------------------------------------
@@ -89,12 +86,6 @@ mock.module("@mycadet/ces-client/log-export", () => ({
 
 // The handler reads the process-wide config; the tests point it at a
 // per-test config via the module mock.
-let logConfig: GatewayConfig;
-
-mock.module("../../config.js", () => ({
-  getRuntimeTimeoutMs: () => 30000,
-  getConfig: () => logConfig,
-}));
 
 // Import after mocks
 const { handleLogExport } = await import("./log-export.js");
@@ -115,8 +106,6 @@ function makeLogDir(): string {
   process.env.GATEWAY_SECURITY_DIR = securityDir;
   return dir;
 }
-
-const baseConfig: GatewayConfig = makeGatewayConfig({});
 
 /** Convert a Node Buffer to a plain ArrayBuffer (avoids SharedArrayBuffer TS errors). */
 function toArrayBuffer(buf: Buffer): ArrayBuffer {
@@ -257,8 +246,6 @@ describe("gateway log export handler", () => {
       ok: true as const,
       data: toArrayBuffer(cesTarGz),
     });
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     expect(res.status).toBe(200);
@@ -290,8 +277,6 @@ describe("gateway log export handler", () => {
     fetchMock.mockImplementation(() =>
       Promise.reject(new Error("connection refused")),
     );
-
-    logConfig = baseConfig;
 
     // Start of 2025-01-15 to end of 2025-01-16
     const startTime = new Date("2025-01-15T00:00:00Z").getTime();
@@ -335,8 +320,6 @@ describe("gateway log export handler", () => {
         );
       },
     );
-
-    logConfig = baseConfig;
     const body = {
       startTime: 1000,
       endTime: 2000,
@@ -373,8 +356,6 @@ describe("gateway log export handler", () => {
       ok: true as const,
       data: toArrayBuffer(tarGz),
     });
-
-    logConfig = baseConfig;
     await handleLogExport(makeRequest({ startTime: 1000, endTime: 2000 }));
 
     // Verify the shared CES log export client was called with the right options
@@ -393,8 +374,6 @@ describe("gateway log export handler", () => {
     fetchMock.mockImplementation(() =>
       Promise.reject(new Error("ECONNREFUSED")),
     );
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     // Should still succeed — daemon failure is graceful
@@ -439,8 +418,6 @@ describe("gateway log export handler", () => {
       ok: false as const,
       error: "CES log export connection failed: ECONNREFUSED",
     });
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     expect(res.status).toBe(200);
@@ -467,8 +444,6 @@ describe("gateway log export handler", () => {
         }),
       ),
     );
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     expect(res.status).toBe(200);
@@ -503,8 +478,6 @@ describe("gateway log export handler", () => {
     fetchMock.mockImplementation(() =>
       Promise.reject(new Error("not reachable")),
     );
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     expect(res.status).toBe(200);
@@ -525,8 +498,6 @@ describe("gateway log export handler", () => {
     fetchMock.mockImplementation(() =>
       Promise.reject(new Error("not reachable")),
     );
-
-    logConfig = baseConfig;
     const res = await handleLogExport(makeRequest());
 
     expect(res.status).toBe(200);

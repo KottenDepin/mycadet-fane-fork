@@ -1,5 +1,4 @@
 import { describe, test, expect, mock, afterEach } from "bun:test";
-import type { GatewayConfig } from "../config.js";
 import { initSigningKey } from "../auth/token-service.js";
 import { setTestSigningKey } from "./helpers/signing-key.js";
 
@@ -18,24 +17,9 @@ mock.module("../fetch.js", () => ({
   fetchImpl: (...args: Parameters<FetchFn>) => fetchMock(...args),
 }));
 
-let slackConfig: GatewayConfig;
-
-mock.module("../config.js", () => ({
-  getRuntimeTimeoutMs: () => 30000,
-  getConfig: () => slackConfig,
-}));
 
 const { handleListSlackChannels, handleShareToSlack } =
   await import("../http/routes/slack-control-plane-proxy.js");
-
-function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  const merged: GatewayConfig = {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  };
-  return merged;
-}
 
 afterEach(() => {
   fetchMock = mock(async () => new Response());
@@ -52,8 +36,6 @@ describe("slack control-plane proxy", () => {
       });
     });
 
-    slackConfig = makeConfig();
-
     await handleListSlackChannels(
       new Request("http://localhost:7830/v1/slack/channels"),
     );
@@ -66,8 +48,8 @@ describe("slack control-plane proxy", () => {
     );
 
     expect(captured).toEqual([
-      "http://localhost:7821/v1/slack/channels",
-      "http://localhost:7821/v1/slack/share",
+      "http://127.0.0.1:7821/v1/slack/channels",
+      "http://127.0.0.1:7821/v1/slack/share",
     ]);
   });
 
@@ -81,14 +63,12 @@ describe("slack control-plane proxy", () => {
       });
     });
 
-    slackConfig = makeConfig();
-
     await handleListSlackChannels(
       new Request("http://localhost:7830/v1/slack/channels?types=public"),
     );
 
     expect(captured).toEqual([
-      "http://localhost:7821/v1/slack/channels?types=public",
+      "http://127.0.0.1:7821/v1/slack/channels?types=public",
     ]);
   });
 
@@ -100,8 +80,6 @@ describe("slack control-plane proxy", () => {
         return new Response("ok", { status: 200 });
       },
     );
-
-    slackConfig = makeConfig();
     const res = await handleShareToSlack(
       new Request("http://localhost:7830/v1/slack/share", {
         method: "POST",
@@ -132,8 +110,6 @@ describe("slack control-plane proxy", () => {
         headers: { "content-type": "application/json" },
       });
     });
-
-    slackConfig = makeConfig();
     const res = await handleShareToSlack(
       new Request("http://localhost:7830/v1/slack/share", {
         method: "POST",
@@ -148,8 +124,6 @@ describe("slack control-plane proxy", () => {
     fetchMock = mock(async () => {
       throw new Error("Connection refused");
     });
-
-    slackConfig = makeConfig();
     const res = await handleListSlackChannels(
       new Request("http://localhost:7830/v1/slack/channels"),
     );

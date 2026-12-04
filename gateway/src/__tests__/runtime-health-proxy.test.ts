@@ -1,7 +1,10 @@
 import { describe, test, expect, mock, afterEach } from "bun:test";
-import type { GatewayConfig } from "../config.js";
 import { initSigningKey } from "../auth/token-service.js";
 import { setTestSigningKey } from "./helpers/signing-key.js";
+
+afterEach(() => {
+  delete process.env.RUNTIME_TIMEOUT_MS;
+});
 
 setTestSigningKey();
 initSigningKey();
@@ -18,25 +21,8 @@ mock.module("../fetch.js", () => ({
   fetchImpl: (...args: Parameters<FetchFn>) => fetchMock(...args),
 }));
 
-let healthConfig: GatewayConfig;
-let healthTimeoutMs = 30_000;
-
-mock.module("../config.js", () => ({
-  getRuntimeTimeoutMs: () => healthTimeoutMs,
-  getConfig: () => healthConfig,
-}));
-
 const { handleRuntimeHealth } =
   await import("../http/routes/runtime-health-proxy.js");
-
-function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  const merged: GatewayConfig = {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  };
-  return merged;
-}
 
 afterEach(() => {
   fetchMock = mock(async () => new Response());
@@ -52,14 +38,12 @@ describe("runtime health proxy", () => {
         headers: { "content-type": "application/json" },
       });
     });
-
-    healthConfig = makeConfig();
     const res = await handleRuntimeHealth(
       new Request("http://localhost:7830/v1/health"),
     );
 
     expect(res.status).toBe(200);
-    expect(captured).toEqual(["http://localhost:7821/v1/health"]);
+    expect(captured).toEqual(["http://127.0.0.1:7821/v1/health"]);
     expect(await res.json()).toEqual({ status: "healthy" });
   });
 
@@ -71,8 +55,6 @@ describe("runtime health proxy", () => {
         return new Response("ok", { status: 200 });
       },
     );
-
-    healthConfig = makeConfig();
     const res = await handleRuntimeHealth(
       new Request("http://localhost:7830/v1/health", {
         headers: {
@@ -96,7 +78,7 @@ describe("runtime health proxy", () => {
       );
     });
 
-    healthTimeoutMs = 100;
+    process.env.RUNTIME_TIMEOUT_MS = "100";
     const res = await handleRuntimeHealth(
       new Request("http://localhost:7830/v1/health"),
     );

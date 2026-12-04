@@ -12,15 +12,6 @@ import type {
   SlackDirectMessageEvent,
   SlackMessageChangedEvent,
 } from "../slack/message-schemas.js";
-import type { GatewayConfig } from "../config.js";
-
-function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  return {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  };
-}
 
 function makeEvent(
   overrides: Partial<SlackAppMentionEvent> = {},
@@ -37,9 +28,8 @@ function makeEvent(
 
 describe("normalizeSlackAppMention", () => {
   test("normalizes app_mention event with sourceChannel 'slack'", async () => {
-    const config = makeConfig();
     const event = makeEvent();
-    const result = await normalizeSlackAppMention(event, "evt-001", config);
+    const result = await normalizeSlackAppMention(event, "evt-001");
 
     expect(result).not.toBeNull();
     expect(result!.event.sourceChannel).toBe("slack");
@@ -47,42 +37,37 @@ describe("normalizeSlackAppMention", () => {
   });
 
   test("sets conversationExternalId to event.channel", async () => {
-    const config = makeConfig();
     const event = makeEvent({ channel: "C_MY_CHANNEL" });
-    const result = await normalizeSlackAppMention(event, "evt-002", config);
+    const result = await normalizeSlackAppMention(event, "evt-002");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.conversationExternalId).toBe("C_MY_CHANNEL");
   });
 
   test("externalMessageId uses client_msg_id when present", async () => {
-    const config = makeConfig();
     const event = makeEvent({ client_msg_id: "cmid-abc" });
-    const result = await normalizeSlackAppMention(event, "evt-003", config);
+    const result = await normalizeSlackAppMention(event, "evt-003");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.externalMessageId).toBe("cmid-abc");
   });
 
   test("externalMessageId falls back to ts when client_msg_id is absent", async () => {
-    const config = makeConfig();
     const event = makeEvent({
       client_msg_id: undefined,
       ts: "1700000000.000100",
     });
-    const result = await normalizeSlackAppMention(event, "evt-004", config);
+    const result = await normalizeSlackAppMention(event, "evt-004");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.externalMessageId).toBe("1700000000.000100");
   });
 
   test("renders the bot's mention using the resolved label", async () => {
-    const config = makeConfig();
     const event = makeEvent({ text: "<@U123BOT> hello world" });
     const result = await normalizeSlackAppMention(
       event,
       "evt-005",
-      config,
       undefined,
       { userLabels: { U123BOT: "vex" } },
     );
@@ -92,21 +77,18 @@ describe("normalizeSlackAppMention", () => {
   });
 
   test("renders the bot's mention with the unknown-user fallback when unresolved", async () => {
-    const config = makeConfig();
     const event = makeEvent({ text: "<@U123BOT>" });
-    const result = await normalizeSlackAppMention(event, "evt-006", config);
+    const result = await normalizeSlackAppMention(event, "evt-006");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.content).toBe("@unknown-user");
   });
 
   test("renders bot and human mentions side by side", async () => {
-    const config = makeConfig();
     const event = makeEvent({ text: "<@UBOT> <@ULEO> can you check?" });
     const result = await normalizeSlackAppMention(
       event,
       "evt-mention-label",
-      config,
       undefined,
       { userLabels: { UBOT: "vex", ULEO: "leo" } },
     );
@@ -116,12 +98,10 @@ describe("normalizeSlackAppMention", () => {
   });
 
   test("renders unresolved user mentions with the unknown-user fallback", async () => {
-    const config = makeConfig();
     const event = makeEvent({ text: "<@UBOT> <@UUNKNOWN> can you check?" });
     const result = await normalizeSlackAppMention(
       event,
       "evt-unknown-mention",
-      config,
     );
 
     expect(result).not.toBeNull();
@@ -131,63 +111,56 @@ describe("normalizeSlackAppMention", () => {
   });
 
   test("thread_ts is preserved in return value", async () => {
-    const config = makeConfig();
     const event = makeEvent({ thread_ts: "1700000000.000050" });
-    const result = await normalizeSlackAppMention(event, "evt-007", config);
+    const result = await normalizeSlackAppMention(event, "evt-007");
 
     expect(result).not.toBeNull();
     expect(result!.threadTs).toBe("1700000000.000050");
   });
 
   test("threadTs falls back to ts when thread_ts is not present", async () => {
-    const config = makeConfig();
     const event = makeEvent({ thread_ts: undefined, ts: "1700000000.000100" });
-    const result = await normalizeSlackAppMention(event, "evt-008", config);
+    const result = await normalizeSlackAppMention(event, "evt-008");
 
     expect(result).not.toBeNull();
     expect(result!.threadTs).toBe("1700000000.000100");
   });
 
   test("actor.actorExternalId is set to event.user", async () => {
-    const config = makeConfig();
     const event = makeEvent({ user: "U_SENDER_42" });
-    const result = await normalizeSlackAppMention(event, "evt-009", config);
+    const result = await normalizeSlackAppMention(event, "evt-009");
 
     expect(result).not.toBeNull();
     expect(result!.event.actor.actorExternalId).toBe("U_SENDER_42");
   });
 
   test("channel field is set in return value", async () => {
-    const config = makeConfig();
     const event = makeEvent({ channel: "C_RETURN_CHAN" });
-    const result = await normalizeSlackAppMention(event, "evt-010", config);
+    const result = await normalizeSlackAppMention(event, "evt-010");
 
     expect(result).not.toBeNull();
     expect(result!.channel).toBe("C_RETURN_CHAN");
   });
 
   test("source.updateId is set to eventId", async () => {
-    const config = makeConfig();
     const event = makeEvent();
-    const result = await normalizeSlackAppMention(event, "my-event-id", config);
+    const result = await normalizeSlackAppMention(event, "my-event-id");
 
     expect(result).not.toBeNull();
     expect(result!.event.source.updateId).toBe("my-event-id");
   });
 
   test("resolves an unrouted mention to the local assistant", async () => {
-    const config = makeConfig({});
     const event = makeEvent();
-    const result = await normalizeSlackAppMention(event, "evt-011", config);
+    const result = await normalizeSlackAppMention(event, "evt-011");
 
     expect(result).not.toBeNull();
     expect(result!.routing.assistantId).toBe(LOCAL_ASSISTANT_ID);
   });
 
   test("raw event is included in the result", async () => {
-    const config = makeConfig();
     const event = makeEvent();
-    const result = await normalizeSlackAppMention(event, "evt-012", config);
+    const result = await normalizeSlackAppMention(event, "evt-012");
 
     expect(result).not.toBeNull();
     expect(result!.event.raw).toEqual(event);
@@ -224,14 +197,12 @@ function makeChannelMessageEvent(
 
 describe("Slack inbound mention rendering", () => {
   test("direct messages render mentions without stripping the bot mention", () => {
-    const config = makeConfig();
     const event = makeDirectMessageEvent({
       text: "<@UBOT> <@ULEO> hello",
     });
     const result = normalizeSlackDirectMessage(
       event,
       "evt-dm-render",
-      config,
       undefined,
       { userLabels: { UBOT: "assistant", ULEO: "leo" } },
     );
@@ -243,14 +214,12 @@ describe("Slack inbound mention rendering", () => {
   });
 
   test("channel messages render bot and human mentions inline", () => {
-    const config = makeConfig();
     const event = makeChannelMessageEvent({
       text: "<@UBOT> <@ULEO> hello",
     });
     const result = normalizeSlackChannelMessage(
       event,
       "evt-channel-render",
-      config,
       undefined,
       { userLabels: { UBOT: "vex", ULEO: "leo" } },
     );
@@ -262,14 +231,12 @@ describe("Slack inbound mention rendering", () => {
   });
 
   test("channel messages render with unknown-user fallback when bot label is missing", () => {
-    const config = makeConfig();
     const event = makeChannelMessageEvent({
       text: "<@UBOT> <@ULEO> hello",
     });
     const result = normalizeSlackChannelMessage(
       event,
       "evt-channel-fallback-render",
-      config,
       undefined,
       { userLabels: { ULEO: "leo" } },
     );
@@ -279,7 +246,6 @@ describe("Slack inbound mention rendering", () => {
   });
 
   test("message edits render bot and human mentions and preserve edit metadata", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -287,7 +253,7 @@ describe("Slack inbound mention rendering", () => {
         ts: "1700000000.000100",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-edit-render", config, {
+    const result = normalizeSlackMessageEdit(event, "evt-edit-render", {
       userLabels: { UBOT: "vex", ULEO: "leo" },
     });
 
@@ -319,9 +285,8 @@ function makeMessageChangedEvent(
 
 describe("normalizeSlackMessageEdit", () => {
   test("normalizes message_changed event as an edit", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent();
-    const result = normalizeSlackMessageEdit(event, "evt-100", config);
+    const result = normalizeSlackMessageEdit(event, "evt-100");
 
     expect(result).not.toBeNull();
     expect(result!.event.sourceChannel).toBe("slack");
@@ -330,9 +295,8 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("uses eventId as externalMessageId for edit dedup", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent();
-    const result = normalizeSlackMessageEdit(event, "evt-101", config);
+    const result = normalizeSlackMessageEdit(event, "evt-101");
 
     expect(result).not.toBeNull();
     // Each edit gets a unique externalMessageId (eventId) so successive edits aren't deduped
@@ -342,11 +306,10 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("returns null when edited message has no user", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: { text: "no user", ts: "1700000000.000100" },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-102", config);
+    const result = normalizeSlackMessageEdit(event, "evt-102");
 
     expect(result).toBeNull();
   });
@@ -356,7 +319,6 @@ describe("normalizeSlackMessageEdit", () => {
   // performs that check — an edit from the bot's own user ID normalizes
   // successfully. The pipeline filter is tested in socket-mode tests.
   test("does not filter edits by bot user (handled upstream)", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_BOT",
@@ -364,14 +326,13 @@ describe("normalizeSlackMessageEdit", () => {
         ts: "1700000000.000100",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-103", config);
+    const result = normalizeSlackMessageEdit(event, "evt-103");
 
     expect(result).not.toBeNull();
     expect(result!.event.actor.actorExternalId).toBe("U_BOT");
   });
 
   test("renders bot mention in edited text", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -379,7 +340,7 @@ describe("normalizeSlackMessageEdit", () => {
         ts: "1700000000.000100",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-104", config, {
+    const result = normalizeSlackMessageEdit(event, "evt-104", {
       userLabels: { U123BOT: "vex" },
     });
 
@@ -388,7 +349,6 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("sets actor.actorExternalId from edited message user", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_EDITOR",
@@ -396,14 +356,13 @@ describe("normalizeSlackMessageEdit", () => {
         ts: "1700000000.000100",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-105", config);
+    const result = normalizeSlackMessageEdit(event, "evt-105");
 
     expect(result).not.toBeNull();
     expect(result!.event.actor.actorExternalId).toBe("U_EDITOR");
   });
 
   test("threadTs uses edited message thread_ts when present", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -412,16 +371,15 @@ describe("normalizeSlackMessageEdit", () => {
         thread_ts: "1700000000.000050",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-106", config);
+    const result = normalizeSlackMessageEdit(event, "evt-106");
 
     expect(result).not.toBeNull();
     expect(result!.threadTs).toBe("1700000000.000050");
   });
 
   test("threadTs falls back to edited message ts when no thread_ts", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent();
-    const result = normalizeSlackMessageEdit(event, "evt-107", config);
+    const result = normalizeSlackMessageEdit(event, "evt-107");
 
     expect(result).not.toBeNull();
     // Falls back to edited.ts (not the wrapper event.ts)
@@ -429,16 +387,14 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("DM edit without thread_ts omits threadTs", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({ channel_type: "im" });
-    const result = normalizeSlackMessageEdit(event, "evt-dm-edit-1", config);
+    const result = normalizeSlackMessageEdit(event, "evt-dm-edit-1");
 
     expect(result).not.toBeNull();
     expect(result!.threadTs).toBeUndefined();
   });
 
   test("DM edit with thread_ts preserves threadTs", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       channel_type: "im",
       message: {
@@ -448,50 +404,45 @@ describe("normalizeSlackMessageEdit", () => {
         thread_ts: "1700000000.000050",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-dm-edit-2", config);
+    const result = normalizeSlackMessageEdit(event, "evt-dm-edit-2");
 
     expect(result).not.toBeNull();
     expect(result!.threadTs).toBe("1700000000.000050");
   });
 
   test("DM edits use default assistant when channel is not in routing table", () => {
-    const config = makeConfig({});
     const event = makeMessageChangedEvent({ channel_type: "im" });
-    const result = normalizeSlackMessageEdit(event, "evt-108", config);
+    const result = normalizeSlackMessageEdit(event, "evt-108");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.eventKind).toBe("edit");
   });
 
   test("resolves an unrouted non-DM edit to the local assistant", () => {
-    const config = makeConfig({});
     const event = makeMessageChangedEvent({ channel_type: "channel" });
-    const result = normalizeSlackMessageEdit(event, "evt-109", config);
+    const result = normalizeSlackMessageEdit(event, "evt-109");
 
     expect(result).not.toBeNull();
     expect(result!.routing.assistantId).toBe(LOCAL_ASSISTANT_ID);
   });
 
   test("sets chatType to channel for non-DM edits", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({ channel_type: "channel" });
-    const result = normalizeSlackMessageEdit(event, "evt-110", config);
+    const result = normalizeSlackMessageEdit(event, "evt-110");
 
     expect(result).not.toBeNull();
     expect(result!.event.source.chatType).toBe("channel");
   });
 
   test("does not set chatType for DM edits", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({ channel_type: "im" });
-    const result = normalizeSlackMessageEdit(event, "evt-111", config);
+    const result = normalizeSlackMessageEdit(event, "evt-111");
 
     expect(result).not.toBeNull();
     expect(result!.event.source.chatType).toBeUndefined();
   });
 
   test("returns null for metadata-only mutation on a never-edited message", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -507,14 +458,12 @@ describe("normalizeSlackMessageEdit", () => {
     const result = normalizeSlackMessageEdit(
       event,
       "evt-metadata-only-1",
-      config,
     );
 
     expect(result).toBeNull();
   });
 
   test("returns null for metadata-only mutation on an already-edited message", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -532,14 +481,12 @@ describe("normalizeSlackMessageEdit", () => {
     const result = normalizeSlackMessageEdit(
       event,
       "evt-metadata-only-2",
-      config,
     );
 
     expect(result).toBeNull();
   });
 
   test("returns null for metadata-only mutation in a DM", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       channel: "D_DM_CHANNEL",
       channel_type: "im",
@@ -557,14 +504,12 @@ describe("normalizeSlackMessageEdit", () => {
     const result = normalizeSlackMessageEdit(
       event,
       "evt-metadata-only-dm",
-      config,
     );
 
     expect(result).toBeNull();
   });
 
   test("forwards first user edit when message.edited becomes set", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -578,7 +523,7 @@ describe("normalizeSlackMessageEdit", () => {
         ts: "1700000000.000100",
       },
     });
-    const result = normalizeSlackMessageEdit(event, "evt-real-edit-1", config);
+    const result = normalizeSlackMessageEdit(event, "evt-real-edit-1");
 
     expect(result).not.toBeNull();
     expect(result!.event.message.content).toContain(
@@ -588,7 +533,6 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("forwards rich-text-only edit when text is identical but edited.ts changes", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent({
       message: {
         user: "U_USER123",
@@ -605,7 +549,6 @@ describe("normalizeSlackMessageEdit", () => {
     const result = normalizeSlackMessageEdit(
       event,
       "evt-rich-text-edit",
-      config,
     );
 
     expect(result).not.toBeNull();
@@ -613,11 +556,10 @@ describe("normalizeSlackMessageEdit", () => {
   });
 
   test("forwards edit when previous_message is missing (cannot prove no-op)", () => {
-    const config = makeConfig();
     const event = makeMessageChangedEvent();
     expect(event.previous_message).toBeUndefined();
 
-    const result = normalizeSlackMessageEdit(event, "evt-no-prev", config);
+    const result = normalizeSlackMessageEdit(event, "evt-no-prev");
     expect(result).not.toBeNull();
     expect(result!.event.message.eventKind).toBe("edit");
   });

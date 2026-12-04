@@ -1,18 +1,10 @@
 import { describe, test, expect } from "bun:test";
 import { beforeEach, mock } from "bun:test";
 
-import * as realConfig from "../config.js";
-import type { GatewayConfig } from "../config.js";
 import type { CredentialCache } from "../credential-cache.js";
 import { credentialKey } from "../credential-key.js";
 
 let activeCredentials: CredentialCache;
-let activeConfig: GatewayConfig;
-
-mock.module("../config.js", () => ({
-  ...realConfig,
-  getConfig: () => activeConfig,
-}));
 
 mock.module("../credential-cache.js", () => ({
   getCredentials: () => activeCredentials,
@@ -38,21 +30,11 @@ function makeCaches() {
   return { credentials };
 }
 
-function makeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  const merged: GatewayConfig = {
-    assistantRuntimeBaseUrl: "http://localhost:7821",
-    port: 7830,
-    ...overrides,
-  };
-  return merged;
-}
-
 describe("payload size guard", () => {
   beforeEach(() => {
     resetForTests();
     resetBotIdentityForTests();
     resetDropLogForTests();
-    activeConfig = makeConfig();
     activeCredentials = makeCaches().credentials;
   });
   test("returns 413 when content-length exceeds limit", async () => {
@@ -87,7 +69,6 @@ describe("payload size guard", () => {
   });
 
   test("accepts payload within limit", async () => {
-    activeConfig = makeConfig();
     const body = JSON.stringify({
       update_id: 1,
       message: {
