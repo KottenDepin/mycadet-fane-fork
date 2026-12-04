@@ -68,14 +68,10 @@ export function appendEventToMessages(
 ): DisplayMessage[] {
   switch (event.type) {
     case "assistant_turn_start": {
-      // Reserve the assistant row the turn's deltas will fill: merge the id
-      // into an assistant tail or open a fresh row, so a rebuilt history
-      // matches the live fold's shape.
-      const idx = messages.findLastIndex((m) => m.role === "assistant");
-      if (idx >= 0) {
-        const tail = messages[idx]!;
+      const tail = messages.at(-1);
+      if (tail?.role === "assistant") {
         const next = [...messages];
-        next[idx] = {
+        next[next.length - 1] = {
           ...tail,
           mergedMessageIds: tail.mergedMessageIds?.includes(event.messageId)
             ? tail.mergedMessageIds
