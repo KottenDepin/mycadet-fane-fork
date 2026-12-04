@@ -20,13 +20,30 @@ process.title = "cadet-gateway";
 const log = getLogger("main");
 
 async function main() {
+  // Handlers install before anything can start: a signal during startup
+  // drains whichever tasks have started so far.
+  const shutdownTasks: StopTask[] = [];
+  process.on("SIGTERM", () => {
+    log.info("SIGTERM received, starting graceful shutdown");
+    markDraining();
+    // The stack unwinds first in, last out — the server stops last.
+    const shutdownPromises = [...shutdownTasks]
+      .reverse()
+      .map((stopTask) => stopTask());
+    setTimeout(() => {
+      log.info("Drain window elapsed, stopping server");
+      void Promise.allSettled(shutdownPromises).then(() => {
+        process.exit(0);
+      });
+    }, 5_000);
+  });
+
   log.info("Starting Cadet Gateway...");
 
   await initGatewayFileSystem();
 
-  const stopServer = await startServer();
-
   const tasks: Task[] = [
+    startServer,
     startLogRetentionSweep,
     startCredentialWatcher,
     startIpcServer,
@@ -41,22 +58,11 @@ async function main() {
     startDiscordGateway,
     startTunnelClient,
   ];
-  const shutdownTasks: StopTask[] = await Promise.all(
-    tasks.map((task) => task()),
+  await Promise.all(
+    tasks.map(async (task) => {
+      shutdownTasks.push(await task());
+    }),
   );
-
-  process.on("SIGTERM", () => {
-    log.info("SIGTERM received, starting graceful shutdown");
-    markDraining();
-    const shutdownPromises = shutdownTasks.map((stopTask) => stopTask());
-    setTimeout(() => {
-      log.info("Drain window elapsed, stopping server");
-      void Promise.allSettled(shutdownPromises).then(() => {
-        stopServer();
-        process.exit(0);
-      });
-    }, 5_000);
-  });
 }
 
 main();
