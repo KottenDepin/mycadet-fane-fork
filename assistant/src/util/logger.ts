@@ -405,7 +405,7 @@ export function getLogger(name: string): Logger {
       return val;
     },
   };
-  return new Proxy({} as Logger, handler);
+  return new Proxy(Object.create(null), handler);
 }
 
 /**

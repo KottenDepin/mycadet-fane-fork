@@ -1449,7 +1449,7 @@ export class Conversation {
     };
     const parsedMessages: Message[] = slicedDbMessages.map((m, index, arr) => {
       const isPreStripped = index < preStrippedCount;
-      const role = m.role as "user" | "assistant";
+      const role = m.role;
       let content: ContentBlock[] = m.content;
 
       content = reinjectAttachmentPathAnnotations(content, role, m.metadata);
