@@ -50,7 +50,7 @@ step "assistant: type check"
 
 step "assistant: lint and format (Tasks files)"
 (cd assistant && bunx eslint $TASKS_ASSISTANT) || fail "assistant lint"
-(cd assistant && bunx prettier --check $TASKS_ASSISTANT >/dev/null) || fail "assistant format"
+(cd assistant && bunx prettier --check $TASKS_ASSISTANT | grep -v "^Checking") || fail "assistant format"
 
 step "assistant: Tasks tests, boundary guard, tool schema drift"
 (cd assistant && bun test src/plugins/defaults/tasks src/plugins/__tests__/plugin-state-boundary-guard.test.ts) \
@@ -62,9 +62,8 @@ step "web: generate API clients from the assistant routes"
 step "web: type check"
 (cd clients/web && bunx tsc --noEmit -p . 2>&1) | gate_type_errors clients/web
 
-step "web: lint, format and dead code (Tasks files)"
+step "web: lint and dead code (Tasks files; the web app has no format check)"
 (cd clients/web && bunx eslint $TASKS_WEB) || fail "web lint"
-(cd clients/web && bunx prettier --check $TASKS_WEB >/dev/null) || fail "web format"
 (cd clients/web && bun run knip) || fail "knip"
 
 step "web: Tasks tests"
