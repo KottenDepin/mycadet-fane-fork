@@ -80,7 +80,7 @@ import { getDb, getSqlite } from "./persistence/db-connection.js";
 import { initializeDb } from "./persistence/db-init.js";
 import * as deliveryChannels from "./persistence/delivery-channels.js";
 import { resetTestTables } from "./persistence/raw-query.js";
-import { conversations } from "./persistence/schema/index.js";
+import { conversations } from "./persistence/schema/conversations.js";
 import * as gatewayClient from "./runtime/gateway-client.js";
 import * as pendingInteractions from "./runtime/pending-interactions.js";
 import { _setTestPollMaxWait } from "./runtime/routes/channel-route-shared.js";
@@ -1360,7 +1360,7 @@ describe("engine decision race condition — standard path", () => {
     // Engine returns approve_once, but resolves the pending interaction
     // before handleChannelDecision is called (simulating race condition)
     const mockConversationGenerator = mock(async (_ctx: unknown) => {
-      pendingInteractions.resolve("req-race-1");
+      pendingInteractions.resolvePendingInteraction("req-race-1");
       return {
         disposition: "approve_once" as const,
         replyText: "Approved! Running the command now.",

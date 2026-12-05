@@ -21,7 +21,7 @@ const resolvedIds: string[] = [];
 
 mock.module("./runtime/pending-interactions.js", () => ({
   get: (requestId: string) => pendingStore.get(requestId),
-  resolve: (requestId: string) => {
+  resolvePendingInteraction: (requestId: string) => {
     const entry = pendingStore.get(requestId);
     if (entry) {
       pendingStore.delete(requestId);
@@ -56,7 +56,7 @@ mock.module("./daemon/host-bash-proxy.js", () => ({
             timedOut: boolean;
           },
         ) {
-          // resolveResult() internally calls pendingInteractions.resolve() in the real
+          // resolveResult() internally calls pendingInteractions.resolvePendingInteraction() in the real
           // implementation; simulate that here so resolvedIds assertions still hold.
           resolvedIds.push(requestId);
           resolveSpy.push({ requestId, result });

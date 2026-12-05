@@ -156,7 +156,8 @@ describe("resource pressure guard", () => {
   });
 
   test("does not enter elevated before the window is full", () => {
-    let status = evaluateCpu(95);
+    evaluateCpu(95);
+    let status: ResourcePressureStatus;
     for (let i = 1; i < RESOURCE_PRESSURE_WINDOW_SAMPLES - 1; i += 1) {
       status = evaluateCpu(95);
       expect(status.state).toBe("ok");

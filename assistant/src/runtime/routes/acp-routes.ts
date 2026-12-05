@@ -38,11 +38,14 @@ import { createGuardianRequestForConfirmation } from "../../permissions/confirma
 import type { UserDecision } from "../../permissions/types.js";
 import { getDb } from "../../persistence/db-connection.js";
 import { rawChanges } from "../../persistence/raw-query.js";
-import { acpSessionHistory } from "../../persistence/schema/index.js";
+import { acpSessionHistory } from "../../persistence/schema/acp.js";
 import { getLogger } from "../../util/logger.js";
 import { broadcastMessage } from "../assistant-event-hub.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
-import * as pendingInteractions from "../pending-interactions.js";
+import {
+  register,
+  resolvePendingInteraction,
+} from "../pending-interactions.js";
 import {
   BadRequestError,
   ConflictError,
@@ -174,7 +177,7 @@ function awaitRouteApproval(args: {
       // Idempotent: the `/v1/confirm` directResolve path already removed the
       // entry before invoking us, so this is a no-op there and only fires
       // `interaction_resolved` for the timeout/abort paths.
-      pendingInteractions.resolve(requestId, state);
+      resolvePendingInteraction(requestId, state);
       resolve(decision);
     };
 
@@ -194,7 +197,7 @@ function awaitRouteApproval(args: {
     }
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    pendingInteractions.register(requestId, {
+    register(requestId, {
       conversationId,
       kind: "confirmation",
       confirmationDetails: {

@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import * as readline from "node:readline";
+import { createInterface } from "node:readline";
 
 import { z } from "zod";
 
@@ -111,7 +111,7 @@ export async function startCli(): Promise<void> {
     // No history file yet — start fresh
   }
 
-  const rl = readline.createInterface({
+  const rl = createInterface({
     input: process.stdin,
     output: process.stdout,
     history: savedHistory,
