@@ -71,7 +71,6 @@ describe("listInstalledSkills", () => {
         displayName: "Bundled On",
         activationHints: ["hint-a"],
         avoidWhen: ["avoid-a"],
-        alwaysCandidate: true,
       }),
       makeSummary({
         id: "workspace-off",
@@ -96,7 +95,6 @@ describe("listInstalledSkills", () => {
       description: "Does an example thing",
       activationHints: ["hint-a"],
       avoidWhen: ["avoid-a"],
-      alwaysCandidate: true,
       installed: true,
       source: "bundled",
       state: "enabled",

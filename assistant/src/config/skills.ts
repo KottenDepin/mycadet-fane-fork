@@ -55,7 +55,6 @@ const CadetMetadataSchema = z
     "activation-hints": z.array(z.string()).optional(),
     "avoid-when": z.array(z.string()).optional(),
     category: z.string().optional(),
-    "always-candidate": z.boolean().optional(),
     platforms: z.array(z.enum(SKILL_PLATFORM_VALUES)).optional(),
   })
   .passthrough();
@@ -118,13 +117,6 @@ export interface SkillSummary {
   avoidWhen?: string[];
   /** Category slug declared in frontmatter, used as a fallback when the skill is not in the Cadet catalog. */
   category?: string;
-  /**
-   * When true, this skill is pinned into the memory-v3 selector's stable-prefix
-   * candidate pool every turn (so the selector can choose it even when no
-   * retrieval lane surfaces it). For cross-cutting capabilities whose relevance
-   * the model must judge, not embedding similarity.
-   */
-  alwaysCandidate?: boolean;
   /** Host operating systems on which this skill may be offered and loaded. */
   platforms?: SkillPlatform[];
   /** Parsed inline command expansion descriptors (`!\`command\``) found in the skill body. */
@@ -208,7 +200,6 @@ export interface ParsedFrontmatter {
   activationHints?: string[];
   avoidWhen?: string[];
   category?: string;
-  alwaysCandidate?: boolean;
   platforms?: SkillPlatform[];
   inlineCommandExpansions?: InlineCommandExpansion[];
 }
@@ -317,11 +308,6 @@ export function parseFrontmatter(
       ? cadetMeta.category.trim()
       : undefined;
 
-  const alwaysCandidate =
-    typeof cadetMeta?.["always-candidate"] === "boolean"
-      ? cadetMeta["always-candidate"]
-      : undefined;
-
   const platforms = normalizeSkillPlatforms(cadetMeta?.platforms);
 
   const strippedBody = stripCommentLines(body);
@@ -347,7 +333,6 @@ export function parseFrontmatter(
     activationHints,
     avoidWhen,
     category,
-    alwaysCandidate,
     platforms,
     inlineCommandExpansions,
   };
@@ -501,7 +486,6 @@ function readSkillFromDirectory(
       activationHints: parsed.activationHints,
       avoidWhen: parsed.avoidWhen,
       category: parsed.category,
-      alwaysCandidate: parsed.alwaysCandidate,
       platforms: parsed.platforms,
       inlineCommandExpansions: parsed.inlineCommandExpansions,
     };
@@ -557,7 +541,6 @@ function readBundledSkillFromDirectory(
       activationHints: parsed.activationHints,
       avoidWhen: parsed.avoidWhen,
       category: parsed.category,
-      alwaysCandidate: parsed.alwaysCandidate,
       platforms: parsed.platforms,
       inlineCommandExpansions: parsed.inlineCommandExpansions,
     };
@@ -623,7 +606,6 @@ function loadBundledSkills(): SkillSummary[] {
       activationHints: skill.activationHints,
       avoidWhen: skill.avoidWhen,
       category: skill.category,
-      alwaysCandidate: skill.alwaysCandidate,
       platforms: skill.platforms,
       inlineCommandExpansions: skill.inlineCommandExpansions,
     });
@@ -889,7 +871,6 @@ function skillSummaryFromDefinition(
     activationHints: skill.activationHints,
     avoidWhen: skill.avoidWhen,
     category: skill.category,
-    alwaysCandidate: skill.alwaysCandidate,
     platforms: skill.platforms,
     inlineCommandExpansions: skill.inlineCommandExpansions,
   };

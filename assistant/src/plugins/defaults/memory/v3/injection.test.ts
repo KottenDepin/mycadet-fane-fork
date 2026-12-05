@@ -265,7 +265,6 @@ function result(
       core: [],
       hot: [],
       fresh: [],
-      always: [],
       finder: matched.map(([slug, section]) => ({
         slug,
         section,

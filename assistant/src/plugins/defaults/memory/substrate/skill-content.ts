@@ -15,14 +15,6 @@ export interface SkillCapabilityInput {
 }
 
 /**
- * Character budget for an always-candidate skill's capability statement. Larger
- * than the default so a cross-cutting skill (pinned into the selector pool every
- * turn) can describe its full range of uses rather than a single mode — see
- * `buildSkillContent`'s `maxChars` and `skill-store.ts`'s seeding loop.
- */
-export const ALWAYS_CANDIDATE_CARD_CHARS = 900;
-
-/**
  * Character budget for an ordinary skill's capability statement. A statement
  * that overruns is hard-truncated, dropping its trailing activation hints and
  * its entire avoid-when list from what the selector sees.
@@ -41,8 +33,8 @@ export const SKILLS_INJECTION_CATALOG_HINT =
  * `memory_v2_concept_pages` Qdrant collection (under the `skills/<id>` slug
  * prefix) and rendered in `### Skills You Can Use` / the memory-v3 selector
  * card. Capped at `maxChars` (default 500). A larger budget switches the hints
- * to a bulleted list — easier for the selector to parse one mode per line — so
- * always-candidate skills can carry a fuller, multi-mode description.
+ * to a bulleted list — easier for the selector to parse one mode per line —
+ * for skills that need a fuller, multi-mode description.
  */
 export function buildSkillContent(
   input: SkillCapabilityInput,
