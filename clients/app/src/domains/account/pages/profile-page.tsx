@@ -1,5 +1,5 @@
 import { ChevronRight, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 
 import { useTranslation } from "@app/i18n";
@@ -17,13 +17,17 @@ import {
   useIsSessionInitializing,
 } from "@app/stores/auth-store";
 import { useAssistantChoices } from "@app/assistant/use-assistant-choices";
+import {
+  fetchAccountSubscription,
+  type AccountSubscription,
+} from "@app/domains/account/account-api";
 import { routes } from "@app/utils/routes";
 
 /**
  * The account's profile page — the bundle's take on the cloud profile:
- * who the operator is, and the assistants the account holds, each row
- * opening its management surface. Subscription state stays on the cloud
- * app (Stripe reads server-side; the bundle has no proxy for it yet).
+ * who the operator is, the assistants the account holds (each row
+ * opening its management surface), and the account-level reads (plan,
+ * waitlist) dialed through the operator layer.
  */
 export function ProfilePage() {
   const { t } = useTranslation("account");
@@ -95,13 +99,10 @@ export function ProfilePage() {
         <ProfileCard label={t("profilePage.accountSection")}>
           <DetailRow label={t("profilePage.name")} value={displayName(user)} />
           <DetailRow label={t("profilePage.email")} value={user?.email} />
-          <DetailRow
-            label={t("profilePage.userId")}
-            value={user?.id}
-            mono
-          />
+          <DetailRow label={t("profilePage.userId")} value={user?.id} mono />
         </ProfileCard>
         <AssistantsCard />
+        <SubscriptionCard />
       </div>
     </AccountShell>
   );
@@ -152,6 +153,45 @@ function DetailRow({
         {value || "—"}
       </span>
     </div>
+  );
+}
+
+function SubscriptionCard() {
+  const { t } = useTranslation("account");
+  const [subscription, setSubscription] = useState<AccountSubscription | null>(
+    null,
+  );
+  const [readable, setReadable] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void fetchAccountSubscription().then((result) => {
+      if (!live) return;
+      if (result.ok) {
+        setSubscription(result.data);
+        setReadable(true);
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  if (!readable || !subscription) return null;
+  const waitlisted =
+    subscription.plan === null && subscription.reason === "waitlisted";
+  return (
+    <ProfileCard label={t("profilePage.subscriptionSection")}>
+      <DetailRow
+        label={t("profilePage.planLabel")}
+        value={subscription.plan ?? t("profilePage.noSubscription")}
+      />
+      {waitlisted && (
+        <p className="text-body-medium-lighter text-[var(--content-tertiary)]">
+          {t("profilePage.waitlistNotice")}
+        </p>
+      )}
+    </ProfileCard>
   );
 }
 

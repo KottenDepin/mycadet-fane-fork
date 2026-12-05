@@ -17,6 +17,7 @@ import { runListRoute } from "./list";
 import { findAssistant } from "./lookup";
 import { retireAssistant } from "./retire";
 import { runUsernameAvailableRoute } from "./profile";
+import { runAccountSubscriptionRoute } from "./account";
 import {
   runAssistantAdminAccessRoute,
   runAssistantBackupCreateRoute,
@@ -755,6 +756,11 @@ export const OPERATOR_ROUTES: readonly OperatorRoute[] = [
     method: "POST",
     pattern: v1Friendly(/^devices$/),
     run: runDevicesListRoute,
+  },
+  {
+    method: "GET",
+    pattern: v1Friendly(/^account\/subscription$/),
+    run: runAccountSubscriptionRoute,
   },
   {
     method: "POST",
