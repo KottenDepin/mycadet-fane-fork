@@ -110,4 +110,16 @@ describe("tasks routes", () => {
     }) as { levels: { key: string }[] };
     expect(scale.levels.map((l) => l.key)).toContain("asap");
   });
+  test("export returns the whole store as versioned JSON", () => {
+    call("createTodoTasks", { body: { tasks: [{ title: "Exported" }] } });
+    const out = call("getTodoExport") as {
+      format: string;
+      schemaVersion: number;
+      data: { tasks: { title: string }[]; projects: unknown[] };
+    };
+    expect(out.format).toBe("cadet-tasks");
+    expect(out.schemaVersion).toBeGreaterThanOrEqual(1);
+    expect(out.data.tasks.map((t) => t.title)).toContain("Exported");
+    expect(out.data.projects.length).toBeGreaterThan(0);
+  });
 });

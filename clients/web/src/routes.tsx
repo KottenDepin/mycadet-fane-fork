@@ -13,6 +13,7 @@ import { NotificationsBell } from "@/domains/home/components/notifications-bell"
 import { NotFound } from "@/components/not-found";
 import { RouteErrorBoundary } from "@/components/route-error-boundary";
 import { RootHydrateFallback } from "@/components/root-hydrate-fallback";
+import { tasksRoutes } from "@/domains/tasks/routes";
 import { navigateToNewConversation } from "@/utils/conversation-navigation";
 
 import {
@@ -759,35 +760,8 @@ export const routeTree = [
                         ],
                       },
                       // The Tasks view renders full-bleed with its own rail
-                      // (views, projects) and detail drawer, outside the
-                      // About Assistant section chrome.
-                      {
-                        path: "tasks",
-                        lazy: {
-                          Component: () =>
-                            import("@/domains/tasks/tasks-page").then(
-                              (m) => m.TasksPage,
-                            ),
-                        },
-                      },
-                      {
-                        path: "tasks/project/:projectId",
-                        lazy: {
-                          Component: () =>
-                            import("@/domains/tasks/tasks-page").then(
-                              (m) => m.TasksPage,
-                            ),
-                        },
-                      },
-                      {
-                        path: "tasks/:view",
-                        lazy: {
-                          Component: () =>
-                            import("@/domains/tasks/tasks-page").then(
-                              (m) => m.TasksPage,
-                            ),
-                        },
-                      },
+                      // and detail drawer, outside the section chrome.
+                      ...tasksRoutes,
                       // The app viewer stays outside IntelligenceLayout: it renders
                       // full-bleed and must not inherit the section chrome.
                       {

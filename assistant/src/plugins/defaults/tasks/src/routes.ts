@@ -15,6 +15,7 @@ import { ACTOR_PRINCIPALS } from "../../../../runtime/auth/route-policy.js";
 import {
   BadRequestError,
   NotFoundError,
+  ServiceUnavailableError,
 } from "../../../../runtime/routes/errors.js";
 import { parseBody } from "../../../../runtime/routes/parse-body.js";
 import type {
@@ -25,8 +26,10 @@ import type {
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
 import { readCalendarDay } from "./calendar-day.js";
-import { isLocalDate } from "./dates.js";
 import { resolveTodoClock } from "./clock.js";
+import { isLocalDate } from "./dates.js";
+import { TasksSchemaTooNewError } from "./db.js";
+import { exportTasksData } from "./export.js";
 import { notifyTasksChanged } from "./notify.js";
 import {
   completeTasks,
@@ -92,6 +95,9 @@ function guarded<T>(
       }
       if (err instanceof TodoInputError) {
         throw new BadRequestError(err.message);
+      }
+      if (err instanceof TasksSchemaTooNewError) {
+        throw new ServiceUnavailableError(err.message);
       }
       throw err;
     }
@@ -784,5 +790,16 @@ export const ROUTES: RouteDefinition[] = [
         clock.timeZone,
       );
     }),
+  },
+  {
+    operationId: "getTodoExport",
+    endpoint: "todo/export",
+    method: "GET",
+    policy: READ,
+    summary:
+      "Export every project, task, series, link and setting of the Tasks store as one versioned JSON document",
+    tags: ["tasks"],
+    responseBody: Loose,
+    handler: guarded(() => exportTasksData()),
   },
 ];

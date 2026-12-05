@@ -5,9 +5,11 @@
 
 import type { HookFunction, ShutdownContext } from "@mycadet/plugin-api";
 
+import { stopBackupTimer } from "../src/backup-timer.js";
 import { closeTasksStore } from "../src/db.js";
 
 const shutdown: HookFunction<ShutdownContext> = async () => {
+  stopBackupTimer();
   closeTasksStore();
 };
 

@@ -21,10 +21,10 @@ export interface TasksNavItemProps {
  * page is open.
  */
 export function TasksNavItem({ collapsed, onNavigate }: TasksNavItemProps) {
-  const { t } = useTranslation("chat");
+  const { t } = useTranslation("tasks");
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const label = t("tasksNavItem.label");
+  const label = t("navItem.label");
   const open = () => {
     void navigate(routes.tasks.root);
     onNavigate?.();

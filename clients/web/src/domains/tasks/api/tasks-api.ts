@@ -5,6 +5,7 @@
  */
 import {
   todoCalendarTodayGet,
+  todoExportGet,
   todoPrioritylevelsGet,
   todoProjectsByIdTotaskPost,
   todoTasksByIdToprojectPost,
@@ -112,6 +113,14 @@ export function fetchCalendarToday(assistantId: string): Promise<CalendarDay> {
   return unwrap(
     todoCalendarTodayGet({ path: path(assistantId), throwOnError: false }),
     "Failed to load the calendar.",
+  );
+}
+
+/** The whole task store as one versioned JSON document (a backup). */
+export function fetchTasksExport(assistantId: string): Promise<unknown> {
+  return unwrap(
+    todoExportGet({ path: path(assistantId), throwOnError: false }),
+    "Failed to export tasks.",
   );
 }
 

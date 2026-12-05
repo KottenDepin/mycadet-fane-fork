@@ -1211,6 +1211,44 @@ Split T4 in two:
 T4a comes after the Tasks views (T2, T2m), because its settings page lives
 there (decided 2026-12-01).
 
+## 8c. Staying safe across Cadet releases (added 2026-12-05)
+
+Tasks lives in the fork and is compiled into Cadet, so each Cadet release is
+merged into `Fane-Work-tasks`. What keeps that safe:
+
+- **One check for everything:** `scripts/check-tasks-plugin.sh` type-checks
+  the assistant and the web app, lints and format-checks the Tasks files,
+  runs the Tasks tests (including the plugin-state boundary guard and the
+  tool schema drift test), regenerates the web API client and runs knip.
+  Type errors only fail the check in files this branch adds or changes, so
+  breakage already on `main` does not hide ours. The GitHub workflow
+  `tasks-plugin.yaml` runs it on every push to `Fane-Work-tasks`.
+- **Upgrade routine:** merge the Cadet release into the branch (small,
+  frequent merges), fix the few shared-file conflicts, run the check, push.
+- **Data safety:**
+  - Schema steps run in the plugin's own database (`PRAGMA user_version`);
+    `__tests__/fixtures/tasks-v1.sql` is a frozen real v1 store that every
+    later step must open without losing data (`upgrade.test.ts`). Never edit
+    it; add a new fixture per released schema version.
+  - Before applying schema steps to an existing store, a copy is kept as
+    `tasks.sqlite.before-v<N>.bak`.
+  - A store written by a newer schema (e.g. after rolling Cadet back) is
+    refused and left byte-for-byte untouched; routes answer 503 and the
+    tools say why.
+  - Daily backups in `plugins-data/default-tasks/backups/`, last 7 kept.
+  - **Export tasks** (Tasks sidebar, or `GET todo/export`) downloads every
+    project, task, series, link, label, setting and history event as one
+    versioned JSON file (`format: "cadet-tasks"`). Import is not built yet.
+- **Shared files kept to one-liners:** route registration, plugin
+  registration, the `tasks_changed` event in the event union and two web
+  stream lists, the web route spread (`...tasksRoutes`), the sidebar
+  shortcut, and the i18n namespace registry. All Tasks copy lives in the
+  plugin's own `tasks.json` catalogs.
+- **Still a risk:** the plugin imports about 15 internal Cadet modules
+  (routes, auth policy, OAuth, config, event hub, time zone). A refactor
+  there breaks the build (caught by the check), not the data. Upstreaming
+  Tasks, or a stable plugin API, removes this cost.
+
 ## 9. Phase plan and acceptance
 
 | Phase      | Deliverable                                                                                                                                        | Done when                                                                                                                                                                                              |

@@ -51,7 +51,17 @@ Tasks view (shortcut above Pinned):
 
 Note anything that feels wrong in how it flows.
 
-## 4. Stop or remove
+## 4. After merging a Cadet release
+
+```bash
+git fetch origin main && git merge origin/main   # on Fane-Work-tasks
+scripts/check-tasks-plugin.sh                    # must end with "OK"
+```
+
+Your tasks are backed up daily (`plugins-data/default-tasks/backups/`), and
+**Export tasks** at the bottom of the Tasks sidebar saves them all as JSON.
+
+## 5. Stop or remove
 
 ```bash
 cli ps                    # list assistants

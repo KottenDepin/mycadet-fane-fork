@@ -1929,8 +1929,5 @@
     "noInputSchema": "无输入架构 - 此工具不接受结构化输入。",
     "required": "必填",
     "settings": "设置"
-  },
-  "tasksNavItem": {
-    "label": "任务"
   }
 }

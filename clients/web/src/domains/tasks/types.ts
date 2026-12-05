@@ -12,16 +12,6 @@ export type TaskStatus =
   | "done"
   | "cancelled";
 
-export const OPEN_STATUSES: readonly TaskStatus[] = [
-  "todo",
-  "in_progress",
-  "waiting",
-];
-
-export function isOpenStatus(status: string): boolean {
-  return (OPEN_STATUSES as readonly string[]).includes(status);
-}
-
 export interface TaskRow {
   id: string;
   projectId: string;

@@ -1,5 +1,6 @@
 import {
   CalendarDays,
+  Download,
   Inbox,
   Kanban,
   Lightbulb,
@@ -8,7 +9,7 @@ import {
 } from "lucide-react";
 
 import { useTranslation } from "@/i18n";
-import { PanelItem } from "@mycadet/design-library";
+import { Button, PanelItem } from "@mycadet/design-library";
 
 export const TASK_SECTIONS = [
   "today",
@@ -28,6 +29,9 @@ export interface TasksSidebarProps {
   /** Current section, or null while a search is shown. */
   section: TaskSection | null;
   onNavigate: (section: TaskSection) => void;
+  /** Download every task as a JSON file. */
+  onExport?: () => void;
+  exporting?: boolean;
 }
 
 /**
@@ -36,7 +40,12 @@ export interface TasksSidebarProps {
  * every project as a tree; Boards show the lowest-level tasks by status;
  * Someday holds parked long-term ideas.
  */
-export function TasksSidebar({ section, onNavigate }: TasksSidebarProps) {
+export function TasksSidebar({
+  section,
+  onNavigate,
+  onExport,
+  exporting = false,
+}: TasksSidebarProps) {
   const { t } = useTranslation("tasks");
   const entries = [
     { key: "today", label: t("nav.today"), icon: Sun },
@@ -59,6 +68,19 @@ export function TasksSidebar({ section, onNavigate }: TasksSidebarProps) {
           onSelect={() => onNavigate(entry.key)}
         />
       ))}
+      {onExport ? (
+        <div className="mt-4">
+          <Button
+            variant="ghost"
+            size="compact"
+            leftIcon={<Download size={14} />}
+            disabled={exporting}
+            onClick={onExport}
+          >
+            {t("export.button")}
+          </Button>
+        </div>
+      ) : null}
     </nav>
   );
 }

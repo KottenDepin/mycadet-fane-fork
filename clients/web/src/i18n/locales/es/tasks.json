@@ -156,5 +156,13 @@
     "untitled": "(Sin título)",
     "loadError": "No se pudo cargar el calendario de hoy.",
     "partialError": "No se pudieron leer algunos calendarios: {accounts}"
+  },
+  "export": {
+    "button": "Exportar tareas",
+    "done": "Tareas exportadas.",
+    "failed": "No se pudieron exportar las tareas."
+  },
+  "navItem": {
+    "label": "Tareas"
   }
 }

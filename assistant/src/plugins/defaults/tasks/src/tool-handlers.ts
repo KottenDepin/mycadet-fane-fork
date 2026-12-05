@@ -19,6 +19,7 @@ import type {
   ToolExecutionResult,
 } from "../../../../tools/types.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
+import { TasksSchemaTooNewError } from "./db.js";
 import { formatDetail, formatSummaryLine, formatView } from "./format.js";
 import { notifyTasksChanged } from "./notify.js";
 import {
@@ -335,7 +336,10 @@ async function run<S extends z.ZodType>(
   try {
     return { content: body(parsed.data), isError: false };
   } catch (err) {
-    if (err instanceof TodoInputError) {
+    if (
+      err instanceof TodoInputError ||
+      err instanceof TasksSchemaTooNewError
+    ) {
       return { content: err.message, isError: true };
     }
     throw err;

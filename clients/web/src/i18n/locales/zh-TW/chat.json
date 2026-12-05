@@ -1929,8 +1929,5 @@
     "noInputSchema": "無輸入結構描述 - 此工具不接受結構化輸入。",
     "required": "必填",
     "settings": "設定"
-  },
-  "tasksNavItem": {
-    "label": "任務"
   }
 }

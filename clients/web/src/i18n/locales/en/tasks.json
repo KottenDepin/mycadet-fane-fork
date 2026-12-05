@@ -156,5 +156,13 @@
     "untitled": "(No title)",
     "loadError": "Could not load today's calendar.",
     "partialError": "Some calendars could not be read: {accounts}"
+  },
+  "export": {
+    "button": "Export tasks",
+    "done": "Tasks exported.",
+    "failed": "Could not export tasks."
+  },
+  "navItem": {
+    "label": "Tasks"
   }
 }

@@ -156,5 +156,13 @@
     "untitled": "（无标题）",
     "loadError": "无法加载今日日历。",
     "partialError": "部分日历无法读取：{accounts}"
+  },
+  "export": {
+    "button": "导出任务",
+    "done": "任务已导出。",
+    "failed": "无法导出任务。"
+  },
+  "navItem": {
+    "label": "任务"
   }
 }

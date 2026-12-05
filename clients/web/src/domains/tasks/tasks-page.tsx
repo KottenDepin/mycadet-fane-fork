@@ -3,6 +3,8 @@ import { useCallback, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 
 import { useActiveAssistantId } from "@/assistant/use-active-assistant-id";
+import { fetchTasksExport } from "@/domains/tasks/api/tasks-api";
+import { saveFile } from "@/runtime/native-file";
 import { DetailDrawer, MobileDetailOverlay } from "@/components/detail-drawer";
 import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
@@ -31,6 +33,7 @@ import { routes } from "@/utils/routes";
 import { Input, Tabs } from "@mycadet/design-library";
 import { Notice } from "@mycadet/design-library/components/notice";
 import { Skeleton } from "@mycadet/design-library/components/skeleton";
+import { toast } from "@mycadet/design-library/components/toast";
 
 import type { TaskSummary, ViewName } from "@/domains/tasks/types";
 
@@ -102,6 +105,31 @@ export function TasksPage() {
   const showCalendar = section === "today" && !query;
   const calendar = useCalendarToday(assistantId, showCalendar);
   const [searchDraft, setSearchDraft] = useState(query);
+  const [exporting, setExporting] = useState(false);
+
+  /** Save the whole task store as `cadet-tasks-YYYY-MM-DD.json`. */
+  const exportTasks = async () => {
+    setExporting(true);
+    try {
+      const data = await fetchTasksExport(assistantId);
+      const day = new Date().toISOString().slice(0, 10);
+      await saveFile(
+        new Blob([JSON.stringify(data, null, 2)], {
+          type: "application/json",
+        }),
+        `cadet-tasks-${day}.json`,
+      );
+      toast.success(t("export.done"));
+    } catch (error) {
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : t("export.failed"),
+      );
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const setParam = useCallback(
     (key: string, value: string | null) => {
@@ -301,6 +329,8 @@ export function TasksPage() {
           <TasksSidebar
             section={query ? null : section}
             onNavigate={(next) => void navigate(routes.tasks.view(next))}
+            onExport={() => void exportTasks()}
+            exporting={exporting}
           />
         </aside>
       ) : null}

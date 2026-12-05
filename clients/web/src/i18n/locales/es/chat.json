@@ -1911,8 +1911,5 @@
     "noInputSchema": "Sin esquema de entrada: esta herramienta no acepta entrada estructurada.",
     "required": "obligatorio",
     "settings": "Configuración"
-  },
-  "tasksNavItem": {
-    "label": "Tareas"
   }
 }

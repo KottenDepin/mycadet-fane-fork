@@ -10,8 +10,8 @@
  * process) opens the same default path lazily.
  */
 
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 
 import { type BunSQLiteDatabase, drizzle } from "drizzle-orm/bun-sqlite";
@@ -175,11 +175,42 @@ const MIGRATIONS: string[] = [
 
 export const TASKS_SCHEMA_VERSION = MIGRATIONS.length;
 
-function migrate(sqlite: Database): void {
-  const row = sqlite
-    .query<{ user_version: number }, []>("PRAGMA user_version")
-    .get();
-  let version = row?.user_version ?? 0;
+/** Thrown when the file was written by a newer Tasks schema than this code. */
+export class TasksSchemaTooNewError extends Error {
+  constructor(readonly found: number) {
+    super(
+      `The Tasks data was written by a newer version of Cadet (schema v${found}, this version knows v${MIGRATIONS.length}). Update Cadet to open it; the data is left untouched.`,
+    );
+    this.name = "TasksSchemaTooNewError";
+  }
+}
+
+function userVersion(sqlite: Database): number {
+  return (
+    sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()
+      ?.user_version ?? 0
+  );
+}
+
+/** SQL string literal for a file path. */
+function sqlPath(path: string): string {
+  return `'${path.replaceAll("'", "''")}'`;
+}
+
+function migrate(sqlite: Database, path: string): void {
+  let version = userVersion(sqlite);
+  if (version > MIGRATIONS.length) {
+    // Opened by an older Cadet after a newer one upgraded the file (e.g. a
+    // rollback). Writing with the old code could damage the newer data.
+    throw new TasksSchemaTooNewError(version);
+  }
+  if (version > 0 && version < MIGRATIONS.length && path !== ":memory:") {
+    // Keep a copy of the data as it was before the schema upgrade.
+    const backup = `${path}.before-v${MIGRATIONS.length}.bak`;
+    if (!existsSync(backup)) {
+      sqlite.exec(`VACUUM INTO ${sqlPath(backup)}`);
+    }
+  }
   while (version < MIGRATIONS.length) {
     const step = MIGRATIONS[version]!;
     sqlite.transaction(() => {
@@ -193,12 +224,23 @@ function migrate(sqlite: Database): void {
 /** Open (creating if needed) a task database at `path` (or `:memory:`). */
 export function createTasksDb(path: string): { db: TasksDb; sqlite: Database } {
   const sqlite = new Database(path, { create: true });
-  if (path !== ":memory:") {
-    sqlite.exec("PRAGMA journal_mode=WAL");
+  try {
+    // Check before any write (even the journal mode) so a newer store is
+    // left byte-for-byte untouched.
+    const found = userVersion(sqlite);
+    if (found > MIGRATIONS.length) {
+      throw new TasksSchemaTooNewError(found);
+    }
+    if (path !== ":memory:") {
+      sqlite.exec("PRAGMA journal_mode=WAL");
+    }
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    sqlite.exec("PRAGMA busy_timeout = 5000");
+    migrate(sqlite, path);
+  } catch (err) {
+    sqlite.close();
+    throw err;
   }
-  sqlite.exec("PRAGMA foreign_keys = ON");
-  sqlite.exec("PRAGMA busy_timeout = 5000");
-  migrate(sqlite);
   return { db: drizzle(sqlite, { schema }), sqlite };
 }
 
@@ -237,4 +279,36 @@ export function defaultTasksStorageDir(): string {
 /** The open store, opening the default location on first use. */
 export function getTasksDb(): TasksDb {
   return current?.db ?? openTasksStore(defaultTasksStorageDir());
+}
+
+export const BACKUP_DIR_NAME = "backups";
+export const BACKUPS_KEPT = 7;
+
+/**
+ * Write a daily copy of the open store to `backups/tasks-YYYY-MM-DD.sqlite`
+ * next to it, once per day, keeping the last {@link BACKUPS_KEPT}. Returns
+ * the file written, or null when today's copy already exists.
+ */
+export function backupTasksStore(now = Date.now()): string | null {
+  if (!current || current.path === ":memory:") {
+    return null;
+  }
+  const dir = join(dirname(current.path), BACKUP_DIR_NAME);
+  mkdirSync(dir, { recursive: true });
+  const day = new Date(now).toISOString().slice(0, 10);
+  const file = join(dir, `tasks-${day}.sqlite`);
+  if (existsSync(file)) {
+    return null;
+  }
+  current.sqlite.exec(`VACUUM INTO ${sqlPath(file)}`);
+  const copies = readdirSync(dir)
+    .filter((name) => /^tasks-\d{4}-\d{2}-\d{2}\.sqlite$/.test(name))
+    .sort();
+  for (const old of copies.slice(
+    0,
+    Math.max(0, copies.length - BACKUPS_KEPT),
+  )) {
+    rmSync(join(dir, old), { force: true });
+  }
+  return file;
 }

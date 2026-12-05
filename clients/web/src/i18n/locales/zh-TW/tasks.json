@@ -156,5 +156,13 @@
     "untitled": "（無標題）",
     "loadError": "無法載入今日行事曆。",
     "partialError": "部分行事曆無法讀取：{accounts}"
+  },
+  "export": {
+    "button": "匯出任務",
+    "done": "任務已匯出。",
+    "failed": "無法匯出任務。"
+  },
+  "navItem": {
+    "label": "任務"
   }
 }
