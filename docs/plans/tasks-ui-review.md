@@ -126,8 +126,7 @@ The v0 is good enough to run as is. Items to review next:
     Today it is also a system project (`is_inbox`). Tasks created without a project are filed in it, and it shows up as a project in the Outline, the board selector and the task card's project list. That's why "Inbox" appears under every sample task.
     Proposed change:
     - A task can have **no project** (`project_id` nullable). "Missing project" becomes one of the triage reasons, like the other three.
-    - **Inbox view:** lists all open tasks with something missing, whatever their project, **plus every new task**, even one created with all its fields (user, 2026-12-06). A new task is captured into the Inbox first.
-      - Open question: when does a complete new task leave the Inbox? Options: (a) once it's opened or edited in the UI, (b) with an explicit "Reviewed" / "Done triaging" action, (c) after a set time. This needs a "triaged" flag (or `triaged_at`) on the task.
+    - **Inbox view:** lists all open tasks with something missing, whatever their project, New tasks land there as well. No special rule is needed: a new task is nearly always missing something (project, duration, deadline or priority), so the triage rule already catches it, and it leaves once everything is filled in (user, 2026-12-06). No "triaged" flag.
     - **Outline:** the real projects, plus a "No project" group at the top for tasks not yet filed. Inbox is no longer a project node.
     - **Board selector and the card's project list:** real projects only, with "No project" as the empty choice.
     - **Migration:** move the Inbox project's tasks to "no project", then retire the system project.
