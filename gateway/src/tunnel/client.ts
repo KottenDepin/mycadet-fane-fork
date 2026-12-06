@@ -2,9 +2,7 @@ import type { OutgoingHttpHeaders } from "node:http";
 
 import { normalizeHttpPublicBaseUrl } from "@mycadet/service-contracts/ingress";
 
-import { getGatewayInternalBaseUrl } from "../config.js";
-import type { GatewayConfig } from "../config.js";
-import { getConfig } from "../config.js";
+import { getGatewayInternalBaseUrl, getTunnelBaseUrl } from "../config.js";
 import type { ConfigFileCache } from "../config-file-cache.js";
 import { getConfigFileCache } from "../config-file-cache.js";
 import type { CredentialCache } from "../credential-cache.js";
@@ -12,10 +10,7 @@ import { getCredentials } from "../credential-cache.js";
 import { credentialKey } from "../credential-key.js";
 import { mutateConfigFile } from "../config-file-utils.js";
 import { getLogger } from "../logger.js";
-import {
-  ensureCloudIdentityIds,
-  peekCloudAssistantId,
-} from "../cloud-identity.js";
+import { resolveCloudAssistantId } from "../cloud-identity.js";
 import { ExponentialBackoff } from "../util/exponential-backoff.js";
 import { listWebhookIngressRoutes } from "../db/webhook-ingress-route-store.js";
 import {
@@ -340,8 +335,7 @@ export class TunnelClient {
       this.scheduleReconnect();
       return;
     }
-    await ensureCloudIdentityIds();
-    const expectedAssistantId = peekCloudAssistantId();
+    const expectedAssistantId = await resolveCloudAssistantId();
 
     let registerUrl: string;
     try {
@@ -791,14 +785,13 @@ export class TunnelClient {
 }
 
 export function createTunnelClient(
-  config: GatewayConfig,
   deps: {
     credentials: CredentialCache;
     configFile: ConfigFileCache;
   },
 ): TunnelClient {
   return new TunnelClient({
-    tunnelBaseUrl: config.tunnelBaseUrl,
+    tunnelBaseUrl: getTunnelBaseUrl(),
     gatewayLoopbackBaseUrl: getGatewayInternalBaseUrl(),
     credentials: deps.credentials,
     configFile: deps.configFile,
@@ -955,7 +948,7 @@ let cachedTunnelClient: TunnelClient | null = null;
  */
 export function getTunnelClient(): TunnelClient {
   if (!cachedTunnelClient) {
-    return (cachedTunnelClient = createTunnelClient(getConfig(), {
+    return (cachedTunnelClient = createTunnelClient({
       credentials: getCredentials(),
       configFile: getConfigFileCache(),
     }));

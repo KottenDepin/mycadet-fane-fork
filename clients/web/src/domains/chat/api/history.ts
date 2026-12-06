@@ -28,10 +28,6 @@ import {
   type RuntimeSubagentNotification,
 } from "@/domains/chat/api/messages";
 import type { BackgroundTaskEntry } from "@/domains/chat/background-task-store";
-import {
-  ModeSessionDescriptorSchema,
-  type ModeSessionDescriptor,
-} from "@mycadet/assistant-api";
 
 const DEFAULT_LATEST_LIMIT = 50;
 const DEFAULT_OLDER_LIMIT = 50;
@@ -81,13 +77,6 @@ export function parsePaginatedResponse(
   const oldestMessageId = body?.oldestMessageId || null;
   const seq = body?.seq ?? null;
   const processing = body?.processing;
-  const rawModeSessions = body?.modeSessions;
-  const modeSessions = Array.isArray(rawModeSessions)
-    ? rawModeSessions.flatMap((value): ModeSessionDescriptor[] => {
-        const parsed = ModeSessionDescriptorSchema.safeParse(value);
-        return parsed.success ? [parsed.data] : [];
-      })
-    : undefined;
 
   return {
     messages,
@@ -97,7 +86,6 @@ export function parsePaginatedResponse(
     seq,
     processing,
     backgroundToolCompletions,
-    ...(modeSessions?.length ? { modeSessions } : {}),
     ...(subagentNotifications.length > 0 ? { subagentNotifications } : {}),
   };
 }
@@ -160,22 +148,19 @@ async function fetchPaginatedHistory(
 /**
  * Fetch the newest page of history for a conversation. Corresponds to the
  * runtime's `page=latest` sentinel — the server returns the most recent
- * `limit` messages in chronological (oldest-first) order along with a
- * `hasMore` flag that reflects whether older messages exist.
+ * `limit` display turns (a turn = a user message through the end of its
+ * response run) in chronological (oldest-first) order along with a
+ * `hasMore` flag that reflects whether older turns exist.
  */
 export async function fetchLatestHistoryPage(
   assistantId: string,
   conversationId: string,
   limit: number = DEFAULT_LATEST_LIMIT,
-  modeSessionIds: readonly string[] = [],
 ): Promise<PaginatedHistoryResult> {
   return fetchPaginatedHistory(assistantId, {
     conversationId,
     page: "latest",
     limit,
-    ...(modeSessionIds.length > 0
-      ? { modeSessionIds: modeSessionIds.join(",") }
-      : {}),
   });
 }
 

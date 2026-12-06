@@ -35,6 +35,8 @@
  *                        (`{id, error: {code, message}}`).
  */
 
+import { getObjectProperty } from "../../../../util/object.js";
+
 export type CdpWsTransportErrorCode =
   | "closed"
   | "aborted"
@@ -124,11 +126,11 @@ export interface CdpWsTransport {
    *     (e.g. the socket is already in a non-OPEN state and we race
    *     a close, or JSON serialization fails).
    */
-  send<T = unknown>(
+  send(
     method: string,
     params?: Record<string, unknown>,
     opts?: { sessionId?: string; signal?: AbortSignal },
-  ): Promise<T>;
+  ): Promise<unknown>;
 
   /**
    * Register a listener for every inbound JSON-RPC notification
@@ -173,7 +175,6 @@ interface WsLike {
     type: "message",
     listener: (ev: { data: unknown }) => void,
   ): void;
-  removeEventListener?: (type: string, listener: unknown) => void;
 }
 
 // WebSocket.readyState constants. We avoid depending on the global
@@ -202,11 +203,7 @@ export async function connectCdpWsTransport(
   }
 
   // bun's global `WebSocket` is API-compatible with the browser one.
-  const WebSocketCtor: new (url: string) => WsLike = (
-    globalThis as unknown as {
-      WebSocket: new (url: string) => WsLike;
-    }
-  ).WebSocket;
+  const WebSocketCtor = globalThis.WebSocket;
   if (typeof WebSocketCtor !== "function") {
     throw new CdpWsTransportError(
       "transport_error",
@@ -347,9 +344,7 @@ function createTransport(ws: WsLike): CdpWsTransport {
       raw = ev.data;
     } else if (ev.data instanceof ArrayBuffer) {
       raw = new TextDecoder().decode(ev.data);
-    } else if (
-      typeof (ev.data as { toString?: () => string })?.toString === "function"
-    ) {
+    } else if (typeof getObjectProperty(ev.data, "toString") === "function") {
       raw = String(ev.data);
     } else {
       // Unknown binary payload — CDP is always JSON text, so drop it.
@@ -469,11 +464,11 @@ function createTransport(ws: WsLike): CdpWsTransport {
     get closed() {
       return disposed || closed;
     },
-    send<T = unknown>(
+    send(
       method: string,
       params?: Record<string, unknown>,
       opts?: { sessionId?: string; signal?: AbortSignal },
-    ): Promise<T> {
+    ): Promise<unknown> {
       if (disposed || closed) {
         return Promise.reject(
           new CdpWsTransportError("closed", "transport already closed", {
@@ -526,14 +521,14 @@ function createTransport(ws: WsLike): CdpWsTransport {
         );
       }
 
-      return new Promise<T>((resolve, reject) => {
+      return new Promise<unknown>((resolve, reject) => {
         // Register the pending entry FIRST so that an abort or
         // inbound response racing the rest of this function body
         // always has a live entry to act on. Without this ordering
         // a synchronous abort registered below could fire before
         // the entry exists, silently dropping the cancellation.
         pending.set(id, {
-          resolve: (value: unknown) => resolve(value as T),
+          resolve,
           reject,
           method,
           cleanupAbort: null,

@@ -2,21 +2,25 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+  mock,
+} from "bun:test";
 
 import "../../__tests__/test-preload.js";
 import {
   ingressDeclarationDigest,
-  resolvePluginIngress,
+  refreshCachedPluginIngress,
 } from "../../channels/plugin-ingress-approvals.js";
 import {
   PLUGIN_INGRESS_MANIFEST_RELPATH,
   type IngressRoute,
 } from "../../channels/plugin-ingress.js";
-import {
-  reconcilePluginWebhookRoutes,
-  watchPluginIngressForWebhookRoutes,
-} from "../../channels/plugin-webhook-route-sync.js";
 import {
   getGatewayDb,
   initGatewayDb,
@@ -32,16 +36,45 @@ import {
 } from "../../db/schema.js";
 import {
   listWebhookIngressRoutes,
-  reconcilePluginWebhookIngressRoutes,
   registerWebhookIngressRoute,
 } from "../../db/webhook-ingress-route-store.js";
-import {
+
+// The handlers and the route-sync module run exactly as imported — no
+// options to fake — so the store mock below, which can fail one settle on
+// demand, is installed before they load, and they are imported after it.
+const actualStore = await import("../../db/webhook-ingress-route-store.js");
+// Snapshot the function before the mock below patches the module's live
+// namespace, so the wrapper's call-through reaches the real store.
+const actualReconcileStore = actualStore.reconcilePluginWebhookIngressRoutes;
+
+let failNextSettle = false;
+
+mock.module("../../db/webhook-ingress-route-store.js", () => ({
+  ...actualStore,
+  reconcilePluginWebhookIngressRoutes: (
+    ...args: Parameters<typeof actualStore.reconcilePluginWebhookIngressRoutes>
+  ) => {
+    if (failNextSettle) {
+      failNextSettle = false;
+      throw new Error("transient");
+    }
+    return actualReconcileStore(...args);
+  },
+}));
+
+const {
   handleChannelIngressApprove,
   handleChannelIngressList,
   handleChannelIngressRevoke,
-} from "./channel-ingress.js";
+} = await import("./channel-ingress.js");
+const {
+  pollPluginWebhookRoutes,
+  reconcilePluginWebhookRoutes,
+  startPluginIngressWebhookRouteWatcher,
+} = await import("../../channels/plugin-webhook-route-sync.js");
 
 const created: string[] = [];
+const ambientWorkspaceDir = process.env.CADET_WORKSPACE_DIR;
 let workspaceDir = "";
 
 const ROUTES = [
@@ -54,19 +87,9 @@ const ROUTES = [
   },
 ];
 
-// Resolve against this test's scratch workspace rather than the ambient one.
-// Another suite mocks `paths.js` process-wide, so reading the env here would
-// make these assertions depend on test file ordering.
-const testResolver = () => resolvePluginIngress({ workspaceDir });
-const approve = (
-  req: Parameters<typeof handleChannelIngressApprove>[0],
-  source: string,
-) => handleChannelIngressApprove(req, source, testResolver);
-const revoke = (
-  req: Parameters<typeof handleChannelIngressRevoke>[0],
-  source: string,
-) => handleChannelIngressRevoke(req, source, testResolver);
-const list = () => handleChannelIngressList(testResolver);
+// The handlers resolve against the workspace the gateway lays out, so each
+// test points CADET_WORKSPACE_DIR at its scratch workspace (beforeEach) and
+// invokes them with no arguments.
 
 function writePlugin(plugin: string, routes: unknown = ROUTES): void {
   const pluginDir = join(workspaceDir, "plugins", plugin);
@@ -80,6 +103,22 @@ function writePlugin(plugin: string, routes: unknown = ROUTES): void {
     JSON.stringify({ routes }),
   );
 }
+
+/**
+ * The deferred settle is a zero-delay timer: advance a faked clock over it
+ * rather than waiting one out. The fake window opens here and closes before
+ * the helper returns, so the rest of the file never runs against a faked
+ * clock.
+ */
+const flushSettle = (run: () => void): void => {
+  jest.useFakeTimers();
+  try {
+    run();
+    jest.advanceTimersByTime(1);
+  } finally {
+    jest.useRealTimers();
+  }
+};
 
 function approveRequest(body: unknown): Request {
   return new Request("http://gateway/v1/channel-ingress/meeting-bot/approve", {
@@ -102,10 +141,20 @@ beforeEach(async () => {
 
   workspaceDir = mkdtempSync(join(tmpdir(), "channel-ingress-"));
   created.push(workspaceDir);
+  process.env.CADET_WORKSPACE_DIR = workspaceDir;
+  // The shared cache's fingerprint outlives the last test: re-read the fresh
+  // workspace once with nothing subscribed, so the settles below claim this
+  // test's declarations and not the previous test's leftovers.
+  refreshCachedPluginIngress();
 });
 
 afterEach(() => {
   resetGatewayDb();
+  if (ambientWorkspaceDir === undefined) {
+    delete process.env.CADET_WORKSPACE_DIR;
+  } else {
+    process.env.CADET_WORKSPACE_DIR = ambientWorkspaceDir;
+  }
   while (created.length > 0) {
     const dir = created.pop();
     if (dir) {
@@ -119,7 +168,10 @@ describe("approve", () => {
     writePlugin("meeting-bot");
     const digest = ingressDeclarationDigest(ROUTES);
 
-    const res = await approve(approveRequest({ digest }), "meeting-bot");
+    const res = await handleChannelIngressApprove(
+      approveRequest({ digest }),
+      "meeting-bot",
+    );
 
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
@@ -134,7 +186,7 @@ describe("approve", () => {
     // which would activate the moment a manifest happened to match.
     writePlugin("meeting-bot");
 
-    const res = await approve(
+    const res = await handleChannelIngressApprove(
       approveRequest({ digest: "0".repeat(32) }),
       "meeting-bot",
     );
@@ -147,7 +199,7 @@ describe("approve", () => {
   });
 
   it("refuses a plugin that declares nothing", async () => {
-    const res = await approve(
+    const res = await handleChannelIngressApprove(
       approveRequest({ digest: "0".repeat(32) }),
       "ghost",
     );
@@ -159,7 +211,7 @@ describe("approve", () => {
   it("refuses a declaration that failed validation", async () => {
     writePlugin("meeting-bot", [{ path: "/absolute", kind: "http" }]);
 
-    const res = await approve(
+    const res = await handleChannelIngressApprove(
       approveRequest({ digest: "0".repeat(32) }),
       "meeting-bot",
     );
@@ -172,7 +224,10 @@ describe("approve", () => {
     writePlugin("meeting-bot");
 
     for (const digest of ["", "not-hex", "ABC", 42, null]) {
-      const res = await approve(approveRequest({ digest }), "meeting-bot");
+      const res = await handleChannelIngressApprove(
+        approveRequest({ digest }),
+        "meeting-bot",
+      );
       expect(res.status).toBe(400);
     }
     expect(getPluginIngressApproval("meeting-bot")).toBeUndefined();
@@ -185,7 +240,7 @@ describe("approve", () => {
     const routes = [ROUTES[0]!, { ...ROUTES[0]!, path: "events/inbound" }];
     writePlugin("meeting-bot", routes);
 
-    const res = await approve(
+    const res = await handleChannelIngressApprove(
       approveRequest({ digest: ingressDeclarationDigest(routes) }),
       "meeting-bot",
     );
@@ -219,7 +274,7 @@ describe("approve", () => {
     expect(listWebhookIngressRoutes()).toEqual([]);
     writePlugin("notes");
 
-    const res = await approve(
+    const res = await handleChannelIngressApprove(
       new Request("http://gateway/v1/channel-ingress/notes/approve", {
         method: "POST",
         body: JSON.stringify({ digest: ingressDeclarationDigest(ROUTES) }),
@@ -245,24 +300,13 @@ describe("approve", () => {
     // change follows an approval, so a settle that throws would strand the
     // approved routes unless the failure arms the poll's retry.
     writePlugin("meeting-bot");
-    const resolve = () => resolvePluginIngress({ workspaceDir });
     // Start from a settled registry, so the retry below is this failure's.
-    expect(reconcilePluginWebhookRoutes(resolve)).toBe(true);
+    refreshCachedPluginIngress();
+    expect(reconcilePluginWebhookRoutes()).toBe(true);
+    const unwatch = startPluginIngressWebhookRouteWatcher();
 
-    let calls = 0;
-    const approveThenFail = (
-      req: Parameters<typeof handleChannelIngressApprove>[0],
-      source: string,
-    ) =>
-      handleChannelIngressApprove(req, source, () => {
-        calls += 1;
-        if (calls > 1) {
-          throw new Error("transient");
-        }
-        return resolve();
-      });
-
-    const res = await approveThenFail(
+    failNextSettle = true;
+    const res = await handleChannelIngressApprove(
       approveRequest({ digest: ingressDeclarationDigest(ROUTES) }),
       "meeting-bot",
     );
@@ -272,24 +316,9 @@ describe("approve", () => {
     expect(getPluginIngressApproval("meeting-bot")).toBeDefined();
     expect(listWebhookIngressRoutes()).toEqual([]);
 
-    const unwatch = watchPluginIngressForWebhookRoutes({
-      subscribe: () => () => {},
-      resolve,
-      refresh: () => {},
-      pollIntervalMs: 10,
-    });
-    // The watcher polls every 10ms, so the retry normally lands in tens of
-    // milliseconds — but a fixed sleep races the poll under CI contention
-    // and starves it. Wait on a deadline instead: exit as soon as the routes
-    // appear, and let the assertion below name the failure if the watcher
-    // genuinely never reclaims them.
-    const retryDeadline = Date.now() + 5_000;
-    while (
-      listWebhookIngressRoutes().length === 0 &&
-      Date.now() < retryDeadline
-    ) {
-      await new Promise((done) => setTimeout(done, 5));
-    }
+    // The poll's tick re-reads past the cache's TTL and settles the retained
+    // retry; the flush runs the deferred settle it arms.
+    flushSettle(pollPluginWebhookRoutes);
     unwatch();
 
     expect(
@@ -305,7 +334,10 @@ describe("approve", () => {
   it("rejects a body that is not JSON", async () => {
     writePlugin("meeting-bot");
 
-    const res = await approve(approveRequest("{not json"), "meeting-bot");
+    const res = await handleChannelIngressApprove(
+      approveRequest("{not json"),
+      "meeting-bot",
+    );
 
     expect(res.status).toBe(400);
     expect(getPluginIngressApproval("meeting-bot")).toBeUndefined();
@@ -320,7 +352,10 @@ describe("revoke", () => {
       digest: ingressDeclarationDigest(ROUTES),
     });
 
-    const res = await revoke(revokeRequest(), "meeting-bot");
+    const res = await handleChannelIngressRevoke(
+      revokeRequest(),
+      "meeting-bot",
+    );
 
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ revoked: true });
@@ -328,7 +363,10 @@ describe("revoke", () => {
   });
 
   it("reports honestly when there was nothing to revoke", async () => {
-    const res = await revoke(revokeRequest(), "meeting-bot");
+    const res = await handleChannelIngressRevoke(
+      revokeRequest(),
+      "meeting-bot",
+    );
 
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ revoked: false });
@@ -336,7 +374,7 @@ describe("revoke", () => {
 
   async function approveWithClaimedPath(): Promise<void> {
     writePlugin("meeting-bot");
-    await approve(
+    await handleChannelIngressApprove(
       approveRequest({ digest: ingressDeclarationDigest(ROUTES) }),
       "meeting-bot",
     );
@@ -346,7 +384,10 @@ describe("revoke", () => {
   it("drops the paths the grant claimed", async () => {
     await approveWithClaimedPath();
 
-    const res = await revoke(revokeRequest(), "meeting-bot");
+    const res = await handleChannelIngressRevoke(
+      revokeRequest(),
+      "meeting-bot",
+    );
 
     expect(await res.json()).toMatchObject({ revoked: true });
     expect(listWebhookIngressRoutes()).toEqual([]);
@@ -366,13 +407,13 @@ describe("revoke", () => {
       },
     ];
     writePlugin("meeting-bot", mixed);
-    await approve(
+    await handleChannelIngressApprove(
       approveRequest({ digest: ingressDeclarationDigest(mixed) }),
       "meeting-bot",
     );
     expect(listWebhookIngressRoutes()).toHaveLength(4);
 
-    await revoke(revokeRequest(), "meeting-bot");
+    await handleChannelIngressRevoke(revokeRequest(), "meeting-bot");
 
     expect(listWebhookIngressRoutes().map((r) => r.path)).toEqual([
       "/webhooks/plugins/meeting-bot/platform",
@@ -386,7 +427,10 @@ describe("revoke", () => {
     approvePluginIngress({ plugin: "meeting-bot", digest: "a".repeat(32) });
     writePlugin("meeting-bot", [{ path: "/absolute", kind: "http" }]);
 
-    const res = await revoke(revokeRequest(), "meeting-bot");
+    const res = await handleChannelIngressRevoke(
+      revokeRequest(),
+      "meeting-bot",
+    );
 
     expect(await res.json()).toMatchObject({ revoked: true });
     expect(getPluginIngressApproval("meeting-bot")).toBeUndefined();
@@ -398,7 +442,7 @@ describe("webhook route reconciliation", () => {
   // would serve, so either drives these. Revoking a source that holds no grant
   // is the smallest trigger that changes nothing else.
   const reconcile = () =>
-    revoke(
+    handleChannelIngressRevoke(
       new Request("http://gateway/v1/channel-ingress/notes/revoke", {
         method: "POST",
       }),
@@ -409,12 +453,21 @@ describe("webhook route reconciliation", () => {
     // An approval outlives the plugin it was granted for, because uninstalling
     // does not revoke. What decides is the declaration, and an absent plugin
     // makes none.
-    approvePluginIngress({ plugin: "gone", digest: "a".repeat(32) });
-    // A reconcile is the only writer of plugin rows, so it is also how the
-    // registry comes to hold one for a plugin that is now absent.
-    reconcilePluginWebhookIngressRoutes([
-      { path: "/webhooks/plugins/gone/events", source: "gone" },
-    ]);
+    writePlugin("gone");
+    approvePluginIngress({
+      plugin: "gone",
+      digest: ingressDeclarationDigest(ROUTES),
+    });
+    // A reconcile is the only writer of plugin rows, so the registry holding
+    // one for a now-absent plugin starts from a reconcile too.
+    refreshCachedPluginIngress();
+    expect(reconcilePluginWebhookRoutes()).toBe(true);
+    expect(listWebhookIngressRoutes()).toHaveLength(2);
+
+    rmSync(join(workspaceDir, "plugins", "gone"), {
+      recursive: true,
+      force: true,
+    });
 
     await reconcile();
 
@@ -426,7 +479,7 @@ describe("webhook route reconciliation", () => {
     // pending. The grant then covers a declaration nobody makes, and the
     // source name alone is not enough to keep a path claimed.
     writePlugin("meeting-bot");
-    await approve(
+    await handleChannelIngressApprove(
       approveRequest({ digest: ingressDeclarationDigest(ROUTES) }),
       "meeting-bot",
     );
@@ -456,7 +509,7 @@ describe("list", () => {
     // by approval 404s exactly like one nobody declared.
     writePlugin("meeting-bot");
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { source: string; state: string; digest: string }[];
     };
 
@@ -500,7 +553,7 @@ describe("list", () => {
       },
     ]);
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { routes: Record<string, unknown>[] }[];
     };
 
@@ -526,7 +579,7 @@ describe("list", () => {
       },
     ]);
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { routes: Record<string, unknown>[] }[];
     };
 
@@ -552,7 +605,7 @@ describe("list", () => {
       },
     ]);
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { routes: Record<string, unknown>[] }[];
     };
 
@@ -572,7 +625,7 @@ describe("list", () => {
       digest: ingressDeclarationDigest(ROUTES),
     });
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { state: string; approvedAt: number }[];
     };
 
@@ -586,7 +639,7 @@ describe("list", () => {
     writePlugin("meeting-bot");
     approvePluginIngress({ plugin: "meeting-bot", digest: "a".repeat(32) });
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { state: string; digest: string; approvedDigest?: string }[];
     };
 
@@ -600,7 +653,7 @@ describe("list", () => {
     // route needs the reason rather than an absence.
     writePlugin("meeting-bot", [{ path: "/absolute", kind: "http" }]);
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: unknown[];
       problems: { source: string; reason: string }[];
     };
@@ -621,7 +674,7 @@ describe("list", () => {
       { ...ROUTES[0]!, path: "theirs" },
     ]);
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { state: string; routes: { path: string; served: boolean }[] }[];
     };
 
@@ -639,7 +692,7 @@ describe("list", () => {
       digest: ingressDeclarationDigest(ROUTES),
     });
 
-    const body = (await (await list()).json()) as {
+    const body = (await (await handleChannelIngressList()).json()) as {
       sources: { routes: { served: boolean }[] }[];
     };
 

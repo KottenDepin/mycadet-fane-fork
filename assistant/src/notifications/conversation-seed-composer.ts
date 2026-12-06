@@ -15,8 +15,9 @@
 
 import type { InterfaceId } from "../channels/types.js";
 import { parseInterfaceId } from "../channels/types.js";
+import type { RenderedChannelCopy } from "./rendered-channel-copy.js";
 import type { NotificationSignal } from "./signal.js";
-import type { NotificationChannel, RenderedChannelCopy } from "./types.js";
+import type { NotificationChannel } from "./types.js";
 
 export type SurfaceVerbosity = "rich" | "compact";
 
@@ -41,7 +42,7 @@ const RICH_INTERFACES = new Set<InterfaceId>([
  *   3. Channel default (cadet → macos → rich, telegram → compact).
  */
 export function resolveVerbosity(
-  channel: NotificationChannel,
+  channel: string,
   contextPayload: Record<string, unknown>,
 ): SurfaceVerbosity {
   const hint =

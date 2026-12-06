@@ -17,7 +17,7 @@
 import { z } from "zod";
 
 import { AcpCredentialFormatError } from "../../acp/acp-credentials.js";
-import { invalidateEmailReadinessForByoCredential } from "../../email/byo-email-credential.js";
+import { invalidateEmailReadinessForCredentialChange } from "../../email/email-service.js";
 import {
   disconnectOAuthProvider,
   getConnectionByProvider,
@@ -37,7 +37,6 @@ import {
   getCredentialMetadata,
   getCredentialMetadataById,
 } from "../../tools/credentials/metadata-store.js";
-import type { CredentialInjectionTemplate } from "../../tools/credentials/policy-types.js";
 import {
   buildCredentialOutput,
   CredentialStoreUnreachableError,
@@ -106,13 +105,14 @@ interface CredentialLookup {
 function resolveCredentialLookup(
   body: Record<string, unknown>,
 ): CredentialLookup {
-  const { service, field, id } = body as {
-    service?: string;
-    field?: string;
-    id?: string;
-  };
+  const { service, field, id } = body;
 
-  if (service && field) {
+  if (
+    typeof service === "string" &&
+    service &&
+    typeof field === "string" &&
+    field
+  ) {
     assertNotPlatformManaged(service, field, "read");
     return {
       storageKey: credentialKey(service, field),
@@ -122,7 +122,7 @@ function resolveCredentialLookup(
     };
   }
 
-  if (id) {
+  if (typeof id === "string" && id) {
     const metadata = getCredentialMetadataById(id);
     if (!metadata) {
       throw new BadRequestError("Credential not found");
@@ -168,7 +168,7 @@ const CREDENTIAL_STORE_UNREACHABLE =
 // ---------------------------------------------------------------------------
 
 async function handleCredentialsList({ body }: RouteHandlerArgs) {
-  const search = (body as { search?: string } | undefined)?.search;
+  const search = typeof body?.search === "string" ? body.search : undefined;
   try {
     const credentials = await listSettingsCredentials(search);
     return { credentials };
@@ -236,7 +236,7 @@ async function handleCredentialsReveal({ body, headers }: RouteHandlerArgs) {
   // reveal-derived chat authority below; the reveal itself works without
   // it (Settings rows, direct terminal use) — those calls just create no
   // authority for any conversation's transcript.
-  const rawNonce = (body as { revealNonce?: unknown }).revealNonce;
+  const rawNonce = body.revealNonce;
   const revealNonce =
     typeof rawNonce === "string" && rawNonce.length > 0 ? rawNonce : undefined;
 
@@ -286,30 +286,35 @@ async function handleCredentialsReveal({ body, headers }: RouteHandlerArgs) {
   return { value: secret };
 }
 
+const setCredentialBody = z.object({
+  service: z.string().describe("Service namespace (e.g. google)"),
+  field: z.string().describe("Field name (e.g. client_secret)"),
+  value: z.string().describe("Secret value to store"),
+  label: z.string().optional().describe("Human-friendly label"),
+  description: z
+    .string()
+    .optional()
+    .describe("What this credential is used for"),
+  allowedTools: z
+    .array(z.string())
+    .optional()
+    .describe("Tool names that may use this credential"),
+  allowedDomains: z
+    .array(z.string())
+    .optional()
+    .describe("Domains the credential may be sent to"),
+  injectionTemplates: z
+    .array(InjectionTemplateSchema)
+    .optional()
+    .describe("How the credential is injected into requests"),
+});
+
 async function handleCredentialsSet({ body }: RouteHandlerArgs) {
   if (!body || typeof body !== "object") {
     throw new BadRequestError("Request body is required");
   }
 
-  const {
-    service,
-    field,
-    value,
-    label,
-    description,
-    allowedTools,
-    allowedDomains,
-    injectionTemplates,
-  } = body as {
-    service?: string;
-    field?: string;
-    value?: string;
-    label?: string;
-    description?: string;
-    allowedTools?: string[];
-    allowedDomains?: string[];
-    injectionTemplates?: CredentialInjectionTemplate[];
-  };
+  const { service, field, value } = body;
 
   if (!service || typeof service !== "string") {
     throw new BadRequestError("service is required");
@@ -323,6 +328,13 @@ async function handleCredentialsSet({ body }: RouteHandlerArgs) {
 
   assertNotPlatformManaged(service, field, "change");
 
+  const {
+    label,
+    description,
+    allowedTools,
+    allowedDomains,
+    injectionTemplates,
+  } = setCredentialBody.parse(body);
   try {
     return await storeCredentialValue({
       service,
@@ -358,11 +370,7 @@ async function handleCredentialsDelete({ body }: RouteHandlerArgs) {
     throw new BadRequestError("Request body is required");
   }
 
-  const { service, field, force } = body as {
-    service?: string;
-    field?: string;
-    force?: boolean;
-  };
+  const { service, field, force } = body;
 
   if (!service || typeof service !== "string") {
     throw new BadRequestError("service is required");
@@ -435,7 +443,7 @@ async function handleCredentialsDelete({ body }: RouteHandlerArgs) {
 
   invalidateConnectionsAfterCredentialDelete(affectedConnections);
 
-  await invalidateEmailReadinessForByoCredential(service);
+  await invalidateEmailReadinessForCredentialChange(service);
 
   return { service, field, affectedConnections };
 }
@@ -555,28 +563,7 @@ export const ROUTES: RouteDefinition[] = [
     description:
       "Store a secret value and create or update its metadata (label, description, allowed tools).",
     tags: ["credentials"],
-    requestBody: z.object({
-      service: z.string().describe("Service namespace (e.g. google)"),
-      field: z.string().describe("Field name (e.g. client_secret)"),
-      value: z.string().describe("Secret value to store"),
-      label: z.string().optional().describe("Human-friendly label"),
-      description: z
-        .string()
-        .optional()
-        .describe("What this credential is used for"),
-      allowedTools: z
-        .array(z.string())
-        .optional()
-        .describe("Tool names that may use this credential"),
-      allowedDomains: z
-        .array(z.string())
-        .optional()
-        .describe("Domains the credential may be sent to"),
-      injectionTemplates: z
-        .array(InjectionTemplateSchema)
-        .optional()
-        .describe("How the credential is injected into requests"),
-    }),
+    requestBody: setCredentialBody,
     responseBody: credentialSetResponseSchema,
     handler: handleCredentialsSet,
   },

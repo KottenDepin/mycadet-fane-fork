@@ -262,10 +262,11 @@ describe("isBoundGuardianActor", () => {
 
 describe("processChannelMessageInBackground — reply delivery", () => {
   const trustCtx: TrustContext = {
+    sourceChannel: "slack",
     trustClass: "guardian",
     guardianExternalUserId: "guardian-1",
     requesterExternalUserId: "guardian-1",
-  } as unknown as TrustContext;
+  };
 
   const flush = (): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, 10));
@@ -858,10 +859,11 @@ describe("processChannelMessageInBackground — reply delivery", () => {
 
 describe("processChannelMessageInBackground — admission (queue if busy)", () => {
   const trustCtx: TrustContext = {
+    sourceChannel: "slack",
     trustClass: "guardian",
     guardianExternalUserId: "guardian-1",
     requesterExternalUserId: "guardian-1",
-  } as unknown as TrustContext;
+  };
 
   const flush = (): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, 10));
@@ -889,7 +891,7 @@ describe("processChannelMessageInBackground — admission (queue if busy)", () =
             idleWaiters.delete(notify);
             resolve(false);
           }, timeoutMs);
-          (timer as { unref?: () => void }).unref?.();
+          timer.unref?.();
           idleWaiters.add(notify);
         }),
     };
@@ -1057,13 +1059,13 @@ describe("processChannelMessageInBackground — admission (queue if busy)", () =
   });
 
   test("ingress row extensions reach processMessage", async () => {
-    let seenOptions: Record<string, unknown> | undefined;
+    let seenOptions: Parameters<MessageProcessor>[2];
     const processMessage: MessageProcessor = async (
       _conversationId,
       _content,
       options,
     ) => {
-      seenOptions = options as Record<string, unknown>;
+      seenOptions = options;
       return { messageId: "user-row-1" };
     };
 
@@ -1085,18 +1087,21 @@ describe("processChannelMessageInBackground — admission (queue if busy)", () =
 
     await flush();
 
-    expect(seenOptions?.slackReactionRowMeta).toBe('{"eventKind":"reaction"}');
-    expect(seenOptions?.clientMessageId).toBe("reaction:evt-wake-meta");
-    expect(seenOptions?.skipUserMessageIndexing).toBe(true);
+    expect(seenOptions).toMatchObject({
+      slackReactionRowMeta: '{"eventKind":"reaction"}',
+      clientMessageId: "reaction:evt-wake-meta",
+      skipUserMessageIndexing: true,
+    });
   });
 });
 
 describe("channel activity timing", () => {
   const trustCtx: TrustContext = {
+    sourceChannel: "slack",
     trustClass: "guardian",
     guardianExternalUserId: "guardian-1",
     requesterExternalUserId: "guardian-1",
-  } as unknown as TrustContext;
+  };
 
   const flush = (): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, 10));

@@ -27,8 +27,8 @@ import type {
   NewEdge,
   NewNode,
   NewTrigger,
-  SourceType,
 } from "./types.js";
+import { memoryTypeSchema } from "./types.js";
 
 /**
  * The memory graph cluster lives in the dedicated memory database
@@ -57,7 +57,7 @@ function rowToNode(row: typeof memoryGraphNodes.$inferSelect): MemoryNode {
   return {
     id: row.id,
     content: row.content,
-    type: row.type as MemoryType,
+    type: memoryTypeSchema.parse(row.type),
     created: row.created,
     lastAccessed: row.lastAccessed,
     lastConsolidated: row.lastConsolidated,
@@ -76,7 +76,7 @@ function rowToNode(row: typeof memoryGraphNodes.$inferSelect): MemoryNode {
         originalIntensity: z.number(),
       })
       .parse(JSON.parse(row.emotionalCharge)),
-    fidelity: row.fidelity as Fidelity,
+    fidelity: row.fidelity,
     confidence: row.confidence,
     significance: row.significance,
     stability: row.stability,
@@ -85,7 +85,7 @@ function rowToNode(row: typeof memoryGraphNodes.$inferSelect): MemoryNode {
     sourceConversations: z
       .array(z.string())
       .parse(JSON.parse(row.sourceConversations)),
-    sourceType: row.sourceType as SourceType,
+    sourceType: row.sourceType,
     narrativeRole: row.narrativeRole,
     partOfStory: row.partOfStory,
     imageRefs: row.imageRefs
@@ -132,10 +132,26 @@ function rowToEdge(row: typeof memoryGraphEdges.$inferSelect): MemoryEdge {
     id: row.id,
     sourceNodeId: row.sourceNodeId,
     targetNodeId: row.targetNodeId,
-    relationship: row.relationship as MemoryEdge["relationship"],
+    relationship: row.relationship,
     weight: row.weight,
     created: row.created,
   };
+}
+
+function decodeConditionEmbedding(value: unknown): Float32Array | null {
+  if (
+    value instanceof ArrayBuffer &&
+    value.byteLength % Float32Array.BYTES_PER_ELEMENT === 0
+  ) {
+    return new Float32Array(value);
+  }
+  if (
+    value instanceof Uint8Array &&
+    value.byteLength % Float32Array.BYTES_PER_ELEMENT === 0
+  ) {
+    return new Float32Array(Uint8Array.from(value).buffer);
+  }
+  return null;
 }
 
 function rowToTrigger(
@@ -144,12 +160,10 @@ function rowToTrigger(
   return {
     id: row.id,
     nodeId: row.nodeId,
-    type: row.type as MemoryTrigger["type"],
+    type: row.type,
     schedule: row.schedule,
     condition: row.condition,
-    conditionEmbedding: row.conditionEmbedding
-      ? new Float32Array(row.conditionEmbedding as ArrayBuffer)
-      : null,
+    conditionEmbedding: decodeConditionEmbedding(row.conditionEmbedding),
     threshold: row.threshold,
     eventDate: row.eventDate,
     rampDays: row.rampDays,
@@ -415,17 +429,15 @@ export function queryNodes(filters: NodeQueryFilters): MemoryNode[] {
     );
   }
 
-  let query = db
+  const query = db
     .select()
     .from(memoryGraphNodes)
     .where(conditions.length > 0 ? and(...conditions) : undefined)
     .orderBy(sql`${memoryGraphNodes.significance} DESC`);
 
-  if (filters.limit != null) {
-    query = query.limit(filters.limit) as typeof query;
-  }
-
-  return query.all().map(rowToNode);
+  return (filters.limit == null ? query : query.limit(filters.limit))
+    .all()
+    .map(rowToNode);
 }
 
 /**
@@ -759,7 +771,7 @@ export function applyDiff(
 
     // Update nodes
     for (const update of diff.updateNodes) {
-      const updates: Record<string, unknown> = {};
+      const updates: Partial<typeof memoryGraphNodes.$inferInsert> = {};
       const c = update.changes;
       if (c.content !== undefined) {
         updates.content = deduplicateParagraphs(c.content);
@@ -814,7 +826,7 @@ export function applyDiff(
               id: uuid(),
               nodeId: update.id,
               previousContent: current.content,
-              newContent: updates.content as string,
+              newContent: updates.content,
               source: opts?.source ?? "extraction",
               conversationId: opts?.conversationId ?? null,
               created: Date.now(),

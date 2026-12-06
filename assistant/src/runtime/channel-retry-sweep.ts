@@ -1,3 +1,4 @@
+import { SourceMetadataSchema } from "@mycadet/gateway-client";
 /**
  * Periodic retry sweep for failed channel inbound events.
  */
@@ -11,7 +12,10 @@ import { isConversationBusyError } from "../daemon/conversation-messaging.js";
 import { findConversation } from "../daemon/conversation-registry.js";
 import { getDiskPressureStatus } from "../daemon/disk-pressure-guard.js";
 import { classifyDiskPressureTurnPolicy } from "../daemon/disk-pressure-policy.js";
-import { SlackInboundMessageMetadata } from "../daemon/handlers/shared.js";
+import {
+  type SlackInboundMessageMetadata,
+  slackInboundMessageMetadataSchema,
+} from "../daemon/handlers/shared.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import {
   type ProviderMessageMetadata,
@@ -34,6 +38,7 @@ import {
   recordDeliveryFailure,
   recordProcessingFailure,
 } from "../persistence/delivery-status.js";
+import { parseJsonRecord } from "../util/json.js";
 import { getLogger } from "../util/logger.js";
 import { isObjectRecord } from "../util/object.js";
 import {
@@ -44,7 +49,7 @@ import { finalizeEventDelivery } from "./finalize-event-delivery.js";
 import { deliverChannelReply } from "./gateway-client.js";
 import type { MessageProcessor } from "./http-types.js";
 import { prepareChannelInboundContent } from "./routes/inbound-stages/inbound-content-prep.js";
-import { resolveRoutingStateFromRuntime } from "./trust-context-resolver.js";
+import { resolveRoutingState } from "./trust-context-resolver.js";
 
 const log = getLogger("runtime-http");
 const DISK_PRESSURE_REMOTE_BLOCK_REPLY =
@@ -149,17 +154,8 @@ function parseTrustRuntimeContext(value: unknown): TrustContext | undefined {
 function parseStoredSlackInbound(
   value: unknown,
 ): SlackInboundMessageMetadata | undefined {
-  if (!isObjectRecord(value)) {
-    return undefined;
-  }
-  const obj = value;
-  if (typeof obj.channelId !== "string" || typeof obj.channelTs !== "string") {
-    return undefined;
-  }
-  // Required fields validated above; optional slackMeta fields flow through as
-  // stored (this is our own persisted JSON, and downstream slackMeta building
-  // treats every optional field defensively).
-  return obj as unknown as SlackInboundMessageMetadata;
+  const parsed = slackInboundMessageMetadataSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /**
@@ -298,7 +294,7 @@ export async function sweepFailedEvents(
 
     let payload: Record<string, unknown>;
     try {
-      payload = JSON.parse(event.rawPayload) as Record<string, unknown>;
+      payload = parseJsonRecord(event.rawPayload);
     } catch {
       recordProcessingFailure(
         event.id,
@@ -310,7 +306,9 @@ export async function sweepFailedEvents(
     const content =
       typeof payload.content === "string" ? payload.content.trim() : "";
     const attachmentIds = Array.isArray(payload.attachmentIds)
-      ? (payload.attachmentIds as string[])
+      ? payload.attachmentIds.filter(
+          (id): id is string => typeof id === "string",
+        )
       : undefined;
     const sourceChannel = parseChannelId(payload.sourceChannel);
     if (!sourceChannel) {
@@ -324,9 +322,17 @@ export async function sweepFailedEvents(
       parseInterfaceId(payload.interface) ??
       parseInterfaceId(payload.sourceChannel) ??
       "web";
-    const sourceMetadata = payload.sourceMetadata as
-      | import("@mycadet/gateway-client").SourceMetadata
-      | undefined;
+    const parsedSourceMetadata = SourceMetadataSchema.nullish().safeParse(
+      payload.sourceMetadata,
+    );
+    if (!parsedSourceMetadata.success) {
+      recordProcessingFailure(
+        event.id,
+        new Error("Invalid sourceMetadata in stored channel event"),
+      );
+      continue;
+    }
+    const sourceMetadata = parsedSourceMetadata.data ?? undefined;
     const assistantId =
       typeof payload.assistantId === "string" ? payload.assistantId : undefined;
     const rawTrustCtx = payload.trustCtx;
@@ -543,8 +549,7 @@ export async function sweepFailedEvents(
       assistantId,
       trustContext,
       author: trustContext,
-      isInteractive:
-        resolveRoutingStateFromRuntime(trustContext).promptWaitingAllowed,
+      isInteractive: resolveRoutingState(trustContext).promptWaitingAllowed,
       onEvent: observeAgentEvent,
       sourceChannel,
       sourceInterface,
@@ -674,7 +679,7 @@ export async function sweepFailedEvents(
 
     let payload: Record<string, unknown>;
     try {
-      payload = JSON.parse(event.rawPayload) as Record<string, unknown>;
+      payload = parseJsonRecord(event.rawPayload);
     } catch {
       recordDeliveryFailure(
         event.id,

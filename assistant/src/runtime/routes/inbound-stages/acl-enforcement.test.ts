@@ -11,9 +11,11 @@
  */
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 
-import type { SourceMetadata, TrustVerdict } from "@mycadet/gateway-client";
+import type { TrustVerdict } from "@mycadet/gateway-client";
 
 import { createGatewayVerificationSessionsStub } from "../../../__tests__/helpers/gateway-verification-sessions-stub.js";
+import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
+import { getObjectProperty } from "../../../util/object.js";
 
 // Track contact-store reads to prove findContactChannel is NOT used on the
 // verdict path.
@@ -86,6 +88,7 @@ mock.module(
   () => gatewaySessions.module,
 );
 
+import type { UncheckedTrustVerdict } from "../../trust-verdict-consumer.js";
 import type { AclEnforcementParams } from "./acl-enforcement.js";
 import { enforceIngressAcl } from "./acl-enforcement.js";
 
@@ -124,8 +127,10 @@ function memberVerdict(overrides: Partial<TrustVerdict> = {}): TrustVerdict {
   };
 }
 
-function withVerdict(verdict: TrustVerdict): SourceMetadata {
-  return { trustVerdict: verdict } as SourceMetadata;
+function withVerdict(
+  verdict: UncheckedTrustVerdict,
+): AclEnforcementParams["sourceMetadata"] {
+  return { trustVerdict: verdict };
 }
 
 beforeEach(() => {
@@ -271,8 +276,8 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
       makeParams({
         sourceMetadata: withVerdict({
           // Deliberately out-of-contract wire data (version skew / malformed
-          // payload) — the cast is the point of the test.
-          trustClass: "totally_new_class" as TrustVerdict["trustClass"],
+          // payload).
+          trustClass: "totally_new_class",
           canonicalSenderId: "sender-1",
         }),
       }),
@@ -390,8 +395,7 @@ describe("enforceIngressAcl — present stranger verdict enters the stranger lan
 
     expect(accessRequestCalls.length).toBe(1);
     expect(
-      (accessRequestCalls[0] as { destinationConversationId?: string })
-        .destinationConversationId,
+      getObjectProperty(accessRequestCalls[0], "destinationConversationId"),
     ).toBeUndefined();
   });
 });
@@ -401,7 +405,7 @@ describe("enforceIngressAcl — fail-closed on absent verdict", () => {
     const result = await enforceIngressAcl(
       makeParams({
         // sourceMetadata present but WITHOUT trustVerdict.
-        sourceMetadata: {} as SourceMetadata,
+        sourceMetadata: {},
         effectiveAdmissionPolicy: "strangers",
       }),
     );
@@ -479,12 +483,12 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
 
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     const denyReply = deliverReplyCalls.find((c) =>
-      String((c.payload as { text?: string }).text ?? "").includes(
+      String(getObjectProperty(c.payload, "text") ?? "").includes(
         "tried talking to me",
       ),
     );
     expect(denyReply).toBeDefined();
-    expect((denyReply!.payload as { text: string }).text).toContain(
+    expect(getObjectProperty(denyReply!.payload, "text")).toContain(
       "Alice Guardian",
     );
     expect(guardianDeliveryCalls.length).toBe(0);
@@ -502,12 +506,12 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
 
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     const denyReply = deliverReplyCalls.find((c) =>
-      String((c.payload as { text?: string }).text ?? "").includes(
+      String(getObjectProperty(c.payload, "text") ?? "").includes(
         "tried talking to me",
       ),
     );
     expect(denyReply).toBeDefined();
-    expect((denyReply!.payload as { text: string }).text).toContain("my human");
+    expect(getObjectProperty(denyReply!.payload, "text")).toContain("my human");
     expect(guardianDeliveryCalls.length).toBe(0);
   });
 
@@ -527,12 +531,12 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
 
     expect(result.earlyResponse!.reason).toBe("verification_challenge_sent");
     const dm = deliverReplyCalls.find((c) =>
-      String((c.payload as { text?: string }).text ?? "").includes(
+      String(getObjectProperty(c.payload, "text") ?? "").includes(
         "don't recognize you yet",
       ),
     );
     expect(dm).toBeDefined();
-    expect((dm!.payload as { text: string }).text).toContain("Alice Guardian");
+    expect(getObjectProperty(dm!.payload, "text")).toContain("Alice Guardian");
     expect(guardianDeliveryCalls.length).toBe(0);
   });
 });
@@ -541,9 +545,7 @@ describe("enforceIngressAcl — fail-closed on malformed member verdict", () => 
   test("member identity + unknown policy → not_a_member deny even under strangers", async () => {
     const result = await enforceIngressAcl(
       makeParams({
-        sourceMetadata: withVerdict(
-          memberVerdict({ policy: "bogus" as TrustVerdict["policy"] }),
-        ),
+        sourceMetadata: withVerdict(memberVerdict({ policy: "bogus" })),
         effectiveAdmissionPolicy: "strangers",
       }),
     );
@@ -562,7 +564,7 @@ describe("enforceIngressAcl — fail-closed on malformed member verdict", () => 
       makeParams({
         sourceMetadata: withVerdict(
           memberVerdict({
-            status: undefined as unknown as TrustVerdict["status"],
+            status: undefined,
           }),
         ),
         effectiveAdmissionPolicy: "strangers",
@@ -769,7 +771,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     expect(accessRequestCalls.length).toBe(0);
     expect(deliverReplyCalls.length).toBe(1);
-    const payload = deliverReplyCalls[0].payload as { text: string };
+    const payload = jsonObjectSchema.parse(deliverReplyCalls[0].payload);
     expect(payload.text).toContain("approved");
     expect(payload.text).toContain("verification code");
   });
@@ -805,7 +807,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
             canonicalSenderId: "U123BOT",
           }),
           isBot: true,
-        } as SourceMetadata,
+        },
       }),
     );
 
@@ -878,19 +880,16 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
           isBot: true,
           isStranger: true,
           isRestricted: true,
-        } as SourceMetadata,
+        },
       }),
     );
 
     expect(accessRequestCalls.length).toBe(1);
-    const call = accessRequestCalls[0] as {
-      isBot?: boolean;
-      isStranger?: boolean;
-      isRestricted?: boolean;
-    };
-    expect(call.isBot).toBe(true);
-    expect(call.isStranger).toBe(true);
-    expect(call.isRestricted).toBe(true);
+    expect(accessRequestCalls[0]).toMatchObject({
+      isBot: true,
+      isStranger: true,
+      isRestricted: true,
+    });
   });
 });
 
@@ -908,7 +907,7 @@ describe("enforceIngressAcl — bootstrap deep-link bypass reads via the gateway
           canonicalSenderId: "stranger-1",
         }),
         commandIntent: { type: "start", payload: "gv_token123" },
-      } as SourceMetadata,
+      },
       ...overrides,
     });
   }

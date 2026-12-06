@@ -50,7 +50,7 @@ export function isAcpAuthRequired(err: unknown): boolean {
   return (
     typeof err === "object" &&
     err !== null &&
-    (err as { code?: unknown }).code === AUTH_REQUIRED_CODE
+    ("code" in err ? err.code : undefined) === AUTH_REQUIRED_CODE
   );
 }
 
@@ -107,7 +107,8 @@ export function requestErrorReason(err: unknown): string {
   if (typeof err !== "object" || err === null) {
     return String(err);
   }
-  const { data, message } = err as { data?: unknown; message?: unknown };
+  const data = "data" in err ? err.data : undefined;
+  const message = "message" in err ? err.message : undefined;
   const own = typeof message === "string" ? message : String(err);
   if (data == null) {
     return own;
@@ -119,7 +120,10 @@ export function requestErrorReason(err: unknown): string {
   ) {
     return message;
   }
-  const details = (data as { details?: unknown }).details;
+  const details =
+    typeof data === "object" && data !== null && "details" in data
+      ? data.details
+      : undefined;
   if (typeof details === "string" && details.length > 0) {
     return details;
   }

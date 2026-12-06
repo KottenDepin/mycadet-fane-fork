@@ -1,3 +1,4 @@
+import { getErrorCode } from "./error-details.js";
 import { getObjectProperty } from "./object.js";
 /**
  * Shared retry utilities with exponential backoff + jitter.
@@ -113,13 +114,13 @@ export function isRetryableNetworkError(error: unknown): boolean {
     "EPIPE",
   ]);
 
-  const code = (error as NodeJS.ErrnoException).code;
+  const code = getErrorCode(error);
   if (code && retryableCodes.has(code)) {
     return true;
   }
 
   if (error.cause instanceof Error) {
-    const causeCode = (error.cause as NodeJS.ErrnoException).code;
+    const causeCode = getErrorCode(error.cause);
     if (causeCode && retryableCodes.has(causeCode)) {
       return true;
     }
@@ -184,12 +185,13 @@ export function extractRetryAfterMs(headers: unknown): number | undefined {
     return undefined;
   }
 
-  let raw: string | null | undefined;
-  if (typeof getObjectProperty(headers, "get") === "function") {
-    raw = (headers as { get(k: string): string | null }).get("retry-after");
-  } else if (typeof headers === "object") {
-    raw = (headers as Record<string, string>)["retry-after"];
-  }
+  const get = getObjectProperty(headers, "get");
+  const raw: unknown =
+    typeof get === "function"
+      ? Reflect.apply(get, headers, ["retry-after"])
+      : typeof headers === "object"
+        ? getObjectProperty(headers, "retry-after")
+        : undefined;
 
   if (typeof raw === "string") {
     return parseRetryAfterMs(raw);

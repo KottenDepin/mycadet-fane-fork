@@ -1,3 +1,5 @@
+import { PROVIDER_CATALOG } from "@mycadet/shared/providers/llm-catalog";
+
 import {
   isUserTerminalHistoryError,
   ORDERING_ERROR_PATTERNS,
@@ -14,7 +16,6 @@ import {
   isImageUnprocessableError,
   isImageUnsupportedFormatError,
 } from "../plugins/defaults/image-recovery/detect.js";
-import { PROVIDER_CATALOG } from "../providers/model-catalog.js";
 import { getProviderRoutingSource } from "../providers/registry.js";
 import { ConnectionResolutionError } from "../providers/routing-identity.js";
 import { isAbortReason } from "../util/abort-reasons.js";
@@ -542,7 +543,7 @@ function classifyCore(
         return {
           code: "IMAGE_TOO_LARGE",
           userMessage:
-            "An image in this conversation could not be processed by the AI provider — it may be below the provider's minimum image size. It was automatically adjusted where possible; send your message again to continue.",
+            "An image in this conversation could not be processed by the AI provider — it may be corrupt or below the provider's minimum image size. It was noted out of the model's context where possible; send your message again to continue.",
           retryable: false,
           errorCategory: "image_unprocessable",
         };

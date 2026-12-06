@@ -32,25 +32,26 @@ fi
 
 # Per-environment helper identity so side-by-side installs (e.g. Cadet +
 # Cadet Dev) get distinct TCC entries instead of colliding on one shared
-# bundle id. Mirrors the app's appId/productName scheme in
-# electron-builder.config.cjs; production keeps the bare id + name so existing
-# grants persist.
+# bundle id. Mirrors the app's appId scheme in electron-builder.config.cjs;
+# production keeps the bare id so existing grants persist.
 ENV="${CADET_ENVIRONMENT:-local}"
 if [ "$ENV" = "production" ]; then
   HELPER_BUNDLE_ID="ai.mycadet.android.mac-helper"
-  HELPER_DISPLAY_NAME="Cadet Helper"
 else
-  ENV_CAP="$(printf '%s' "${ENV:0:1}" | tr '[:lower:]' '[:upper:]')${ENV:1}"
   HELPER_BUNDLE_ID="ai.mycadet.android-${ENV}.mac-helper"
-  HELPER_DISPLAY_NAME="Cadet Helper ${ENV_CAP}"
 fi
 
-# Name the .app folder AND the executable per environment. The helper is
+# The helper's display name IS the app's name — the single source is
+# getAppName(), the same function the app's productName, the dev-app
+# prepare script, and the runtime's helper-path fallbacks all use. Bun
+# resolves the TS import natively and the pack lane always has bun.
+HELPER_DISPLAY_NAME="$(cd "$ROOT_DIR" && bun --print "require('@mycadet/electron-desktop/app-name').getAppName()")"
+
+# Name the .app folder AND the executable after the app. The helper is
 # spawned directly (execve, not via LaunchServices); the Privacy & Security
 # list shows the .app folder name, not CFBundleName/CFBundleDisplayName or
-# the executable filename. Naming both the folder and the binary after the
-# env display name ("Cadet Helper", "Cadet Helper Dev", …) is what makes
-# the Settings entry read correctly.
+# the executable filename — so the folder carrying the app's own name is
+# what makes the Settings row and the permission prompts read "Cadet".
 HELPER_BUNDLE_NAME="$HELPER_DISPLAY_NAME"
 HELPER_EXEC_NAME="$HELPER_DISPLAY_NAME"
 OUTPUT_BUNDLE="$OUTPUT_DIR/$HELPER_BUNDLE_NAME.app"
@@ -84,12 +85,14 @@ BUILD_ARGS+=(
   -Xlinker "$RENDERED_PLIST"
 )
 
-# Clear any bare binary / `cadet-mac-helper.app` outputs so a rebuild never
+# Clear any bare binary / legacy-named .app outputs so a rebuild never
 # leaves an orphan bundle on disk next to the per-env one; the corresponding
 # TCC row in Settings persists until manually toggled off (or
-# `tccutil reset Accessibility ai.mycadet.android.mac-helper`).
+# `tccutil reset Accessibility ai.mycadet.android.mac-helper`). The
+# "Cadet Helper*" glob covers the pre-rename helper identity's folders.
 rm -f "$OUTPUT_DIR/hotkey-helper" "$OUTPUT_DIR/cadet-mac-helper" "$OUTPUT_DIR/Info.plist"
 rm -rf "$OUTPUT_DIR/cadet-mac-helper.app"
+rm -rf "$OUTPUT_DIR"/"Cadet Helper"*.app
 xcrun swift build "${BUILD_ARGS[@]}"
 BUILD_DIR="$(xcrun swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 

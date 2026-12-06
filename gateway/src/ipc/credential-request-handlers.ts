@@ -13,7 +13,6 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { generateInviteToken, hashInviteToken } from "@mycadet/gateway-client";
-import { getConfig, type GatewayConfig } from "../config.js";
 import {
   getConfigFileCache,
   type ConfigFileCache,
@@ -23,7 +22,7 @@ import {
   MAX_ACTIVE_CREDENTIAL_REQUESTS,
 } from "../db/credential-request-store.js";
 import { getLogger } from "../logger.js";
-import { resolveCloudAssistantIdOrUndefined } from "../cloud-identity.js";
+import { resolveCloudAssistantId } from "../cloud-identity.js";
 import { resolvePublicHttpBaseUrl } from "../runtime/client.js";
 import type { IpcRoute } from "./server.js";
 import { enablePublicIngress, getTunnelClient } from "../tunnel/client.js";
@@ -117,11 +116,10 @@ export const credentialRequestRoutes: IpcRoute[] = [
     handler: async (params?: Record<string, unknown>) => {
       const parsed = CreateCredentialRequestSchema.parse(params ?? {});
       return createCredentialRequest(
-        getConfig(),
         getConfigFileCache(),
         parsed,
         {
-          getCloudAssistantId: () => resolveCloudAssistantIdOrUndefined(),
+          getCloudAssistantId: resolveCloudAssistantId,
           ensurePublicIngressLive: ensurePublicIngressLiveForCredentialLink,
         },
       );
@@ -130,13 +128,11 @@ export const credentialRequestRoutes: IpcRoute[] = [
 ];
 
 export async function createCredentialRequest(
-  config: GatewayConfig,
   configFile: ConfigFileCache,
   params: z.infer<typeof CreateCredentialRequestSchema>,
   deps: CreateCredentialRequestDeps = {},
 ): Promise<CreateCredentialRequestResult> {
   const publicBaseUrl = await resolvePublicHttpBaseUrl(
-    config,
     configFile,
     deps.getCloudAssistantId,
   );

@@ -120,7 +120,9 @@ export function trustContextFromVerdict(
  * True when the verdict carries a member identity (contactId or channelId),
  * regardless of whether that member resolves to a usable {@link VerdictMember}.
  */
-function verdictHasMemberIdentity(verdict: TrustVerdict): boolean {
+function verdictHasMemberIdentity(
+  verdict: Pick<TrustVerdict, "contactId" | "channelId">,
+): boolean {
   return !!(verdict.contactId || verdict.channelId);
 }
 
@@ -129,7 +131,7 @@ function verdictHasMemberIdentity(verdict: TrustVerdict): boolean {
  * resolved (partial/mixed-version verdict). Such a verdict is unusable —
  * consumers fail closed (deny), never falling back to local resolution.
  */
-function verdictMemberUnresolvable(verdict: TrustVerdict): boolean {
+function verdictMemberUnresolvable(verdict: UncheckedTrustVerdict): boolean {
   return (
     verdictHasMemberIdentity(verdict) &&
     verdictMemberFromVerdict(verdict) === null
@@ -154,8 +156,12 @@ export type VerdictUnusableReason =
  * capabilities). Consumers fail closed on all of those. A memberless stranger
  * verdict is usable.
  */
+export type UncheckedTrustVerdict = Omit<TrustVerdict, "trustClass"> & {
+  trustClass: string;
+};
+
 export function verdictUsability(
-  verdict: TrustVerdict | null | undefined,
+  verdict: UncheckedTrustVerdict | null | undefined,
 ):
   | { usable: true; verdict: TrustVerdict }
   | { usable: false; reason: VerdictUnusableReason } {
@@ -174,7 +180,10 @@ export function verdictUsability(
   if (verdict.trustClass === "guardian" && !verdictMemberFromVerdict(verdict)) {
     return { usable: false, reason: "guardian without member" };
   }
-  return { usable: true, verdict };
+  return {
+    usable: true,
+    verdict: { ...verdict, trustClass: verdict.trustClass },
+  };
 }
 
 // Allowed ACL enum values, kept in sync with the ContactChannel union types.
@@ -190,11 +199,11 @@ const CHANNEL_STATUS_VALUES: readonly ChannelStatus[] = [
 const CHANNEL_POLICY_VALUES: readonly ChannelPolicy[] = ["allow", "deny"];
 
 function isChannelStatus(value: string): value is ChannelStatus {
-  return (CHANNEL_STATUS_VALUES as readonly string[]).includes(value);
+  return CHANNEL_STATUS_VALUES.some((status) => status === value);
 }
 
 function isChannelPolicy(value: string): value is ChannelPolicy {
-  return (CHANNEL_POLICY_VALUES as readonly string[]).includes(value);
+  return CHANNEL_POLICY_VALUES.some((policy) => policy === value);
 }
 
 /**
@@ -217,7 +226,7 @@ export interface VerdictMember {
  * closed to null otherwise.
  */
 export function verdictMemberFromVerdict(
-  verdict: TrustVerdict,
+  verdict: UncheckedTrustVerdict,
 ): VerdictMember | null {
   if (!verdict.contactId || !verdict.channelId) {
     return null;

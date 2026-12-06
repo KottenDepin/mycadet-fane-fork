@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 
-import { buildShellSpawnFlags } from "@mycadet/environments/shell";
 import { z } from "zod";
 
 import type { BackgroundToolCompletedEvent } from "../../api/events/background-tool-completed.js";
@@ -16,7 +15,10 @@ import {
 } from "../../util/host-process.js";
 import { getDataDir } from "../../util/layout.js";
 import { getLogger } from "../../util/logger.js";
-import { buildShellInvocation } from "../../util/shell-invocation.js";
+import {
+  buildShellInvocation,
+  buildShellSpawnFlags,
+} from "../../util/shell-invocation.js";
 import { trackToolProcess } from "../../util/tool-process-context.js";
 import type { CompletedBackgroundTool } from "../background-tool-registry.js";
 import {
@@ -630,7 +632,7 @@ export const shellTool = {
 
         resolve({
           content: `Error spawning command: ${err.message}${
-            (err as NodeJS.ErrnoException).code === "ENOENT"
+            ("code" in err ? err.code : undefined) === "ENOENT"
               ? ". The command was not found - check that it is installed and in PATH."
               : ""
           }`,

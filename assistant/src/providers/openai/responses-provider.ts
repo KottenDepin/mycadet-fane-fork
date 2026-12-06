@@ -1,18 +1,20 @@
+import {
+  modelEffortCeilings,
+  modelSupportedEfforts,
+  PROMPT_CACHE_BREAKPOINT_MODEL_IDS,
+} from "@mycadet/shared/providers/llm-catalog";
 import OpenAI from "openai";
+import { z } from "zod";
 
 import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../prompts/cache-boundary.js";
 import { isAbortReason } from "../../util/abort-reasons.js";
 import { ProviderError, type ProviderErrorReason } from "../../util/errors.js";
 import { getLogger } from "../../util/logger.js";
+import { isObjectRecord } from "../../util/object.js";
 import { extractRetryAfterMs } from "../../util/retry.js";
 import { clampProviderString } from "../content-block-size.js";
 import { fileBlockToProviderText } from "../file-block-text.js";
 import { base64Source, resolveMediaReferences } from "../media-resolve.js";
-import {
-  modelEffortCeilings,
-  modelSupportedEfforts,
-  PROMPT_CACHE_BREAKPOINT_MODEL_IDS,
-} from "../model-catalog.js";
 import { recordProviderRequestDiagnostics } from "../request-diagnostics.js";
 import { createStreamTimeout } from "../stream-timeout.js";
 import { createToolProgressEmitter } from "../tool-progress-events.js";
@@ -199,7 +201,7 @@ interface ResponsesStreamEvent {
   arguments?: string;
   /** Present on function_call_arguments.done — the function name. */
   name?: string;
-  item?: { type?: string; id?: string; call_id?: string; name?: string };
+  item?: { type?: string; id?: string; call_id?: string | null; name?: string };
   item_id?: string;
   response?: {
     model?: string;
@@ -241,13 +243,6 @@ const STAMPABLE_PART_TYPES = new Set([
 /** OpenAI considers up to the latest 50 breakpoints for cache reads; markers
  *  beyond that budget are dead weight, so the marker ladder stops there. */
 const PROMPT_CACHE_MAX_BREAKPOINTS = 50;
-
-/** Minimal structural view of a Responses `input` message item. */
-interface ResponsesMessageItem {
-  type?: string;
-  role?: string;
-  content?: Array<Record<string, unknown>>;
-}
 
 /**
  * OpenAI Responses API transport.
@@ -299,7 +294,9 @@ export class OpenAIResponsesProvider implements Provider {
 
   async sendMessage(
     messages: Message[],
-    options?: SendMessageOptions,
+    options?: Omit<SendMessageOptions, "config"> & {
+      config?: Record<string, unknown>;
+    },
   ): Promise<ProviderResponse> {
     const { tools, systemPrompt, config, onEvent, signal } = options ?? {};
     const configObj: Record<string, unknown> | undefined = config;
@@ -315,12 +312,13 @@ export class OpenAIResponsesProvider implements Provider {
       typeof configObj?.verbosity === "string"
         ? configObj?.verbosity
         : undefined;
-    const usageAttributionHeaders = configObj?.usageAttributionHeaders as
-      | Record<string, string>
-      | undefined;
-    const perRequestHeaders = configObj?.requestHeaders as
-      | Record<string, string>
-      | undefined;
+    const headerSchema = z.record(z.string(), z.string());
+    const usageAttributionHeaders = headerSchema.safeParse(
+      configObj?.usageAttributionHeaders,
+    ).data;
+    const perRequestHeaders = headerSchema.safeParse(
+      configObj?.requestHeaders,
+    ).data;
     const disableCache = configObj?.disableCache === true;
     const disableTurnStartCache = configObj?.disableTurnStartCache === true;
     const promptCacheKey =
@@ -497,12 +495,6 @@ export class OpenAIResponsesProvider implements Provider {
         // `ResponseStream` that runs `maybeParseResponse()` after iteration,
         // which crashes when the Codex subscription endpoint omits `output`
         // from the `response.completed` event payload.
-        const responsesApi = this.client.responses as unknown as {
-          create(
-            p: Record<string, unknown>,
-            o?: { signal?: AbortSignal; headers?: Record<string, string> },
-          ): Promise<AsyncIterable<ResponsesStreamEvent>>;
-        };
         const requestHeaders = {
           ...this.requestHeaders,
           ...(usageAttributionHeaders ?? {}),
@@ -513,15 +505,16 @@ export class OpenAIResponsesProvider implements Provider {
             ? codexPromptCacheHeaders(promptCacheKey)
             : {}),
         };
-        const stream = await responsesApi.create(
-          { ...params, stream: true },
-          {
-            signal: timeoutSignal,
-            ...(Object.keys(requestHeaders).length > 0
-              ? { headers: requestHeaders }
-              : {}),
-          },
-        );
+        const stream: AsyncIterable<ResponsesStreamEvent> =
+          await this.client.responses.create(
+            { ...params, stream: true },
+            {
+              signal: timeoutSignal,
+              ...(Object.keys(requestHeaders).length > 0
+                ? { headers: requestHeaders }
+                : {}),
+            },
+          );
 
         for await (const event of stream) {
           switch (event.type) {
@@ -935,20 +928,20 @@ export class OpenAIResponsesProvider implements Provider {
     input: unknown[],
     opts: { disableTurnStartCache: boolean },
   ): void {
-    const items = input as ResponsesMessageItem[];
-
     // The item's final content part when it can carry a marker
     // (STAMPABLE_PART_TYPES), else undefined. Selection and stamping both key
     // off this, so the selector never nominates an item the stamper would skip.
     const stampableLastPart = (
-      it: ResponsesMessageItem | undefined,
+      it: unknown,
     ): Record<string, unknown> | undefined => {
-      const content = it?.content;
+      const content = isObjectRecord(it) ? it.content : undefined;
       if (!Array.isArray(content) || content.length === 0) {
         return undefined;
       }
       const last = content[content.length - 1];
-      return last && STAMPABLE_PART_TYPES.has(last.type as string)
+      return isObjectRecord(last) &&
+        typeof last.type === "string" &&
+        STAMPABLE_PART_TYPES.has(last.type)
         ? last
         : undefined;
     };
@@ -958,10 +951,8 @@ export class OpenAIResponsesProvider implements Provider {
     // or an image-only turn drops off the ladder and the whole prefix before it
     // re-bills every tool-loop iteration. Mirrors the Anthropic client's
     // findUserTextMsgIdx.
-    const isMarkableUserItem = (
-      it: ResponsesMessageItem | undefined,
-    ): boolean => {
-      if (it?.type !== "message" || it.role !== "user") {
+    const isMarkableUserItem = (it: unknown): boolean => {
+      if (!isObjectRecord(it) || it.type !== "message" || it.role !== "user") {
         return false;
       }
       const last = stampableLastPart(it);
@@ -976,11 +967,11 @@ export class OpenAIResponsesProvider implements Provider {
 
     const candidates: number[] = [];
     for (
-      let i = items.length - 1;
+      let i = input.length - 1;
       i >= 0 && candidates.length < PROMPT_CACHE_MAX_BREAKPOINTS;
       i--
     ) {
-      if (isMarkableUserItem(items[i])) {
+      if (isMarkableUserItem(input[i])) {
         candidates.push(i);
       }
     }
@@ -997,7 +988,7 @@ export class OpenAIResponsesProvider implements Provider {
       if (opts.disableTurnStartCache && idx === candidates[0]) {
         continue;
       }
-      const last = stampableLastPart(items[idx]);
+      const last = stampableLastPart(input[idx]);
       if (last) {
         last.prompt_cache_breakpoint = { mode: "explicit" };
       }

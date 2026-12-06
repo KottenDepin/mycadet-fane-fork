@@ -1,9 +1,10 @@
-import { getCloudUpstream } from "../providers/cadet-model-routing.js";
-import { ROUTING_IDENTITY_PROVIDERS } from "../providers/inference/auth.js";
 import {
   catalogMaxOutputTokens,
   isModelInCatalog,
-} from "../providers/model-catalog.js";
+} from "@mycadet/shared/providers/llm-catalog";
+
+import { getCloudUpstream } from "../providers/cadet-model-routing.js";
+import { ROUTING_IDENTITY_PROVIDERS } from "../providers/inference/auth.js";
 import { resolveModelIntent } from "../providers/model-intents.js";
 import { isCodexSubscriptionModel } from "../providers/openai/codex-models.js";
 import type { ModelIntent } from "../providers/types.js";
@@ -349,24 +350,27 @@ const BYOK_PROFILE_IMPLS: Record<
  * The intent × provider matrix: `PROFILE_IMPLS[key][provider]` is the full
  * implementation of default profile `key` on `provider`.
  */
-export const PROFILE_IMPLS: Record<
-  DefaultProfileKey,
-  Record<DefaultProfileProvider, DefaultProfileTemplate>
-> = Object.fromEntries(
-  DEFAULT_PROFILE_KEYS.map((key) => [
-    key,
-    Object.fromEntries(
-      DEFAULT_PROFILE_PROVIDERS.map((provider) => [
-        provider,
-        provider === "cadet"
-          ? CADET_PROFILE_IMPLS[key]
-          : provider === "chatgpt"
-            ? CHATGPT_PROFILE_IMPLS[key]
-            : { ...BYOK_PROFILE_IMPLS[key], provider },
-      ]),
-    ) as Record<DefaultProfileProvider, DefaultProfileTemplate>,
-  ]),
-) as Record<
+function profileImplementations(
+  key: DefaultProfileKey,
+): Record<DefaultProfileProvider, DefaultProfileTemplate> {
+  const byok = BYOK_PROFILE_IMPLS[key];
+  return {
+    anthropic: { ...byok, provider: "anthropic" },
+    openai: { ...byok, provider: "openai" },
+    gemini: { ...byok, provider: "gemini" },
+    fireworks: { ...byok, provider: "fireworks" },
+    openrouter: { ...byok, provider: "openrouter" },
+    chatgpt: CHATGPT_PROFILE_IMPLS[key],
+    cadet: CADET_PROFILE_IMPLS[key],
+  };
+}
+
+export const PROFILE_IMPLS = {
+  balanced: profileImplementations("balanced"),
+  "quality-optimized": profileImplementations("quality-optimized"),
+  "cost-optimized": profileImplementations("cost-optimized"),
+  "latency-optimized": profileImplementations("latency-optimized"),
+} satisfies Record<
   DefaultProfileKey,
   Record<DefaultProfileProvider, DefaultProfileTemplate>
 >;
@@ -572,7 +576,7 @@ if (getCloudUpstream(JEV_MANAGED_PROFILE_TEMPLATE.model ?? "") !== "typesafe") {
   throw new Error(
     `JEV_MANAGED_PROFILE_TEMPLATE references model "${JEV_MANAGED_PROFILE_TEMPLATE.model ?? ""}" ` +
       `which the cloud route does not serve through typesafe. ` +
-      `Update model-catalog.ts, cloud-proxy/constants.ts, or default-profile-catalog.ts.`,
+      `Update packages/shared/providers/llm-catalog.ts, providers/cloud-proxy/provider-meta.ts, or default-profile-catalog.ts.`,
   );
 }
 
@@ -705,7 +709,7 @@ function resolveAgainstBody(
   const merged: ProfileEntry = { ...body };
   for (const field of WORKSPACE_OWNED_DEFAULT_FIELDS) {
     if (field in workspace) {
-      (merged as Record<string, unknown>)[field] = workspace[field];
+      Object.assign(merged, { [field]: workspace[field] });
     }
   }
   return merged;

@@ -4,7 +4,6 @@
  * Runs in the same process as the daemon. Always started on the
  * configured port (default: 7821).
  */
-
 import type { ServerWebSocket } from "bun";
 
 import {
@@ -59,6 +58,7 @@ import {
   startTelegramWebhookHealthSweep,
   stopTelegramWebhookHealthSweep,
 } from "../telegram/webhook-health.js";
+import { getErrorCode } from "../util/error-details.js";
 import { getLogger } from "../util/logger.js";
 import {
   authenticateRequest,
@@ -66,7 +66,7 @@ import {
 } from "./auth/middleware.js";
 import { sweepFailedEvents } from "./channel-retry-sweep.js";
 import type { HostCaptureTarget } from "./host-observe.js";
-import { httpError, type HttpErrorCode } from "./http-errors.js";
+import { httpError } from "./http-errors.js";
 import { HttpRouter } from "./http-router.js";
 import type { RuntimeHttpServerOptions } from "./http-types.js";
 import {
@@ -83,7 +83,10 @@ import {
   TWILIO_WEBHOOK_RE,
   validateTwilioWebhook,
 } from "./middleware/twilio-validation.js";
-import { ROUTES as AUDIO_ROUTES } from "./routes/audio-routes.js";
+import {
+  handleGetAudio,
+  ROUTES as AUDIO_ROUTES,
+} from "./routes/audio-routes.js";
 import { RouteError } from "./routes/errors.js";
 import {
   startGuardianExpirySweep,
@@ -130,13 +133,13 @@ function dbMigrationUnavailableForPath(path: string): Response | null {
   return dbMigrationUnavailableResponse();
 }
 
-/** Shareable app pages are the one route served outside the /v1/ namespace. */
-const PAGES_PATH_RE = /^\/pages\/[^/]+$/;
-
 /**
  * Router endpoint for a request path, or null when the path names no route.
- * Only /v1/ and the shareable-page path resolve, so a bare path can never
- * reach a /v1 route.
+ * The `/v1/` prefix is the API's canonical spelling and is stripped here;
+ * bare paths match the route table directly under their own name (so
+ * `/x/<path>` serves the user-route namespace and `/pages/:appId` the share
+ * surface). Unmatched bare paths 404 naturally in the matcher — a bare path
+ * can never reach a route it doesn't name.
  */
 function routerEndpointForPath(path: string): string | null {
   if (path.startsWith("/v1/")) {
@@ -145,7 +148,7 @@ function routerEndpointForPath(path: string): string | null {
     // convention, so the gateway may forward paths with a trailing /).
     return path.slice("/v1/".length).replace(/\/$/, "");
   }
-  return PAGES_PATH_RE.test(path) ? path.slice(1) : null;
+  return path.slice(1).replace(/\/$/, "");
 }
 
 /**
@@ -235,6 +238,11 @@ interface DesktopStreamWebSocketData {
   bridge?: DesktopStreamBridge;
 }
 
+type RuntimeUpgradeServer = Pick<
+  ReturnType<typeof Bun.serve>,
+  "requestIP" | "upgrade"
+>;
+
 type AllWebSocketData =
   | MediaStreamWebSocketData
   | SttStreamWebSocketData
@@ -267,7 +275,7 @@ export class RuntimeHttpServer {
    * single-active-session lock still bounds how many can hold a session.
    */
   private readonly liveVoiceConnections = new Map<
-    ServerWebSocket<LiveVoiceWebSocketData>,
+    ServerWebSocket<AllWebSocketData>,
     LiveVoiceConnection
   >();
 
@@ -291,7 +299,7 @@ export class RuntimeHttpServer {
       hostname: this.hostname,
       idleTimeout: 0,
       maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
-      fetch: (req, server) => this.handleRequest(req, server),
+      fetch: this.handleRequest.bind(this),
       websocket: {
         open: (ws) => {
           const data = ws.data;
@@ -391,16 +399,15 @@ export class RuntimeHttpServer {
             return;
           }
           if (data.wsType === "live-voice") {
-            const liveVoiceWs = ws as ServerWebSocket<LiveVoiceWebSocketData>;
             this.liveVoiceConnections.set(
-              liveVoiceWs,
+              ws,
               createLiveVoiceConnection({
                 send: (frame) => {
                   ws.send(JSON.stringify(frame));
                 },
-                ...(liveVoiceWs.data.guardianPrincipalId
+                ...(data.guardianPrincipalId
                   ? {
-                      guardianPrincipalId: liveVoiceWs.data.guardianPrincipalId,
+                      guardianPrincipalId: data.guardianPrincipalId,
                     }
                   : {}),
                 // Lets the daemon hang up on a client that stopped answering.
@@ -487,9 +494,7 @@ export class RuntimeHttpServer {
             return;
           }
           if (data.wsType === "live-voice") {
-            const connection = this.liveVoiceConnections.get(
-              ws as ServerWebSocket<LiveVoiceWebSocketData>,
-            );
+            const connection = this.liveVoiceConnections.get(ws);
             void connection?.handleMessage(message);
             return;
           }
@@ -565,9 +570,8 @@ export class RuntimeHttpServer {
             return;
           }
           if (data.wsType === "live-voice") {
-            const liveVoiceWs = ws as ServerWebSocket<LiveVoiceWebSocketData>;
-            const connection = this.liveVoiceConnections.get(liveVoiceWs);
-            this.liveVoiceConnections.delete(liveVoiceWs);
+            const connection = this.liveVoiceConnections.get(ws);
+            this.liveVoiceConnections.delete(ws);
             log.info(
               {
                 sessionId: connection?.sessionId,
@@ -881,7 +885,7 @@ export class RuntimeHttpServer {
       const audioDef = AUDIO_ROUTES.find((r) => r.operationId === "audio_get")!;
       const args = { pathParams: { audioId: audioMatch[1] } };
       try {
-        const result = await audioDef.handler(args);
+        const result = handleGetAudio(args);
         const headers =
           typeof audioDef.responseHeaders === "function"
             ? audioDef.responseHeaders(args)
@@ -891,15 +895,18 @@ export class RuntimeHttpServer {
             headers,
           });
         }
-        return new Response(result as BodyInit, { headers });
+        const body =
+          result.buffer instanceof ArrayBuffer
+            ? new Uint8Array(
+                result.buffer,
+                result.byteOffset,
+                result.byteLength,
+              )
+            : result.slice();
+        return new Response(body, { headers });
       } catch (err) {
         if (err instanceof RouteError) {
-          return httpError(
-            err.code as HttpErrorCode,
-            err.message,
-            err.statusCode,
-            err.details,
-          );
+          return httpError(err.code, err.message, err.statusCode, err.details);
         }
         throw err;
       }
@@ -961,7 +968,7 @@ export class RuntimeHttpServer {
    */
   private upgradeRuntimeStream(
     req: Request,
-    server: ReturnType<typeof Bun.serve>,
+    server: RuntimeUpgradeServer,
     label: string,
     parse: (query: URLSearchParams) => AllWebSocketData | Response,
   ): Response {
@@ -1032,7 +1039,7 @@ export class RuntimeHttpServer {
   /** Handle WebSocket upgrade for `/v1/live-voice`. */
   private handleLiveVoiceUpgrade(
     req: Request,
-    server: ReturnType<typeof Bun.serve>,
+    server: RuntimeUpgradeServer,
   ): Response {
     return this.upgradeRuntimeStream(req, server, "live voice", (query) => {
       const guardianPrincipalId = query.get("guardianPrincipalId")?.trim();
@@ -1046,7 +1053,7 @@ export class RuntimeHttpServer {
   /** Handle WebSocket upgrade for `/v1/watch/stream`. */
   private handleWatchStreamUpgrade(
     req: Request,
-    server: ReturnType<typeof Bun.serve>,
+    server: RuntimeUpgradeServer,
   ): Response {
     return this.upgradeRuntimeStream(req, server, "watch stream", (query) => {
       const mimeType = query.get("mimeType");
@@ -1163,7 +1170,7 @@ export async function startRuntimeHttpServer(): Promise<void> {
       "Daemon startup: runtime HTTP server listening",
     );
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") {
+    if (getErrorCode(err) === "EADDRINUSE") {
       log.error(
         { err, port, hostname },
         "Runtime HTTP port already in use, aborting startup to avoid an HTTP-blind daemon",

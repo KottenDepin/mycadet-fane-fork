@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 
+import { type StopTask } from "@mycadet/shared/lifecycle";
+
 import { getOllamaBaseUrlEnv } from "../../config/env.js";
 import { resolveCallSiteConfig } from "../../config/llm-resolver.js";
 import { isMemoryEnabled } from "../../config/memory-v3-gate.js";
 import { AssistantConfig } from "../../config/schema.js";
-import { PLATFORM_PROVIDER_META } from "../../providers/cloud-proxy/constants.js";
 import { resolveCloudProxyContext } from "../../providers/cloud-proxy/context.js";
+import { PLATFORM_PROVIDER_META } from "../../providers/cloud-proxy/provider-meta.js";
 import { getProviderKeyAsync } from "../../security/secure-keys.js";
 import { getLogger } from "../../util/logger.js";
 import {
@@ -82,7 +84,7 @@ export const EMBEDDING_SHUTDOWN_BUDGET_MS = 8_000;
  */
 let localEmbeddingBackends: typeof LocalEmbeddingBackend | null = null;
 
-class LazyLocalEmbeddingBackend implements EmbeddingBackend {
+export class LazyLocalEmbeddingBackend implements EmbeddingBackend {
   readonly provider = "local" as const;
   readonly model: string;
   private delegate: EmbeddingBackend | null = null;
@@ -329,14 +331,14 @@ export function resetLocalEmbeddingFailureState(): void {
  * embed doesn't pay the download cost inline. A no-op when the runtime is
  * already installed. Failures are swallowed with a warning: local embeddings
  * fall back to cloud backends, so a failed download must never block or crash
- * daemon startup. Callers fire-and-forget; the returned promise settles when
- * the download finishes.
+ * daemon startup. The returned promise settles when the download finishes and
+ * carries the task's stop: the graceful embedding-worker teardown.
  */
-export async function startEmbeddingRuntimeManager(): Promise<void> {
+export async function startEmbeddingRuntimeManager(): Promise<StopTask> {
   try {
     const runtimeManager = new EmbeddingRuntimeManager();
     if (runtimeManager.isReady()) {
-      return;
+      return shutdownEmbeddingBackends;
     }
     log.info("Downloading embedding runtime in background...");
     await runtimeManager.ensureInstalled();
@@ -350,6 +352,7 @@ export async function startEmbeddingRuntimeManager(): Promise<void> {
       "Embedding runtime download failed — local embeddings will use cloud fallback",
     );
   }
+  return shutdownEmbeddingBackends;
 }
 
 function cacheKey(provider: string, model: string, extras?: string[]): string {
@@ -359,16 +362,16 @@ function cacheKey(provider: string, model: string, extras?: string[]): string {
   return `${provider}:${model}`;
 }
 
-function getCachedOrCreate<T extends EmbeddingBackend>(
+function getCachedOrCreate(
   provider: string,
   model: string,
-  create: () => T,
+  create: () => EmbeddingBackend,
   extras?: string[],
-): T {
+): EmbeddingBackend {
   const key = cacheKey(provider, model, extras);
   const existing = backendCache.get(key);
   if (existing) {
-    return existing as T;
+    return existing;
   }
   const instance = create();
   backendCache.set(key, instance);
@@ -960,29 +963,26 @@ export async function embedWithBackend(
         : undefined;
 
   // ── In-memory cache check (primary provider only) ──────────────
-  const cached: (number[] | null)[] = inputs.map((input) => {
-    const v = getFromVectorCache(
+  const cached = new Array<number[]>(inputs.length);
+  const uncachedIndices: number[] = [];
+  for (const [index, input] of inputs.entries()) {
+    const vector = getFromVectorCache(
       primaryProvider,
       primaryModel,
       input,
       vectorExtras,
     );
-    if (v && v.length === expectedDim) {
-      return v;
-    }
-    return null;
-  });
-  const uncachedIndices: number[] = [];
-  for (let i = 0; i < cached.length; i++) {
-    if (!cached[i]) {
-      uncachedIndices.push(i);
+    if (vector && vector.length === expectedDim) {
+      cached[index] = vector;
+    } else {
+      uncachedIndices.push(index);
     }
   }
   if (uncachedIndices.length === 0) {
     return {
       provider: primaryProvider,
       model: primaryModel,
-      vectors: cached as number[][],
+      vectors: cached,
     };
   }
 
@@ -1046,14 +1046,13 @@ export async function embedWithBackend(
       recordBillingSuccess();
 
       if (isPrimary) {
-        const merged = [...cached] as number[][];
         for (let i = 0; i < uncachedIndices.length; i++) {
-          merged[uncachedIndices[i]] = vectors[i];
+          cached[uncachedIndices[i]] = vectors[i];
         }
         return {
           provider: backend.provider,
           model: backend.model,
-          vectors: merged,
+          vectors: cached,
         };
       }
       return { provider: backend.provider, model: backend.model, vectors };

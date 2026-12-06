@@ -52,10 +52,10 @@ export function rawGet<T>(
   ...params: SqlParam[]
 ): T | null {
   return (
-    (getSqlite()
+    getSqlite()
       .label(label)
-      .query(sql)
-      .get(...params) as T) ?? null
+      .query<T, SqlParam[]>(sql)
+      .get(...params) ?? null
   );
 }
 
@@ -67,8 +67,8 @@ export function rawAll<T>(
 ): T[] {
   return getSqlite()
     .label(label)
-    .query(sql)
-    .all(...params) as T[];
+    .query<T, SqlParam[]>(sql)
+    .all(...params);
 }
 
 /**
@@ -98,8 +98,8 @@ export function rawExec(sql: string): void {
  * Useful after a Drizzle `.run()` call, since Drizzle's bun:sqlite adapter
  * returns void and discards the changes count.
  */
-export function rawChanges(): number {
-  return getSqlite().query<{ c: number }, []>("SELECT changes() AS c").get()!.c;
+export function rawChanges(sqlite = getSqlite()): number {
+  return sqlite.query<{ c: number }, []>("SELECT changes() AS c").get()!.c;
 }
 
 // ---------------------------------------------------------------------------
@@ -132,8 +132,8 @@ export function rawMemoryAll<T>(
 ): T[] {
   return memorySqlite()
     .label(label)
-    .query(sql)
-    .all(...params) as T[];
+    .query<T, SqlParam[]>(sql)
+    .all(...params);
 }
 
 /** {@link rawRun} against the memory connection. */

@@ -2,6 +2,7 @@ import {
   CLIENT_METADATA_HEADERS,
   sanitizeClientMetadataValue,
 } from "@mycadet/service-contracts/client-metadata";
+import { interfaceIdSchema } from "@mycadet/assistant-api";
 
 import {
   detectBrowserInfo,
@@ -9,8 +10,25 @@ import {
 } from "@/runtime/platform-detection";
 
 import { mintRandomId } from "./random-id";
+import { readInjectedConfig } from "./injected-config";
 
 let cached: string | null = null;
+
+let cachedInterface: string | null = null;
+
+/**
+ * The interface this web client reports on turns: the embedding shell's
+ * interface when a desktop shell injected one, otherwise "web". Validated
+ * against the daemon's shared interface vocabulary.
+ */
+export function getClientInterfaceId(): string {
+  if (cachedInterface) {
+    return cachedInterface;
+  }
+  const parsed = interfaceIdSchema.safeParse(readInjectedConfig().interfaceId);
+  cachedInterface = parsed.success ? parsed.data : "web";
+  return cachedInterface;
+}
 
 /**
  * Returns an opaque id identifying this page load (a UUID wherever
@@ -87,22 +105,11 @@ function getClientMetadataHeaders(): Record<string, string> {
 export function getClientRegistrationHeaders(): Record<string, string> {
   return {
     "X-Cadet-Client-Id": getClientId(),
-    // Always "web" — do NOT derive this from the runtime platform.
-    //
-    // The daemon derives an SSE subscriber's host-proxy capabilities purely
-    // from this registration interface id (`events-routes.ts` →
-    // `supportsHostProxy`), and "macos" grants all host_* capabilities. The
-    // web bundle is never a host-proxy provider: on the desktop app the
-    // Electron *main* process opens its own SSE registered as "macos" (with
-    // the device id) to serve host tools. If this renderer connection also
-    // reported "macos", there would be two same-user "macos" clients
-    // advertising host capabilities, and host-tool auto-resolution would
-    // fail as ambiguous (`pickSameUserAutoResolve`). Platform awareness for
-    // the assistant flows through the message body's `clientOs` field instead
-    // (see `detectClientOs` in `domains/chat/api/messages.ts`), which only
-    // feeds the per-turn `client_os` context and has no bearing on subscriber
-    // capabilities.
-    "X-Cadet-Interface-Id": "web",
+    // The interface this client honestly is: the embedding shell's
+    // interface when the shared UI runs embedded in one, "web" in a plain
+    // browser. The daemon derives capabilities from it server-side; host
+    // tool requests that land here forward to the shell over IPC.
+    "X-Cadet-Interface-Id": getClientInterfaceId(),
     // Analytics-only client metadata (browser family/version, OS surface,
     // build version), persisted under `metadata.client` on user messages.
     // Values are sanitized and bounded; none affect capability resolution.

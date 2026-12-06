@@ -10,6 +10,7 @@ import { join } from "node:path";
 
 import { z } from "zod";
 
+import { validateInferenceProfileKey } from "../../config/inference-profile-validation.js";
 import { getOrCreateConversation } from "../../daemon/conversation-store.js";
 import { INTERNAL_GUARDIAN_TRUST_CONTEXT } from "../../daemon/trust-context.js";
 import { bootstrapConversation } from "../../persistence/conversation-bootstrap.js";
@@ -21,7 +22,6 @@ import {
 } from "../../persistence/llm-usage-store.js";
 import { isPluginDisabled } from "../../plugins/disabled-state.js";
 import { isDeferSchedule } from "../../schedule/defer-provenance.js";
-import { validateScheduleInferenceProfile } from "../../schedule/inference-profile.js";
 import { pluginScheduleSourceAvailable } from "../../schedule/plugin-schedule-availability.js";
 import {
   describeRRuleExpression,
@@ -469,7 +469,7 @@ async function handleReassignScheduleInferenceProfile(
   }
   // `to` must name a configured profile; `from` deliberately is not validated
   // so an already-deleted profile's leftover pins can still be swept up.
-  const profileError = validateScheduleInferenceProfile(to);
+  const profileError = validateInferenceProfileKey(to);
   if (profileError) {
     throw new BadRequestError(profileError);
   }
@@ -527,11 +527,18 @@ async function handleCreateSchedule(body: Record<string, unknown>) {
     if (typeof inferenceProfile !== "string") {
       throw new BadRequestError("inferenceProfile must be a string or null");
     }
-    const profileError = validateScheduleInferenceProfile(inferenceProfile);
+    const profileError = validateInferenceProfileKey(inferenceProfile);
     if (profileError) {
       throw new BadRequestError(profileError);
     }
   }
+
+  const limitError = validateMaxRunCostUsd(body.maxRunCostUsd ?? null);
+  if (limitError) {
+    throw new BadRequestError(limitError);
+  }
+  const maxRunCostUsd =
+    typeof body.maxRunCostUsd === "number" ? body.maxRunCostUsd : null;
 
   if (!name) {
     throw new BadRequestError("name is required");
@@ -587,6 +594,7 @@ async function handleCreateSchedule(body: Record<string, unknown>) {
         expression: normalized.expression,
         syntax: normalized.syntax,
         inferenceProfile,
+        maxRunCostUsd,
       });
       log.info(
         { id: job.id, name: job.name, workflowName },
@@ -626,6 +634,7 @@ async function handleCreateSchedule(body: Record<string, unknown>) {
         syntax: normalized.syntax,
         timeoutMs,
         inferenceProfile,
+        maxRunCostUsd,
       });
       log.info({ id: job.id, name: job.name }, "Script schedule created");
       return { schedule: serializeSchedule(job, new Map()) };
@@ -648,6 +657,7 @@ async function handleCreateSchedule(body: Record<string, unknown>) {
       expression: normalized.expression,
       syntax: normalized.syntax,
       inferenceProfile,
+      maxRunCostUsd,
     });
     log.info({ id: job.id, name: job.name }, "Schedule created");
     return { schedule: serializeSchedule(job, new Map()) };
@@ -750,19 +760,15 @@ async function handleUpdateSchedule(
   body: Record<string, unknown>,
   headers?: Record<string, string>,
 ) {
-  if (
-    "mode" in body &&
-    !VALID_MODES.includes(body.mode as (typeof VALID_MODES)[number])
-  ) {
+  const mode = VALID_MODES.find((candidate) => candidate === body.mode);
+  if ("mode" in body && mode === undefined) {
     throw new BadRequestError(
       `Invalid mode: must be one of ${VALID_MODES.join(", ")}`,
     );
   }
   if (
     "routingIntent" in body &&
-    !VALID_ROUTING_INTENTS.includes(
-      body.routingIntent as (typeof VALID_ROUTING_INTENTS)[number],
-    )
+    !VALID_ROUTING_INTENTS.some((intent) => intent === body.routingIntent)
   ) {
     throw new BadRequestError(
       `Invalid routingIntent: must be one of ${VALID_ROUTING_INTENTS.join(", ")}`,
@@ -780,8 +786,7 @@ async function handleUpdateSchedule(
   // exist — the updateSchedule call below surfaces that as NotFound.
   const existing = getSchedule(id);
   if (existing) {
-    const resultingMode =
-      "mode" in body ? (body.mode as string) : existing.mode;
+    const resultingMode = mode ?? existing.mode;
     await assertWakeMutationAllowed(existing, resultingMode, headers);
     if (resultingMode === "workflow") {
       const resultingWorkflowName =
@@ -863,7 +868,7 @@ async function handleUpdateSchedule(
       throw new BadRequestError("inferenceProfile must be a string or null");
     }
     if (typeof inferenceProfile === "string") {
-      const profileError = validateScheduleInferenceProfile(inferenceProfile);
+      const profileError = validateInferenceProfileKey(inferenceProfile);
       if (profileError) {
         throw new BadRequestError(profileError);
       }
@@ -1157,6 +1162,13 @@ export const ROUTES: RouteDefinition[] = [
         .nullable()
         .describe(
           "Inference profile (llm.profiles key) the schedule's runs use. Omitted or null pins the schedule to the currently resolved default profile, so its model does not move when that default changes. Workflow-mode schedules resolve a model per workflow step, so the pin is recorded but does not govern their runs.",
+        )
+        .optional(),
+      maxRunCostUsd: z
+        .number()
+        .nullable()
+        .describe(
+          "Most a single LLM-executed run may spend, in USD (at least 0.01). A run that goes over is stopped and the schedule paused. Omitted or null means no limit.",
         )
         .optional(),
     }),

@@ -31,12 +31,13 @@ import {
   sanitizeIdentityField,
   sanitizeMessagePreview,
 } from "./notification-utils.js";
+import type { RenderedChannelCopy } from "./rendered-channel-copy.js";
 import type {
   NotificationSignal,
   NotificationSourceEventName,
 } from "./signal.js";
 import { parseTrustedContactDecisionPayload } from "./trusted-contact-payloads.js";
-import type { NotificationChannel, RenderedChannelCopy } from "./types.js";
+import type { NotificationChannel } from "./types.js";
 
 type CopyTemplate = (payload: Record<string, unknown>) => RenderedChannelCopy;
 
@@ -376,6 +377,8 @@ const TEMPLATES: Partial<Record<NotificationSourceEventName, CopyTemplate>> = {
   },
 };
 
+const templatesByEventName = new Map(Object.entries<CopyTemplate>(TEMPLATES));
+
 /**
  * Compose fallback notification copy for a signal when the decision
  * engine's LLM path is unavailable.
@@ -413,8 +416,7 @@ export function composeFallbackCopy(
     return result;
   }
 
-  const template =
-    TEMPLATES[signal.sourceEventName as NotificationSourceEventName];
+  const template = templatesByEventName.get(signal.sourceEventName);
 
   const baseCopy: RenderedChannelCopy = template
     ? template(signal.contextPayload)

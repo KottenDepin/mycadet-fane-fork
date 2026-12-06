@@ -286,10 +286,13 @@ export function DoctorPanel() {
   });
 
   const sendMutation = useMutation({
-    mutationFn: (variables: {
+    mutationFn: ({
+      path,
+      body,
+    }: {
       path: { session_id: string };
       body: { content: string };
-    }) => doctorSessionsMessagesCreate(variables),
+    }) => doctorSessionsMessagesCreate({ path, body }),
     onMutate(variables) {
       const content = variables.body.content;
       const store = useDoctorPanelStore.getState();
@@ -545,7 +548,7 @@ export function DoctorPanel() {
     if (store.historyDismissed && !store.sessionId) {
       useDoctorPanelStore.setState({ historyDismissed: false });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: the module store outlives the mount
+    // Mount-only: the module store outlives the mount, so the deps list is stable.
   }, []);
 
   // Reset any session this page's previous mount left parked in the
@@ -680,9 +683,7 @@ export function DoctorPanel() {
           </div>
           <button
             type="button"
-            onClick={() =>
-              startMutation.mutate()
-            }
+            onClick={() => startMutation.mutate()}
             disabled={starting}
             className="flex cursor-pointer items-center gap-2 rounded-lg bg-[var(--primary-base)] px-5 py-2.5 text-body-medium-default text-[var(--content-inset)] transition-colors hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >

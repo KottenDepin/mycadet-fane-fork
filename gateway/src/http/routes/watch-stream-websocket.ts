@@ -29,7 +29,6 @@ import {
   runtimeAudioStreamSocketState,
 } from "./runtime-audio-stream.js";
 import { authorizeGuardianStream } from "./guardian-pin.js";
-import { getConfig } from "../../config.js";
 import { z } from "zod";
 
 import { getLogger } from "../../logger.js";
@@ -96,8 +95,7 @@ export async function handleWatchStreamWs(
   req: Request,
   server: Server<unknown>,
 ): Promise<Response | undefined> {
-  const config = getConfig();
-  const denied = await authorizeGuardianStream(req, config, log);
+  const denied = await authorizeGuardianStream(req, log);
   if (denied) {
     return denied;
   }
@@ -173,17 +171,9 @@ export const closeWatchStreamWebsocket = (
 
 export const ROUTES: RouteDefinition[] = [
   {
-    path: "/watch/stream",
+    path: /^\/(?:assistants\/([^/]+)\/)?watch\/stream\/?$/,
     upgradesOnly: true,
-    handler: async (req, _params, _getClientIp, server) =>
-      (await handleWatchStreamWs(req, server!)) ??
-      new Response(null, { status: 101 }),
-  },
-  {
-    path: /^\/assistants\/([^/]+)\/watch\/stream\/?$/,
-    upgradesOnly: true,
-    handler: async (req, _params, _getClientIp, server) =>
-      (await handleWatchStreamWs(req, server!)) ??
-      new Response(null, { status: 101 }),
+    handler: async (req, _params, server) =>
+      await handleWatchStreamWs(req, server),
   },
 ];

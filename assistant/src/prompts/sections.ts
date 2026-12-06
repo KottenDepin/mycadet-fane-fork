@@ -11,22 +11,10 @@ import { stripCommentLines } from "../util/strip-comment-lines.js";
 import {
   BUNDLED_SYSTEM_SECTIONS,
   type BundledSection,
+  type SectionRenderContext,
 } from "./templates/system-sections.js";
 
 const log = getLogger("system-prompt-sections");
-
-/**
- * Render context passed by the caller of `renderWorkspaceSections`. Sections
- * declare their `enabled` predicate as a context key (or `!key`), and the
- * predicate is evaluated against fields on this object.
- *
- * Intentionally an open record — the registry never references specific keys.
- * Callers (currently `buildSystemPrompt`) hand in the same options object
- * they received, so any field on `BuildSystemPromptOptions` can be
- * referenced by name in a section's `enabled` predicate or `{{variable}}`
- * interpolation.
- */
-export type SectionRenderContext = Record<string, unknown>;
 
 /**
  * Render static sections in id-sort order, then dynamic sections in id-sort
@@ -171,8 +159,12 @@ function resolveSection(
     // placement: the override's frontmatter is the sole source of truth,
     // so an override without `cache_breakpoint` clears a bundled
     // declaration.
+    const enabled = fields["enabled"];
     return {
-      enabled: fields["enabled"] as string | boolean | undefined,
+      enabled:
+        typeof enabled === "string" || typeof enabled === "boolean"
+          ? enabled
+          : undefined,
       body,
       cacheBreakpoint: fields["cache_breakpoint"] === true,
     };

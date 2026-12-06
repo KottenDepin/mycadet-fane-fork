@@ -20,7 +20,7 @@ import type { RouteDefinition } from "./types.js";
 
 import {
   findServableRoute,
-  listServablePluginWebhookPaths,
+  refreshCachedPluginIngress,
   resolvePluginIngress,
   type PluginIngressResolution,
 } from "../../channels/plugin-ingress-approvals.js";
@@ -55,13 +55,13 @@ const log = getLogger("channel-ingress");
  * poll instead of leaving a persisted decision unreflected until the next
  * declaration change.
  */
-function settleServableWebhookRoutes(
-  resolve: () => PluginIngressResolution,
-): PluginWebhookRouteReconciliation {
+function settleServableWebhookRoutes(): PluginWebhookRouteReconciliation {
   try {
-    return reconcilePluginWebhookIngressRoutes(
-      listServablePluginWebhookPaths(resolve()),
-    );
+    // The grant was just decided against a fresh reading of what the plugin
+    // declares; settle against that same reading, not whatever a earlier
+    // request left in the shared cache.
+    refreshCachedPluginIngress();
+    return reconcilePluginWebhookIngressRoutes();
   } catch (err) {
     markPluginWebhookRoutesDirty();
     throw err;
@@ -195,11 +195,9 @@ function routeView(
  * regardless of approval, and a guardian looking for a route that is missing
  * needs to see the reason rather than an absence.
  */
-export async function handleChannelIngressList(
-  resolve: () => PluginIngressResolution = resolvePluginIngress,
-): Promise<Response> {
+export async function handleChannelIngressList(): Promise<Response> {
   try {
-    const resolution = resolve();
+    const resolution = resolvePluginIngress();
     const { approved, pending, problems } = resolution;
     const approvals = new Map(
       listPluginIngressApprovals().map((a) => [a.plugin, a]),
@@ -245,7 +243,6 @@ export async function handleChannelIngressList(
 export async function handleChannelIngressApprove(
   req: Request,
   source: string,
-  resolve: () => PluginIngressResolution = resolvePluginIngress,
 ): Promise<Response> {
   let body: unknown;
   try {
@@ -272,7 +269,7 @@ export async function handleChannelIngressApprove(
 
   let current;
   try {
-    const { approved, pending } = resolve();
+    const { approved, pending } = resolvePluginIngress();
     current = [...approved, ...pending].find((d) => d.plugin === source);
   } catch (err) {
     log.error({ err, source }, "Failed to resolve channel ingress");
@@ -305,7 +302,7 @@ export async function handleChannelIngressApprove(
     // rather than left as an approval that reaches nothing. Reconciling the
     // whole set rather than this source's paths costs one more declaration
     // scan and settles anything else that has drifted since the last one.
-    const claimed = settleServableWebhookRoutes(resolve);
+    const claimed = settleServableWebhookRoutes();
     if (claimed.rejected.length > 0) {
       log.warn(
         { source, rejected: claimed.rejected },
@@ -352,11 +349,10 @@ export async function handleChannelIngressApprove(
 export async function handleChannelIngressRevoke(
   _req: Request,
   source: string,
-  resolve: () => PluginIngressResolution = resolvePluginIngress,
 ): Promise<Response> {
   try {
     const revoked = revokePluginIngressApproval(source);
-    const claimed = settleServableWebhookRoutes(resolve);
+    const claimed = settleServableWebhookRoutes();
     if (revoked) {
       log.info(
         { source, releasedPaths: claimed.removed.length },
@@ -434,7 +430,7 @@ export const ROUTES: RouteDefinition[] = [
     responseBody: ChannelIngressListSchema,
     auth: "edge-guardian",
     scoped: true,
-    handler: () => handleChannelIngressList(),
+    handler: handleChannelIngressList,
   },
   {
     path: "/channel-ingress/{source}/approve",

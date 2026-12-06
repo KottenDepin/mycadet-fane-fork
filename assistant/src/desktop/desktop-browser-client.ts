@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 import { browserManager } from "../tools/browser/browser-manager.js";
 import {
   type CdpWsTransport,
@@ -8,12 +10,18 @@ import type {
   ScopedCdpClient,
   TabInfo,
 } from "../tools/browser/cdp-client/types.js";
+import { getObjectProperty } from "../util/object.js";
 import {
   desktopCursorExpression,
   REMOVE_DESKTOP_CURSOR,
 } from "./desktop-browser-cursor.js";
 
-type Target = { targetId: string; type: string; url: string; title: string };
+const targetSchema = z.looseObject({
+  targetId: z.string(),
+  type: z.string(),
+  url: z.string(),
+  title: z.string(),
+});
 type HeldInput = {
   targetId: string;
   method: string;
@@ -88,8 +96,8 @@ export class DesktopBrowserClient {
           this.invalidateSnapshot();
         }
         if (event.method === "Target.detachedFromTarget") {
-          const detached = (event.params as { sessionId?: string })?.sessionId;
-          if (detached) {
+          const detached = getObjectProperty(event.params, "sessionId");
+          if (typeof detached === "string" && detached) {
             this.cursorPositions.delete(detached);
           }
           for (const [target, session] of this.sessions) {
@@ -109,12 +117,12 @@ export class DesktopBrowserClient {
     return {
       kind: "cdp-inspect",
       conversationId: this.conversation,
-      send: <T>(
+      send: (
         method: string,
         params?: Record<string, unknown>,
         child?: AbortSignal,
       ) =>
-        this.send<T>(
+        this.send(
           transport,
           method,
           params ?? {},
@@ -166,11 +174,9 @@ export class DesktopBrowserClient {
     if (this.transport !== transport) {
       throw new Error("Desktop browser session expired");
     }
-    const { targetInfos } = await transport.send<{ targetInfos: Target[] }>(
-      "Target.getTargets",
-      {},
-      { signal },
-    );
+    const { targetInfos } = z
+      .looseObject({ targetInfos: z.array(targetSchema) })
+      .parse(await transport.send("Target.getTargets", {}, { signal }));
     const pages = targetInfos.filter(
       (target) => target.type === "page" && !target.url.startsWith("devtools:"),
     );
@@ -203,11 +209,15 @@ export class DesktopBrowserClient {
     transport: CdpWsTransport,
     signal: AbortSignal,
   ): Promise<{ tabId: number }> {
-    const { targetId } = await transport.send<{ targetId: string }>(
-      "Target.createTarget",
-      { url: "about:blank" },
-      { signal },
-    );
+    const { targetId } = z
+      .looseObject({ targetId: z.string() })
+      .parse(
+        await transport.send(
+          "Target.createTarget",
+          { url: "about:blank" },
+          { signal },
+        ),
+      );
     const tabId = this.nextTab++;
     this.targets.set(tabId, targetId);
     this.selected = tabId;
@@ -236,11 +246,15 @@ export class DesktopBrowserClient {
     const targetId = this.targets.get(this.selected!)!;
     let sessionId = this.sessions.get(targetId);
     if (!sessionId) {
-      const attached = await transport.send<{ sessionId: string }>(
-        "Target.attachToTarget",
-        { targetId, flatten: true },
-        { signal },
-      );
+      const attached = z
+        .looseObject({ sessionId: z.string() })
+        .parse(
+          await transport.send(
+            "Target.attachToTarget",
+            { targetId, flatten: true },
+            { signal },
+          ),
+        );
       sessionId = attached.sessionId;
       this.sessions.set(targetId, sessionId);
       await transport.send("Page.enable", {}, { sessionId, signal });
@@ -250,19 +264,19 @@ export class DesktopBrowserClient {
     return sessionId;
   }
 
-  private async send<T>(
+  private async send(
     transport: CdpWsTransport,
     method: string,
     params: Record<string, unknown>,
     signal: AbortSignal,
     generation: number,
-  ): Promise<T> {
+  ): Promise<unknown> {
     signal.throwIfAborted();
     if (this.transport !== transport) {
       throw new Error("Desktop browser session expired");
     }
     if (method === "Cadet.createTab") {
-      return (await this.createTab(transport, signal)) as T;
+      return this.createTab(transport, signal);
     }
     const targetId =
       this.selected === undefined ? undefined : this.targets.get(this.selected);
@@ -307,7 +321,7 @@ export class DesktopBrowserClient {
       this.held.set(key, heldInput);
     }
     try {
-      const result = await transport.send<T>(method, params, {
+      const result = await transport.send(method, params, {
         sessionId,
         signal,
       });
@@ -374,11 +388,9 @@ export class DesktopBrowserClient {
     const signal = AbortSignal.timeout(3000);
     const cleanup = await this.connect(signal);
     try {
-      const { targetInfos } = await cleanup.send<{ targetInfos: Target[] }>(
-        "Target.getTargets",
-        {},
-        { signal },
-      );
+      const { targetInfos } = z
+        .looseObject({ targetInfos: z.array(targetSchema) })
+        .parse(await cleanup.send("Target.getTargets", {}, { signal }));
       const targets = new Set([
         ...this.sessions.keys(),
         ...[...this.held.values()].map((input) => input.targetId),
@@ -392,11 +404,15 @@ export class DesktopBrowserClient {
           }
           continue;
         }
-        const { sessionId } = await cleanup.send<{ sessionId: string }>(
-          "Target.attachToTarget",
-          { targetId, flatten: true },
-          { signal },
-        );
+        const { sessionId } = z
+          .looseObject({ sessionId: z.string() })
+          .parse(
+            await cleanup.send(
+              "Target.attachToTarget",
+              { targetId, flatten: true },
+              { signal },
+            ),
+          );
         for (const [key, input] of this.held) {
           if (input.targetId !== targetId) {
             continue;

@@ -30,10 +30,10 @@ import {
   forgetActivationConversation,
   forgetAllActivationConversations,
 } from "../activation/progress-store.js";
-import { TolerantModeSessionSchema } from "../api/mode-session.js";
 import type { InterfaceId } from "../channels/types.js";
 import { parseChannelId, parseInterfaceId } from "../channels/types.js";
 import { getConfig } from "../config/loader.js";
+import { isDisplayTurnStart } from "../conversations/message-consolidation.js";
 import { findDisplayTurnEndIndex } from "../conversations/message-consolidation.js";
 import { findConversation } from "../daemon/conversation-registry.js";
 import { conversationMetadataSyncTag } from "../daemon/message-types/sync.js";
@@ -43,7 +43,6 @@ import type {
   ConversationDeletedInputContext,
   MessageDeletedInputContext,
 } from "../hooks/types.js";
-import { readProviderMetadata } from "../messaging/read-provider-metadata.js";
 import { HOOKS } from "../plugin-api/constants.js";
 import { forkConversationMemory } from "../plugins/defaults/memory/fork-conversation-memory.js";
 import { indexMessageNow } from "../plugins/defaults/memory/indexer.js";
@@ -52,10 +51,10 @@ import type { ContentBlock } from "../providers/types.js";
 import { getCurrentSeq } from "../runtime/assistant-stream-state.js";
 import { publishSyncInvalidation } from "../runtime/sync/sync-publisher.js";
 import { UserError } from "../util/errors.js";
+import { parseJsonSafe } from "../util/json.js";
 import { getConversationsDir } from "../util/layout.js";
 import { getLogger } from "../util/logger.js";
 import { getLogsDbPath } from "../util/logs-db-path.js";
-import { createRowMapper, parseJsonNullable } from "../util/row-mapper.js";
 import {
   isRetryableSqliteError,
   withSqliteRetry,
@@ -95,7 +94,6 @@ import {
   REFERENTIAL_FORK_STRATEGY,
   resolveConversationLineage,
 } from "./conversation-lineage.js";
-import { repairConversationModeSessionBoundaries } from "./conversation-mode-sessions.js";
 import { deleteConversationRowsInBatches } from "./conversation-row-batch-delete.js";
 import {
   BACKGROUND_CONVERSATION_TYPES,
@@ -103,10 +101,9 @@ import {
   computerUseScreenshotAttachmentIdsFromMetadata,
   type ConversationCreateType,
   type ConversationOrigin,
+  isChannelDeletedMetadata,
   isHiddenMessageMetadata,
-  isNoResponseMetadata,
-  isReactionMessageMetadata,
-  isSystemCardMetadata,
+  isStandaloneAssistantMessage,
   messageMetadataIsAmbientSightKeep,
   PINNED_GROUP_ID,
   SIGHT_FRAME_ATTACHMENT_IDS_KEY,
@@ -337,8 +334,6 @@ const backgroundToolCompletionMetadataSchema = z.object({
 
 export const messageMetadataSchema = z
   .object({
-    /** Immutable ownership of this transcript row by a recorded mode session. */
-    modeSession: TolerantModeSessionSchema,
     /**
      * Epoch ms the content actually happened, when that differs from when
      * the row was written. Set wherever persistence lags the event: a queued
@@ -552,79 +547,6 @@ export type MessageMetadata = z.infer<typeof messageMetadataSchema>;
  */
 
 /**
- * `messageKind` value marking the synthetic assistant row the agent loop
- * persists when a turn terminates on the provider-error path (see the
- * `persistProviderErrorAsAssistantMessage` branch). The row's text stays in
- * LLM history like any assistant message; the marker (plus the
- * `providerErrorCode`/`providerErrorCategory` fields stamped next to it) lets
- * clients render the row as a themed notice instead of persona speech.
- */
-export const PROVIDER_ERROR_MESSAGE_KIND = "provider_error";
-
-/**
- * Shared predicate for the provider-error marker on assistant-message
- * metadata (see the `messageKind` field on {@link messageMetadataSchema}).
- * One definition so persistence stamping and wire projection cannot drift.
- */
-export function isProviderErrorMetadata(
-  metadata: Record<string, unknown> | null | undefined,
-): boolean {
-  return metadata?.messageKind === PROVIDER_ERROR_MESSAGE_KIND;
-}
-
-/**
- * True when an assistant row is a standalone display turn: a system card, a
- * provider-error notice, a deliberate-silence marker, a reaction, or a row
- * deleted on its channel. Standalone rows never merge with adjacent
- * assistant rows, and turn grouping closes on them, so display merging and
- * the turn resolver agree on boundaries. Takes the raw persisted `metadata`
- * JSON string; malformed JSON and non-assistant roles are never standalone.
- *
- * The web folds adjacent assistant rows again after pagination and reads the
- * same rule off the wire projection in its own `isStandaloneAssistantMessage`
- * (clients/web/src/domains/chat/utils/is-standalone-assistant-message.ts). A
- * kind added here without a matching flag and check there merges on the
- * client anyway.
- */
-export function isStandaloneAssistantMessage(
-  role: string,
-  metadata: string | null,
-): boolean {
-  if (role !== "assistant" || !metadata) {
-    return false;
-  }
-  try {
-    const parsed = recordParam(JSON.parse(metadata));
-    if (!parsed) {
-      return false;
-    }
-    return (
-      isSystemCardMetadata(parsed) ||
-      isProviderErrorMetadata(parsed) ||
-      isNoResponseMetadata(parsed) ||
-      isReactionMessageMetadata(parsed) ||
-      isChannelDeletedMetadata(metadata)
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * True when the row was deleted on its channel after it was stored. The
- * marker lives in the provider envelope rather than in `messageKind`, so a
- * merged run would take the anchor's envelope and either drop the deletion
- * or claim it over text that is still visible. The substring guard keeps the
- * envelope parse off rows that cannot carry it.
- */
-function isChannelDeletedMetadata(metadata: string): boolean {
-  return (
-    metadata.includes("deletedAt") &&
-    readProviderMetadata(metadata)?.deletedAt !== undefined
-  );
-}
-
-/**
  * Parse a persisted message's metadata JSON against {@link messageMetadataSchema}
  * — the single source of truth for its shape — returning the validated fields,
  * or `undefined` when the column is absent, not valid JSON, or fails validation.
@@ -787,56 +709,55 @@ export interface ConversationRow {
   processingStartedAt: number | null;
 }
 
-export const parseConversation = createRowMapper<
-  typeof conversations.$inferSelect,
-  ConversationRow
->({
-  id: "id",
-  title: "title",
-  createdAt: "createdAt",
-  updatedAt: "updatedAt",
-  totalInputTokens: {
-    from: "totalInputTokens",
-    transform: (v) => numberParam(v) ?? 0,
-  },
-  totalOutputTokens: "totalOutputTokens",
-  totalEstimatedCost: "totalEstimatedCost",
-  contextSummary: "contextSummary",
-  contextCompactedMessageCount: "contextCompactedMessageCount",
-  contextCompactedAt: "contextCompactedAt",
-  historyStrippedAt: "historyStrippedAt",
-  slackContextCompactionWatermarkTs: "slackContextCompactionWatermarkTs",
-  slackContextCompactionWatermarkAt: "slackContextCompactionWatermarkAt",
-  conversationType: "conversationType",
-  source: "source",
-  originChannel: "originChannel",
-  originInterface: "originInterface",
-  forkParentConversationId: "forkParentConversationId",
-  forkParentMessageId: "forkParentMessageId",
-  forkStrategy: "forkStrategy",
-  isAutoTitle: "isAutoTitle",
-  scheduleJobId: "scheduleJobId",
-  lastMessageAt: "lastMessageAt",
-  archivedAt: "archivedAt",
-  surfacedAt: "surfacedAt",
-  inferenceProfile: "inferenceProfile",
-  enabledPlugins: {
-    from: "enabledPlugins",
-    transform: parseJsonNullable<string[]>(),
-  },
-  inferenceProfileSessionId: "inferenceProfileSessionId",
-  inferenceProfileExpiresAt: "inferenceProfileExpiresAt",
-  lastNotifiedInferenceProfile: "lastNotifiedInferenceProfile",
-  processingStartedAt: "processingStartedAt",
-});
+const enabledPluginsSchema = z.array(z.string());
 
-/** Allowed values for the `role` column on `messages`. */
-export type MessageRole = "user" | "assistant" | "system";
+export function parseConversation(
+  row: typeof conversations.$inferSelect,
+): ConversationRow {
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    totalInputTokens: numberParam(row.totalInputTokens) ?? 0,
+    totalOutputTokens: row.totalOutputTokens,
+    totalEstimatedCost: row.totalEstimatedCost,
+    contextSummary: row.contextSummary,
+    contextCompactedMessageCount: row.contextCompactedMessageCount,
+    contextCompactedAt: row.contextCompactedAt,
+    historyStrippedAt: row.historyStrippedAt,
+    slackContextCompactionWatermarkTs: row.slackContextCompactionWatermarkTs,
+    slackContextCompactionWatermarkAt: row.slackContextCompactionWatermarkAt,
+    conversationType: row.conversationType,
+    source: row.source,
+    originChannel: row.originChannel,
+    originInterface: row.originInterface,
+    forkParentConversationId: row.forkParentConversationId,
+    forkParentMessageId: row.forkParentMessageId,
+    forkStrategy: row.forkStrategy,
+    isAutoTitle: row.isAutoTitle,
+    scheduleJobId: row.scheduleJobId,
+    lastMessageAt: row.lastMessageAt,
+    archivedAt: row.archivedAt,
+    surfacedAt: row.surfacedAt,
+    inferenceProfile: row.inferenceProfile,
+    enabledPlugins: parseJsonSafe(row.enabledPlugins, enabledPluginsSchema),
+    inferenceProfileSessionId: row.inferenceProfileSessionId,
+    inferenceProfileExpiresAt: row.inferenceProfileExpiresAt,
+    lastNotifiedInferenceProfile: row.lastNotifiedInferenceProfile,
+    processingStartedAt: row.processingStartedAt,
+  };
+}
+
+/** Allowed values for the `role` column on `messages`. Derived from the
+ * drizzle column's declared domain (`schema/conversations.ts`), which every
+ * insert path is typed against — the column never holds anything else. */
+export type MessageRole = (typeof messages.$inferSelect)["role"];
 
 export interface MessageRow {
   id: string;
   conversationId: string;
-  role: string;
+  role: MessageRole;
   /**
    * Typed content blocks, resolved at the row-fetch chokepoint by
    * `resolveMessageContentBlocks`: inline JSON parses, file-backed
@@ -851,16 +772,9 @@ export interface MessageRow {
   finalized: number;
 }
 
-const parseMessage = createRowMapper<typeof messages.$inferSelect, MessageRow>({
-  id: "id",
-  conversationId: "conversationId",
-  role: "role",
-  content: { from: "content", transform: resolveMessageContentBlocks },
-  createdAt: "createdAt",
-  metadata: "metadata",
-  clientMessageId: "clientMessageId",
-  finalized: "finalized",
-});
+function parseMessage(row: typeof messages.$inferSelect): MessageRow {
+  return { ...row, content: resolveMessageContentBlocks(row.content) };
+}
 
 /**
  * Monotonic timestamp source for message ordering and conversation creation.
@@ -2936,6 +2850,12 @@ export function listConversationAttachments(
   conversationId: string,
   options: { sightFrames?: "only" | "exclude"; limit: number; offset: number },
 ): { attachments: ConversationAttachmentListing[]; total: number } {
+  // `IN (SELECT message_id FROM message_attachments)` narrows the messages
+  // side to rows that actually carry an attachment link BEFORE the join, so
+  // the scan probes a handful of linked ids instead of walking every message
+  // row of the conversation. The old shape materialized the full
+  // conversation (46k rows / ~237 MB on a large history) to return a page
+  // of a few attachments; the link set is orders of magnitude smaller.
   const rows = getDb()
     .select({
       id: attachments.id,
@@ -2960,6 +2880,12 @@ export function listConversationAttachments(
         lineageFilter(conversationId),
         eq(messages.finalized, 1),
         excludesToolResultRows(),
+        inArray(
+          messages.id,
+          getDb()
+            .select({ id: messageAttachments.messageId })
+            .from(messageAttachments),
+        ),
       ),
     )
     // `(createdAt, id)` before position and the link's own id after it:
@@ -3130,6 +3056,7 @@ export function countMessagesAfter(
 export function getMessagesAfter(
   conversationId: string,
   after: MessagesAfterRef,
+  limit?: number,
 ): MessageRow[] {
   const db = getDb();
   const segments = resolveLineage(conversationId);
@@ -3140,7 +3067,7 @@ export function getMessagesAfter(
   // Secondary `asc(messages.id)` mirrors the bound's tie-breaker, so callers
   // tracking `cutoffMessageId` across runs see a consistent ordering when
   // multiple rows share a millisecond timestamp.
-  return db
+  const query = db
     .select()
     .from(messages)
     .where(
@@ -3148,12 +3075,45 @@ export function getMessagesAfter(
         ? lineageMessageFilter(segments)
         : lineageMessagesAfterFilter(segments, start.bound),
     )
-    .orderBy(asc(messages.createdAt), asc(messages.id))
+    .orderBy(asc(messages.createdAt), asc(messages.id));
+  // `limit` bounds chunked scans: a caller walking rows-after in pieces
+  // resumes from each chunk's last id, so no read is wider than the chunk.
+  return (limit === undefined ? query : query.limit(limit))
     .all()
     .map(parseMessage);
 }
 
-/** Read a bounded conversation window in insertion order, including timestamp ties. */
+/**
+ * Bounded tail read: the last `limit` message rows the conversation's lineage
+ * owns, in the same order `getMessages` would produce them.
+ *
+ * Reads backward from the table tip (`rowid DESC` + `LIMIT`): a conversation's
+ * newest rows are its most recently inserted, so a backward scan reaches them
+ * immediately regardless of how many rows the conversation holds — the cost is
+ * the window, not the conversation. Same-millisecond ties keep insertion
+ * (rowid) order, matching `getMessages`' documented tie behavior.
+ *
+ * Use it on interactive paths that only need the conversation's recent end
+ * (staleness checks, "latest assistant turn" lookups); callers that genuinely
+ * consume the whole history stay on `getMessages`.
+ */
+export function getConversationMessageTail(
+  conversationId: string,
+  limit: number,
+): MessageRow[] {
+  return getDb()
+    .select()
+    .from(messages)
+    .where(lineageFilter(conversationId))
+    .orderBy(sql`rowid DESC`)
+    .limit(limit)
+    .all()
+    .reverse()
+    .map(parseMessage);
+}
+
+/**
+ * Read a bounded conversation window in insertion order, including timestamp ties. */
 export function getRecentConversationMessages(
   conversationId: string,
   limit: number,
@@ -3210,6 +3170,10 @@ interface PaginatedMessagesResult {
 
 const PAGINATION_CHUNK_MIN = 50;
 const PAGINATION_SCAN_CAP = 10_000;
+// Turn mode's payload bound: the walk collects whole turns until the turn
+// limit, but never more rows than the old row-clamp's worst case (500)
+// before trimming to the oldest complete turn.
+const PAGINATION_ROW_BUDGET = 500;
 
 // Test-only override for PAGINATION_SCAN_CAP so tests can exercise the
 // cap-truncation branch with a small cap instead of seeding >10k rows (which
@@ -3218,6 +3182,15 @@ const PAGINATION_SCAN_CAP = 10_000;
 let paginationScanCapOverride: number | undefined;
 export function _setPaginationScanCapForTesting(cap: number | undefined): void {
   paginationScanCapOverride = cap;
+}
+
+// Same seam for the turn mode's row budget — the payload bound tests shrink
+// to force the trim-to-oldest-complete-turn path.
+let paginationRowBudgetOverride: number | undefined;
+export function _setPaginationRowBudgetForTesting(
+  budget: number | undefined,
+): void {
+  paginationRowBudgetOverride = budget;
 }
 
 export function getMessagesPaginated(
@@ -3258,6 +3231,26 @@ export function getMessagesPaginated(
   let cursorMessageId: string | undefined;
   const visible: MessageRow[] = [];
   const chunkSize = Math.max(limit + 1, PAGINATION_CHUNK_MIN);
+  // Turn mode: `limit` counts display turns, not rows — the API's unit is
+  // what the transcript renders (see `isDisplayTurnStart`, the
+  // consolidation module's own boundary rule). `turnStarts` holds the
+  // `visible` indices (newest-first) evaluated as turn boundaries — a row's
+  // status is only decidable once the row OLDER than it arrives, so each
+  // arrival evaluates its predecessor and the walk's final row is evaluated
+  // at the end.
+  const rowBudget = paginationRowBudgetOverride ?? PAGINATION_ROW_BUDGET;
+  const turnStarts: number[] = [];
+  let turnLimitStop = false;
+  let rowBudgetStop = false;
+  const evaluateTurnStartAt = (
+    index: number,
+    olderNeighbor: MessageRow | undefined,
+  ): void => {
+    const row = visible[index];
+    if (row && isDisplayTurnStart(row, olderNeighbor)) {
+      turnStarts.push(index);
+    }
+  };
   // Bound the work a single request can do when `filter` rejects nearly every
   // row — otherwise a pathological filter against a huge conversation would
   // tie up a connection for thousands of roundtrips.
@@ -3267,10 +3260,17 @@ export function getMessagesPaginated(
   // past the scanned window, so `hasMore` must stay true and we record the last
   // scanned position as a resume cursor (the visible page may be empty).
   let scanCapTruncated = false;
+  // True when the walk stopped because the DB ran out of rows (as opposed
+  // to a turn/budget stop) — only then is the oldest collected row's turn
+  // status decidable from "no older neighbor".
+  let exhausted = false;
   let lastScanned: { createdAt: number; id: string } | undefined;
   const scanCap = paginationScanCapOverride ?? PAGINATION_SCAN_CAP;
 
-  while (visible.length < limit + 1) {
+  while (true) {
+    if (turnLimitStop || rowBudgetStop) {
+      break;
+    }
     if (rowsScanned >= scanCap) {
       scanCapTruncated = true;
       break;
@@ -3298,20 +3298,32 @@ export function getMessagesPaginated(
       .map(parseMessage);
 
     if (chunk.length === 0) {
+      exhausted = true;
       break;
     }
     rowsScanned += chunk.length;
 
     for (const row of chunk) {
       if (!filter || filter(row)) {
+        if (visible.length > 0) {
+          // The row being pushed is the older neighbor of the current
+          // oldest collected row — that's what decides its turn status.
+          evaluateTurnStartAt(visible.length - 1, row);
+        }
         visible.push(row);
-      }
-      if (visible.length >= limit + 1) {
-        break;
+        if (turnStarts.length >= limit + 1) {
+          turnLimitStop = true;
+          break;
+        }
+        if (visible.length >= rowBudget) {
+          rowBudgetStop = true;
+          break;
+        }
       }
     }
 
     if (chunk.length < chunkSize) {
+      exhausted = true;
       break;
     }
     const lastRow = chunk[chunk.length - 1];
@@ -3320,13 +3332,34 @@ export function getMessagesPaginated(
     cursorMessageId = lastRow.id;
   }
 
-  const filledPage = visible.length > limit;
-  // A cap-truncated stop means the DB may still hold older visible rows past
-  // the scanned window, so report `hasMore: true` to keep the client draining
-  // — returning `false` here is the stall this loop exists to prevent.
-  const hasMore = filledPage || scanCapTruncated;
-  if (filledPage) {
-    visible.splice(limit);
+  let hasMore: boolean;
+  // The walk's oldest collected row only meets "no older neighbor" on
+  // exhaustion — a turn/budget stop leaves its status undecidable, and
+  // the trim below never needs it.
+  if (exhausted) {
+    evaluateTurnStartAt(visible.length - 1, undefined);
+  }
+  if (turnStarts.length >= limit + 1) {
+    // turnStarts[limit-1] is the oldest KEPT turn's start: keep it and
+    // everything newer (its turn's rows all sit newer in the newest-first
+    // array). turnStarts[limit] proves older turns exist.
+    hasMore = true;
+    visible.splice(turnStarts[limit - 1]! + 1);
+  } else if (rowBudgetStop) {
+    // Budget hit mid-run: trim the partial oldest turn. The oldest
+    // evaluated turn start bounds the page (its run's rows are all newer
+    // and kept); the dropped rows sit older than the kept page's oldest
+    // row, so the next older-page request — anchored there — refetches
+    // them.
+    hasMore = true;
+    const boundary = turnStarts[turnStarts.length - 1];
+    if (boundary !== undefined) {
+      visible.splice(boundary + 1);
+    }
+  } else {
+    // DB exhausted (or scan-cap truncated — the cap path keeps its
+    // partial page and resume cursor, matching the row-mode fallback).
+    hasMore = scanCapTruncated;
   }
   visible.reverse();
 
@@ -3847,7 +3880,7 @@ export function getConversationEnabledPlugins(
     .from(conversations)
     .where(eq(conversations.id, conversationId))
     .get();
-  return parseJsonNullable<string[]>()(row?.enabledPlugins);
+  return parseJsonSafe(row?.enabledPlugins, enabledPluginsSchema);
 }
 
 /**
@@ -4359,24 +4392,6 @@ export function purgeConversationSegments(
   return segmentIds;
 }
 
-/** Repair derived mode-session boundaries without changing delete success. */
-function repairModeSessionBoundariesAfterDelete(conversationId: string): void {
-  const maxAttempts = 2;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      repairConversationModeSessionBoundaries(conversationId);
-      return;
-    } catch (err) {
-      if (attempt === maxAttempts) {
-        log.warn(
-          { err, conversationId, attempts: maxAttempts },
-          "Failed to repair mode session boundaries after message deletion; continuing",
-        );
-      }
-    }
-  }
-}
-
 export function deleteLastExchange(conversationId: string): number {
   const db = getDb();
 
@@ -4479,10 +4494,6 @@ export function deleteLastExchange(conversationId: string): number {
       messageId: row.id,
       createdAt: row.createdAt,
     } satisfies MessageDeletedInputContext);
-  }
-
-  if (deleted > 0) {
-    repairModeSessionBoundariesAfterDelete(conversationId);
   }
 
   return deleted;
@@ -4795,7 +4806,6 @@ export function deleteMessageById(
       messageId,
       createdAt: msgRow.createdAt,
     } satisfies MessageDeletedInputContext);
-    repairModeSessionBoundariesAfterDelete(msgRow.conversationId);
   }
 
   return result;

@@ -2,12 +2,14 @@
  * Adapts transport-agnostic RouteDefinitions into HTTPRouteDefinitions
  * for the HTTP server's route table.
  */
-
 import { mapGatewayIpcConnectError } from "../../ipc/gateway-ipc-errors.js";
+import { isObjectRecord } from "../../util/object.js";
 import { requireBoundGuardian } from "../auth/require-bound-guardian.js";
-import type { HttpErrorCode } from "../http-errors.js";
 import { httpError } from "../http-errors.js";
-import type { HTTPRouteDefinition } from "../http-router-types.js";
+import type {
+  HTTPRouteDefinition,
+  RouteContext,
+} from "../http-router-types.js";
 import { RouteError } from "./errors.js";
 import type { ResponseHeaderArgs, RouteDefinition } from "./types.js";
 import { RouteResponse } from "./types.js";
@@ -38,9 +40,15 @@ function resolveResponseStatus(
   return Number(spec);
 }
 
+type AdaptedRoute = Omit<HTTPRouteDefinition, "handler"> & {
+  handler: (
+    context: Omit<RouteContext, "server"> & { server?: RouteContext["server"] },
+  ) => Promise<Response>;
+};
+
 export function routeDefinitionsToHTTPRoutes(
   routes: RouteDefinition[],
-): HTTPRouteDefinition[] {
+): AdaptedRoute[] {
   return routes.map((r) => ({
     endpoint: r.endpoint,
     method: r.method,
@@ -94,8 +102,8 @@ export function routeDefinitionsToHTTPRoutes(
             contentType === ""
           ) {
             try {
-              const parsed = (await req.json()) as Record<string, unknown>;
-              if (parsed && typeof parsed === "object") {
+              const parsed = await req.json();
+              if (isObjectRecord(parsed)) {
                 body = parsed;
               }
             } catch {
@@ -184,7 +192,17 @@ export function routeDefinitionsToHTTPRoutes(
           result instanceof Uint8Array ||
           result instanceof ReadableStream
         ) {
-          return new Response(result as BodyInit, {
+          const body =
+            result instanceof Uint8Array
+              ? result.buffer instanceof ArrayBuffer
+                ? new Uint8Array(
+                    result.buffer,
+                    result.byteOffset,
+                    result.byteLength,
+                  )
+                : result.slice()
+              : result;
+          return new Response(body, {
             status,
             headers: responseHeaders,
           });
@@ -199,7 +217,7 @@ export function routeDefinitionsToHTTPRoutes(
         const mapped = mapGatewayIpcConnectError(err);
         if (mapped instanceof RouteError) {
           return httpError(
-            mapped.code as HttpErrorCode,
+            mapped.code,
             mapped.message,
             mapped.statusCode,
             mapped.details,

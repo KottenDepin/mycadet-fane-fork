@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import type { Server, ServerWebSocket } from "bun";
+import type { ServerWebSocket } from "bun";
 import { forwardedIdentityHeaders } from "@mycadet/assistant-client";
 import { getAuthRateLimiter } from "./auth-rate-limiter.js";
-import { loadConfig } from "./config.js";
+import { getAssistantRuntimeBaseUrl, getGatewayPort } from "./config.js";
 import { CircuitBreakerOpenError } from "./runtime/client.js";
 import {
   closeTwilioMediaStream,
@@ -62,11 +62,10 @@ import {
 } from "./http/middleware/cors.js";
 import { validateEdgeToken } from "./auth/token-exchange.js";
 import { checkAuthRateLimit } from "./http/middleware/rate-limit.js";
-import { createRouter, type GetClientIp } from "./http/router.js";
-import { ROUTES } from "./http/routes/index.js";
+import { dispatchRoute } from "./http/router.js";
+import { getClientIp } from "./util/get-client-ip.js";
 import { refreshRouteSchema } from "./ipc/route-schema-cache.js";
 import { runPostAssistantReady } from "./post-assistant-ready.js";
-import { ensureCloudIdentityIds } from "./cloud-identity.js";
 import {
   APP_VERSION,
   VERSION_HEADER_NAME,
@@ -109,39 +108,7 @@ function closeUnknownSocket(
   ws.close(1008, "unknown socket type");
 }
 
-function getClientIp(
-  req: Request,
-  server: Server<unknown> | undefined,
-  trustProxy: boolean,
-): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (trustProxy && forwarded) {
-    const first = forwarded.split(",")[0].trim();
-    if (first) return first;
-  }
-  const addr = server?.requestIP(req);
-  return addr ? addr.address : "unknown";
-}
-
 export async function startServer(): Promise<() => void> {
-  const config = loadConfig();
-
-  // Assistant-scoped mirrors of the browser stream sockets: the scoped data
-  // plane emits /v1/assistants/<id>/<route> — the same verbatim shape every
-  // scoped forwarder carries — so the upgrade pre-router admits the scoped
-  // spelling of each socket and discards the id, the same mirror the route
-  // table keeps for tunnel/status. Daemon-only sockets (speech relay) get no
-  // mirror: they are never browser-reachable.
-  // ── Route table ──
-  // One routes array, owned by the routes barrel: every HTTP route is
-  // declared in a per-domain ROUTES array and concatenated there, in
-  // dispatch order (the runtime-proxy catch-all last). Routes are matched
-  // top-to-bottom; auth middleware is applied declaratively per route.
-  const router = createRouter(ROUTES, {
-    authRateLimiter,
-    trustProxy: config.trustProxy,
-  });
-
   /** Stamp the assistant version header on a response. */
   function stampVersion<T extends Response>(res: T): T {
     res.headers.set(VERSION_HEADER_NAME, VERSION_HEADER_VALUE);
@@ -149,7 +116,7 @@ export async function startServer(): Promise<() => void> {
   }
 
   const server = Bun.serve({
-    port: config.port,
+    port: getGatewayPort(),
     idleTimeout: 0,
     // Match the daemon's 512 MB limit (assistant/src/runtime/http-server.ts)
     // to accommodate large app package uploads.
@@ -320,7 +287,7 @@ export async function startServer(): Promise<() => void> {
       // pre-upgrade migration state through the gateway.
       try {
         const upstream = await fetch(
-          `${config.assistantRuntimeBaseUrl}/v1/health`,
+          `${getAssistantRuntimeBaseUrl()}/v1/health`,
           {
             signal: AbortSignal.timeout(3000),
             headers: forwardedIdentityHeaders(),
@@ -356,7 +323,7 @@ export async function startServer(): Promise<() => void> {
       // detect terminally failed migrations.
       try {
         const upstream = await fetch(
-          `${config.assistantRuntimeBaseUrl}/readyz`,
+          `${getAssistantRuntimeBaseUrl()}/readyz`,
           { signal: AbortSignal.timeout(3000) },
         );
         const upstreamBody = (await upstream
@@ -415,13 +382,11 @@ export async function startServer(): Promise<() => void> {
 
     // Per-request IP resolver — scoped to this request so it remains
     // correct across async yields under concurrent load.
-    const resolveClientIp: GetClientIp = () =>
-      getClientIp(req, svr, config.trustProxy);
 
     const rateLimitResponse = checkAuthRateLimit(
       url,
       authRateLimiter,
-      resolveClientIp(),
+      getClientIp(req, svr),
     );
     if (rateLimitResponse) {
       if (extensionOrigin)
@@ -439,7 +404,7 @@ export async function startServer(): Promise<() => void> {
 
     // ── Route table dispatch ──
     try {
-      const response = await router(req, url, resolveClientIp, svr);
+      const response = await dispatchRoute(req, url, svr);
       if (response !== null) {
         if (extensionOrigin) {
           return withExtensionCorsHeaders(response, extensionOrigin);
@@ -492,15 +457,6 @@ export async function startServer(): Promise<() => void> {
 
   void refreshRouteSchema();
 
-  // Warm the platform identity binding (assistant ↔ owner ids) while the
-  // server is up but routes are still closed: the first authenticated
-  // request then reads an in-memory id instead of paying the validate
-  // round-trip. Self-gating — a gateway with no assistant API key and no
-  // platform base URL does zero cloud I/O — so this stays remote-agnostic.
-  // Fire-and-forget: single-flight inside, and any resolve that beats it
-  // awaits the same promise.
-  void ensureCloudIdentityIds();
-
   log.info({ port: server.port }, "Gateway HTTP server listening");
 
   // Complete post-assistant-ready startup work after binding /healthz. All
@@ -512,6 +468,10 @@ export async function startServer(): Promise<() => void> {
     await runPostAssistantReady();
     markPostAssistantReadyComplete();
   } catch (err) {
+    // stderr too: the file logger is invisible to `docker logs`, and a
+    // container that exits 1 with zero output looks identical to one that
+    // never started.
+    console.error("Post-assistant-ready startup work failed", err);
     log.error({ err }, "Post-assistant-ready startup work failed");
     server.stop(true);
     process.exit(1);

@@ -116,6 +116,44 @@ export async function probeDaemonReadiness(
 }
 
 /**
+ * Ask the gateway's `/readyz` whether the assistant behind it can answer.
+ * `/healthz` only tells you the gateway is up, even if the assistant is dead.
+ * The gateway answers 503 `upstream_unreachable` when its upstream's socket
+ * is dead, and forwards the assistant's own readiness body otherwise.
+ */
+const GatewayReadyzSchema = z.object({
+  status: z.string().optional(),
+  ready: z.boolean().optional(),
+  dbMigrations: z
+    .object({
+      state: z.string().optional(),
+    })
+    .optional(),
+});
+
+export async function probeGatewayReadiness(
+  gatewayUrl: string,
+): Promise<DaemonReadiness> {
+  try {
+    const response = await loopbackSafeFetch(`${gatewayUrl}/readyz`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    const parsed = GatewayReadyzSchema.safeParse(
+      await response.json().catch(() => null),
+    );
+    if (parsed.success && parsed.data.status === "upstream_unreachable") {
+      return "unreachable";
+    }
+    return classifyReadyzResponse(
+      response.ok,
+      parsed.success ? parsed.data : null,
+    );
+  } catch {
+    return "unreachable";
+  }
+}
+
+/**
  * `probeDaemonReadiness` with one retry on a transient timeout: a single
  * probe's 1.5s budget can elapse while a synchronous migration step blocks
  * the daemon's event loop, misreporting a live daemon as unreachable.
@@ -496,8 +534,10 @@ export async function fetchCloudPs(
   }
 }
 
-/** The docker containers' readiness budget: image pulls and first-boot migrations ride the same deadline. */
-export const DOCKER_READY_TIMEOUT_MS = 5 * 60 * 1000;
+/** The docker containers' readiness budget: image pulls and first-boot migrations ride the same deadline.
+ * 10 minutes: CI cold-boots a freshly built image stack on cold caches, and a timeout there used to
+ * carry zero evidence — the hatch now dumps container log tails, but give slow boots room regardless. */
+export const DOCKER_READY_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Poll the gateway's `/readyz` until the assistant answers ready, migrations
@@ -533,8 +573,16 @@ export async function waitForReady(runtimeUrl: string): Promise<boolean> {
       if (body?.upstream != null) parts.push(`upstream=${body.upstream}`);
       const detail = parts.length > 0 ? ` — ${parts.join(", ")}` : "";
       console.log(`Readiness check: ${resp.status}${detail}, retrying...`);
-    } catch {
-      // Connection refused / timeout — not up yet
+    } catch (error) {
+      // A listening gateway always answers /readyz within its own 3s
+      // upstream budget, so silence here means the probe never connected.
+      // Say so — a 10-minute all-catch wait is indistinguishable from a
+      // hung poll unless every refused/timeout probe is narrated.
+      const code = (error as { cause?: { code?: string } } | null)?.cause
+        ?.code;
+      console.log(
+        `Readiness check: not answering (${code ?? "timeout"}), retrying...`,
+      );
     }
     await new Promise((r) => setTimeout(r, 1000));
   }

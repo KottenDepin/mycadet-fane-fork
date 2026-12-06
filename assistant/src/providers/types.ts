@@ -166,7 +166,8 @@ export interface WebSearchToolResultContent {
 export interface UiSurfaceContent {
   type: "ui_surface";
   surfaceId: string;
-  surfaceType: string;
+  /** Absent when the persisted block carries no string type. */
+  surfaceType?: string;
   title?: string;
   data?: Record<string, unknown>;
   actions?: unknown[];
@@ -190,7 +191,12 @@ export type ContentBlock =
   | UiSurfaceContent;
 
 export interface Message {
-  role: "user" | "assistant";
+  /** The messages table's `role` column domain: the displayable chat turns
+   * plus `system` — skill-authored agent-context scaffolding rows that the
+   * load path passes through untouched (see `chatRowRole` history in the
+   * conversation loader; renderers and the routes' UI transcripts filter
+   * them at their own layer). */
+  role: "user" | "assistant" | "system";
   content: ContentBlock[];
 }
 

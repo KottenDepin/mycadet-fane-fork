@@ -18,7 +18,7 @@ import {
   isNoSuchContainerError,
   dockerResourceNames,
 } from "./common";
-import { pullImage } from "./hatch";
+import { pullImage, dumpContainerLogTails } from "./hatch";
 import {
   buildServiceRunArgs,
   resolveAvatarDevicePath,
@@ -70,9 +70,10 @@ export async function wakeDocker(
     if (platform() !== "linux") {
       await ensureDockerDaemonRunning();
     }
-    if (await containersDriftFromLockfile(entry)) {
+    const drift = await containersDriftFromLockfile(entry);
+    if (drift) {
       log(
-        `Containers for '${entry.assistantId}' don't match the lockfile's images — recreating...`,
+        `Containers for '${entry.assistantId}' don't match the lockfile's images, recreating...`,
       );
       await removeServiceContainers(entry);
       await recreateDockerContainers(entry, options);
@@ -114,6 +115,7 @@ export async function wakeDocker(
   );
   const ready = await waitForReady(gatewayUrl.origin);
   if (!ready) {
+    await dumpContainerLogTails(entry.assistantId, log);
     return {
       ok: false,
       status: 500,
@@ -130,7 +132,8 @@ export async function wakeDocker(
  * instead. Containers that don't exist are NOT drift: the no-such-container
  * wake path recreates them from the lockfile wholesale. A missing
  * containerInfo is also not drift — there is nothing to reconcile against
- * (legacy entries keep the plain-start behavior).
+ * (legacy entries keep the plain-start behavior). Returns whether anything
+ * drifted.
  */
 async function containersDriftFromLockfile(
   entry: DockerAssistant,

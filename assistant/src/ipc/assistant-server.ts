@@ -27,7 +27,6 @@
  * platforms with strict AF_UNIX path limits (notably macOS), the server falls
  * back to a shorter deterministic path so CLI commands can still connect.
  */
-
 import { createServer, type Server, type Socket } from "node:net";
 
 import {
@@ -47,7 +46,6 @@ import {
   getDbMigrationReadiness,
   isDbMigrationGateBypassed,
 } from "../daemon/daemon-readiness.js";
-import type { PrincipalType } from "../runtime/auth/types.js";
 import { findLocalGuardianPrincipalIdFromStore } from "../runtime/local-actor-identity.js";
 import { RouteError } from "../runtime/routes/errors.js";
 import { ROUTES } from "../runtime/routes/index.js";
@@ -56,6 +54,7 @@ import type {
   RouteHandlerArgs,
 } from "../runtime/routes/types.js";
 import { RouteResponse } from "../runtime/routes/types.js";
+import { getErrorCode } from "../util/error-details.js";
 import { getLogger } from "../util/logger.js";
 import { mapGatewayIpcConnectError } from "./gateway-ipc-errors.js";
 import { ACTIVATION_SYNC_IPC_METHODS } from "./routes/activation-sync-ipc-routes.js";
@@ -63,7 +62,7 @@ import { CHANNEL_REPLY_IPC_METHODS } from "./routes/channel-reply-ipc-routes.js"
 import { CONTACTS_INFO_IPC_METHODS } from "./routes/contacts-info-ipc-routes.js";
 import { CONTACTS_MIRROR_IPC_METHODS } from "./routes/contacts-mirror-ipc-routes.js";
 import { CONVERSATION_SYNC_IPC_METHODS } from "./routes/conversation-sync-ipc-routes.js";
-import { type DbProxyParams, handleDbProxy } from "./routes/db-proxy.js";
+import { dbProxyParamsSchema, handleDbProxy } from "./routes/db-proxy.js";
 import { DOCUMENTS_SYNC_IPC_METHODS } from "./routes/documents-sync-ipc-routes.js";
 import { EVENTS_IPC_METHODS } from "./routes/events-ipc-routes.js";
 import { GUARDIAN_LABEL_IPC_METHODS } from "./routes/guardian-label-ipc-routes.js";
@@ -129,9 +128,9 @@ function isIpcStreamingResponse(value: unknown): value is IpcStreamingResponse {
     value != null &&
     typeof value === "object" &&
     "stream" in value &&
-    (value as IpcStreamingResponse).stream instanceof ReadableStream &&
+    value.stream instanceof ReadableStream &&
     "headers" in value &&
-    typeof (value as IpcStreamingResponse).headers === "object"
+    typeof value.headers === "object"
   );
 }
 
@@ -140,9 +139,9 @@ function isIpcBinaryResponse(value: unknown): value is IpcBinaryResponse {
     value != null &&
     typeof value === "object" &&
     "binary" in value &&
-    (value as IpcBinaryResponse).binary instanceof Uint8Array &&
+    value.binary instanceof Uint8Array &&
     "headers" in value &&
-    typeof (value as IpcBinaryResponse).headers === "object"
+    typeof value.headers === "object"
   );
 }
 
@@ -209,7 +208,7 @@ export class AssistantIpcServer {
     // This is the ONLY route defined directly here; all other routes go in
     // ROUTES.
     this.methods.set("db_proxy", (params) =>
-      handleDbProxy(params as unknown as DbProxyParams),
+      handleDbProxy(dbProxyParamsSchema.parse(params)),
     );
 
     // IPC-only method maps — gateway-facing and other-process transports (see
@@ -232,8 +231,8 @@ export class AssistantIpcServer {
     }
 
     this.methods.set("$cancel", (params) => {
-      const targetId = (params as { targetId?: string }).targetId;
-      if (targetId) {
+      const targetId = "targetId" in params ? params.targetId : undefined;
+      if (typeof targetId === "string" && targetId) {
         this.abortControllers.get(targetId)?.abort();
       }
       return null;
@@ -243,7 +242,7 @@ export class AssistantIpcServer {
       socketPath: this.socketPath,
       intervalMs: options?.watchdogIntervalMs,
       getServer: () => this.server,
-      createServer: () => this.createListeningServer(),
+      createServer: this.createListeningServer.bind(this),
       onRebind: (newServer, oldServer) => {
         this.server = newServer;
         this.legacyServers.add(oldServer);
@@ -369,7 +368,7 @@ export class AssistantIpcServer {
     envelope: IpcEnvelope,
     binary: Uint8Array | undefined,
   ): void {
-    const req = envelope as IpcRequest;
+    const req = envelope;
 
     if (!req.id || !req.method) {
       const id = typeof req.id === "string" ? req.id : "unknown";
@@ -393,7 +392,7 @@ export class AssistantIpcServer {
     // asynchronously during startup, so the IPC server can be answering before
     // the schema exists; dispatching a handler that calls getDb()/getSqlite()
     // would hit a "no such table" error.
-    const migrationGate = this.dbMigrationGateResponse(req.method, req.id);
+    const migrationGate = buildDbMigrationGateResponse(req.method, req.id);
     if (migrationGate) {
       this.sendResponse(socket, reader, migrationGate);
       return;
@@ -407,12 +406,14 @@ export class AssistantIpcServer {
       this.abortControllers.set(req.id, abortController);
     }
 
+    const cancelOnDisconnect =
+      "cancelOnDisconnect" in req && req.cancelOnDisconnect === true;
     const onDisconnect = () => abortController?.abort();
-    if (req.cancelOnDisconnect === true) {
+    if (cancelOnDisconnect) {
       socket.once("close", onDisconnect);
     }
     const removeDisconnectListener = () => {
-      if (req.cancelOnDisconnect === true) {
+      if (cancelOnDisconnect) {
         socket.off("close", onDisconnect);
       }
     };
@@ -445,7 +446,7 @@ export class AssistantIpcServer {
             this.sendResponse(
               socket,
               reader,
-              this.buildErrorResponse(req.id, err),
+              buildIpcErrorResponse(req.id, err),
             );
           })
           .finally(removeDisconnectListener);
@@ -460,100 +461,30 @@ export class AssistantIpcServer {
       removeDisconnectListener();
       this.abortControllers.delete(req.id);
       log.warn({ err, method: req.method }, "IPC handler error");
-      this.sendResponse(socket, reader, this.buildErrorResponse(req.id, err));
+      this.sendResponse(socket, reader, buildIpcErrorResponse(req.id, err));
     }
   }
 
-  /**
-   * Returns a retryable 503 error envelope when an ORM-touching IPC method is
-   * called while DB migrations are not ready, or `null` when the call may
-   * proceed. Exempt methods (health/healthz/ps/$cancel) always return `null` so
-   * the gateway can poll `health` to observe when migrations finish (see
-   * gateway/src/post-assistant-ready.ts), and the migration-repair surface
-   * (rollback/import — see daemon-readiness.ts) is additionally allowed in the
-   * terminal failed state so recovery is possible. Carrying `statusCode` maps
-   * this to an `IpcHandlerError` (not an `IpcTransportError`) on the gateway
-   * client, so the warm-pool claim path waits and retries instead of failing
-   * hard.
-   */
-  private dbMigrationGateResponse(
-    method: string,
-    id: string,
-  ): IpcResponse | null {
-    // `$cancel` only aborts an in-flight request and never reads the DB.
-    if (method === "$cancel" || isDbMigrationGateBypassed(method)) {
-      return null;
-    }
-    const readiness = getDbMigrationReadiness();
-    if (readiness.ready) {
-      return null;
-    }
-    return {
-      id,
-      error: `Database migrations ${readiness.state}; IPC method '${method}' is temporarily unavailable`,
-      statusCode: 503,
-      errorCode: "DB_MIGRATIONS_UNAVAILABLE",
-      errorDetails: readiness,
-    };
-  }
-
-  private buildErrorResponse(id: string, err: unknown): IpcResponse {
-    const mapped = mapGatewayIpcConnectError(err);
-    if (mapped instanceof RouteError) {
-      const response: IpcResponse = {
-        id,
-        error: mapped.message,
-        statusCode: mapped.statusCode,
-        errorCode: mapped.code,
-      };
-      if (mapped.details !== undefined) {
-        response.errorDetails = mapped.details;
-      }
-      return response;
-    }
-    return { id, error: String(mapped) };
-  }
-
-  /**
-   * Route a handler result to the appropriate send path:
-   * - IpcStreamingResponse → chunked binary frames
-   * - IpcBinaryResponse → single binary frame with content-length
-   * - A raw binary/stream result (RouteResponse, Uint8Array, ...) → structured
-   *   BINARY_UNSUPPORTED_OVER_IPC error (the transport can't carry it as JSON)
-   * - Everything else → JSON response
-   */
   private sendResult(
     socket: Socket,
     reader: IpcFrameReader,
     requestId: string,
     value: unknown,
   ): void {
-    if (isIpcStreamingResponse(value)) {
-      this.sendStreamingResponse(socket, reader, requestId, value);
-    } else if (isIpcBinaryResponse(value)) {
-      const envelope: IpcResponse = {
-        id: requestId,
-        headers: {
-          ...value.headers,
-          "content-length": String(value.binary.byteLength),
-        },
-      };
-      this.sendResponse(socket, reader, envelope, value.binary);
-    } else if (isNonJsonIpcResult(value)) {
-      // A binary/streaming handler result (e.g. a file-content RouteResponse
-      // wrapping a Bun.file) cannot be carried as a JSON `result`. Report a
-      // structured error instead of silently serializing it into garbage; the
-      // gateway IPC proxy treats this code as a signal to retry over HTTP,
-      // which streams binary correctly.
-      this.sendResponse(socket, reader, {
-        id: requestId,
-        error:
-          "Binary/streaming responses are not supported over the IPC transport; use HTTP",
-        statusCode: 421,
-        errorCode: "BINARY_UNSUPPORTED_OVER_IPC",
-      });
-    } else {
-      this.sendResponse(socket, reader, { id: requestId, result: value });
+    const plan = planIpcResult(requestId, value);
+    switch (plan.kind) {
+      case "streaming":
+        this.sendStreamingResponse(socket, reader, requestId, plan.response);
+        break;
+      case "binary":
+        this.sendResponse(socket, reader, plan.envelope, plan.binary);
+        break;
+      case "binary-unsupported":
+        this.sendResponse(socket, reader, plan.envelope);
+        break;
+      case "json":
+        this.sendResponse(socket, reader, plan.envelope);
+        break;
     }
   }
 
@@ -719,14 +650,114 @@ export class AssistantIpcServer {
  * spoofable by anything that reaches the socket, and a handler that reads
  * either treats absence as the fail-closed case.
  */
+/**
+ * Build the IPC response envelope for a handler error. Extracted from the
+ * server class so tests can assert envelope shaping without instantiating
+ * the server (which would bind the live daemon socket).
+ */
+export function buildIpcErrorResponse(id: string, err: unknown): IpcResponse {
+  const mapped = mapGatewayIpcConnectError(err);
+  if (mapped instanceof RouteError) {
+    const response: IpcResponse = {
+      id,
+      error: mapped.message,
+      statusCode: mapped.statusCode,
+      errorCode: mapped.code,
+    };
+    if (mapped.details !== undefined) {
+      response.errorDetails = mapped.details;
+    }
+    return response;
+  }
+  return { id, error: String(mapped) };
+}
+
+/**
+ * Classify a handler result into the wire plan the IPC transport will send.
+ * Extracted from the server class so tests can assert the classification and
+ * envelope shaping without instantiating the server.
+ *
+ * - IpcStreamingResponse → chunked binary frames
+ * - IpcBinaryResponse → single binary frame with content-length
+ * - A raw binary/stream result (RouteResponse, Uint8Array, ...) → structured
+ *   BINARY_UNSUPPORTED_OVER_IPC error (the transport can't carry it as JSON);
+ *   the gateway IPC proxy treats this code as a signal to retry over HTTP,
+ *   which streams binary correctly
+ * - Everything else → JSON response
+ */
+export type IpcResultPlan =
+  | { kind: "streaming"; response: IpcStreamingResponse }
+  | { kind: "binary"; envelope: IpcResponse; binary: Uint8Array }
+  | { kind: "binary-unsupported"; envelope: IpcResponse }
+  | { kind: "json"; envelope: IpcResponse };
+
+export function planIpcResult(
+  requestId: string,
+  value: unknown,
+): IpcResultPlan {
+  if (isIpcStreamingResponse(value)) {
+    return { kind: "streaming", response: value };
+  }
+  if (isIpcBinaryResponse(value)) {
+    return {
+      kind: "binary",
+      envelope: {
+        id: requestId,
+        headers: {
+          ...value.headers,
+          "content-length": String(value.binary.byteLength),
+        },
+      },
+      binary: value.binary,
+    };
+  }
+  if (isNonJsonIpcResult(value)) {
+    return {
+      kind: "binary-unsupported",
+      envelope: {
+        id: requestId,
+        error:
+          "Binary/streaming responses are not supported over the IPC transport; use HTTP",
+        statusCode: 421,
+        errorCode: "BINARY_UNSUPPORTED_OVER_IPC",
+      },
+    };
+  }
+  return { kind: "json", envelope: { id: requestId, result: value } };
+}
+
+/**
+ * Build the DB-migration readiness gate response for an IPC method, or `null`
+ * when the method may proceed. Extracted from the server class so tests can
+ * exercise the gate without instantiating the server.
+ */
+export function buildDbMigrationGateResponse(
+  method: string,
+  id: string,
+): IpcResponse | null {
+  // `$cancel` only aborts an in-flight request and never reads the DB.
+  if (method === "$cancel" || isDbMigrationGateBypassed(method)) {
+    return null;
+  }
+  const readiness = getDbMigrationReadiness();
+  if (readiness.ready) {
+    return null;
+  }
+  return {
+    id,
+    error: `Database migrations ${readiness.state}; IPC method '${method}' is temporarily unavailable`,
+    statusCode: 503,
+    errorCode: "DB_MIGRATIONS_UNAVAILABLE",
+    errorDetails: readiness,
+  };
+}
+
 export function injectLocalActorHeader(
   params: Record<string, unknown> | undefined,
 ): RouteHandlerArgs {
   const args: RouteHandlerArgs = params ?? {};
   const existingHeaders = args.headers;
-  const forwardedPrincipal = existingHeaders?.["x-cadet-principal-type"] as
-    | PrincipalType
-    | undefined;
+  const forwardedPrincipal = existingHeaders?.["x-cadet-principal-type"];
   const isGatewayProxied = existingHeaders?.["x-cadet-proxy-server"] === "ipc";
   const headers: Record<string, string> = {
     ...existingHeaders,
@@ -767,7 +798,7 @@ function isEaddrInUse(err: unknown): boolean {
     typeof err === "object" &&
     err !== null &&
     "code" in err &&
-    (err as NodeJS.ErrnoException).code === "EADDRINUSE"
+    getErrorCode(err) === "EADDRINUSE"
   );
 }
 

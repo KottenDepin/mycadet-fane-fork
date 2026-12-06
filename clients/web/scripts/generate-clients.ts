@@ -28,6 +28,53 @@ const GENERATORS: Array<[string, string]> = [
   ["../../gateway", "generate:openapi"], // → gateway/openapi.json
 ];
 
+// The generated builders interpolate path params verbatim: a missing or
+// empty id interpolates `/v1/assistants/{assistant_id}/config` down to
+// `/v1/assistants/config` (PLURAL) — a different route that 404s far from
+// the bug's source. hey-api's template skips such params, so the generation
+// pipeline rewrites the skip into the singular resolution: strip the
+// placeholder and singularize the collection segment, landing on the
+// unscoped "current assistant" dial (`/v1/assistant/config`, SINGULAR) —
+// the shape every server already speaks for the assistantless call. The
+// Singularization is hyperspecific to `assistants` — the only noun whose
+// singular spelling is a real route shape — and doubles as the canary: a
+// hey-api template change fails loudly here instead of regressing silently.
+const PATH_PARAM_SKIP = `      if (value === undefined || value === null) {
+        continue;
+      }`;
+const PATH_PARAM_SINGULAR = `      if (value === undefined || value === null || value === "") {
+        const start = url.indexOf(match);
+        const before = url.slice(0, start);
+        const collectionStart = before.lastIndexOf("/") + 1;
+        const collection = before.slice(collectionStart);
+        const singular =
+          collection === "assistants" ? "assistant" : collection;
+        url =
+          before.slice(0, collectionStart) +
+          singular +
+          url.slice(start + match.length);
+        continue;
+      }`;
+
+function patchPathSerializerGuards(): void {
+  for (const client of ["daemon", "gateway"]) {
+    const file = resolve(WEB_ROOT, `src/generated/${client}/core/utils.gen.ts`);
+    if (!existsSync(file)) {
+      continue;
+    }
+    const raw = readFileSync(file, "utf-8");
+    if (raw.includes(PATH_PARAM_SINGULAR)) {
+      continue;
+    }
+    if (!raw.includes(PATH_PARAM_SKIP)) {
+      throw new Error(
+        `[generate-clients] ${client}: hey-api's defaultPathSerializer template drifted — re-anchor the path-param guard patch`,
+      );
+    }
+    writeFileSync(file, raw.replace(PATH_PARAM_SKIP, PATH_PARAM_SINGULAR));
+  }
+}
+
 const SPEC_INPUTS = [
   "openapi-schemas/daemon.json",
   "openapi-schemas/gateway.json",
@@ -46,6 +93,9 @@ function hashInputs(): string {
   const hash = createHash("sha256");
   for (const rel of [
     ...SPEC_INPUTS,
+    // The generator script itself is an input: its post-codegen patch shapes
+    // the outputs, so a script change must bust the codegen stamp.
+    "scripts/generate-clients.ts",
     "scripts/transform-daemon-spec.ts",
     "scripts/transform-gateway-spec.ts",
     "openapi-ts.config.ts",
@@ -101,5 +151,6 @@ if (run(["bunx", "openapi-ts"]) !== 0) {
   console.error("[generate-clients] openapi-ts failed");
   process.exit(1);
 }
+patchPathSerializerGuards();
 writeFileSync(STAMP_PATH, `${JSON.stringify({ hash }, null, 2)}\n`);
 console.log("[generate-clients] clients regenerated");

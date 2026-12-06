@@ -17,6 +17,7 @@ import { readImageBase64 } from "../tools/shared/filesystem/image-read.js";
 import type { ToolExecutionResult } from "../tools/types.js";
 import { AssistantError, ErrorCode } from "../util/errors.js";
 import { getLogger } from "../util/logger.js";
+import { resolveHostToolResult } from "./host-tool-result.js";
 
 /** Distributive omit that preserves union variant fields. */
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
@@ -187,7 +188,12 @@ export class HostFileProxy {
           targetClientId: resolvedTargetClientId,
           sourceActorPrincipalId,
         }),
-        rpcResolve: resolve as (v: unknown) => void,
+        rpcResolve: (value) => {
+          void Promise.resolve(value).then(
+            (result) => resolveHostToolResult(result, resolve),
+            reject,
+          );
+        },
         rpcReject: reject,
         timer,
         detachAbort,
@@ -242,17 +248,17 @@ export class HostFileProxy {
     const meta = interaction.metadata ?? {};
     if (
       meta.operation === "read" &&
+      typeof meta.path === "string" &&
       !response.isError &&
       typeof response.imageData === "string" &&
       response.imageData.length > 0
     ) {
-      interaction.rpcResolve(
-        readImageBase64(response.imageData, meta.path as string),
-      );
+      interaction.rpcResolve(readImageBase64(response.imageData, meta.path));
       return;
     }
     if (
       meta.operation === "read" &&
+      typeof meta.path === "string" &&
       !response.isError &&
       typeof response.audioData === "string" &&
       response.audioData.length > 0 &&
@@ -260,11 +266,7 @@ export class HostFileProxy {
       response.audioMimeType.length > 0
     ) {
       interaction.rpcResolve(
-        readAudioBase64(
-          response.audioData,
-          meta.path as string,
-          response.audioMimeType,
-        ),
+        readAudioBase64(response.audioData, meta.path, response.audioMimeType),
       );
       return;
     }
@@ -290,7 +292,7 @@ export class HostFileProxy {
                 : {}),
             },
             conversationId,
-            { targetClientId: entry.targetClientId as string | undefined },
+            { targetClientId: entry.targetClientId },
           );
         }
       } catch {

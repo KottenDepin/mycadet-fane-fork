@@ -8,11 +8,8 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  readdir,
-  readFile,
   rename,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,9 +27,12 @@ import { getLocalInstanceDir } from "./remotes/local/instance";
 import { sleepAssistant } from "./operations/sleep";
 import { captureRoot } from "./operations/capture";
 
-import { consoleLifecycleReporter, type LifecycleReporter } from "./lifecycle-reporter";
+import {
+  consoleLifecycleReporter,
+  type LifecycleReporter,
+} from "./lifecycle-reporter";
 import { wakeAssistant } from "./operations/wake";
-import type { DockerAssistant, LocalAssistant } from "./lockfile-contract";
+import type { LocalAssistant } from "./lockfile-contract";
 import type { LockfileAssistant } from "./lockfile-contract";
 import { getBackupsDir } from "./backup-ops";
 import {
@@ -42,6 +42,7 @@ import {
   type StateRoot,
 } from "./state-roots";
 import { execOutput } from "./exec";
+import { ownerFilePath, releaseLock, tryBreakStaleLock } from "./lockfile-lock";
 
 /** Plain tar root layout; no credential decoding or logical workspace transformation. */
 export async function packRoot(root: string, output: string): Promise<void> {
@@ -58,7 +59,7 @@ export async function packRoot(root: string, output: string): Promise<void> {
         strict: true,
         portable: true,
         filter: (path, stat) => {
-          if (!persistent(path, stat)) return false;
+          if (!persistent(stat)) return false;
           if (
             "isFile" in stat
               ? stat.isSymbolicLink()
@@ -548,22 +549,30 @@ export async function withRootOperationLock<T>(
   if (owned?.has(lock)) {
     return work();
   }
-  try {
-    await mkdir(lock, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+  const acquire = () =>
+    mkdir(lock, { mode: 0o700 }).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+        return false;
+      },
+    );
+  // An interrupted backup leaves its lock behind; clear it once its owner is gone.
+  if (!(await acquire())) {
+    tryBreakStaleLock(lock, Infinity);
+    if (!(await acquire()))
       throw new Error(
         `Another backup/restore owns ${lock}. If its process has exited, remove that operation lock and retry.`,
       );
-    throw error;
   }
   try {
+    await writeFile(ownerFilePath(lock), String(process.pid));
     return await ownedOperationLocks.run(
       new Set([...(owned ?? []), lock]),
       work,
     );
   } finally {
-    await rm(lock, { recursive: true, force: true });
+    releaseLock(lock);
   }
 }
 
@@ -572,7 +581,9 @@ export async function createRootBackup(
   output: string,
   options: { reporter?: LifecycleReporter } = {},
 ): Promise<void> {
-  return withRootOperationLock(entry, () => captureBackup(entry, output, options));
+  return withRootOperationLock(entry, () =>
+    captureBackup(entry, output, options),
+  );
 }
 
 /**

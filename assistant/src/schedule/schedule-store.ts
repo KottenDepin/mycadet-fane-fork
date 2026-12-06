@@ -211,6 +211,7 @@ interface InsertScheduleParams {
   retryBackoffMs?: number;
   timeoutMs?: number | null;
   inferenceProfile?: string | null;
+  maxRunCostUsd?: number | null;
   groupId?: string | null;
   createdFromConversationId?: string | null;
   sourceKey?: string | null;
@@ -374,7 +375,7 @@ async function insertSchedule(
     retryBackoffMs,
     timeoutMs,
     inferenceProfile,
-    maxRunCostUsd: null,
+    maxRunCostUsd: params.maxRunCostUsd ?? null,
     groupId,
     createdFromConversationId,
     createdBy: params.createdBy ?? "agent",
@@ -400,6 +401,17 @@ async function insertSchedule(
   return parseJobRow(row);
 }
 
+/** Check provenance received at the schedule write boundary. */
+export function rejectReservedScheduleCreator(
+  createdBy: string | undefined,
+): void {
+  if (createdBy && hasOwnerDeferProvenance(createdBy)) {
+    throw new Error(
+      "Owner-defer provenance is issued only by createOwnerDeferredWake()",
+    );
+  }
+}
+
 /**
  * Create an ordinary schedule.
  *
@@ -414,11 +426,7 @@ export async function createSchedule(
   params: CreateScheduleParams,
   opts?: ScheduleWriteOptions,
 ): Promise<ScheduleJob> {
-  if (params.createdBy && hasOwnerDeferProvenance(params.createdBy)) {
-    throw new Error(
-      "Owner-defer provenance is issued only by createOwnerDeferredWake()",
-    );
-  }
+  rejectReservedScheduleCreator(params.createdBy);
   return insertSchedule(params, opts);
 }
 

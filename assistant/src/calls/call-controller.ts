@@ -25,7 +25,7 @@ import { CONVERSATION_BUSY_MESSAGE } from "../daemon/conversation-messaging.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import { DAEMON_INTERNAL_ASSISTANT_ID } from "../runtime/assistant-scope.js";
 import { computeToolApprovalDigest } from "../security/tool-approval-digest.js";
-import { getCatalogProvider } from "../tts/provider-catalog.js";
+import { getProviderDefinition } from "../tts/provider-catalog.js";
 import { createReasoningTagFilter } from "../tts/reasoning-tag-filter.js";
 import { extractSpeakableSegments } from "../tts/speakable-segments.js";
 import {
@@ -33,9 +33,11 @@ import {
   createAudioStoreSink,
   synthesizeAndEmit,
 } from "../tts/synthesis-stream.js";
-import type { TtsProvider, TtsProviderId } from "../tts/types.js";
+import type { TtsProvider } from "../tts/types.js";
 import { getErrorCode } from "../util/error-details.js";
+import { parseJsonRecord } from "../util/json.js";
 import { getLogger } from "../util/logger.js";
+import { isPlainObject } from "../util/object.js";
 import type { CallAudioFormat } from "./audio-store.js";
 import {
   BARGE_IN_TEARDOWN_WAIT_MS,
@@ -1377,7 +1379,7 @@ export class CallController {
           (this.transport.isPlaybackIdle?.() ?? true),
         playbackTailUntilMs: () => this.transport.playbackTailUntilMs?.() ?? 0,
         transcriptSoFar: () => callerTranscript,
-        language: () => this.resolveSynthesisLanguage(),
+        language: this.resolveSynthesisLanguage.bind(this),
         deltaEpoch: () => deltaEpoch,
         // Only the cadence's own phrases count as narration; the escalation
         // bridge speaks through the same helper and is part of the answer.
@@ -1517,7 +1519,7 @@ export class CallController {
               host: {
                 isLive: () =>
                   this.isCurrentRun(runVersion) && !runSignal.aborted,
-                language: () => this.resolveSynthesisLanguage(),
+                language: this.resolveSynthesisLanguage.bind(this),
                 progress: cadence,
                 onHold: () => this.holdCallerTurn(runVersion),
                 commit: () => {
@@ -1862,7 +1864,7 @@ export class CallController {
         // generic recovery message via native TTS instead — the
         // caller still hears *something*, but not the LLM's text
         // rendered in a mismatched voice.
-        const catalogEntry = getCatalogProvider(provider.id as TtsProviderId);
+        const catalogEntry = getProviderDefinition(provider.id);
         if (!catalogEntry.allowNativeFallback) {
           log.error(
             { err, provider: provider.id, errName, errCode },
@@ -1951,12 +1953,14 @@ export class CallController {
     } | null = null;
     if (approvalMatch) {
       try {
-        const parsed = JSON.parse(approvalMatch.json) as {
-          question?: string;
-          toolName?: string;
-          input?: Record<string, unknown>;
-        };
-        if (parsed.question && parsed.toolName && parsed.input) {
+        const parsed = parseJsonRecord(approvalMatch.json);
+        if (
+          typeof parsed.question === "string" &&
+          parsed.question &&
+          typeof parsed.toolName === "string" &&
+          parsed.toolName &&
+          isPlainObject(parsed.input)
+        ) {
           const digest = computeToolApprovalDigest(
             parsed.toolName,
             parsed.input,

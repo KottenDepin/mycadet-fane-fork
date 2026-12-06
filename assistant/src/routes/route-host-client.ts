@@ -30,7 +30,7 @@ import {
   ROUTE_HOST_PROC_NAME,
   ROUTE_INVOKE_METHOD,
   type RouteInvokeParams,
-  type RouteInvokeResult,
+  routeInvokeResultSchema,
 } from "./route-host-protocol.js";
 
 const log = getLogger("route-host-client");
@@ -111,7 +111,7 @@ export class RouteHostClient {
       const envelope: IpcEnvelope = {
         id,
         method: ROUTE_INVOKE_METHOD,
-        params: params as unknown as Record<string, unknown>,
+        params: { ...params },
       };
       if (body && body.byteLength > 0) {
         envelope.headers = { "content-length": String(body.byteLength) };
@@ -208,14 +208,14 @@ export class RouteHostClient {
       pending.reject(new Error(envelope.error));
       return;
     }
-    const result = envelope.result as RouteInvokeResult | undefined;
-    if (!result) {
+    const result = routeInvokeResultSchema.safeParse(envelope.result);
+    if (!result.success) {
       pending.reject(new Error("route host returned no result"));
       return;
     }
     pending.resolve({
-      status: result.status,
-      headers: result.headers,
+      status: result.data.status,
+      headers: result.data.headers,
       body: binary ?? null,
     });
   }

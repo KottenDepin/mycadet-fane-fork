@@ -9,6 +9,7 @@ import { DocsNavCta } from "@/app/docs/_components/docs-nav-cta";
 import { DocsSearch } from "@/app/docs/_components/docs-search";
 import { DocsThemePicker } from "@/app/docs/_components/docs-theme-picker";
 import { DocsMobileMenuButton } from "@/app/docs/_components/docs-mobile-menu-button";
+import { logoSrc } from "@/lib/environment-brand";
 import { APEX_ORIGIN } from "@/lib/domains";
 import { fetchReleases } from "@/lib/releases-server";
 
@@ -47,7 +48,7 @@ export default async function ReleasesLayout({
                   className="hidden md:flex items-center gap-2 no-underline"
                 >
                   <Image
-                    src="/docs/cadet-logo.svg"
+                    src={logoSrc()}
                     alt="Cadet"
                     width={26}
                     height={26}

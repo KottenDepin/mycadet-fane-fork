@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: Control a connected desktop
+description: Control a connected desktop, and point at things on the screen the user is sharing with the call
 compatibility: "Designed for Cadet personal assistants"
 metadata:
   emoji: "🖥️"
@@ -11,12 +11,16 @@ metadata:
       - "User asks the assistant to click, type, or interact with the desktop GUI directly"
       - "User wants control of a desktop app with no CLI or API alternative (games, design tools, visual workflows)"
       - "User wants screenshots or visual inspection of what is currently on screen"
+      - "User asks where a control is, or to be walked through doing something themselves, in an app they share"
+      - "User wants to be shown, not have it done for them"
+      - "The answer is a place on the user's screen"
     avoid-when:
       - "Task can be done via a more specific skill (gmail, calendar, contacts, terminal-sessions) or a CLI / API call"
 ---
 
 This skill provides the computer_use_* action tools for controlling a
-connected desktop. CU tools run through the main agent loop via HostCuProxy.
+connected desktop, plus `screen_point_at` / `screen_clear_marks` for pointing
+at a shared screen. CU tools run through the main agent loop via HostCuProxy.
 
 The skill is internally preactivated for conversations with a connected desktop client.
 
@@ -120,3 +124,28 @@ The screenshot is window-relative, while action coordinates are screen points;
 do not scale it using full-display dimensions. Prefer accessibility element IDs
 and ensure the intended window is focused before a later action. Window-scoped
 observation does not focus the window or confine subsequent input to that app.
+
+## Pointing at the user's screen
+
+`computer_use_point_at` draws a mark on the surface the user is sharing with
+the call; `computer_use_clear_marks` takes marks down. Nothing here clicks,
+types or drives anything — the marks point while you talk, for someone who
+wants to learn where a control is rather than have it operated for them.
+Marks require a screen share; with nothing shared, ask them to share first.
+
+- **Prefer an arrow by name**: `{"target": "color balance", "caption": "Click
+  Share"}`. Use the control's own label as written. A failed lookup returns
+  accessibility names that may differ from visible labels; retry with a
+  returned name only when it identifies the intended control, and never
+  invent internal names like `ToolbarExportControl`.
+- **Draw a ring with bounds** when names cannot identify it: a region, a ring
+  request, or a failed or ambiguous lookup. Bounds are fractions of the
+  shared surface (`0`–`1`), the box of the thing itself, measured from the
+  frame you were last shown — get a fresh view first if anything has moved;
+  marks measured before a share move are refused.
+- **One mark at a time**: point, talk, point at the next step. Captions are
+  imperatives of at most 80 characters ("Click Share") — say the rest out
+  loud, since a mark with no words is a riddle.
+- **Clear when stale**: call `computer_use_clear_marks` when the step is done
+  or the conversation moves on; marks also come down on their own when the
+  share ends or moves.

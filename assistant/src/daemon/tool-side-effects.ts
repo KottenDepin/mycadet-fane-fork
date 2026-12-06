@@ -10,7 +10,6 @@
 import { isAbsolute, resolve, sep } from "node:path";
 
 import { DOCUMENT_MUTATION_TOOL_NAMES } from "../api/constants/document-tools.js";
-import type { AssistantEvent } from "../api/index.js";
 import { getApp, linkAppToConversationLineage } from "../apps/app-store.js";
 import { getConfig } from "../config/loader.js";
 import { generateAppIcon } from "../media/app-icon-generator.js";
@@ -212,7 +211,7 @@ registerHook("voice_config_update", (_name, input) => {
   // Coerce the value to the correct type before broadcasting, matching
   // the validation logic in the tool's execute method.
   const raw = input.value;
-  let coerced: string | boolean | number = raw as string;
+  let coerced = raw;
   if (setting === "conversation_timeout") {
     coerced = typeof raw === "number" ? raw : Number(raw);
   } else if (setting === "tts_voice_id" && typeof raw === "string") {
@@ -222,11 +221,18 @@ registerHook("voice_config_update", (_name, input) => {
   } else if (setting === "tts_provider" && typeof raw === "string") {
     coerced = raw.trim();
   }
+  if (
+    typeof coerced !== "string" &&
+    typeof coerced !== "boolean" &&
+    typeof coerced !== "number"
+  ) {
+    return;
+  }
   broadcastMessage({
     type: "client_settings_update",
     key,
     value: coerced,
-  } as unknown as AssistantEvent);
+  });
 });
 
 // Invalidate the in-memory v2 edge index and page index when the LLM writes

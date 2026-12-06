@@ -61,10 +61,11 @@ export const AssistantChoiceSchema = z.object({
    */
   remote: RemoteSchema.nullish().catch(() => undefined),
   /**
-   * The cloud row's admin-access opt-in (the owner's toggle on the
-   * management page reads it from the selection state). Only the cloud's
-   * list union carries it — self-hosted rows and servers predating the
-   * field decode to undefined, which the panel reads as not available.
+   * The assistant's admin-access opt-in (the owner's toggle on the
+   * management page writes it through the operator's PATCH row; the
+   * operator's list stamps it from the lockfile entry, the cloud's list
+   * union from the cloud row). Absent values — servers predating the
+   * field — decode to undefined, which the panel reads as not available.
    */
   allow_admin_access: z
     .boolean()
@@ -119,4 +120,15 @@ export const HostNavigationSchema = z.object({
 
 export const ShareFeedbackRequestSchema = z.object({
   source: z.literal("mycadet-web-share-feedback"),
+});
+
+/**
+ * A host-proxy frame (`host_*_request` / `host_*_cancel`) the assistant
+ * bundle received on its event stream and cannot serve itself — the
+ * executors live in the desktop main process. The frame forwards the raw
+ * message; the app shell posts it over the `cadet.hostProxy` bridge.
+ */
+export const HostProxyForwardSchema = z.object({
+  source: z.literal("mycadet-web-host-proxy-forward"),
+  message: z.record(z.string(), z.unknown()),
 });

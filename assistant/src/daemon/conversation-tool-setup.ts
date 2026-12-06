@@ -6,7 +6,7 @@
  * keeping the constructor body focused on wiring.
  */
 
-import type { AssistantEvent } from "../api/index.js";
+import { AssistantEventSchema } from "../api/index.js";
 import { shouldUseVirtualDesktopBrowser } from "../browser/virtual-desktop-target.js";
 import { supportsHostProxy } from "../channels/types.js";
 import { getIsCloud } from "../config/env-registry.js";
@@ -78,7 +78,10 @@ import {
 } from "./doordash-steps.js";
 import { runPostExecutionSideEffects } from "./tool-side-effects.js";
 import { FALLBACK_TURN_TRUST, resolveTrustClass } from "./trust-context.js";
-import { virtualDesktopContext } from "./virtual-desktop-context.js";
+import {
+  virtualDesktopContext,
+  type VirtualDesktopSource,
+} from "./virtual-desktop-context.js";
 
 const log = getLogger("conversation-tool-setup");
 
@@ -453,9 +456,8 @@ export function createToolExecutor(
       attribution: resolveConversationAttribution(ctx),
       enabledPluginSet: effectiveEnabledPluginSet,
       sendToClient: (msg) => {
-        // Tool context's sendToClient uses a loose { type: string; [key: string]: unknown }
-        // signature, but at runtime these are always AssistantEvent instances.
-        ctx.emit(msg as AssistantEvent);
+        const event = AssistantEventSchema.parse(msg);
+        ctx.emit({ ...msg, ...event });
         if (msg.type === "ui_surface_show") {
           // The tool-context sendToClient signature is loose, so the show
           // message's fields are untyped here; map them through the same
@@ -712,11 +714,44 @@ export const ALLOWLIST_ONLY_TOOL_NAMES = new Set<string>([
   "delete_memory_page",
 ]);
 
+type ToolAvailabilityContext = VirtualDesktopSource &
+  Pick<Conversation, "hasNoClient" | "toolsDisabledDepth"> &
+  Partial<
+    Pick<
+      Conversation,
+      | "channelCapabilities"
+      | "currentTurnChannelCapabilities"
+      | "diskPressureCleanupModeActive"
+      | "getTurnActorPrincipalId"
+      | "isSubagent"
+      | "subagentAllowedTools"
+      | "subagentToolGateMode"
+      | "subagentDenySideEffects"
+    >
+  >;
+
+export type ToolResolutionContext = ToolAvailabilityContext &
+  Pick<Conversation, "skillProjectionState" | "skillProjectionCache"> &
+  Partial<
+    Pick<
+      Conversation,
+      | "allowedToolNames"
+      | "enabledPlugins"
+      | "preactivatedSkillIds"
+      | "registeredToolDefinitions"
+      | "trustContext"
+      | "wireToolReplay"
+    >
+  >;
+
 /**
  * Windows parity gate: skill tools may declare `supported_client_os`; drop
  * them when the turn's client OS (or pinned OS for wakes) is not listed.
  */
-function isToolSupportedOnClientOs(name: string, ctx: Conversation): boolean {
+function isToolSupportedOnClientOs(
+  name: string,
+  ctx: ToolAvailabilityContext,
+): boolean {
   const supportedClientOs = getTool(name)?.supportedClientOs;
   if (!supportedClientOs) {
     return true;
@@ -738,7 +773,7 @@ function isToolSupportedOnClientOs(name: string, ctx: Conversation): boolean {
  */
 export function isToolActiveForContext(
   name: string,
-  ctx: Conversation,
+  ctx: ToolAvailabilityContext,
 ): boolean {
   // Execution-gate-mode wakes pin the client-context inputs so the wire tool
   // surface matches the SOURCE conversation's live turns rather than the
@@ -994,7 +1029,7 @@ export function createWireToolSurfaceRecorder(
  */
 export function createResolveToolsCallback(
   toolDefs: ToolDefinition[],
-  ctx: Conversation,
+  ctx: ToolResolutionContext,
 ): ((history: Message[]) => ToolDefinition[]) | undefined {
   if (toolDefs.length === 0) {
     return undefined;
@@ -1235,11 +1270,11 @@ export function createResolveToolsCallback(
       injectActivityField(defs, ACTIVITY_SKIP_SET);
 
     if (ctx.diskPressureCleanupModeActive === true) {
-      const survivesCleanup = (name: string): boolean =>
-        isDiskPressureCleanupToolName(name);
-      const cleanupDefs = allBaseDefs.filter((d) => survivesCleanup(d.name));
+      const cleanupDefs = allBaseDefs.filter((d) =>
+        isDiskPressureCleanupToolName(d.name),
+      );
       ctx.allowedToolNames = new Set(
-        Array.from(turnAllowed).filter(survivesCleanup),
+        Array.from(turnAllowed).filter(isDiskPressureCleanupToolName),
       );
       return applyActivityField(cleanupDefs);
     }

@@ -8,7 +8,7 @@ import {
 } from "../daemon/disk-pressure-background-gate.js";
 import { processMessage } from "../daemon/process-message.js";
 import { INTERNAL_GUARDIAN_TRUST_CONTEXT } from "../daemon/trust-context.js";
-import type { BackgroundJobErrorKind } from "../notifications/background-failure-signal.js";
+import type { BackgroundJobErrorKind } from "../notifications/activity-failed-dedupe.js";
 import { emitBackgroundFailureSignal } from "../notifications/background-failure-signal.js";
 import { emitNotificationSignal } from "../notifications/emit-signal.js";
 import { emitScheduleResultNotification } from "../notifications/schedule-result-producer.js";
@@ -40,7 +40,7 @@ import { getWorkflowRunManager } from "../workflows/run-manager.js";
 import { declarationExistsOnDisk } from "./plugin-schedule-declarations.js";
 import { hasSetConstructs } from "./recurrence-engine.js";
 import { applyRetryDecision, decideRetry } from "./retry-policy.js";
-import { startRunCostGuard } from "./run-cost-guard.js";
+import { describeRunOverspend, startRunCostGuard } from "./run-cost-guard.js";
 import { runScript, type ScriptResult } from "./run-script.js";
 import {
   claimDueSchedules,
@@ -414,7 +414,7 @@ function describeOverspend(
   limitUsd: number,
   isOneShot: boolean,
 ): string {
-  const spent = `This run spent $${costUsd.toFixed(2)}, over its $${limitUsd.toFixed(2)} spending limit, so it was stopped.`;
+  const spent = describeRunOverspend(costUsd, limitUsd);
   return isOneShot
     ? spent
     : `${spent} The schedule is paused until you enable it again.`;
@@ -524,7 +524,7 @@ export function startScheduler(): SchedulerHandle {
   scheduleWorkerSupervisor = createWorkerSupervisor({
     label: "Schedule worker",
     probe: probeScheduleWorker,
-    respawn: () => spawnScheduleWorkerProcess(),
+    respawn: spawnScheduleWorkerProcess,
     isSuppressed: isScheduleWorkerAdministrativelyStopped,
     killChild: (pid) => {
       try {
@@ -882,11 +882,31 @@ export async function runDueSchedulesOnce(
           scheduleRunId: runId,
           scheduleId: job.id,
         });
-        await completeScheduleRun(runId, {
-          status: result.exitCode === 0 ? "ok" : "error",
-          output: result.stdout || undefined,
-          error: result.stderr || undefined,
-        });
+        // Status resolution defers while the script's background work runs:
+        // the row is written from the deferred outcome (full output once the
+        // background script ends, or the reaper's), not from the foreground
+        // exit alone. The worker does not wait for it — failure handling and
+        // one-shot completion below stay tied to the foreground result, and
+        // if the daemon restarts before the deferral settles, startup
+        // recovery resolves the row as before.
+        const finalize = result.background
+          ? result.background.then((bg) => ({
+              status:
+                result.exitCode === 0 ? ("ok" as const) : ("error" as const),
+              output: bg.stdout || undefined,
+              error: bg.stderr || undefined,
+            }))
+          : Promise.resolve({
+              status:
+                result.exitCode === 0 ? ("ok" as const) : ("error" as const),
+              output: result.stdout || undefined,
+              error: result.stderr || undefined,
+            });
+        void finalize
+          .then((final) => completeScheduleRun(runId, final))
+          .catch((err) =>
+            log.warn({ err, runId }, "Deferred script run completion failed"),
+          );
         if (result.exitCode === 0) {
           if (isOneShot) {
             await completeOneShot(job.id);

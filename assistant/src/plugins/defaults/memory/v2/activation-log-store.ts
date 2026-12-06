@@ -8,6 +8,14 @@ import { memorySqliteOrNull } from "../memory-db.js";
 
 const log = getLogger("memory-v2-activation-log-store");
 
+const activationModeSchema = z.enum([
+  "context-load",
+  "per-turn",
+  "errored",
+  "router",
+  "v3_shadow",
+]);
+
 export interface MemoryV2ConceptRowRecord {
   slug: string;
   finalActivation: number;
@@ -60,9 +68,10 @@ export interface MemoryV2ConceptRowRecord {
    *     A single-batch (no-tier carve-out) workspace produces `tier3:0`.
    *     The bucket index lets inspector queries attribute selections to
    *     specific hash-bucketed parallel calls.
-   *   - `always_candidate` — a skill pinned by its `always-candidate`
-   *     frontmatter rather than selected by activation or the router. Like
-   *     the router-mode tags it carries zeroed activation values.
+   *   - `always_candidate` — HISTORICAL: a skill pinned by its
+   *     `always-candidate` frontmatter, which no longer exists. New rows
+   *     never use this; old activation log rows still carry it and the
+   *     inspector renders it as-is for backward compat.
    *   - `carry_over`  — router-mode row representing a slug carried over
    *     from `priorEverInjected` that the router did NOT re-pick on this
    *     turn. The cached attachment from a prior turn is still present
@@ -112,6 +121,49 @@ export interface MemoryV2ConceptRowRecord {
   lane?: string;
 }
 
+const activationConceptsSchema = z.array(
+  z.looseObject({
+    slug: z.string(),
+    finalActivation: z.number(),
+    ownActivation: z.number(),
+    priorActivation: z.number(),
+    simUser: z.number(),
+    simAssistant: z.number(),
+    simNow: z.number(),
+    simUserRerankBoost: z.number().default(0),
+    simAssistantRerankBoost: z.number().default(0),
+    inRerankPool: z.boolean().default(false),
+    spreadContribution: z.number(),
+    source: z.union([
+      z.enum([
+        "prior_state",
+        "ann_top50",
+        "both",
+        "router",
+        "always_candidate",
+        "carry_over",
+        "tier1",
+        "tier2",
+      ]),
+      z.templateLiteral(["tier3:", z.number()]),
+    ]),
+    status: z.enum([
+      "in_context",
+      "injected",
+      "not_injected",
+      "page_missing",
+      "corrupt",
+    ]),
+    lane: z.string().optional(),
+  }),
+) satisfies z.ZodType<MemoryV2ConceptRowRecord[]>;
+
+export function parseActivationConcepts(
+  json: string,
+): MemoryV2ConceptRowRecord[] {
+  return activationConceptsSchema.parse(JSON.parse(json));
+}
+
 export interface MemoryV2ConfigSnapshot {
   d: number;
   c_user: number;
@@ -139,7 +191,7 @@ export interface RecordMemoryV2ActivationLogParams {
    * `mode='router'`, so `v3_shadow` rows never pollute it; the inspector can
    * still surface them.
    */
-  mode: "context-load" | "per-turn" | "errored" | "router" | "v3_shadow";
+  mode: z.infer<typeof activationModeSchema>;
   concepts: MemoryV2ConceptRowRecord[];
   config: MemoryV2ConfigSnapshot;
 }
@@ -212,7 +264,7 @@ export function backfillMemoryV2ActivationMessageId(
 export interface MemoryV2ActivationLog {
   conversationId: string;
   turn: number;
-  mode: "context-load" | "per-turn" | "errored" | "router" | "v3_shadow";
+  mode: z.infer<typeof activationModeSchema>;
   concepts: MemoryV2ConceptRowRecord[];
   config: MemoryV2ConfigSnapshot;
 }
@@ -252,13 +304,8 @@ export function getMemoryV2ActivationLogByMessageIds(
   return {
     conversationId: row.conversation_id,
     turn: row.turn,
-    mode: row.mode as
-      | "context-load"
-      | "per-turn"
-      | "errored"
-      | "router"
-      | "v3_shadow",
-    concepts: JSON.parse(row.concepts_json) as MemoryV2ConceptRowRecord[],
+    mode: activationModeSchema.parse(row.mode),
+    concepts: parseActivationConcepts(row.concepts_json),
     config: z
       .looseObject({
         d: z.number(),

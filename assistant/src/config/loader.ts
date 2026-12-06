@@ -900,10 +900,7 @@ function stripNullLeaves(value: unknown): unknown {
 }
 
 function readPlainObject(value: unknown): Record<string, unknown> | null {
-  if (value == null || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
+  return isPlainObject(value) ? value : null;
 }
 
 /**
@@ -1083,7 +1080,7 @@ export function getConfig(): AssistantConfig {
         const seed = structuredClone(config);
         // Drop the deployment-context embedding provider so it is never
         // persisted (see above); the schema default re-applies in memory.
-        delete (seed.memory.embeddings as { provider?: unknown }).provider;
+        Reflect.deleteProperty(seed.memory.embeddings, "provider");
         // Nothing under memory.v3 is persisted at seed time.
         //
         // The tuning knobs are globally-shipped defaults: freezing them to
@@ -1101,7 +1098,7 @@ export function getConfig(): AssistantConfig {
         // applies in memory on every load, and a hatch-time
         // `memory.v3.live=false` override still wins by merging after
         // migrations.
-        seed.memory.v3 = {} as (typeof seed.memory)["v3"];
+        const seedV3: Partial<typeof seed.memory.v3> = {};
         // Exception: a quarantine-reseed carries the memory tier forward.
         // When the missing config.json is explained by a quarantined
         // predecessor that had `live: true`, this is an EXISTING memory-v3
@@ -1111,7 +1108,7 @@ export function getConfig(): AssistantConfig {
         // carried value and apply it to this load's effective config so the
         // current boot already runs v3.
         if (quarantinedConfigSaidMemoryV3Live(configPath)) {
-          seed.memory.v3 = { live: true } as (typeof seed.memory)["v3"];
+          seedV3.live = true;
           config.memory.v3.live = true;
           // Refresh the last-known-good safety net (mirrors the
           // deployment-context refresh above): its snapshot was taken before
@@ -1125,10 +1122,11 @@ export function getConfig(): AssistantConfig {
         }
         // Strip dataDir (runtime-derived) from the persisted config
         const { dataDir: _, ...persistable } = seed;
-        writeFileAtomic(
-          configPath,
-          JSON.stringify(persistable, null, 2) + "\n",
-        );
+        const diskSeed = {
+          ...persistable,
+          memory: { ...persistable.memory, v3: seedV3 },
+        };
+        writeFileAtomic(configPath, JSON.stringify(diskSeed, null, 2) + "\n");
         log.info("Wrote default config to %s", configPath);
       } catch (err) {
         log.warn({ err }, "Failed to write default config file");

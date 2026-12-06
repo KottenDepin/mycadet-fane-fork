@@ -30,14 +30,15 @@ export interface ResolvedSkillEntry {
   activationHints?: string[];
   /** Conditions under which the skill should not be loaded. */
   avoidWhen?: string[];
-  /** True when the skill is pinned into the memory selector pool every turn. */
-  alwaysCandidate?: boolean;
   /** Host operating systems on which this skill may be used. */
   platforms?: SkillPlatform[];
   /** True for locally installed skills; false for remote catalog entries. */
   installed: boolean;
-  /** Where the installed skill comes from. Unset for remote catalog entries. */
-  source?: SkillSource;
+  /**
+   * Where the skill lives locally, or — for remote catalog entries — where
+   * it installs to (always the workspace).
+   */
+  source: SkillSource;
   /**
    * Resolved availability:
    * - `enabled` / `disabled` — installed, per config and source defaults.
@@ -48,9 +49,9 @@ export interface ResolvedSkillEntry {
    */
   state: "enabled" | "disabled" | "unavailable" | "available";
   /**
-   * Install metadata for user-installed skills (`managed` / `workspace` /
-   * `extra` sources): `null` when the directory has no install-meta file,
-   * unset for sources that never carry one (bundled, plugin, remote).
+   * Install metadata for user-installed skills (the `workspace` source):
+   * `null` when the directory has no install-meta file, unset for sources
+   * that never carry one (bundled, plugin, remote).
    */
   installMeta?: SkillInstallMeta | null;
 }
@@ -82,17 +83,12 @@ export async function listInstalledSkills(): Promise<ResolvedSkillEntry[]> {
       description: summary.description,
       activationHints: summary.activationHints,
       avoidWhen: summary.avoidWhen,
-      alwaysCandidate: summary.alwaysCandidate,
       platforms: summary.platforms,
       installed: true,
       source: summary.source,
       state: stateById.get(summary.id) ?? "unavailable",
     };
-    if (
-      summary.source === "managed" ||
-      summary.source === "workspace" ||
-      summary.source === "extra"
-    ) {
+    if (summary.source === "workspace") {
       entry.installMeta = readInstallMeta(summary.directoryPath);
     }
     return entry;
@@ -126,6 +122,8 @@ export async function listCatalogSkills(): Promise<ResolvedSkillEntry[]> {
       avoidWhen: entry.metadata?.cadet?.["avoid-when"],
       platforms: entry.platforms,
       installed: false,
+      // Catalog entries install into the workspace skills dir.
+      source: "workspace",
       state: incompatible ? "unavailable" : "available",
     };
   });

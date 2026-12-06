@@ -1,3 +1,7 @@
+import {
+  getCatalogProviderForModel,
+  isModelInCatalog,
+} from "@mycadet/shared/providers/llm-catalog";
 import { z } from "zod";
 
 import {
@@ -5,10 +9,6 @@ import {
   CLOUD_ROUTABLE_PROVIDERS,
 } from "../providers/cadet-model-routing.js";
 import { ROUTING_IDENTITY_PROVIDERS } from "../providers/inference/auth.js";
-import {
-  getCatalogProviderForModel,
-  isModelInCatalog,
-} from "../providers/model-catalog.js";
 import { CALL_SITE_DEFAULTS } from "./call-site-defaults.js";
 import { resolveDefaultProfileForProvider } from "./default-profile-catalog.js";
 import { isDefaultProfileKey } from "./default-profile-names.js";
@@ -399,8 +399,9 @@ function resolveOverrideOrDefault(
   // owner and drop the winner's connection (it belongs to the replaced
   // provider; dispatch auto-resolves an absent connection by provider).
   const applicableProvider =
-    (winnerFragment.provider as string | undefined) ??
-    CODE_DEFAULT_BASE.provider;
+    typeof winnerFragment.provider === "string"
+      ? winnerFragment.provider
+      : CODE_DEFAULT_BASE.provider;
   // A routing-identity winner serves any model its route can dispatch —
   // identity + model is the complete shape, so no provider implication.
   const winnerServesModel = (model: string): boolean =>
@@ -726,10 +727,9 @@ function deepMerge(...sources: Mergeable[]): Mergeable {
 }
 
 /**
- * Cast helper that documents the intent: after merging the code-owned base
- * (which is `LLMConfigBase`) with optional fragments, every required field is
- * still present, so the result satisfies `LLMConfigBase`.
+ * Check the accumulated base and profile fragments against the same schema
+ * that defines a resolved configuration.
  */
 function finalize(merged: Mergeable): z.infer<typeof LLMConfigBase> {
-  return merged as z.infer<typeof LLMConfigBase>;
+  return LLMConfigBase.parse(merged);
 }

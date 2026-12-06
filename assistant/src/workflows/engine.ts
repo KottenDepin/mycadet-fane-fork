@@ -52,12 +52,12 @@
  * whose `call_hash` matches is replayed from cache WITHOUT calling the leaf
  * runner (longest-unchanged-prefix replay).
  */
-
 import { createHash } from "node:crypto";
 
 import type { WorkflowsConfig } from "../config/schemas/workflows.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import { getLogger } from "../util/logger.js";
+import { isObjectRecord } from "../util/object.js";
 import type { ResolvedCapabilities } from "./capabilities.js";
 import { deterministicStringify } from "./deterministic-stringify.js";
 import type * as JournalStore from "./journal-store.js";
@@ -571,17 +571,15 @@ export function extractWorkflowMeta(scriptSource: string): WorkflowMeta {
   }
 
   if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    typeof (parsed as Record<string, unknown>).name !== "string" ||
-    typeof (parsed as Record<string, unknown>).description !== "string"
+    !isObjectRecord(parsed) ||
+    typeof parsed.name !== "string" ||
+    typeof parsed.description !== "string"
   ) {
     throw new WorkflowScriptError(
       "Workflow script `meta` must have string `name` and `description` fields.",
     );
   }
-  const m = parsed as Record<string, unknown>;
-  return { name: m.name as string, description: m.description as string };
+  return { name: parsed.name, description: parsed.description };
 }
 
 /**
@@ -750,7 +748,7 @@ export async function executeWorkflow(
       const result = await leafRunner({
         prompt,
         ...(leafOpts.label !== undefined ? { label: leafOpts.label } : {}),
-        ...(isSchemaLeaf ? { schema: leafOpts.schema as never } : {}),
+        ...(isObjectRecord(leafOpts.schema) ? { schema: leafOpts.schema } : {}),
         ...(leafOpts.profile !== undefined
           ? { profile: leafOpts.profile }
           : {}),
@@ -888,8 +886,9 @@ export async function executeWorkflow(
       // A spec built by `leaf()` already carries the child label prefix; a
       // bare-string spec (sugar) bypassed `leaf()`, so prefix it here. Either
       // way the prefix is applied EXACTLY once.
-      const specs = toSpecArray(specsArg).map((spec, i) =>
-        typeof (specsArg as unknown[])[i] === "string"
+      const args = Array.isArray(specsArg) ? specsArg : undefined;
+      const specs = toSpecArray(args).map((spec, i) =>
+        typeof args?.[i] === "string"
           ? { ...spec, opts: withLabelPrefix(labelPrefix, spec.opts) }
           : spec,
       );
@@ -968,10 +967,10 @@ export async function executeWorkflow(
         cached &&
         cached.callHash === hash &&
         cached.status === "completed" &&
-        cached.result &&
-        typeof (cached.result as { source?: unknown }).source === "string"
+        isObjectRecord(cached.result) &&
+        typeof cached.result.source === "string"
       ) {
-        source = (cached.result as { source: string }).source;
+        source = cached.result.source;
       } else {
         const saved = library.getWorkflow(childName);
         if (!saved) {
@@ -1001,13 +1000,13 @@ export async function executeWorkflow(
       string,
       (...a: unknown[]) => unknown | Promise<unknown>
     > = {
-      agent: (p, o) => hostAgent(p, o),
-      leaf: (p, o) => hostLeaf(p, o),
-      parallel: (s) => hostParallel(s),
-      workflow: (n, a) => hostWorkflow(n, a),
-      phase: (t) => hostPhase(t),
-      log: (m) => hostLog(m),
-      usage: () => hostUsage(),
+      agent: hostAgent,
+      leaf: hostLeaf,
+      parallel: hostParallel,
+      workflow: hostWorkflow,
+      phase: hostPhase,
+      log: hostLog,
+      usage: hostUsage,
     };
 
     // Manifest-declared host functions are injected by name as no-op-safe stubs
@@ -1113,12 +1112,17 @@ export async function executeWorkflow(
 }
 
 function normalizeLeafOpts(optsArg: unknown): LeafCallOptions {
-  if (!optsArg || typeof optsArg !== "object") {
+  if (!isObjectRecord(optsArg)) {
     return {};
   }
-  const o = optsArg as Record<string, unknown>;
+  const o = optsArg;
   const out: LeafCallOptions = {};
   if (o.schema !== undefined) {
+    if (!isObjectRecord(o.schema) || Array.isArray(o.schema)) {
+      throw new WorkflowScriptError(
+        "leaf schema must be a JSON Schema object.",
+      );
+    }
     out.schema = o.schema;
   }
   if (typeof o.label === "string") {
@@ -1144,11 +1148,15 @@ function toSpecArray(specsArg: unknown): LeafSpec[] {
   }
   return specsArg.map((spec, i) => {
     if (
-      spec &&
-      typeof spec === "object" &&
-      (spec as Record<string, unknown>).__workflowSpec === true
+      isObjectRecord(spec) &&
+      spec.__workflowSpec === true &&
+      typeof spec.prompt === "string"
     ) {
-      return spec as LeafSpec;
+      return {
+        __workflowSpec: true,
+        prompt: spec.prompt,
+        opts: normalizeLeafOpts(spec.opts),
+      };
     }
     // Sugar: a bare string is treated as a prompt-only spec.
     if (typeof spec === "string") {

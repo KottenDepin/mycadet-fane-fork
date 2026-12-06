@@ -1,7 +1,7 @@
+import { PROVIDER_CATALOG } from "@mycadet/shared/providers/llm-catalog";
 import { z } from "zod";
 
 import { CADET_CLOUD_PROVIDER } from "../cadet-model-routing.js";
-import { PROVIDER_CATALOG } from "../model-catalog.js";
 
 // ---------------------------------------------------------------------------
 // Auth discriminated union (stored in provider_connections.auth as JSON)
@@ -156,7 +156,7 @@ export const ROUTING_IDENTITY_PROVIDERS: ReadonlySet<string> = new Set([
 ]);
 
 export const ConnectionProviderSchema = z
-  .enum(VALID_CONNECTION_PROVIDERS as readonly [string, ...string[]])
+  .enum(VALID_CONNECTION_PROVIDERS)
   .meta({ id: "ConnectionProvider" });
 
 // ---------------------------------------------------------------------------

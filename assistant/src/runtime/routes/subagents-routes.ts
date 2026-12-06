@@ -74,7 +74,9 @@ function stripForkDirectiveFraming(text: string): string {
  */
 export function parseSubagentMessages(
   subagentId: string,
-  messages: MessageRow[],
+  messages: (Pick<MessageRow, "id" | "role" | "createdAt"> & {
+    content: unknown[];
+  })[],
 ): SubagentDetailResult {
   // Extract objective from the first user message
   let objective: string | undefined;
@@ -82,9 +84,10 @@ export function parseSubagentMessages(
   if (firstUser) {
     try {
       const textBlock = firstUser.content.find(
-        (b) => b.type === "text" && typeof b.text === "string",
+        (b): b is { type: "text"; text: string } =>
+          isRecord(b) && b.type === "text" && typeof b.text === "string",
       );
-      if (textBlock && "text" in textBlock) {
+      if (textBlock && typeof textBlock.text === "string") {
         objective = stripForkDirectiveFraming(textBlock.text);
       }
     } catch {
@@ -417,7 +420,7 @@ export const ROUTES: RouteDefinition[] = [
         state?.conversationId ??
         record?.conversationId ??
         queryParams?.conversationId;
-      if (!conversationId) {
+      if (typeof conversationId !== "string" || !conversationId) {
         throw new BadRequestError("conversationId query parameter is required");
       }
 
@@ -452,9 +455,7 @@ export const ROUTES: RouteDefinition[] = [
       aborted: z.boolean(),
     }),
     handler: ({ pathParams, body }) => {
-      const { conversationId } = (body ?? {}) as {
-        conversationId?: string;
-      };
+      const { conversationId } = body ?? {};
       if (!conversationId || typeof conversationId !== "string") {
         throw new BadRequestError("conversationId is required");
       }
@@ -496,10 +497,7 @@ export const ROUTES: RouteDefinition[] = [
       sent: z.boolean(),
     }),
     handler: async ({ pathParams, body }) => {
-      const { conversationId, content } = (body ?? {}) as {
-        conversationId?: string;
-        content?: string;
-      };
+      const { conversationId, content } = body ?? {};
       if (!conversationId || typeof conversationId !== "string") {
         throw new BadRequestError("conversationId is required");
       }

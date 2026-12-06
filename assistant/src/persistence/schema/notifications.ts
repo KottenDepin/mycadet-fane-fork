@@ -54,7 +54,9 @@ export const sequences = sqliteTable("sequences", {
   exitOnReply: integer("exit_on_reply", { mode: "boolean" })
     .notNull()
     .default(true),
-  status: text("status").notNull().default("active"), // active | paused | archived
+  status: text("status", { enum: ["active", "paused", "archived"] })
+    .notNull()
+    .default("active"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
@@ -69,7 +71,11 @@ export const sequenceEnrollments = sqliteTable(
     contactEmail: text("contact_email").notNull(),
     contactName: text("contact_name"),
     currentStep: integer("current_step").notNull().default(0),
-    status: text("status").notNull().default("active"), // active | paused | completed | replied | cancelled | failed
+    status: text("status", {
+      enum: ["active", "paused", "completed", "replied", "cancelled", "failed"],
+    })
+      .notNull()
+      .default("active"),
     conversationId: text("conversation_id"),
     nextStepAt: integer("next_step_at"), // epoch ms
     context: text("context"), // JSON
@@ -130,6 +136,18 @@ export const notificationDeliveries = sqliteTable(
   ],
 );
 
+const ATTENTION_SIGNAL_TYPES = [
+  "macos_notification_view",
+  "macos_conversation_opened",
+  "ios_conversation_opened",
+  "web_bulk_mark_read",
+  "telegram_inbound_message",
+  "telegram_callback",
+  "slack_inbound_message",
+  "slack_callback",
+] as const;
+const ATTENTION_CONFIDENCES = ["explicit", "inferred"] as const;
+
 export const conversationAttentionEvents = sqliteTable(
   "conversation_attention_events",
   {
@@ -138,8 +156,8 @@ export const conversationAttentionEvents = sqliteTable(
       .notNull()
       .references(() => conversations.id, { onDelete: "cascade" }),
     sourceChannel: text("source_channel").notNull(),
-    signalType: text("signal_type").notNull(),
-    confidence: text("confidence").notNull(),
+    signalType: text("signal_type", { enum: ATTENTION_SIGNAL_TYPES }).notNull(),
+    confidence: text("confidence", { enum: ATTENTION_CONFIDENCES }).notNull(),
     source: text("source").notNull(),
     evidenceText: text("evidence_text"),
     metadataJson: text("metadata_json").notNull().default("{}"),
@@ -170,8 +188,12 @@ export const conversationAssistantAttentionState = sqliteTable(
     lastSeenAssistantMessageId: text("last_seen_assistant_message_id"),
     lastSeenAssistantMessageAt: integer("last_seen_assistant_message_at"),
     lastSeenEventAt: integer("last_seen_event_at"),
-    lastSeenConfidence: text("last_seen_confidence"),
-    lastSeenSignalType: text("last_seen_signal_type"),
+    lastSeenConfidence: text("last_seen_confidence", {
+      enum: ATTENTION_CONFIDENCES,
+    }),
+    lastSeenSignalType: text("last_seen_signal_type", {
+      enum: ATTENTION_SIGNAL_TYPES,
+    }),
     lastSeenSourceChannel: text("last_seen_source_channel"),
     lastSeenSource: text("last_seen_source"),
     lastSeenEvidenceText: text("last_seen_evidence_text"),

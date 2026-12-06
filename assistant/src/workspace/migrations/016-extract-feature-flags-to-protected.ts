@@ -63,10 +63,9 @@ export const extractFeatureFlagsToProtectedMigration: WorkspaceMigration = {
     }
 
     // Merge into existing assistantFeatureFlagValues if present
-    const existing = (config.assistantFeatureFlagValues ?? {}) as Record<
-      string,
-      boolean
-    >;
+    const flags = config.assistantFeatureFlagValues;
+    const existing =
+      flags !== null && typeof flags === "object" ? { ...flags } : {};
     config.assistantFeatureFlagValues = { ...existing, ...flagValues };
 
     const tmpConfigPath = configPath + ".tmp";
@@ -102,14 +101,8 @@ export const extractFeatureFlagsToProtectedMigration: WorkspaceMigration = {
       return; // Malformed config — skip
     }
 
-    const flagValues = config.assistantFeatureFlagValues as
-      | Record<string, boolean>
-      | undefined;
-    if (
-      !flagValues ||
-      typeof flagValues !== "object" ||
-      Object.keys(flagValues).length === 0
-    ) {
+    const flagValues = config.assistantFeatureFlagValues;
+    if (!isPlainObject(flagValues) || Object.keys(flagValues).length === 0) {
       return; // Nothing to migrate
     }
 

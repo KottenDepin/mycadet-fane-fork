@@ -5,7 +5,7 @@
  * TTS providers. Each provider module (`providers/<id>-provider.ts`) exports
  * one complete {@link TtsProviderDefinition} — catalog metadata plus runtime
  * adapter — and this module collects them into the catalog that downstream
- * consumers query via {@link getCatalogProvider}, {@link listCatalogProviders},
+ * consumers query via {@link getProviderDefinition}, {@link listCatalogProviders},
  * or {@link listCatalogProviderIds}.
  *
  * The `satisfies Record<TtsProviderId, TtsProviderDefinition>` check
@@ -89,19 +89,16 @@ export function listCatalogProvidersForDisplay() {
  *
  * @throws if the ID is not in the catalog.
  */
-export function getCatalogProvider(id: string): TtsProviderCatalogEntry {
-  return getProviderDefinition(id);
-}
-
 /**
  * Look up a full provider definition (metadata + adapter + voice spec) by ID.
  *
  * @throws if the ID is not in the catalog.
  */
 export function getProviderDefinition(id: string): TtsProviderDefinition {
-  const definition = (
-    DEFINITIONS as Record<string, TtsProviderDefinition | undefined>
-  )[id];
+  const definitionsById: Readonly<
+    Partial<Record<string, TtsProviderDefinition>>
+  > = DEFINITIONS;
+  const definition = definitionsById[id];
   if (!definition) {
     const known = listCatalogProviderIds();
     throw new Error(

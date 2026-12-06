@@ -1,6 +1,7 @@
+import { type StopTask } from "@mycadet/shared/lifecycle";
+
 import { disposeAcpSessionManager } from "../acp/index.js";
 import { stopCes } from "../credential-execution/ces-runtime.js";
-import { stopHeartbeatService } from "../heartbeat/heartbeat-service.js";
 import { stopCliIpcServer } from "../ipc/assistant-server.js";
 import { stopMcpServerManager } from "../mcp/manager.js";
 import { stopMonitoring } from "../monitoring/control.js";
@@ -33,6 +34,10 @@ import { stopOrphanReaper } from "./orphan-reaper.js";
 import { stopResourcePressureGuardForLifecycle } from "./resource-pressure-guard-lifecycle.js";
 
 const log = getLogger("lifecycle");
+
+// The daemon's started task stops, appended live as lifecycle.ts starts each
+// task — by reference, so a signal mid-startup drains exactly what started.
+let shutdownTasks: StopTask[] = [];
 
 /**
  * Stop the daemon's background services and remove the PID file. Invoked on
@@ -90,7 +95,10 @@ async function shutdown(): Promise<void> {
   }, 30_000);
   forceTimer.unref();
 
-  await stopHeartbeatService();
+  // Drain the tasks' stop methods as a stack — first in, last out.
+  for (const stopTask of [...shutdownTasks].reverse()) {
+    await stopTask();
+  }
 
   // Fire plugin / user / workspace / skill `shutdown` hooks through the unified
   // hook pipeline — the same dispatch path every other lifecycle hook uses —
@@ -277,7 +285,8 @@ function handleFatalError(err: unknown, message: string): void {
  * mode until `setStartupComplete()` marks the daemon ready; from then on
  * signals run the full graceful `shutdown()`.
  */
-export function installShutdownHandlers(): void {
+export function installShutdownHandlers(shutdownTasksRef: StopTask[]): void {
+  shutdownTasks = shutdownTasksRef;
   process.on("SIGTERM", () => {
     handleShutdownSignal(
       "SIGTERM",

@@ -10,15 +10,14 @@ import { useNavigate } from "react-router";
 
 import { AccountShell } from "@app/components/account/account-shell";
 import { SETUP_NAVIGATE } from "@app/domains/onboarding/onboarding-navigation";
+import { formatFileSize } from "@app/utils/format-file-size";
 import { assistantSelectionState } from "@app/assistant/assistant-selection";
 import { routes } from "@app/utils/routes";
 import { useTranslation } from "@app/i18n";
-import { formatSize } from "@mycadet/local-mode";
 import type {
   VellumMigrationConfirmInfo,
   VellumMigrationProbe,
   VellumMigrationRunState,
-  VellumMigrationStepEvent,
 } from "@mycadet/ipc-contract";
 import { Button } from "@mycadet/design-library/components/button";
 
@@ -41,7 +40,7 @@ export function VellumMigrationScreen() {
   const [phase, setPhase] = useState<Phase>("preparing");
   const [info, setInfo] = useState<VellumMigrationConfirmInfo | null>(null);
   const [neverAgain, setNeverAgain] = useState(false);
-  const [steps, setSteps] = useState<StepRow[]>([]);
+  const [steps] = useState<StepRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const offerRef = useRef<VellumMigrationProbe | null>(null);
 
@@ -84,42 +83,6 @@ export function VellumMigrationScreen() {
       disposed = true;
     };
   }, [t]);
-
-  const onStep = (event: VellumMigrationStepEvent) => {
-    setSteps((prev) => {
-      const next = [...prev];
-      if (event.kind === "start") {
-        next.push({
-          key: `${event.step}:${next.length}`,
-          name: event.step,
-          status: "running",
-        });
-      } else if (event.kind === "done") {
-        const idx = next.length - 1;
-        if (idx >= 0 && next[idx].name === event.step) {
-          next[idx] = {
-            ...next[idx],
-            status:
-              event.status === "completed"
-                ? "completed"
-                : event.status === "skipped"
-                  ? "skipped"
-                  : "failed",
-            summary: event.summary,
-            warning: event.issues.find((i) => i.severity === "warning")
-              ?.message,
-          };
-        }
-      } else {
-        const idx = next.length - 1;
-        if (idx >= 0 && next[idx].name === event.step) {
-          next[idx] = { ...next[idx], summary: describeItem(event) };
-        }
-      }
-      return next;
-    });
-  };
-
   const onState = (state: VellumMigrationRunState) => {
     if (state.state === "done") {
       setPhase("done");
@@ -180,7 +143,7 @@ export function VellumMigrationScreen() {
             <p className="mt-3 max-w-md text-body-medium-lighter text-[var(--content-tertiary)]">
               {t("vellumMigration.body", {
                 count: info.assistants.length,
-                size: formatSize(info.rootSizeBytes),
+                size: formatFileSize(info.rootSizeBytes),
               })}
             </p>
             <ul className="mt-6 w-full max-w-md space-y-1 text-left">
@@ -283,16 +246,4 @@ export function VellumMigrationScreen() {
       </div>
     </AccountShell>
   );
-}
-
-function describeItem(
-  event: Extract<VellumMigrationStepEvent, { kind: "item" }>,
-): string {
-  const { item } = event;
-  if (item.status === "progress" && item.progress) {
-    const { bytes, totalBytes } = item.progress;
-    const soFar = formatSize(bytes);
-    return totalBytes ? `${soFar} / ${formatSize(totalBytes)}` : soFar;
-  }
-  return item.summary ? `${item.name} — ${item.summary}` : item.name;
 }

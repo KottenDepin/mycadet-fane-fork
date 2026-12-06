@@ -1,4 +1,10 @@
+import {
+  isModelInCatalog,
+  PROVIDER_CATALOG,
+} from "@mycadet/shared/providers/llm-catalog";
+
 import { resolveCallSiteConfig } from "../config/llm-resolver.js";
+import { getConfig } from "../config/loader.js";
 import { type LLMConfig } from "../config/schemas/llm.js";
 import { getProviderKeyAsync } from "../security/secure-keys.js";
 import { ProviderNotConfiguredError } from "../util/errors.js";
@@ -12,6 +18,12 @@ import {
   resolveCloudProxyContext,
 } from "./cloud-proxy/context.js";
 import {
+  clearConnectionProviderCache,
+  CONNECTION_PROVIDER_CACHE_TTL_MS,
+  connectionProviders,
+  getConnectionProviderCacheKey,
+} from "./connection-provider-cache.js";
+import {
   buildProviderAdapter,
   createAdapterFromConnection,
 } from "./inference/adapter-factory.js";
@@ -24,7 +36,6 @@ import {
   ROUTING_IDENTITY_PROVIDERS,
 } from "./inference/auth.js";
 import { resolveAuth } from "./inference/resolve-auth.js";
-import { isModelInCatalog, PROVIDER_CATALOG } from "./model-catalog.js";
 import { getProviderDefaultModel } from "./model-intents.js";
 import { RetryProvider } from "./retry.js";
 import type { Provider } from "./types.js";
@@ -35,44 +46,6 @@ const log = getLogger("provider-registry");
 const providers = new Map<string, Provider>();
 const routingSources = new Map<string, "user-key" | "cloud-proxy">();
 const NATIVE_WEB_SEARCH_PROVIDER_IDS = new Set(["anthropic", "openai"]);
-
-/**
- * A cached per-connection provider and the wall-clock time it goes stale.
- *
- * The credential store is the source of truth for a connection's API key; a
- * resolved provider bakes that key into its auth headers and is only a cache of
- * it. `expiresAt` bounds how long a cached provider is trusted before the key
- * is re-read from the store, so a credential rotated out-of-band (e.g. the
- * platform reprovisioning the assistant API key) is picked up on its own — in
- * every process that holds this cache, with no cross-process invalidation.
- */
-interface CachedConnectionProvider {
-  provider: Provider;
-  expiresAt: number;
-}
-
-/**
- * How long a resolved per-connection provider is served from cache before it is
- * re-resolved from the credential store. Bounds credential staleness in any
- * process holding the cache (the daemon and each sidecar worker) to this
- * window. Kept short enough that a rotated key self-heals quickly, long enough
- * that repeated resolutions within a burst still reuse one adapter.
- */
-const CONNECTION_PROVIDER_CACHE_TTL_MS = 60_000;
-
-/** Per-connection provider cache, keyed by connection name, effective provider, and model. */
-const connectionProviders = new Map<string, CachedConnectionProvider>();
-
-function getConnectionProviderCacheKey(
-  connection: ProviderConnection,
-  model: string,
-  effectiveProvider: string,
-): string {
-  // `effectiveProvider` differs from `connection.provider` only for the
-  // provider-agnostic Cadet Cloud connection, where one connection name
-  // serves multiple upstreams — include it so those entries don't collide.
-  return `${connection.name}\u0000${effectiveProvider}\u0000${model}`;
-}
 
 function registerProvider(name: string, provider: Provider): void {
   providers.set(name, new UsageTrackingProvider(provider));
@@ -178,12 +151,11 @@ async function resolveProviderCredentials(providerName: string): Promise<{
   return null;
 }
 
-export async function initializeProviders(
-  config: ProvidersConfig,
-): Promise<void> {
+export async function initializeProviders(): Promise<void> {
+  const config = getConfig();
   providers.clear();
   routingSources.clear();
-  connectionProviders.clear();
+  clearConnectionProviderCache();
 
   const streamTimeoutMs =
     (config.timeouts?.providerStreamTimeoutSec ?? 1800) * 1000;
@@ -373,9 +345,4 @@ export async function resolveProviderFromConnection(
   }
 
   return provider;
-}
-
-/** Clear per-connection provider cache (called by initializeProviders on boot). */
-export function clearConnectionProviderCache(): void {
-  connectionProviders.clear();
 }

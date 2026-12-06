@@ -129,10 +129,7 @@ import {
   InternalError,
   NotFoundError,
 } from "./errors.js";
-import {
-  type LlmContextSummary,
-  normalizeLlmContextPayloads,
-} from "./llm-context-normalization.js";
+import { normalizeLlmContextPayloads } from "./llm-context-normalization.js";
 import { assertLlmRequestLoggingEnabled } from "./llm-request-logs-access.js";
 import { parseBody } from "./parse-body.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
@@ -249,15 +246,14 @@ function replaceInferenceProfileConfig(
   }
   const fragmentTopLevel = { ...fragment };
   delete fragmentTopLevel.contextWindow;
-  profiles[name] = { ...nextProfile, ...fragmentTopLevel };
-  mergeInferenceProfileContextWindow(
-    existingProfile,
-    fragment,
-    profiles[name] as Record<string, unknown>,
-  );
+  const updatedProfile = { ...nextProfile, ...fragmentTopLevel };
+  profiles[name] = updatedProfile;
+  mergeInferenceProfileContextWindow(existingProfile, fragment, updatedProfile);
 }
 
-function attachEstimatedCost(summary: LlmContextSummary): LlmContextSummary {
+function attachEstimatedCost(
+  summary: LlmContextSummaryResponse,
+): LlmContextSummaryResponse {
   const { provider, model, inputTokens, outputTokens } = summary;
   if (!model || inputTokens == null || outputTokens == null) {
     return summary;
@@ -302,7 +298,7 @@ function applyStoredProviderToLlmContextResult(
   const mergedSummary = normalized.summary
     ? { ...normalized.summary, provider }
     : { provider };
-  const summary = attachEstimatedCost(mergedSummary as LlmContextSummary);
+  const summary = attachEstimatedCost(mergedSummary);
   return { ...normalized, summary };
 }
 
@@ -532,10 +528,10 @@ const MemoryWireConfigSchema = z
  * is `.nullable().optional()`. Used to express PATCH body semantics where any
  * field can be `null` (meaning "delete via deep-merge") or omitted (unchanged).
  */
-function nullablePartial(schema: z.ZodObject<z.ZodRawShape>) {
+function nullablePartial(schema: z.ZodObject<Record<string, z.ZodType>>) {
   const shape: Record<string, z.ZodType> = {};
   for (const [key, value] of Object.entries(schema.shape)) {
-    shape[key] = (value as z.ZodType).nullable().optional();
+    shape[key] = value.nullable().optional();
   }
   return z.object(shape);
 }
@@ -622,7 +618,7 @@ const ConfigPatchRequestSchema = z
   .meta({ id: "ConfigPatchRequest" });
 
 /**
- * The response contract for `GET`/`PATCH /v1/config` — the five subtrees
+ * The response contract for `GET`/`PATCH /v1/config` — the subtrees
  * external clients actually read, picked out of the full graph. Rendering
  * the whole `AssistantConfigSchema` into the spec blasted openapi.yaml past
  * 12K lines; we're not ready to trim the response schema itself yet, so the
@@ -634,6 +630,9 @@ const ConfigGetResponseSchema = AssistantConfigSchema.pick({
   llm: true,
   memory: true,
   services: true,
+  // The web's inspector gate reads this before showing Inspect affordances:
+  // when logging is off there is nothing to inspect.
+  llmRequestLogs: true,
 });
 
 /**
@@ -722,7 +721,7 @@ export async function commitConfigWrite(
   // and the first-launch seed path would overwrite it with full defaults.
   try {
     await withSuppressedConfigDiskWrites(async () => {
-      await initializeProviders(getConfig());
+      await initializeProviders();
       configWatcher.updateFingerprint();
     });
   } catch (err) {
@@ -819,7 +818,7 @@ async function handleSetConfig(merged: AssistantConfig): Promise<void> {
  * (no merge), then funnels into the same schema-validated
  * {@link handleSetConfig} write.
  */
-async function handleSetConfigByKey({ body }: RouteHandlerArgs) {
+export async function handleSetConfigByKey({ body }: { body?: unknown }) {
   const parsedBody = ConfigSetByKeyBodySchema.safeParse(body);
   if (!parsedBody.success) {
     throw new BadRequestError(
@@ -1133,7 +1132,11 @@ async function handleReplaceInferenceProfile({
     // `replaceInferenceProfileConfig` here would wipe the seed-owned fields
     // (provider, model, advanced params) because that function assumes the
     // body carries the full UI surface.
-    applyCloudProfileReenable(raw, name, fragment.status as "active" | null);
+    applyCloudProfileReenable(
+      raw,
+      name,
+      fragment.status === "active" ? "active" : null,
+    );
   } else {
     replaceInferenceProfileConfig(raw, name, fragment);
   }

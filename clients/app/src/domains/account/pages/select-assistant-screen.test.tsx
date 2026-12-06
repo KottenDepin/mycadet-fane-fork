@@ -27,9 +27,6 @@ const routers: ReturnType<typeof createMemoryRouter>[] = [];
 // The retire mutation's csrf bootstrap reads this cookie; seed it so no
 // test fetch is spent (or delayed) on a session probe.
 document.cookie = "csrftoken=test; path=/";
-const host = {
-  baseUrl: "https://host.example/admin/proxy/",
-};
 const detail = {
   id: "assistant-2",
   status: "active",
@@ -337,11 +334,16 @@ test("an empty list offers creation into the hosting chooser", async () => {
   );
 });
 
-test("401 displays sign-in without running Web account or onboarding probes", async () => {
+test("401 keeps the chooser quiet about sign-in and skips Web account or onboarding probes", async () => {
+  // The surprise sign-in affordance is gone on purpose: an assistant-status
+  // probe resolving unauthenticated mid-session used to flash a sign-in
+  // button into a list the user can't act on. The chooser stays as-is —
+  // the welcome front door and the pair page own the sign-in paths.
   request.mockResolvedValueOnce(new Response(null, { status: 401 }));
   setup();
-  await screen.findByText("Please sign in to continue.");
-  expect(screen.getByRole("link").getAttribute("href")).toBe("/account/login");
+  await screen.findByRole("button", { name: "Hatch a new assistant" });
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.queryByText("Please sign in to continue.")).toBeNull();
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -381,7 +383,7 @@ test("the row's menu retires the assistant and refreshes the list", async () => 
   await screen.findByRole("radio", { name: /^Two/ });
   expect(screen.queryByRole("radio", { name: /^One/ })).toBeNull();
   // The retire DELETE runs through the same-origin cloud client.
-  const deleteCall = request.mock.calls.find(([url, init]) =>
+  const deleteCall = request.mock.calls.find(([url]) =>
     String(url).includes("/retire/"),
   );
   expect(String(deleteCall?.[0])).toBe("/v1/assistants/assistant-1/retire/");

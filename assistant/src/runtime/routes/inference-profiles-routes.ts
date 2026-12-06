@@ -15,6 +15,12 @@
  * (`commitConfigWrite` + the cloud-profile guards), so a CLI-created profile
  * is completed/materialized identically to a UI-created one.
  */
+import {
+  catalogContextWindowTokens,
+  catalogMaxOutputTokens,
+  getModelDisplayName,
+  isModelInCatalog,
+} from "@mycadet/shared/providers/llm-catalog";
 import { z } from "zod";
 
 import { validateInferenceProfileConfig } from "../../api/constants/profile-config-validation.js";
@@ -57,12 +63,6 @@ import {
 } from "../../providers/inference/connection-availability.js";
 import { getConnection } from "../../providers/inference/connections.js";
 import { probeInferenceProfile } from "../../providers/inference/profile-probe.js";
-import {
-  catalogContextWindowTokens,
-  catalogMaxOutputTokens,
-  getModelDisplayName,
-  isModelInCatalog,
-} from "../../providers/model-catalog.js";
 import { isPlainObject } from "../../util/object.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
 import { commitConfigWrite } from "./conversation-query-routes.js";
@@ -386,17 +386,15 @@ async function guardProfileAvailability({
   allowUnavailable: boolean;
 }): Promise<ConnectionAvailability | null> {
   const availability = await computeProfileAvailability(entry);
-  if (!isUnavailable(availability)) {
+  if (!availability || !isUnavailable(availability)) {
     return null;
   }
-  // isUnavailable() is only true for a non-null verdict.
-  const verdict = availability as ConnectionAvailability;
   if (allowUnavailable) {
-    return verdict;
+    return availability;
   }
   throw new BadRequestError(
     await describeUnavailableProfile({
-      availability: verdict,
+      availability,
       provider: String(entry.provider),
       model: typeof entry.model === "string" ? entry.model : undefined,
       repair,
@@ -698,11 +696,13 @@ async function handleCreateProfile({ body = {} }: RouteHandlerArgs) {
   return {
     ok: true as const,
     name,
-    entry: (resolveDefaultProfileForProvider(
-      getConfig().llm.profiles,
-      name,
-      getConfig().llm.default,
-    ) ?? entry) as Record<string, unknown>,
+    entry: {
+      ...(resolveDefaultProfileForProvider(
+        getConfig().llm.profiles,
+        name,
+        getConfig().llm.default,
+      ) ?? entry),
+    },
     warnings,
     verify: verifyProfileCommand(name),
   };
@@ -838,11 +838,13 @@ async function handleUpdateProfile({
   return {
     ok: true as const,
     name,
-    entry: (resolveDefaultProfileForProvider(
-      getConfig().llm.profiles,
-      name,
-      getConfig().llm.default,
-    ) ?? merged) as Record<string, unknown>,
+    entry: {
+      ...(resolveDefaultProfileForProvider(
+        getConfig().llm.profiles,
+        name,
+        getConfig().llm.default,
+      ) ?? merged),
+    },
     warnings,
     verify: verifyProfileCommand(name),
   };

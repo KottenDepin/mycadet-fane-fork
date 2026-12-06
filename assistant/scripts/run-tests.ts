@@ -12,13 +12,6 @@ import { basename } from "node:path";
 
 import { runIsolatedTests } from "@mycadet/shared/scripts/run-isolated-tests";
 
-const EXCLUDE_EXPERIMENTAL = Bun.env.EXCLUDE_EXPERIMENTAL === "true";
-
-const EXPERIMENTAL_FILES = new Set([
-  "skill-load-tool.test.ts",
-  "memory-regressions.experimental.test.ts",
-]);
-
 // Tests that exist in the tree but are known-broken when run. Excluded
 // unconditionally until triage lands a fix for each. Entries must be
 // repo-relative paths (matching by basename would silently exclude every copy
@@ -29,12 +22,11 @@ const KNOWN_BROKEN_FILES = new Set<string>([
   // Stale guard: PR #5 (docs trim) removed the .claude/skills/ tree and the
   // README lifecycle section this guard enforces. The rebrand workstream
   // owns rewriting it for the new canonical commands.
-  "src/__tests__/lifecycle-docs-guard.test.ts",
+  "src/lifecycle-docs-guard.test.ts",
   // QuickJS asyncify state wedges after an in-flight OOM/interrupt abort,
   // hanging the file until the per-file kill. Reproduces on main outside
   // CI; tracked separately from CI infra.
-  "src/workflows/sandbox-escape.test.ts",
-  // The long-await CPU-guard reset tests. They pass by hand (including
+  "src/workflows/sandbox-escape.test.ts", // The long-await CPU-guard reset tests. They pass by hand (including
   // pinned to 2 cores), but under CI's concurrent per-file workers the
   // asyncify resume can be starved past the per-test cap and the host
   // promise's resumption is lost — the same 0.32.0 asyncify fragility as
@@ -55,14 +47,8 @@ await runIsolatedTests({
     if (KNOWN_BROKEN_FILES.has(file)) {
       return false;
     }
-    if (EXCLUDE_EXPERIMENTAL && EXPERIMENTAL_FILES.has(base)) {
-      return false;
-    }
     return true;
   },
-  bunTestArgs: EXCLUDE_EXPERIMENTAL
-    ? ["--test-name-pattern", "^(?!.*\\[experimental\\])"]
-    : [],
   fixture: {
     script: "scripts/build-test-fixtures.ts",
     envVar: "CADET_TEST_FIXTURES_DIR",

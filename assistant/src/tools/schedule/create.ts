@@ -1,11 +1,15 @@
 import { z } from "zod";
 
+import { validateInferenceProfileKey } from "../../config/inference-profile-validation.js";
 import { throwIfCancelled } from "../../plugin-api/tool-cancellation.js";
 import { resolveCapabilities } from "../../runtime/capabilities.js";
-import { validateScheduleInferenceProfile } from "../../schedule/inference-profile.js";
 import { formatIntegrationSummary } from "../../schedule/integration-status.js";
 import { validateRruleSetLines } from "../../schedule/recurrence-engine.js";
 import { normalizeScheduleSyntax } from "../../schedule/recurrence-types.js";
+import {
+  formatScheduleMaxRunCost,
+  validateMaxRunCostUsd,
+} from "../../schedule/run-cost-guard.js";
 import { validateScriptTimeoutMs } from "../../schedule/run-script.js";
 import type {
   RoutingIntent,
@@ -76,6 +80,7 @@ export const scheduleCreateInputSchema = z.looseObject({
   retry_backoff_ms: nullAsOmitted(z.int()),
   timeout_ms: z.int().optional(),
   inference_profile: z.string().optional(),
+  max_run_cost_usd: nullAsOmitted(z.number()),
   group: nullAsOmitted(z.string()),
 });
 
@@ -106,9 +111,12 @@ export async function executeScheduleCreate(
   const fireAt = parsed.fire_at;
   // mode / routing_intent / workflow_args (and capabilities, read below) stay
   // raw-input reads: they are undeclared in the schema (see its doc comment).
-  const mode = (input.mode as ScheduleMode | undefined) ?? "execute";
-  const routingIntent =
-    typeof input.routing_intent === "string" ? input.routing_intent : undefined;
+  const mode = VALID_MODES.find(
+    (candidate) => candidate === (input.mode ?? "execute"),
+  );
+  const routingIntent = VALID_ROUTING_INTENTS.find(
+    (candidate) => candidate === input.routing_intent,
+  );
   const routingHints = parsed.routing_hints;
   const quiet = parsed.quiet ?? false;
   const reuseConversation = parsed.reuse_conversation;
@@ -118,6 +126,7 @@ export async function executeScheduleCreate(
   const workflowName = parsed.workflow_name?.trim() ?? null;
   const workflowArgs = input.workflow_args;
   const inferenceProfile = parsed.inference_profile;
+  const maxRunCostUsd = parsed.max_run_cost_usd ?? null;
 
   // Validated workflow capability manifest, resolved only for workflow mode.
   // Left null for non-workflow modes so `createSchedule` persists no manifest.
@@ -131,10 +140,15 @@ export async function executeScheduleCreate(
   }
 
   if (inferenceProfile !== undefined) {
-    const profileError = validateScheduleInferenceProfile(inferenceProfile);
+    const profileError = validateInferenceProfileKey(inferenceProfile);
     if (profileError) {
       return { content: `Error: ${profileError}`, isError: true };
     }
+  }
+
+  const limitError = validateMaxRunCostUsd(maxRunCostUsd, "max_run_cost_usd");
+  if (limitError) {
+    return { content: `Error: ${limitError}`, isError: true };
   }
 
   // Sidebar group for run conversations; null = default system:scheduled.
@@ -164,7 +178,7 @@ export async function executeScheduleCreate(
   }
 
   // Validate mode
-  if (!VALID_MODES.includes(mode)) {
+  if (mode === undefined) {
     return {
       content: `Error: mode must be one of: ${VALID_MODES.join(", ")}`,
       isError: true,
@@ -220,10 +234,7 @@ export async function executeScheduleCreate(
   }
 
   // Validate routing_intent
-  if (
-    routingIntent !== undefined &&
-    !VALID_ROUTING_INTENTS.includes(routingIntent as RoutingIntent)
-  ) {
+  if (typeof input.routing_intent === "string" && routingIntent === undefined) {
     return {
       content: `Error: routing_intent must be one of: ${VALID_ROUTING_INTENTS.join(", ")}`,
       isError: true,
@@ -269,7 +280,7 @@ export async function executeScheduleCreate(
           expression: null,
           nextRunAt: fireAtMs,
           mode,
-          routingIntent: routingIntent as RoutingIntent | undefined,
+          routingIntent,
           routingHints,
           quiet,
           reuseConversation,
@@ -280,6 +291,7 @@ export async function executeScheduleCreate(
           workflowArgs,
           capabilities,
           inferenceProfile,
+          maxRunCostUsd,
           groupId,
           createdFromConversationId: context.conversationId,
         },
@@ -301,6 +313,9 @@ export async function executeScheduleCreate(
           `  Mode: ${job.mode}`,
           ...(job.inferenceProfile
             ? [`  Inference profile: ${job.inferenceProfile}`]
+            : []),
+          ...(job.maxRunCostUsd !== null
+            ? [`  Max run cost: ${formatScheduleMaxRunCost(job.maxRunCostUsd)}`]
             : []),
           ...(groupName ? [`  Conversation group: ${groupName}`] : []),
           `  Fire at: ${fireDate}`,
@@ -373,7 +388,7 @@ export async function executeScheduleCreate(
         syntax: resolved.syntax,
         expression: resolved.expression,
         mode,
-        routingIntent: routingIntent as RoutingIntent | undefined,
+        routingIntent,
         routingHints,
         quiet,
         reuseConversation,
@@ -384,6 +399,7 @@ export async function executeScheduleCreate(
         workflowArgs,
         capabilities,
         inferenceProfile,
+        maxRunCostUsd,
         groupId,
         createdFromConversationId: context.conversationId,
       },
@@ -412,6 +428,9 @@ export async function executeScheduleCreate(
         `  Mode: ${job.mode}`,
         ...(job.inferenceProfile
           ? [`  Inference profile: ${job.inferenceProfile}`]
+          : []),
+        ...(job.maxRunCostUsd !== null
+          ? [`  Max run cost: ${formatScheduleMaxRunCost(job.maxRunCostUsd)}`]
           : []),
         ...(groupName ? [`  Conversation group: ${groupName}`] : []),
         `  Schedule: ${scheduleDescription}${

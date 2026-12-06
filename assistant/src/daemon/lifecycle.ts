@@ -1,3 +1,4 @@
+import { type StopTask, type Task } from "@mycadet/shared/lifecycle";
 import { config as dotenvConfig } from "dotenv";
 
 import { reconcileAppPins } from "../apps/app-pin-reconciler.js";
@@ -10,6 +11,8 @@ import { syncWorkspaceIdentityToPlatform } from "../cloud/sync-identity.js";
 import { setIngressPublicBaseUrl, validateEnv } from "../config/env.js";
 import { getConfig } from "../config/loader.js";
 import { seedInferenceProfiles } from "../config/seed-inference-profiles.js";
+import { scheduleMirrorReconcile } from "../contacts/mirror-reconciler.js";
+import { onContactsChanged } from "../contacts/notify-contacts-changed.js";
 import { initializeCesClient } from "../credential-execution/ces-runtime.js";
 import { startHeartbeatService } from "../heartbeat/heartbeat-service.js";
 import { backfillRelationshipStateIfMissing } from "../home/relationship-state-writer.js";
@@ -22,7 +25,7 @@ import { getMaxPersistedConversationSeq } from "../persistence/conversation-crud
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
 import { startEmbeddingRuntimeManager } from "../persistence/embeddings/embedding-backend.js";
-import { maybeEnqueueLexicalBackfillOnUpgrade } from "../persistence/job-handlers/message-lexical-backfill.js";
+import { startLexicalBackfillOnUpgrade } from "../persistence/job-handlers/message-lexical-backfill.js";
 import { clearLifecycleQuiesce } from "../persistence/lifecycle-quiesce.js";
 import { ensurePromptFiles } from "../prompts/system-prompt.js";
 import { runProviderConnectionsBackfill } from "../providers/inference/backfill.js";
@@ -60,30 +63,23 @@ import { writePid } from "./daemon-control.js";
 import {
   setDbMigrating,
   setDbMigrationFailed,
+  setDbReady,
   setStartupComplete,
 } from "./daemon-readiness.js";
 import { startDiskPressureGuardForLifecycle } from "./disk-pressure-guard-lifecycle.js";
 import { startEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { initializePlugins } from "./external-plugins-bootstrap.js";
 import { backfillSlackInjectionTemplates } from "./handlers/config-slack-channel.js";
-import { installAssistantCommand } from "./install-assistant-command.js";
-import {
-  type InterruptedResumeTarget,
-  MAX_RESUME_ATTEMPTS,
-  reconcileInterruptedConversations,
-  resumeInterruptedConversations,
-} from "./interrupted-turn-reconciler.js";
-import { recoverModeSessionsBeforeDbReady } from "./mode-session-startup-recovery.js";
+import { startResumeConversations } from "./interrupted-turn-reconciler.js";
 import { startOrphanReaper } from "./orphan-reaper.js";
 import { runProfilerSweep } from "./profiler-run-store.js";
 import {
   initializeProvidersAndTools,
-  registerMessagingProviders,
-  registerWatcherProviders,
+  startMessagingProviders,
+  startWatcherProviders,
 } from "./providers-setup.js";
 import { startResourcePressureGuardForLifecycle } from "./resource-pressure-guard-lifecycle.js";
 import { installShutdownHandlers } from "./shutdown-handlers.js";
-import { broadcastDaemonStatus } from "./status.js";
 
 const log = getLogger("lifecycle");
 
@@ -115,12 +111,8 @@ export async function runDaemon(): Promise<void> {
     "Daemon starting",
   );
 
-  // Signal handlers install before any blocking startup work — a boot that
-  // inherits a large WAL can spend minutes inside `initializeDb()`, and
-  // without handlers a SIGTERM in that window is the default hard kill.
-  // Handlers run a minimal exit path until `setStartupComplete()` below
-  // switches them to the full graceful shutdown.
-  installShutdownHandlers();
+  const shutdownTasks: StopTask[] = [];
+  installShutdownHandlers(shutdownTasks);
 
   ensureDataDir();
 
@@ -184,9 +176,11 @@ export async function runDaemon(): Promise<void> {
   // downstream best-effort seeding / workspace migrations, while readiness
   // records the failed migration state so /readyz returns 503.
   let dbReady = false;
+  let migrationsSettledOk = false;
   try {
     const initResult = await initializeDb();
     const { migrationsOk } = initResult;
+    migrationsSettledOk = migrationsOk;
     dbReady = true;
     // A quiesce lease can survive a stop that happened mid-drain; clear it so
     // a fresh boot never starts with background work paused. Placed
@@ -215,21 +209,6 @@ export async function runDaemon(): Promise<void> {
       deferredMigrations: initResult.deferredMigrations,
       validationError: initResult.validationError,
     };
-    const modeSessionRecovery = migrationsOk
-      ? recoverModeSessionsBeforeDbReady()
-      : null;
-    if (modeSessionRecovery?.ok && modeSessionRecovery.interruptedCount > 0) {
-      log.info(
-        { interruptedModeSessions: modeSessionRecovery.interruptedCount },
-        "Recovered active mode sessions as interrupted",
-      );
-    }
-    if (modeSessionRecovery && !modeSessionRecovery.ok) {
-      log.error(
-        { err: modeSessionRecovery.error },
-        "Mode session recovery failed; tracking is unavailable for this boot",
-      );
-    }
     if (migrationsOk) {
       log.info("Daemon startup: DB initialized");
     } else {
@@ -281,6 +260,17 @@ export async function runDaemon(): Promise<void> {
       WORKSPACE_MIGRATIONS,
     );
     log.info(migrationSummary, "Daemon startup: workspace migrations complete");
+
+    // Migrations (DB + workspace) have settled — open the readiness gate the
+    // transports' migration gates and the gateway's boot wait read. Without
+    // this flip the latch keeps the boot's "running" state for the process
+    // lifetime, so every migration-gated surface (the gateway's 300s wait,
+    // guardian leases) 503s forever on a fresh boot even though the daemon
+    // is perfectly healthy (PR QA 47535668536: the gateway polled a healthy
+    // assistant reporting "running" until its deadline).
+    if (migrationsSettledOk) {
+      setDbReady(true);
+    }
 
     // Seed canonical inference provider_connections and backfill any legacy
     // profiles that pre-date the connection field. Runs after workspace
@@ -477,50 +467,8 @@ export async function runDaemon(): Promise<void> {
     );
   }
 
-  log.info("Daemon startup: loading config");
+  log.info("Assistant startup: loading config");
   const config = getConfig();
-
-  // Select conversations left mid-turn by the previous shutdown for auto-resume
-  // when `conversations.resumeProcessingOnStartup` is enabled. Their
-  // `processing_started_at` is still set even though the in-memory agent loop
-  // that owned the turn is gone; the monitor's recovery pass clears those stale
-  // flags out of process. The resume wakes need providers/CES, so they are
-  // kicked off next to `setStartupComplete()`.
-  let conversationsToResume: InterruptedResumeTarget[] = [];
-  if (dbReady) {
-    try {
-      const reconciled = reconcileInterruptedConversations(
-        config.conversations.resumeProcessingOnStartup,
-      );
-      conversationsToResume = reconciled.resume;
-      if (reconciled.resume.length > 0) {
-        log.info(
-          { resuming: reconciled.resume.length },
-          "Selected interrupted conversations for auto-resume",
-        );
-      }
-      if (reconciled.capped.length > 0) {
-        log.warn(
-          {
-            conversationIds: reconciled.capped,
-            maxAttempts: MAX_RESUME_ATTEMPTS,
-          },
-          "Left interrupted conversations un-resumed after repeated interruptions",
-        );
-      }
-      if (reconciled.trustUnrecoverable.length > 0) {
-        log.warn(
-          { conversationIds: reconciled.trustUnrecoverable },
-          "Left interrupted conversations un-resumed: resting trust could not be reconstructed",
-        );
-      }
-    } catch (err) {
-      log.warn(
-        { err },
-        "Failed to reconcile interrupted conversations — continuing startup",
-      );
-    }
-  }
 
   // Seed module-level ingress state from the workspace config so that
   // getIngressPublicBaseUrl() returns the correct value immediately after
@@ -561,7 +509,7 @@ export async function runDaemon(): Promise<void> {
   // Initialize providers before Qdrant so HTTP routes can begin accepting
   // requests while Qdrant initializes, then best-effort sync the workspace
   // identity name and avatar to the cloud record.
-  await initializeProviders(config);
+  await initializeProviders();
   syncWorkspaceIdentityToPlatform();
   syncAvatarToCloud();
 
@@ -593,9 +541,6 @@ export async function runDaemon(): Promise<void> {
   startOrphanReaper();
   startEventLoopWatchdog();
 
-  registerWatcherProviders();
-  registerMessagingProviders();
-
   try {
     await recoverStaleSchedules();
   } catch (err) {
@@ -612,6 +557,12 @@ export async function runDaemon(): Promise<void> {
   } catch (err) {
     log.error({ err }, "Plugin schedule reconcile failed, continuing startup");
   }
+
+  // The contact-mirror reconciler heals identity drift on the debounced
+  // contacts-changed signal rather than at boot: register that subscription
+  // here, at the daemon's root, so notify-contacts-changed stays a leaf and
+  // the reconciler's own writes (which notify) cannot close a cycle with it.
+  onContactsChanged(() => scheduleMirrorReconcile());
 
   // Reconcile workflow runs orphaned by a crash: any row still `running` was
   // in flight when the process died (the engine always finishes its row on
@@ -652,80 +603,27 @@ export async function runDaemon(): Promise<void> {
 
   startScheduler();
 
-  // One-time, self-healing backfill of existing messages into the Qdrant
-  // lexical index (`messages_lexical`) on upgrade, so message-content search
-  // never opens onto an empty index. Enqueue-only and checkpoint-guarded — the
-  // indexing runs off the event loop via the background job worker; see the
-  // function's docstring for the guards and the deliberate exception it makes
-  // to the "no work at daemon startup" rule.
-  maybeEnqueueLexicalBackfillOnUpgrade();
-
-  // Spawn the resource monitor as a child of the daemon when enabled, off the
-  // main event loop.
-  startMonitoring();
-
-  // Pre-warm the route host subprocess when `userRoutes.host.enabled` is set
-  // (no-op otherwise). Fire-and-forget — never blocks boot.
-  startRouteHost();
-
-  // The runtime HTTP server is up; broadcast the fresh daemon status so
-  // connected clients pick up the transition.
-  broadcastDaemonStatus();
-
-  // Initialize providers and tools after the HTTP server is listening so
-  // health-check and pairing requests can be served immediately.  Wrapped in
-  // its own try/catch so a failure here doesn't tear down the running HTTP
-  // server (providers were already initialized earlier in startup and tools
-  // are resolved lazily at conversation creation time).
-  try {
-    log.info("Daemon startup: initializing providers and tools");
-    await initializeProvidersAndTools(config);
-  } catch (err) {
-    log.warn(
-      { err },
-      "Provider/tool initialization failed — continuing with degraded functionality",
-    );
-  }
+  await initializeProvidersAndTools();
 
   writePid(process.pid);
 
-  // Install the `assistant` CLI command idempotently on every daemon start.
-  // Best-effort and self-contained: every step swallows its own errors, so a
-  // failure never affects startup.
-  installAssistantCommand();
+  const tasks: Task[] = [
+    startLexicalBackfillOnUpgrade,
+    startRouteHost,
+    startHeartbeatService,
+    startResumeConversations,
+    startEmbeddingRuntimeManager,
+    startWatcherProviders,
+    startMessagingProviders,
+    startMonitoring,
+  ];
+  await Promise.all(
+    tasks.map(async (task) => {
+      shutdownTasks.push(await task());
+    }),
+  );
 
-  void startEmbeddingRuntimeManager();
-
-  startHeartbeatService();
-
-  // The critical startup await-chain has completed and the daemon can serve
-  // requests, so latch readiness before logging "Daemon started". Any fatal
-  // failure earlier in startup propagates out of runDaemon before this line,
-  // so the latch is never set on a failed start. The latch also switches the
-  // signal handlers installed at the top of startup from their minimal
-  // early-exit mode to the full graceful shutdown.
   setStartupComplete();
 
-  // Resume conversations whose turn the previous process interrupted. Kicked
-  // off only now — the wakes run full agent-loop turns and need providers and
-  // CES, which the startup sequence above just brought up. Fire-and-forget:
-  // the resumes run sequentially in the background while the daemon serves
-  // requests; per-conversation failures are logged inside.
-  if (conversationsToResume.length > 0) {
-    log.info(
-      { count: conversationsToResume.length },
-      "Resuming conversations interrupted by the previous process",
-    );
-    // Fire-and-forget: the recovery promise was only awaited by the
-    // auto-archive worker's first sweep; nothing else consumes it.
-    void resumeInterruptedConversations(conversationsToResume);
-  }
-
-  log.info(
-    {
-      durationMs: Date.now() - startupStartedAt,
-      pid: process.pid,
-    },
-    "Daemon started",
-  );
+  log.info({ durationMs: Date.now() - startupStartedAt }, "Assistant started");
 }

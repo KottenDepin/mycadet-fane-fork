@@ -19,7 +19,6 @@ on:
       - "packages/slack-text/**"
       - "packages/twilio-client/**"
       - "scripts/skills/**"
-      - "meta/llm-provider-catalog.json"
       - ".github/workflows/pr-assistant.yaml"
   workflow_dispatch:
 concurrency:
@@ -66,7 +65,9 @@ jobs:
         run: bun run format:check
 
       - name: Type check
-        run: bunx tsc --noEmit
+        # The package's own script (tsgo) — the package owns its check, not
+        # the workflow.
+        run: bun run typecheck
 
       - name: Test
         env:

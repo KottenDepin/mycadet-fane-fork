@@ -1,5 +1,7 @@
 import type * as genai from "@google/genai";
 import { ApiError, GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { PROVIDER_CATALOG } from "@mycadet/shared/providers/llm-catalog";
+import { z } from "zod";
 
 import {
   THINKING_LEVELS,
@@ -10,6 +12,7 @@ import { ToolDefinition } from "../../tools/tool-types.js";
 import { isAbortReason } from "../../util/abort-reasons.js";
 import { ProviderError, type ProviderErrorReason } from "../../util/errors.js";
 import { getLogger } from "../../util/logger.js";
+import { isPlainObject } from "../../util/object.js";
 import {
   DAILY_LIMIT_PATTERNS,
   FREE_TIER_DAILY_LIMIT_PATTERNS,
@@ -25,7 +28,6 @@ import {
   malformedToolCallError,
 } from "../malformed-tool-call.js";
 import { base64Source, resolveMediaReferences } from "../media-resolve.js";
-import { PROVIDER_CATALOG } from "../model-catalog.js";
 import { recordProviderRequestDiagnostics } from "../request-diagnostics.js";
 import { createStreamTimeout } from "../stream-timeout.js";
 import type {
@@ -133,6 +135,13 @@ function clampThinkingLevelToFloor(
  * `includeThoughts` is gated on `streamThinking` so callers that opted out of
  * streaming thoughts don't pay for thought tokens in the response.
  */
+const geminiThinkingLevelSchema = z.enum([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+] satisfies ThinkingLevelName[]);
+
 function buildThinkingConfig(
   thinking: Record<string, unknown> | undefined,
   model: string,
@@ -153,14 +162,9 @@ function buildThinkingConfig(
   }
 
   const result: genai.ThinkingConfig = {};
-  if (
-    typeof thinking.level === "string" &&
-    thinking.level in THINKING_LEVEL_BY_NAME
-  ) {
-    const clamped = clampThinkingLevelToFloor(
-      thinking.level as ThinkingLevelName,
-      floor,
-    );
+  const level = geminiThinkingLevelSchema.safeParse(thinking.level);
+  if (level.success) {
+    const clamped = clampThinkingLevelToFloor(level.data, floor);
     result.thinkingLevel = THINKING_LEVEL_BY_NAME[clamped];
   } else if (isGeminiProModel(model)) {
     result.thinkingLevel =
@@ -187,10 +191,7 @@ function geminiModelSupportsThinking(model: string): boolean {
 function stripGeminiHttpOptions(
   config: genai.GenerateContentConfig,
 ): genai.GenerateContentConfig {
-  const { httpOptions: _httpOptions, ...rest } =
-    config as genai.GenerateContentConfig & {
-      httpOptions?: unknown;
-    };
+  const { httpOptions: _httpOptions, ...rest } = config;
   return rest;
 }
 
@@ -442,13 +443,14 @@ export class GeminiProvider implements Provider {
         : undefined;
     const modelOverride =
       typeof configObj?.model === "string" ? configObj?.model : undefined;
-    const usageAttributionHeaders = configObj?.usageAttributionHeaders as
-      | Record<string, string>
-      | undefined;
+    const usageAttributionHeaders = z
+      .record(z.string(), z.string())
+      .safeParse(configObj?.usageAttributionHeaders).data;
     const activeModel = modelOverride ?? this.model;
+    const thinking = configObj?.thinking;
     const thinkingConfig = geminiModelSupportsThinking(activeModel)
       ? buildThinkingConfig(
-          configObj?.thinking as Record<string, unknown> | undefined,
+          isPlainObject(thinking) ? thinking : undefined,
           activeModel,
         )
       : undefined;

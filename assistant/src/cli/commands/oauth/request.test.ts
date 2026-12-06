@@ -98,9 +98,8 @@ async function runRequestCommand(
   const heldStderrCallbacks: Array<() => void> = [];
   const originalWrite = process.stdout.write;
   const originalStderrWrite = process.stderr.write;
-  const originalExit = process.exit;
   const callbackOf = (rest: unknown[]): (() => void) | undefined =>
-    rest.find((arg) => typeof arg === "function") as (() => void) | undefined;
+    rest.find((arg): arg is () => void => typeof arg === "function");
   process.stdout.write = (chunk: string | Uint8Array, ...rest: unknown[]) => {
     chunks.push(
       typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk),
@@ -113,39 +112,21 @@ async function runRequestCommand(
     const callback = callbackOf(rest);
     if (callback) {
       if (options.holdStderr) {
-        heldStderrCallbacks.push(holdCallback(callback));
+        heldStderrCallbacks.push(callback);
       } else {
         callback();
       }
     }
     return true;
   };
-  const recordExit = ((code?: number) => {
-    exitCalls.push(code ?? Number(process.exitCode ?? 0));
-  }) as typeof process.exit;
-  process.exit = recordExit;
-  // A held callback runs after this function has restored the real
-  // `process.exit`, so it reinstalls the recorder for the duration of the
-  // call; the exit it triggers must land in `exitCalls`, never end the test
-  // process.
-  const holdCallback = (callback: () => void): (() => void) => {
-    return () => {
-      const current = process.exit;
-      process.exit = recordExit;
-      try {
-        callback();
-      } finally {
-        process.exit = current;
-      }
-    };
-  };
-
   try {
     const program = new Command();
     program.exitOverride();
     const oauth = program.command("oauth").description(oauthHelp.description);
     applyCommandHelp(oauth, oauthHelp);
-    registerRequestCommand(oauth);
+    registerRequestCommand(oauth, (code) => {
+      exitCalls.push(code);
+    });
     const request = oauth.commands.find(
       (command) => command.name() === "request",
     );
@@ -158,7 +139,6 @@ async function runRequestCommand(
   } finally {
     process.stdout.write = originalWrite;
     process.stderr.write = originalStderrWrite;
-    process.exit = originalExit;
   }
 
   return {
@@ -253,7 +233,9 @@ describe("oauth request body encoding", () => {
       "Content-Type": "application/octet-stream",
     });
     expect(Buffer.isBuffer(parsed)).toBe(true);
-    expect(Buffer.from(parsed as Uint8Array).equals(PNG_MAGIC)).toBe(true);
+    expect(
+      Buffer.from(z.instanceof(Uint8Array).parse(parsed)).equals(PNG_MAGIC),
+    ).toBe(true);
   });
 
   test("forwards a binary @file to the route handler as a Buffer", async () => {
@@ -280,7 +262,9 @@ describe("oauth request body encoding", () => {
       .parse(handleRequestCalls[0]);
     expect(Buffer.isBuffer(call.body.parsed_data)).toBe(true);
     expect(
-      Buffer.from(call.body.parsed_data as Uint8Array).equals(PNG_MAGIC),
+      Buffer.from(z.instanceof(Uint8Array).parse(call.body.parsed_data)).equals(
+        PNG_MAGIC,
+      ),
     ).toBe(true);
   });
 

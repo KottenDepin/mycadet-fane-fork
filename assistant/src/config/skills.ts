@@ -38,6 +38,7 @@ import {
   getWorkspaceSkillsDir,
 } from "../util/layout.js";
 import { getLogger } from "../util/logger.js";
+import { isObjectRecord } from "../util/object.js";
 import {
   hasPluginManifest,
   readPluginManifest,
@@ -54,7 +55,6 @@ const CadetMetadataSchema = z
     "activation-hints": z.array(z.string()).optional(),
     "avoid-when": z.array(z.string()).optional(),
     category: z.string().optional(),
-    "always-candidate": z.boolean().optional(),
     platforms: z.array(z.enum(SKILL_PLATFORM_VALUES)).optional(),
   })
   .passthrough();
@@ -71,21 +71,15 @@ const SkillMetadataSchema = z
  * Origin of a skill in the merged catalog.
  *
  * - `bundled`: ships inside the assistant binary under `bundled-skills/`.
- * - `managed`: installed into `$CADET_WORKSPACE_DIR/skills/` from our catalog.
- * - `workspace`: user-authored skill living in a conversation's working dir.
- * - `extra`: third-party directory roots passed via `loadSkillCatalog`'s
- *   `extraDirs` argument (primarily for tests).
+ * - `workspace`: user-visible skill under `$CADET_WORKSPACE_DIR/skills/` —
+ *   hand-authored or installed from the catalog (install-meta.json records
+ *   the install provenance).
  * - `plugin`: shipped on disk inside a plugin: an installed one at
  *   `<workspaceDir>/plugins/<name>/skills/<id>/SKILL.md`, or an in-process
  *   default at `plugins/defaults/<dir>/skills/<id>/SKILL.md`, attributed back
  *   to the owning plugin via its `owner` descriptor.
  */
-export type SkillSource =
-  | "bundled"
-  | "managed"
-  | "workspace"
-  | "extra"
-  | "plugin";
+export type SkillSource = "bundled" | "workspace" | "plugin";
 
 export interface SkillSummary {
   id: string;
@@ -123,13 +117,6 @@ export interface SkillSummary {
   avoidWhen?: string[];
   /** Category slug declared in frontmatter, used as a fallback when the skill is not in the Cadet catalog. */
   category?: string;
-  /**
-   * When true, this skill is pinned into the memory-v3 selector's stable-prefix
-   * candidate pool every turn (so the selector can choose it even when no
-   * retrieval lane surfaces it). For cross-cutting capabilities whose relevance
-   * the model must judge, not embedding similarity.
-   */
-  alwaysCandidate?: boolean;
   /** Host operating systems on which this skill may be offered and loaded. */
   platforms?: SkillPlatform[];
   /** Parsed inline command expansion descriptors (`!\`command\``) found in the skill body. */
@@ -183,9 +170,8 @@ export interface SkillToolManifestMeta {
 export function getBundledSkillsDir(): string {
   const dir = import.meta.dir;
 
-  // In compiled Bun binaries, import.meta.dir points into the virtual
-  // /$bunfs/ filesystem where non-JS assets don't exist.  Fall back to
-  // the macOS .app bundle Resources dir or next to the binary.
+  // In compiled Bun binaries import.meta.dir points into the virtual /$bunfs/
+  // filesystem; fall back to the macOS .app Resources dir or next to the binary.
   if (isBunVirtualPath(dir)) {
     const execDir = dirname(process.execPath);
     // macOS .app bundle: binary is in Contents/MacOS/, resources in Contents/Resources/
@@ -214,7 +200,6 @@ export interface ParsedFrontmatter {
   activationHints?: string[];
   avoidWhen?: string[];
   category?: string;
-  alwaysCandidate?: boolean;
   platforms?: SkillPlatform[];
   inlineCommandExpansions?: InlineCommandExpansion[];
 }
@@ -258,8 +243,7 @@ export function parseFrontmatter(
   // metadata is already a parsed object from YAML — validate with Zod schema
   let icon: string | undefined;
   let emoji: string | undefined;
-  let parsedMeta: z.infer<typeof SkillMetadataSchema> | undefined;
-  let cadetMeta: z.infer<typeof CadetMetadataSchema> | undefined;
+  let cadetMeta: Record<string, unknown> | undefined;
 
   const metadataRaw = fields.metadata;
   if (metadataRaw != null) {
@@ -270,34 +254,28 @@ export function parseFrontmatter(
         { skillFilePath },
         "Metadata must be a YAML object, not a string; ignoring metadata field",
       );
-    } else if (typeof metadataRaw === "object") {
+    } else if (isObjectRecord(metadataRaw)) {
       const zodResult = SkillMetadataSchema.safeParse(metadataRaw);
       if (zodResult.success) {
-        parsedMeta = zodResult.data;
+        const parsedMeta = zodResult.data;
         cadetMeta = parsedMeta.cadet;
         icon = parsedMeta.icon;
-        emoji = cadetMeta?.emoji ?? parsedMeta.emoji;
+        emoji = parsedMeta.cadet?.emoji ?? parsedMeta.emoji;
       } else {
-        // Zod validation failed — fall back to raw parsed object so we don't
-        // lose all metadata because of a single bad field value.  We coerce
-        // critical array fields so downstream code that iterates them
-        // (e.g. `.join()`, `for...of`, `.some()`) won't crash.
+        // Zod failed — fall back to raw parsed fields (coercing arrays) so
+        // one bad value doesn't lose the rest of the metadata.
         log.warn(
           { err: zodResult.error, skillFilePath },
           "Metadata failed schema validation; falling back to raw object",
         );
-        const raw = metadataRaw as Record<string, unknown>;
-        parsedMeta = raw;
-        cadetMeta = raw?.cadet as z.infer<typeof CadetMetadataSchema>;
-        if (typeof parsedMeta?.icon === "string") {
-          icon = parsedMeta.icon;
-        }
-        if (cadetMeta && typeof cadetMeta === "object") {
-          emoji =
-            typeof cadetMeta.emoji === "string" ? cadetMeta.emoji : undefined;
-        }
-        if (!emoji && typeof parsedMeta?.emoji === "string") {
-          emoji = parsedMeta.emoji;
+        const rawCadetMeta = metadataRaw.cadet;
+        cadetMeta = isObjectRecord(rawCadetMeta) ? rawCadetMeta : undefined;
+        icon =
+          typeof metadataRaw.icon === "string" ? metadataRaw.icon : undefined;
+        emoji =
+          typeof cadetMeta?.emoji === "string" ? cadetMeta.emoji : undefined;
+        if (!emoji && typeof metadataRaw.emoji === "string") {
+          emoji = metadataRaw.emoji;
         }
       }
     }
@@ -330,11 +308,6 @@ export function parseFrontmatter(
       ? cadetMeta.category.trim()
       : undefined;
 
-  const alwaysCandidate =
-    typeof cadetMeta?.["always-candidate"] === "boolean"
-      ? cadetMeta["always-candidate"]
-      : undefined;
-
   const platforms = normalizeSkillPlatforms(cadetMeta?.platforms);
 
   const strippedBody = stripCommentLines(body);
@@ -360,7 +333,6 @@ export function parseFrontmatter(
     activationHints,
     avoidWhen,
     category,
-    alwaysCandidate,
     platforms,
     inlineCommandExpansions,
   };
@@ -514,7 +486,6 @@ function readSkillFromDirectory(
       activationHints: parsed.activationHints,
       avoidWhen: parsed.avoidWhen,
       category: parsed.category,
-      alwaysCandidate: parsed.alwaysCandidate,
       platforms: parsed.platforms,
       inlineCommandExpansions: parsed.inlineCommandExpansions,
     };
@@ -570,7 +541,6 @@ function readBundledSkillFromDirectory(
       activationHints: parsed.activationHints,
       avoidWhen: parsed.avoidWhen,
       category: parsed.category,
-      alwaysCandidate: parsed.alwaysCandidate,
       platforms: parsed.platforms,
       inlineCommandExpansions: parsed.inlineCommandExpansions,
     };
@@ -636,7 +606,6 @@ function loadBundledSkills(): SkillSummary[] {
       activationHints: skill.activationHints,
       avoidWhen: skill.avoidWhen,
       category: skill.category,
-      alwaysCandidate: skill.alwaysCandidate,
       platforms: skill.platforms,
       inlineCommandExpansions: skill.inlineCommandExpansions,
     });
@@ -748,8 +717,8 @@ export function discoverDefaultPluginResidentSkills(
  * Default-plugin skills sit BELOW installed-plugin skills: an installed plugin
  * shipping a skill of the same id shadows the default one, so a user can
  * replace a first-party skill by installing a plugin that redefines it, the
- * same direction as the catalog's overall extra → bundled → plugin → managed →
- * workspace ordering. Shadowed defaults are dropped here rather than left for
+ * same direction as the catalog's overall bundled → plugin → workspace
+ * ordering. Shadowed defaults are dropped here rather than left for
  * the catalog's first-wins `seenIds` pass, which would otherwise let whichever
  * group is emitted first win.
  *
@@ -810,11 +779,8 @@ function discoverInstalledPluginResidentSkills(): SkillSummary[] {
     }
     const pluginDir = join(pluginsDir, entry.name);
 
-    // A directory under `plugins/` with no supported manifest is not a plugin the
-    // runtime can load, so its skills are never surfaced. This is an easy
-    // footgun — a plugin dropped in without its manifest looks installed but
-    // silently contributes nothing — so warn loudly with the path rather than
-    // skipping in silence, to make the misconfiguration diagnosable.
+    // A plugin dir with no loadable manifest looks installed but silently
+    // contributes nothing — warn loudly so the misconfiguration is diagnosable.
     if (!hasPluginManifest(pluginDir)) {
       log.warn(
         { pluginDir },
@@ -823,21 +789,14 @@ function discoverInstalledPluginResidentSkills(): SkillSummary[] {
       continue;
     }
 
-    // Honor the `.disabled` sentinel the runtime plugin scan checks
-    // (`plugins/mtime-cache.ts`): a disabled plugin contributes no hooks or
-    // tools, so its resident skills must not be loadable either.
+    // A disabled plugin contributes no hooks or tools, so its resident
+    // skills must not be loadable either.
     if (existsSync(join(pluginDir, ".disabled"))) {
       continue;
     }
 
-    // Mirror the plugin loader: a directory contributes its resident skills
-    // when it carries a loadable manifest (parseable `package.json` with a
-    // non-empty `name`). The manifest `name` need not equal the directory name
-    // — the loader imposes no such match — so a plugin installed under a
-    // marketplace slug or GitHub path leaf that differs from its `package.json`
-    // `name` still surfaces its skills, matching the hooks and tools the
-    // runtime already loads from it. A parseable manifest still rejects staging
-    // dirs and malformed clones the loader would itself refuse.
+    // Mirror the plugin loader's manifest gate, so a plugin surfaces exactly
+    // the skills the runtime already loads hooks/tools from.
     if (!hasLoadablePluginManifest(pluginDir)) {
       continue;
     }
@@ -870,7 +829,7 @@ function discoverInstalledPluginResidentSkills(): SkillSummary[] {
  * restriction, so the input is returned unchanged (all globally-enabled
  * plugins apply). When a set is given, a plugin-contributed skill
  * (`owner.kind === "plugin"`) survives only if its owning plugin id is in the
- * set; non-plugin skills (bundled/managed/workspace/extra) are always retained.
+ * set; non-plugin skills (bundled/workspace) are always retained.
  *
  * Pure: returns the same array reference when there is no restriction, and a
  * filtered copy otherwise, so callers can pass a cached catalog without
@@ -912,94 +871,19 @@ function skillSummaryFromDefinition(
     activationHints: skill.activationHints,
     avoidWhen: skill.avoidWhen,
     category: skill.category,
-    alwaysCandidate: skill.alwaysCandidate,
     platforms: skill.platforms,
     inlineCommandExpansions: skill.inlineCommandExpansions,
   };
 }
 
-export function loadSkillCatalog(
-  workspaceSkillsDir?: string,
-  extraDirs?: string[],
-): SkillSummary[] {
+export function loadSkillCatalog(): SkillSummary[] {
   const catalog: SkillSummary[] = [];
   const seenIds = new Set<string>();
 
-  // Load extra directories first (lowest precedence, before bundled)
-  if (extraDirs) {
-    for (const dir of extraDirs) {
-      if (!existsSync(dir)) {
-        continue;
-      }
-      const dirs = discoverSkillDirectories(dir);
-      for (const directory of dirs) {
-        const skillFilePath = join(directory, "SKILL.md");
-        if (!existsSync(skillFilePath)) {
-          continue;
-        }
-
-        try {
-          const stat = statSync(skillFilePath);
-          if (!stat.isFile()) {
-            continue;
-          }
-
-          const content = readFileSync(skillFilePath, "utf-8");
-          const parsed = parseFrontmatter(content, skillFilePath);
-          if (!parsed) {
-            continue;
-          }
-
-          const id = basename(directory);
-          if (seenIds.has(id)) {
-            log.warn(
-              { id, directory },
-              "Skipping duplicate skill id from extraDirs",
-            );
-            continue;
-          }
-
-          seenIds.add(id);
-          catalog.push({
-            id,
-            name: parsed.name,
-            displayName: parsed.displayName ?? parsed.name,
-            description: parsed.description,
-            directoryPath: directory,
-            skillFilePath,
-            emoji: parsed.emoji,
-
-            source: "extra",
-            toolManifest: detectToolManifest(directory),
-            includes: parsed.includes,
-            activationHints: parsed.activationHints,
-            avoidWhen: parsed.avoidWhen,
-            category: parsed.category,
-            alwaysCandidate: parsed.alwaysCandidate,
-            platforms: parsed.platforms,
-            inlineCommandExpansions: parsed.inlineCommandExpansions,
-          });
-        } catch (err) {
-          log.warn({ err, directory }, "Failed to read skill from extraDirs");
-        }
-      }
-    }
-  }
-
-  // Load bundled skills (override extraDirs skills with same ID)
+  // Load bundled skills first
   const bundledSkills = loadBundledSkills();
   for (const skill of bundledSkills) {
     if (seenIds.has(skill.id)) {
-      // Bundled wins over extraDirs
-      const existingIndex = catalog.findIndex((s) => s.id === skill.id);
-      if (existingIndex !== -1 && catalog[existingIndex].source === "extra") {
-        log.info(
-          { id: skill.id, directory: skill.directoryPath },
-          "Bundled skill overrides extraDirs skill",
-        );
-        catalog[existingIndex] = skill;
-        continue;
-      }
       log.warn(
         { id: skill.id, directory: skill.directoryPath },
         "Skipping duplicate bundled skill id",
@@ -1010,24 +894,16 @@ export function loadSkillCatalog(
     catalog.push(skill);
   }
 
-  // Discover skills shipped on disk inside plugins, in-process defaults and
-  // installed plugins alike. They sit above bundled/extra but below managed and
-  // workspace so a user-authored filesystem skill can override a
-  // plugin-provided skill by declaring the same id under
-  // `$CADET_WORKSPACE_DIR/skills/`. Precedence *within* the plugin source
-  // (installed over default) is resolved by the discovery pass.
+  // Plugin skills sit above bundled but below workspace: a user skill under
+  // $CADET_WORKSPACE_DIR/skills/ can override a plugin-provided id.
   const pluginSkills = discoverPluginResidentSkills();
   for (const skill of pluginSkills) {
     if (seenIds.has(skill.id)) {
       const existingIndex = catalog.findIndex((s) => s.id === skill.id);
-      if (
-        existingIndex !== -1 &&
-        (catalog[existingIndex].source === "bundled" ||
-          catalog[existingIndex].source === "extra")
-      ) {
+      if (existingIndex !== -1 && catalog[existingIndex].source === "bundled") {
         log.info(
           { id: skill.id, pluginName: skill.owner?.id },
-          "Plugin skill overrides bundled/extra skill",
+          "Plugin skill overrides bundled skill",
         );
         catalog[existingIndex] = skill;
         continue;
@@ -1042,109 +918,42 @@ export function loadSkillCatalog(
     catalog.push(skill);
   }
 
-  // Load managed (user) skills, which take precedence over bundled skills with the same ID
+  // Load workspace skills last, so they override bundled and plugin skills
+  // with the same id (user filesystem skills always win).
   const skillsDir = getWorkspaceSkillsDir();
-  const directories = discoverSkillDirectories(skillsDir);
+  if (existsSync(skillsDir)) {
+    const directories = discoverSkillDirectories(skillsDir);
 
-  for (const directory of directories) {
-    const skill = readSkillFromDirectory(directory, skillsDir, "managed");
-    if (!skill) {
-      continue;
-    }
-
-    if (seenIds.has(skill.id)) {
-      // If the existing entry is bundled, extra, or plugin-contributed, the
-      // user skill overrides it. Only another `managed` or `workspace` entry
-      // (already at or above managed precedence) is treated as a true
-      // duplicate.
-      const existingIndex = catalog.findIndex((s) => s.id === skill.id);
-      if (
-        existingIndex !== -1 &&
-        (catalog[existingIndex].bundled ||
-          catalog[existingIndex].source === "extra" ||
-          catalog[existingIndex].source === "plugin")
-      ) {
-        log.info(
-          {
-            id: skill.id,
-            directory,
-            overriding: catalog[existingIndex].source,
-          },
-          "User skill overrides existing catalog entry",
-        );
-        catalog[existingIndex] = skillSummaryFromDefinition(skill, "managed");
-        continue;
-      }
-      log.warn({ id: skill.id, directory }, "Skipping duplicate skill id");
-      continue;
-    }
-
-    seenIds.add(skill.id);
-    catalog.push(skillSummaryFromDefinition(skill, "managed"));
-  }
-
-  // Load workspace skills with highest precedence
-  if (workspaceSkillsDir && existsSync(workspaceSkillsDir)) {
-    const workspaceDirs = discoverSkillDirectories(workspaceSkillsDir);
-
-    for (const directory of workspaceDirs) {
-      const skillFilePath = join(directory, "SKILL.md");
-      if (!existsSync(skillFilePath)) {
+    for (const directory of directories) {
+      const skill = readSkillFromDirectory(directory, skillsDir, "workspace");
+      if (!skill) {
         continue;
       }
 
-      try {
-        const stat = statSync(skillFilePath);
-        if (!stat.isFile()) {
+      if (seenIds.has(skill.id)) {
+        // The user skill overrides any existing entry (bundled or plugin).
+        const existingIndex = catalog.findIndex((s) => s.id === skill.id);
+        if (existingIndex !== -1) {
+          log.info(
+            {
+              id: skill.id,
+              directory,
+              overriding: catalog[existingIndex].source,
+            },
+            "User skill overrides existing catalog entry",
+          );
+          catalog[existingIndex] = skillSummaryFromDefinition(
+            skill,
+            "workspace",
+          );
           continue;
         }
-
-        const content = readFileSync(skillFilePath, "utf-8");
-        const parsed = parseFrontmatter(content, skillFilePath);
-        if (!parsed) {
-          continue;
-        }
-
-        const id = basename(directory);
-        const workspaceSkill: SkillSummary = {
-          id,
-          name: parsed.name,
-          displayName: parsed.displayName ?? parsed.name,
-          description: parsed.description,
-          directoryPath: directory,
-          skillFilePath,
-          icon: parsed.icon,
-          emoji: parsed.emoji,
-
-          source: "workspace",
-          toolManifest: detectToolManifest(directory),
-          includes: parsed.includes,
-          activationHints: parsed.activationHints,
-          avoidWhen: parsed.avoidWhen,
-          category: parsed.category,
-          alwaysCandidate: parsed.alwaysCandidate,
-          platforms: parsed.platforms,
-          inlineCommandExpansions: parsed.inlineCommandExpansions,
-        };
-
-        if (seenIds.has(id)) {
-          // Workspace skills override any existing skill
-          const existingIndex = catalog.findIndex((s) => s.id === id);
-          if (existingIndex !== -1) {
-            log.info(
-              { id, directory },
-              "Workspace skill overrides existing skill",
-            );
-            catalog[existingIndex] = workspaceSkill;
-            continue;
-          }
-        }
-
-        seenIds.add(id);
-        catalog.push(workspaceSkill);
-      } catch (err) {
-        log.warn({ err, directory }, "Failed to read workspace skill");
+        log.warn({ id: skill.id, directory }, "Skipping duplicate skill id");
+        continue;
       }
+
+      seenIds.add(skill.id);
+      catalog.push(skillSummaryFromDefinition(skill, "workspace"));
     }
   }
 
@@ -1193,7 +1002,7 @@ export function listReferenceFiles(directoryPath: string): string | null {
       return null;
     }
 
-    const entries = readdirSync(refsDir, { recursive: true }) as string[];
+    const entries = readdirSync(refsDir, { recursive: true, encoding: "utf8" });
     const mdFiles = entries
       .filter((f) => f.toLowerCase().endsWith(".md"))
       .filter((f) => {
@@ -1240,9 +1049,8 @@ function loadSkillDefinition(skill: SkillSummary): SkillLookupResult {
   if (skill.bundled) {
     loaded = readBundledSkillFromDirectory(skill.directoryPath);
   } else if (skill.source === "workspace" || skill.source === "plugin") {
-    // Workspace and plugin-resident skills live outside
-    // $CADET_WORKSPACE_DIR/skills, so use the skill's parent directory as the
-    // root to avoid the isOutsideSkillsRoot rejection.
+    // Not under $CADET_WORKSPACE_DIR/skills — use the skill's own parent as
+    // the root to avoid the isOutsideSkillsRoot rejection.
     loaded = readSkillFromDirectory(
       skill.directoryPath,
       dirname(skill.directoryPath),
@@ -1266,11 +1074,8 @@ function loadSkillDefinition(skill: SkillSummary): SkillLookupResult {
     "{workspaceDir}",
     getWorkspaceDirDisplay(),
   );
-  // Re-parse inline command expansions after placeholder substitution.
-  // The initial parse (during SKILL.md parsing) produces byte offsets against
-  // the pre-substitution body. Since {baseDir} and {workspaceDir} replacements
-  // change the body length, those offsets become stale. Re-parsing ensures the
-  // offsets match the final body that renderInlineCommands will operate on.
+  // Re-parse inline commands after placeholder substitution: the first
+  // parse's byte offsets went stale once the body length changed.
   if (
     loaded.inlineCommandExpansions &&
     loaded.inlineCommandExpansions.length > 0
@@ -1283,10 +1088,7 @@ function loadSkillDefinition(skill: SkillSummary): SkillLookupResult {
   return { skill: loaded };
 }
 
-export function resolveSkillSelector(
-  selector: string,
-  workspaceSkillsDir?: string,
-): SkillSelectorResult {
+export function resolveSkillSelector(selector: string): SkillSelectorResult {
   const needle = selector.trim();
   if (!needle) {
     return {
@@ -1295,7 +1097,7 @@ export function resolveSkillSelector(
     };
   }
 
-  const catalog = loadSkillCatalog(workspaceSkillsDir);
+  const catalog = loadSkillCatalog();
   if (catalog.length === 0) {
     return {
       error: `No skills are available. Add skill directories under ${getWorkspaceDirDisplay()}/skills/.`,
@@ -1345,11 +1147,8 @@ export function resolveSkillSelector(
   };
 }
 
-export function loadSkillBySelector(
-  selector: string,
-  workspaceSkillsDir?: string,
-): SkillLookupResult {
-  const resolved = resolveSkillSelector(selector, workspaceSkillsDir);
+export function loadSkillBySelector(selector: string): SkillLookupResult {
+  const resolved = resolveSkillSelector(selector);
   if (!resolved.skill) {
     return {
       error: resolved.error ?? "Failed to resolve skill selector.",

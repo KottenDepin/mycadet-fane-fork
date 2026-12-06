@@ -22,12 +22,19 @@ import type {
   OAuthClientProvider,
   OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
-import type {
-  OAuthClientInformationMixed,
-  OAuthClientMetadata,
-  OAuthTokens,
+import {
+  OAuthClientInformationFullSchema,
+  type OAuthClientInformationMixed,
+  OAuthClientInformationSchema,
+  type OAuthClientMetadata,
+  OAuthMetadataSchema,
+  OAuthProtectedResourceMetadataSchema,
+  type OAuthTokens,
+  OAuthTokensSchema,
+  OpenIdProviderDiscoveryMetadataSchema,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { buildMcpOAuthClientMetadata } from "@mycadet/service-contracts/mcp-oauth";
+import { z } from "zod";
 
 import { getCloudAssistantId } from "../config/env.js";
 import { getAssistantName } from "../daemon/identity-helpers.js";
@@ -47,6 +54,15 @@ import {
   workspaceMcpOAuthCredentialTarget,
 } from "./credential-target.js";
 
+const oauthDiscoveryStateSchema = z.looseObject({
+  authorizationServerUrl: z.string(),
+  authorizationServerMetadata: z
+    .union([OpenIdProviderDiscoveryMetadataSchema, OAuthMetadataSchema])
+    .optional(),
+  resourceMetadata: OAuthProtectedResourceMetadataSchema.optional(),
+  resourceMetadataUrl: z.string().optional(),
+});
+
 const log = getLogger("mcp-oauth");
 
 /**
@@ -56,11 +72,19 @@ const log = getLogger("mcp-oauth");
  * redirect URIs, so reusing it after either changes is invalid. Recording both
  * avoids selecting the client again on every connection attempt.
  */
-interface ClientRegistrationBinding {
-  issuer: string | null;
-  redirectUri: string;
-  clientMetadataUrl?: string;
-}
+const clientRegistrationBindingSchema = z.object({
+  issuer: z.string().nullable(),
+  redirectUri: z.string(),
+  clientMetadataUrl: z.string().optional(),
+});
+type ClientRegistrationBinding = z.infer<
+  typeof clientRegistrationBindingSchema
+>;
+
+const clientInformationSchema = z.union([
+  OAuthClientInformationFullSchema.loose(),
+  OAuthClientInformationSchema.loose(),
+]);
 
 export interface McpOAuthCallbackResult {
   /** Resolves with the authorization code when the callback is received. */
@@ -162,7 +186,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       return undefined;
     }
     try {
-      return JSON.parse(raw) as OAuthTokens;
+      return OAuthTokensSchema.loose().parse(JSON.parse(raw));
     } catch {
       log.warn(
         { serverId: this.serverId },
@@ -186,7 +210,9 @@ export class McpOAuthProvider implements OAuthClientProvider {
       );
       if (previous) {
         try {
-          const parsed = JSON.parse(previous) as OAuthTokens;
+          const parsed = OAuthTokensSchema.pick({ refresh_token: true }).parse(
+            JSON.parse(previous),
+          );
           if (parsed.refresh_token) {
             toPersist = { ...tokens, refresh_token: parsed.refresh_token };
           }
@@ -261,7 +287,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
     let info: OAuthClientInformationMixed;
     try {
-      info = JSON.parse(raw) as OAuthClientInformationMixed;
+      info = clientInformationSchema.parse(JSON.parse(raw));
     } catch {
       log.warn(
         { serverId: this.serverId },
@@ -355,7 +381,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
     let binding: ClientRegistrationBinding;
     try {
-      binding = JSON.parse(raw) as ClientRegistrationBinding;
+      binding = clientRegistrationBindingSchema.parse(JSON.parse(raw));
     } catch {
       return "stored binding is unreadable";
     }
@@ -433,7 +459,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       return undefined;
     }
     try {
-      return JSON.parse(raw) as OAuthDiscoveryState;
+      return oauthDiscoveryStateSchema.parse(JSON.parse(raw));
     } catch {
       return undefined;
     }

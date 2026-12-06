@@ -56,7 +56,31 @@ function isPlainObject(value: object): boolean {
   return prototype === Object.prototype || prototype === null;
 }
 
-function cloneHookValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+function cloneHookValue<T extends object>(value: T): T {
+  if (!isPlainObject(value) || isPluginLogger(value)) {
+    return value;
+  }
+
+  // The top-level spread keeps the hook context's shape. Clone the values
+  // through the same cycle-aware walk used for its nested containers.
+  const copy = { ...value };
+  const seen = new WeakMap<object, unknown>([[value, copy]]);
+  for (const key of Reflect.ownKeys(value)) {
+    const source = Object.hasOwn(copy, key) ? copy : value;
+    Object.defineProperty(copy, key, {
+      value: cloneHookData(Reflect.get(source, key), seen),
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+  return copy;
+}
+
+function cloneHookData(
+  value: unknown,
+  seen: WeakMap<object, unknown>,
+): unknown {
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -66,38 +90,38 @@ function cloneHookValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
 
   const existing = seen.get(value);
   if (existing !== undefined) {
-    return existing as T;
+    return existing;
   }
 
   if (Array.isArray(value)) {
     const copy: unknown[] = [];
     seen.set(value, copy);
     for (const item of value) {
-      copy.push(cloneHookValue(item, seen));
+      copy.push(cloneHookData(item, seen));
     }
-    return copy as T;
+    return copy;
   }
 
   if (value instanceof Date) {
-    return new Date(value.getTime()) as T;
+    return new Date(value.getTime());
   }
 
   if (value instanceof Map) {
     const copy = new Map();
     seen.set(value, copy);
     for (const [key, mapValue] of value) {
-      copy.set(cloneHookValue(key, seen), cloneHookValue(mapValue, seen));
+      copy.set(cloneHookData(key, seen), cloneHookData(mapValue, seen));
     }
-    return copy as T;
+    return copy;
   }
 
   if (value instanceof Set) {
     const copy = new Set();
     seen.set(value, copy);
     for (const item of value) {
-      copy.add(cloneHookValue(item, seen));
+      copy.add(cloneHookData(item, seen));
     }
-    return copy as T;
+    return copy;
   }
 
   if (!isPlainObject(value)) {
@@ -107,12 +131,10 @@ function cloneHookValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
   const copy: Record<PropertyKey, unknown> = {};
   seen.set(value, copy);
   for (const key of Reflect.ownKeys(value)) {
-    copy[key] = cloneHookValue(
-      (value as Record<PropertyKey, unknown>)[key],
-      seen,
-    );
+    const property: unknown = Reflect.get(value, key);
+    copy[key] = cloneHookData(property, seen);
   }
-  return copy as T;
+  return copy;
 }
 
 // ─── Hook output sanitization ────────────────────────────────────────────────
@@ -238,9 +260,8 @@ function findHookOutputIssues<TInput extends object>(
   // `.optional()` lets an absent field skip validation, but it also lets a
   // hook REPLACE a required field with an explicit `undefined` — which the
   // loop would then fold back and dereference. Reject present-but-undefined.
-  const rec = ctx as Record<string, unknown>;
   for (const key of Object.keys(schema.shape)) {
-    if (key in rec && rec[key] === undefined) {
+    if (key in ctx && getObjectProperty(ctx, key) === undefined) {
       issues.push(`${key}: replaced with undefined`);
     }
   }
@@ -394,6 +415,6 @@ export async function runHook<TInput extends object>(
 
 /** A string-valued field off a hook context, when it carries one. */
 function extractStringField(ctx: unknown, field: string): string | undefined {
-  const value = (ctx as Record<string, unknown> | null)?.[field];
+  const value = getObjectProperty(ctx, field);
   return typeof value === "string" ? value : undefined;
 }

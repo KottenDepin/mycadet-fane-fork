@@ -138,8 +138,9 @@ export async function runAuthenticatedRequest(params: {
   clientId?: string;
   diagnosticsHint: string;
   cmd: Command;
+  exitProcess?: (code: number) => void;
 }): Promise<void> {
-  const { providerKey, url, opts, cmd } = params;
+  const { providerKey, url, opts, cmd, exitProcess = process.exit } = params;
   const jsonMode = shouldOutputJson(cmd);
 
   // The command exits itself, once its last write on either stream has
@@ -158,7 +159,7 @@ export async function runAuthenticatedRequest(params: {
   const exit = (): void => {
     exitRequested = true;
     if (stderrInFlight === 0) {
-      process.exit(Number(process.exitCode ?? 0));
+      exitProcess(Number(process.exitCode ?? 0));
     }
   };
 
@@ -241,18 +242,9 @@ export async function runAuthenticatedRequest(params: {
       await import("../../../runtime/routes/oauth-commands-routes.js");
     const { RouteError } = await import("../../../runtime/routes/errors.js");
 
-    let result: {
-      ok: boolean;
-      status: number;
-      headers: Record<string, string>;
-      body: unknown;
-      bodyEncoding?: "base64";
-      hint?: string;
-      account?: string | null;
-      accountWarning?: string;
-    };
+    let result: Awaited<ReturnType<typeof handleRequest>>;
     try {
-      result = (await handleRequest({ body })) as typeof result;
+      result = await handleRequest({ body });
     } catch (err) {
       if (err instanceof RouteError) {
         // A structured route failure (unknown provider, no connection) is
@@ -334,7 +326,10 @@ export async function runAuthenticatedRequest(params: {
 // Command registration
 // ---------------------------------------------------------------------------
 
-export function registerRequestCommand(oauth: Command): void {
+export function registerRequestCommand(
+  oauth: Command,
+  exitProcess?: (code: number) => void,
+): void {
   attachRequestOptions(
     subcommand(oauth, "request").requiredOption(
       "--provider <key>",
@@ -361,6 +356,7 @@ export function registerRequestCommand(oauth: Command): void {
           clientId: opts.clientId,
           diagnosticsHint: `For provider diagnostics, run 'assistant oauth providers get ${opts.provider}'.`,
           cmd,
+          exitProcess,
         });
       },
     );

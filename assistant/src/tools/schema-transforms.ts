@@ -72,6 +72,10 @@ export function withActivityProperty(
   };
 }
 
+type RawToolDefinition = Omit<ToolDefinition, "input_schema"> & {
+  input_schema?: unknown;
+};
+
 /**
  * Injects an `activity` string property into each tool definition's input
  * schema, unless the tool is in the skip set, already has an activity field,
@@ -82,23 +86,31 @@ export function withActivityProperty(
  */
 export function injectActivityField(
   definitions: ToolDefinition[],
+  skip?: Set<string>,
+): ToolDefinition[];
+export function injectActivityField(
+  definitions: RawToolDefinition[],
+  skip?: Set<string>,
+): RawToolDefinition[];
+export function injectActivityField(
+  definitions: RawToolDefinition[],
   skip: Set<string> = ACTIVITY_SKIP_SET,
-): ToolDefinition[] {
+): RawToolDefinition[] {
   return definitions.map((def) => {
     if (skip.has(def.name)) {
       return def;
     }
 
-    const schema = def.input_schema as Record<string, unknown> | undefined;
+    const schema = def.input_schema;
     if (
       !isObjectRecord(schema) ||
       schema.type !== "object" ||
-      !schema.properties
+      !isObjectRecord(schema.properties)
     ) {
       return def;
     }
 
-    const properties = schema.properties as Record<string, unknown>;
+    const properties = schema.properties;
 
     if (schemaDefinesProperty(schema, "activity")) {
       // Activity is already defined somewhere in the schema (top-level properties
@@ -156,11 +168,7 @@ export function schemaDefinesProperty(
   }
 
   // Check direct properties
-  if (
-    s.properties &&
-    typeof s.properties === "object" &&
-    propertyName in (s.properties as Record<string, unknown>)
-  ) {
+  if (isObjectRecord(s.properties) && propertyName in s.properties) {
     return true;
   }
 
@@ -198,9 +206,15 @@ export function schemaDefinesProperty(
  */
 export function stripActivityField(
   definitions: ToolDefinition[],
-): ToolDefinition[] {
+): ToolDefinition[];
+export function stripActivityField(
+  definitions: RawToolDefinition[],
+): RawToolDefinition[];
+export function stripActivityField(
+  definitions: RawToolDefinition[],
+): RawToolDefinition[] {
   return definitions.map((def) => {
-    const schema = def.input_schema as Record<string, unknown> | undefined;
+    const schema = def.input_schema;
     if (
       !isObjectRecord(schema) ||
       schema.type !== "object" ||

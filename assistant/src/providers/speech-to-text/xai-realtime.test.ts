@@ -36,7 +36,7 @@ class MockWebSocket {
   closeCode?: number;
   closeReason?: string;
 
-  private listeners = new Map<WsEventType, WsListener[]>();
+  private listeners = new Map<string, WsListener[]>();
 
   addEventListener(type: WsEventType, listener: WsListener): void {
     const list = this.listeners.get(type) ?? [];
@@ -45,11 +45,11 @@ class MockWebSocket {
   }
 
   removeEventListener(type: string, listener: unknown): void {
-    const list = this.listeners.get(type as WsEventType);
+    const list = this.listeners.get(type);
     if (!list) {
       return;
     }
-    const idx = list.indexOf(listener as WsListener);
+    const idx = list.findIndex((entry) => entry === listener);
     if (idx !== -1) {
       list.splice(idx, 1);
     }
@@ -164,11 +164,13 @@ describe("XAIRealtimeTranscriber", () => {
 
     // Replace global WebSocket with a factory that returns our mock.
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(
           _url: string,
           _options?: { headers?: Record<string, string> },
         ) {
+          super();
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },
@@ -210,13 +212,15 @@ describe("XAIRealtimeTranscriber", () => {
     let capturedOptions: { headers?: Record<string, string> } | undefined;
     const origWs = globalThis.WebSocket;
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(
           url: string,
           options?: { headers?: Record<string, string> },
         ) {
+          super();
           capturedUrl = url;
           capturedOptions = options;
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },
@@ -355,9 +359,11 @@ describe("XAIRealtimeTranscriber", () => {
     let capturedUrl: string | undefined;
     const origWs = globalThis.WebSocket;
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(url: string) {
+          super();
           capturedUrl = url;
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },
@@ -505,11 +511,13 @@ describe("XAIRealtimeTranscriber", () => {
     // this.ws.
     mockWs = new MockWebSocket();
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(
           _url: string,
           _options?: { headers?: Record<string, string> },
         ) {
+          super();
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },
@@ -546,11 +554,13 @@ describe("XAIRealtimeTranscriber", () => {
     // Second attempt — instance must be reusable AND fully functional.
     mockWs = new MockWebSocket();
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(
           _url: string,
           _options?: { headers?: Record<string, string> },
         ) {
+          super();
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },
@@ -602,11 +612,13 @@ describe("XAIRealtimeTranscriber", () => {
     // Retry and confirm the session is fully functional.
     mockWs = new MockWebSocket();
     installMockWebSocket(
-      class {
+      class extends MockWebSocket {
         constructor(
           _url: string,
           _options?: { headers?: Record<string, string> },
         ) {
+          super();
+          Object.setPrototypeOf(mockWs, new.target.prototype);
           return mockWs;
         }
       },

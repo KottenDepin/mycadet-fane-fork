@@ -11,11 +11,10 @@ import {
   APPROVAL_COPY_SYSTEM_PROMPT,
   APPROVAL_COPY_TIMEOUT_MS,
   buildGenerationPrompt,
-  getFallbackMessage,
+  composeApprovalMessage,
   includesRequiredKeywords,
 } from "../runtime/approval-message-composer.js";
 import type {
-  ApprovalConversationDisposition,
   ApprovalConversationGenerator,
   ApprovalConversationResult,
 } from "../runtime/http-types.js";
@@ -68,11 +67,7 @@ const APPROVAL_CONVERSATION_TOOL_SCHEMA = {
   },
 };
 
-const VALID_DISPOSITIONS: ReadonlySet<string> = new Set([
-  "keep_pending",
-  "approve_once",
-  "reject",
-]);
+const VALID_DISPOSITIONS = ["keep_pending", "approve_once", "reject"] as const;
 
 /**
  * Create the daemon-owned approval copy generator that resolves providers
@@ -99,7 +94,7 @@ export function createApprovalCopyGenerator(): ApprovalCopyGenerator {
     const provider = wrapWithCallSiteRouting(baseProvider, config);
 
     const fallbackText =
-      options.fallbackText?.trim() || getFallbackMessage(context);
+      options.fallbackText?.trim() || composeApprovalMessage(context);
     const requiredKeywords = options.requiredKeywords
       ?.map((kw) => kw.trim())
       .filter((kw) => kw.length > 0);
@@ -202,12 +197,11 @@ export function createApprovalConversationGenerator(): ApprovalConversationGener
     const input = toolUseBlock.input;
 
     // Strict validation of the structured output
-    const disposition = input.disposition;
-    if (
-      typeof disposition !== "string" ||
-      !VALID_DISPOSITIONS.has(disposition)
-    ) {
-      throw new Error(`Invalid disposition: ${String(disposition)}`);
+    const disposition = VALID_DISPOSITIONS.find(
+      (candidate) => candidate === input.disposition,
+    );
+    if (disposition === undefined) {
+      throw new Error(`Invalid disposition: ${String(input.disposition)}`);
     }
 
     const replyText = input.replyText;
@@ -221,7 +215,7 @@ export function createApprovalConversationGenerator(): ApprovalConversationGener
     }
 
     const result: ApprovalConversationResult = {
-      disposition: disposition as ApprovalConversationDisposition,
+      disposition,
       replyText: replyText.trim(),
     };
     if (typeof targetRequestId === "string" && targetRequestId.length > 0) {

@@ -9,6 +9,7 @@ import type { WorkflowsConfig } from "../config/schemas/workflows.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import { getSqlite } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
+import { finalizeTool } from "../tools/tool-defaults.js";
 import type { ResolvedCapabilities } from "./capabilities.js";
 import {
   executeWorkflow,
@@ -164,14 +165,14 @@ describe("extractWorkflowMeta", () => {
   test("rejects a computed meta without executing it (no host eval)", () => {
     // A function call in the literal must NOT run in the host process — it
     // simply fails to JSON-parse and is rejected.
-    (globalThis as Record<string, unknown>).__pwned = false;
+    Reflect.set(globalThis, "__pwned", false);
     expect(() =>
       extractWorkflowMeta(
         `export const meta = { name: (((globalThis).__pwned = true), "n"), description: "d" };`,
       ),
     ).toThrow();
     expect(globalThis).toHaveProperty("__pwned", false);
-    delete (globalThis as Record<string, unknown>).__pwned;
+    Reflect.deleteProperty(globalThis, "__pwned");
   });
 });
 
@@ -702,7 +703,14 @@ describe("executeWorkflow — schema vs tool leaf tool forwarding", () => {
   // A non-empty capability set, mirroring a real run (which always carries the
   // read-only baseline). The engine must forward these tools ONLY to tool leaves.
   const toolsCapabilities: ResolvedCapabilities = {
-    tools: [{ name: "file_read" } as ResolvedCapabilities["tools"][number]],
+    tools: [
+      finalizeTool({
+        name: "file_read",
+        description: "Read a file",
+        input_schema: { type: "object", properties: {} },
+        execute: async () => ({ content: "", isError: false }),
+      }),
+    ],
     hostFunctions: [],
     persona: false,
   };

@@ -1,5 +1,10 @@
 import { isActiveAssistant, readLockfile } from "../lockfile";
-import { pairingCancel, pairingPoll, pairingStart } from "../pair";
+import {
+  pairingCancel,
+  pairingPoll,
+  pairingStart,
+  registerImportedPairing,
+} from "../pair";
 import { runDevicesList, runDevicesRevoke } from "../devices";
 import { readLockfileAssistantAvatar } from "../avatar";
 import { hatchAssistant, HatchAssistantParamsSchema } from "./hatch";
@@ -12,6 +17,12 @@ import { runListRoute } from "./list";
 import { findAssistant } from "./lookup";
 import { retireAssistant } from "./retire";
 import { runUsernameAvailableRoute } from "./profile";
+import {
+  runAssistantAdminAccessRoute,
+  runAssistantBackupCreateRoute,
+  runAssistantBackupsListRoute,
+  runAssistantBackupRestoreRoute,
+} from "./management";
 import {
   runDoctorHistoryListRoute,
   runDoctorHistoryRetrieveRoute,
@@ -416,9 +427,17 @@ async function runPairingPollRoute(
       intervalSeconds: result.intervalSeconds,
     });
   }
-  // Pairing never defines or saves a lockfile entry — imports create
-  // entries; pairs pair with a defined one. The exchange's identity facts
-  // go back to the page; creating the entry is the import's burden.
+  // The exchange's credentials never reach the renderer, so the import's
+  // registration step is the serving host's burden too: the entry lands
+  // here, through the same encoding the CLI's import saves, before the
+  // page hears `imported`.
+  const registered = registerImportedPairing(result);
+  if (!registered.ok) {
+    return json(
+      { ok: false, reason: "import", error: registered.error },
+      registered.status,
+    );
+  }
   return json({
     ok: true,
     status: "imported",
@@ -786,6 +805,26 @@ export const OPERATOR_ROUTES: readonly OperatorRoute[] = [
     method: "GET",
     pattern: scopedAssistant(/^avatar\/get$/),
     run: runAvatarRoute,
+  },
+  {
+    method: "GET",
+    pattern: scopedAssistant(/^backups$/),
+    run: runAssistantBackupsListRoute,
+  },
+  {
+    method: "POST",
+    pattern: scopedAssistant(/^backups$/),
+    run: runAssistantBackupCreateRoute,
+  },
+  {
+    method: "POST",
+    pattern: scopedAssistant(/^backups\/[^\/?#]+\/restore$/),
+    run: runAssistantBackupRestoreRoute,
+  },
+  {
+    method: "PATCH",
+    pattern: scopedAssistant(/^admin-access$/),
+    run: runAssistantAdminAccessRoute,
   },
   // Channel webhooks: the tunnel fronts the serving hosts only and the
   // gateway owns webhook ingress (gateway-only mode), so the subtree rides

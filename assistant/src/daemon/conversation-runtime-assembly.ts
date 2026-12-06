@@ -18,7 +18,7 @@ import {
   resolveAppDir,
   resolveAppSource,
 } from "../apps/app-store.js";
-import { parseInterfaceId } from "../channels/types.js";
+import { parseChannelId, parseInterfaceId } from "../channels/types.js";
 import { resolveDefaultProfileForProvider } from "../config/default-profile-catalog.js";
 import { resolveCallSiteConfig } from "../config/llm-resolver.js";
 import { getConfig } from "../config/loader.js";
@@ -107,7 +107,7 @@ import {
   resolveSightKeepLatestFrames,
   stripAgedSightFrames,
 } from "./conversation-sight-frames.js";
-import { SurfaceShowPair } from "./conversation-surface-state.js";
+import type { SurfaceStateEntry } from "./conversation-surface-state.js";
 import { canonicalizeTimeZone, formatTurnTimestamp } from "./date-context.js";
 import { filterMessagesForUntrustedActor } from "./message-provenance.js";
 import type { TrustContext } from "./trust-context-types.js";
@@ -346,7 +346,7 @@ interface ActiveSurfaceContext {
 export function buildActiveSurfaceContext(params: {
   currentActiveSurfaceId: string | undefined;
   currentPage: string | undefined;
-  surfaceState: ReadonlyMap<string, SurfaceShowPair>;
+  surfaceState: ReadonlyMap<string, SurfaceStateEntry>;
 }): ActiveSurfaceContext | null {
   const { currentActiveSurfaceId, currentPage, surfaceState } = params;
   if (!currentActiveSurfaceId) {
@@ -361,11 +361,11 @@ export function buildActiveSurfaceContext(params: {
   const data = stored.data;
   const activeSurface: ActiveSurfaceContext = {
     surfaceId: currentActiveSurfaceId,
-    html: data.html,
+    html: typeof data.html === "string" ? data.html : "",
     currentPage,
   };
 
-  if (data.appId) {
+  if (typeof data.appId === "string" && data.appId) {
     const app = getApp(data.appId);
     if (app) {
       activeSurface.appId = app.id;
@@ -2312,9 +2312,7 @@ function fallbackTurnTrust(
   channelCapabilities: ChannelCapabilities | null,
 ): TrustContext {
   return {
-    sourceChannel: channelCapabilities?.channel
-      ? (channelCapabilities.channel as TrustContext["sourceChannel"])
-      : "cadet",
+    sourceChannel: parseChannelId(channelCapabilities?.channel) ?? "cadet",
     trustClass: "unknown",
   };
 }
@@ -2807,7 +2805,7 @@ export async function applyRuntimeInjections(
       }
     }
     if (!options.reinjection) {
-      (commit as () => void)();
+      commit();
     }
   }
 

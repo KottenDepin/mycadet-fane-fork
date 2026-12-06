@@ -299,4 +299,53 @@ describe("client-identity", () => {
     expect(headers["x-cadet-browser-family"]).toBe("chrome");
     expect(headers["x-cadet-browser-version"]).toBe("126");
   });
+
+  test("an embedded desktop shell honestly registers as its shell", async () => {
+    const original = window.__CADET_CONFIG__;
+    window.__CADET_CONFIG__ = { interfaceId: "windows", assistantId: "42" };
+    try {
+      const mod = await freshImport();
+      const headers = mod.getClientRegistrationHeaders();
+
+      // The client always reports what it is — the shared assistant UI
+      // embedded in the windows shell registers as "windows" (the daemon
+      // derives capabilities from it server-side, and host tool requests
+      // that land here forward to the shell over IPC). The turn body
+      // carries the same id.
+      expect(headers["X-Cadet-Interface-Id"]).toBe("windows");
+      expect(mod.getClientInterfaceId()).toBe("windows");
+    } finally {
+      window.__CADET_CONFIG__ = original;
+    }
+  });
+
+  test("a foreign injected interface falls back to web", async () => {
+    const original = window.__CADET_CONFIG__;
+    window.__CADET_CONFIG__ = { interfaceId: "toaster", assistantId: "42" };
+    try {
+      const mod = await freshImport();
+      expect(mod.getClientInterfaceId()).toBe("web");
+      expect(mod.getClientRegistrationHeaders()["X-Cadet-Interface-Id"]).toBe(
+        "web",
+      );
+    } finally {
+      window.__CADET_CONFIG__ = original;
+    }
+  });
+
+  test("linux, macos, and mobile shells register the same way", async () => {
+    for (const id of ["linux", "macos", "ios", "android", "cli"] as const) {
+      const original = window.__CADET_CONFIG__;
+      window.__CADET_CONFIG__ = { interfaceId: id, assistantId: "42" };
+      try {
+        const mod = await freshImport();
+        expect(mod.getClientInterfaceId()).toBe(id);
+        expect(mod.getClientRegistrationHeaders()["X-Cadet-Interface-Id"]).toBe(
+          id,
+        );
+      } finally {
+        window.__CADET_CONFIG__ = original;
+      }
+    }
+  });
 });

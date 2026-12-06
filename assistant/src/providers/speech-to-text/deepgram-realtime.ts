@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 /**
  * Deepgram realtime streaming STT adapter.
  *
@@ -33,6 +35,7 @@ import type {
   StreamingTranscriber,
   SttStreamServerEvent,
 } from "../../stt/types.js";
+import { openBunWebSocket } from "../../util/bun-websocket.js";
 import { baseLanguageSubtag } from "../../util/language-subtag.js";
 import { getLogger } from "../../util/logger.js";
 import { getObjectProperty, isObjectRecord } from "../../util/object.js";
@@ -281,6 +284,42 @@ interface DeepgramStreamResponse {
   start?: number;
 }
 
+const transcriptFrameSchema = z.object({
+  type: z.string().optional(),
+  is_final: z.boolean().optional(),
+  speech_final: z.boolean().optional(),
+  from_finalize: z.boolean().optional(),
+  start: z.number().optional(),
+  duration: z.number().optional(),
+  channel: z
+    .object({
+      languages: z.array(z.string()).optional(),
+      alternatives: z
+        .array(
+          z.object({
+            transcript: z.string().optional(),
+            confidence: z.number().optional(),
+            speaker: z.number().optional(),
+            languages: z.array(z.string()).optional(),
+            words: z
+              .array(
+                z.object({
+                  word: z.string().optional(),
+                  confidence: z.number().optional(),
+                  speaker: z.number().optional(),
+                  start: z.number().optional(),
+                  end: z.number().optional(),
+                  language: z.string().optional(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
+}) satisfies z.ZodType<DeepgramStreamResponse>;
+
 // ---------------------------------------------------------------------------
 // Minimal WebSocket interface
 // ---------------------------------------------------------------------------
@@ -292,7 +331,7 @@ interface DeepgramStreamResponse {
 interface WsLike {
   readonly readyState: number;
   readonly bufferedAmount: number;
-  send(data: string | ArrayBufferLike | ArrayBuffer | Uint8Array): void;
+  send(data: string | Uint8Array<ArrayBuffer>): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: "open", listener: () => void): void;
   addEventListener(
@@ -304,7 +343,6 @@ interface WsLike {
     type: "message",
     listener: (ev: { data: unknown }) => void,
   ): void;
-  removeEventListener(type: string, listener: unknown): void;
 }
 
 const WS_OPEN = 1;
@@ -663,22 +701,11 @@ export class DeepgramRealtimeTranscriber implements StreamingTranscriber {
    * custom headers, unlike the browser WebSocket API.
    */
   private createWebSocket(url: string): WsLike {
-    const WebSocketCtor = (
-      globalThis as unknown as {
-        WebSocket: new (
-          url: string,
-          options?: { headers?: Record<string, string> },
-        ) => WsLike;
-      }
-    ).WebSocket;
-    if (typeof WebSocketCtor !== "function") {
-      throw new Error("global WebSocket is not available in this runtime");
-    }
     // Query auth carries the key in the URL instead (see buildWebSocketUrl).
     if (this.queryAuth) {
-      return new WebSocketCtor(url);
+      return openBunWebSocket(url);
     }
-    return new WebSocketCtor(url, {
+    return openBunWebSocket(url, {
       headers: {
         Authorization: `Token ${this.apiKey}`,
       },
@@ -726,21 +753,24 @@ export class DeepgramRealtimeTranscriber implements StreamingTranscriber {
       return;
     }
 
-    let frame: DeepgramStreamResponse;
+    let decoded: unknown;
     try {
-      frame = JSON.parse(raw) as DeepgramStreamResponse;
+      decoded = JSON.parse(raw);
     } catch {
       log.debug("Dropped non-JSON Deepgram frame");
       return;
     }
 
-    if (!isObjectRecord(frame)) {
+    if (!isObjectRecord(decoded)) {
       return;
     }
 
     // Deepgram uses `type: "Results"` for transcript frames.
-    if (frame.type === "Results") {
-      this.handleTranscriptFrame(frame);
+    if (decoded.type === "Results") {
+      const result = transcriptFrameSchema.safeParse(decoded);
+      if (result.success) {
+        this.handleTranscriptFrame(result.data);
+      }
       return;
     }
 
@@ -748,7 +778,7 @@ export class DeepgramRealtimeTranscriber implements StreamingTranscriber {
     // it confirms the previous is_final segment is a natural boundary.
     // In utterance-boundary mode it flushes any withheld segments; in
     // pass-through mode finals were already emitted on is_final=true.
-    if (frame.type === "UtteranceEnd") {
+    if (decoded.type === "UtteranceEnd") {
       log.debug("Received UtteranceEnd signal");
       this.flushPendingUtterance();
       return;
@@ -757,7 +787,7 @@ export class DeepgramRealtimeTranscriber implements StreamingTranscriber {
     // Metadata and other frame types are informational for this adapter;
     // surface them to a wrapping adapter that may care (e.g. relay control
     // frames).
-    this.onUnhandledFrame?.(frame);
+    this.onUnhandledFrame?.(decoded);
   }
 
   /**

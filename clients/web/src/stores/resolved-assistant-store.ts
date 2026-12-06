@@ -45,11 +45,7 @@ interface ResolvedAssistantActions {
 const useResolvedAssistantStoreBase = create<
   ResolvedAssistantState & ResolvedAssistantActions
 >()((set) => ({
-  // The boot id: whatever the serving host stamped into the injected
-  // config — read regardless of which host serves it, since the stamp is
-  // the truth everywhere. A host fronting no assistant (the cloud SPA's
-  // account surfaces) leaves the shell for the projection to replace.
-  assistantId: readInjectedConfig()?.assistantId ?? "",
+  assistantId: readInjectedConfig().assistantId,
   setAssistantId: (assistantId) => set({ assistantId }),
   resetAssistant: () => set({ assistantId: "" }),
 }));
@@ -69,7 +65,7 @@ function nonEmptyString(value: string | undefined): string | undefined {
 
 /** Name the shell injected at boot, when the config carries one. */
 export function getAssistantName(): string | undefined {
-  return nonEmptyString(readInjectedConfig()?.assistantName);
+  return nonEmptyString(readInjectedConfig().assistantName);
 }
 
 /** Live persona name when hydrated, else the name the shell injected. */

@@ -157,7 +157,10 @@ function handleMcpAuthStatus({
   | { status: "pending"; auth_url: string }
   | { status: "complete" }
   | { status: "error"; error: string } {
-  const { serverId } = pathParams as { serverId: string };
+  const serverId = pathParams?.serverId;
+  if (!serverId) {
+    return { status: "error", error: "Missing server ID" };
+  }
   const serverConfig = readEffectiveMcpConfig(loadWorkspaceMcpConfig()).servers[
     serverId
   ];
@@ -252,13 +255,23 @@ function detectAuthType(headers: Record<string, string>): "bearer" | "api-key" {
   return "api-key";
 }
 
+function transportWithoutHeaders(
+  transport: McpServerConfig["transport"],
+): McpServerEntry["transport"] {
+  const safeTransport = { ...transport };
+  if ("headers" in safeTransport) {
+    delete safeTransport.headers;
+  }
+  return safeTransport;
+}
+
 async function handleMcpList(_args: {
   body?: Record<string, unknown>;
 }): Promise<{ servers: McpServerEntry[] }> {
   const servers = loadWorkspaceMcpConfig().servers;
-  const configEntries = (
-    Object.entries(servers) as [string, McpServerConfig][]
-  ).filter(([, config]) => config && typeof config === "object");
+  const configEntries = Object.entries(servers).filter(
+    ([, config]) => config && typeof config === "object",
+  );
   const manager = getMcpServerManager();
 
   const workspaceEntries: McpServerEntry[] = await Promise.all(
@@ -294,13 +307,12 @@ async function handleMcpList(_args: {
           : undefined;
 
       // Strip headers from transport, never return secrets
-      const { headers: _stripped, ...safeTransport } =
-        config.transport as Record<string, unknown>;
+      const safeTransport = transportWithoutHeaders(config.transport);
 
       return {
         id,
         status,
-        transport: safeTransport as McpServerEntry["transport"],
+        transport: safeTransport,
         hasOAuth,
         hasStaticAuth,
         authType,
@@ -359,8 +371,7 @@ async function listPluginServerEntries(
         return false;
       })
       .map(async (server) => {
-        const { headers: _stripped, ...safeTransport } = server.config
-          .transport as Record<string, unknown>;
+        const safeTransport = transportWithoutHeaders(server.config.transport);
         let hasOAuth = false;
         const credentialTarget = resolveMcpOAuthCredentialTarget(
           server.id,
@@ -382,7 +393,7 @@ async function listPluginServerEntries(
             manager.getServerState(server.id, "plugin") === "connected"
               ? "connected"
               : PLUGIN_SERVER_STATUS,
-          transport: safeTransport as McpServerEntry["transport"],
+          transport: safeTransport,
           hasOAuth,
           hasStaticAuth: false,
           authType: "none" as const,
@@ -466,7 +477,7 @@ async function handleMcpUpdate({
   }
 
   if (headers !== undefined) {
-    const transport = server.transport as Record<string, unknown> | undefined;
+    const transport: Record<string, unknown> | undefined = server.transport;
     if (
       transport &&
       (transport.type === "sse" || transport.type === "streamable-http")

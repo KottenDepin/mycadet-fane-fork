@@ -1,7 +1,9 @@
 package ai.mycadet.android;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.http.SslError;
 import android.os.Bundle;
 import android.os.Handler;
@@ -43,6 +45,17 @@ public class MainActivity extends BridgeActivity {
      */
     private static final String CHOOSER_ROUTE_PATH = "select-assistant?noAutoSkip=1";
 
+    /**
+     * The route a first launch opens. A brand-new install has no session and
+     * no assistant, so the assistant entry only bounces an unauthenticated
+     * shell to the pair page — a dead end that assumes a self-hosted host
+     * printing pairing codes. The welcome front door is the real start.
+     */
+    private static final String FIRST_LAUNCH_ROUTE_PATH = "account/onboarding/welcome";
+
+    /** SharedPreferences key marking a launch that is not the first. */
+    private static final String HAS_LAUNCHED_KEY = "has_launched_before";
+
     private static ConnectDeepLink recreationConnect;
     private static String recreationRoutePath;
     private static volatile boolean activityResumed;
@@ -50,7 +63,9 @@ public class MainActivity extends BridgeActivity {
     private final Handler launchScreenHandler = new Handler(Looper.getMainLooper());
     private AlertDialog unreachableDialog;
     private AlertDialog connectConfirmDialog;
-    private URI effectiveServer;
+    // Package-private: the same-origin planes (SameOriginForwarder,
+    // CadetNativeHttpPlugin) read it for the control-plane base.
+    URI effectiveServer;
     private URI pendingAppLink;
     private ConnectDeepLink pendingConnect;
     private boolean pendingNewChat;
@@ -59,6 +74,7 @@ public class MainActivity extends BridgeActivity {
     private boolean launchScreenAttached;
     private boolean launchScreenReady;
     private SafeWebChromeClient webChromeClient;
+    private SameOriginForwarder sameOriginForwarder;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -115,12 +131,17 @@ public class MainActivity extends BridgeActivity {
             if (bridge != null) {
                 webChromeClient = new SafeWebChromeClient(bridge);
                 bridge.getWebView().setWebChromeClient(webChromeClient);
+                sameOriginForwarder = new SameOriginForwarder(bridge, this);
                 bridge.setWebViewClient(new SelfHostedWebViewClient(bridge, this));
             }
         });
         NativeFailureGuard.run("Unable to deliver the Android app link", this::deliverPendingAppLink);
         NativeFailureGuard.run("Unable to deliver the Android connect launch", this::deliverPendingConnect);
         NativeFailureGuard.run("Unable to deliver the Android new chat launch", this::deliverPendingNewChat);
+        NativeFailureGuard.run(
+            "Unable to deliver the Android first launch welcome",
+            this::deliverFirstLaunchWelcome
+        );
         NativeFailureGuard.run("Unable to deliver the Android route launch", this::deliverPendingRoute);
     }
 
@@ -150,6 +171,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SafePushNotificationsPlugin.class);
         registerPlugin(LockfilePlugin.class);
         registerPlugin(AndroidSenderNotificationPlugin.class);
+        registerPlugin(CadetNativeHttpPlugin.class);
         super.load();
     }
 
@@ -562,6 +584,38 @@ public class MainActivity extends BridgeActivity {
         return path;
     }
 
+    /**
+     * A first launch opens the welcome front door instead of the assistant
+     * entry: a brand-new install has no session and no assistant, so the
+     * entry only bounces an unauthenticated shell to the pair page. Deep
+     * links own the first paint when present, and a configured self-hosted
+     * origin keeps the entry (its gateway's account-route fallback is not a
+     * given), so this only loads on the baked cloud boot. The flag flips on
+     * the first read, so every later launch keeps the current boot.
+     */
+    private void deliverFirstLaunchWelcome() {
+        SharedPreferences preferences = getSharedPreferences(
+            SelfHostedServer.PREFERENCES_NAME,
+            Context.MODE_PRIVATE
+        );
+        boolean hasLaunched = preferences.getBoolean(HAS_LAUNCHED_KEY, false);
+        preferences.edit().putBoolean(HAS_LAUNCHED_KEY, true).apply();
+        if (
+            hasLaunched || effectiveServer != null || bridge == null
+                || bridge.getWebView() == null || bridge.getServerUrl() == null
+                || pendingConnect != null || pendingAppLink != null
+        ) {
+            return;
+        }
+        String route = SelfHostedServer.appRoute(
+            bridge.getServerUrl(),
+            FIRST_LAUNCH_ROUTE_PATH
+        );
+        if (route != null) {
+            bridge.getWebView().loadUrl(route);
+        }
+    }
+
     private static synchronized void setRecreationRoutePath(String path) {
         recreationRoutePath = path;
     }
@@ -600,7 +654,35 @@ public class MainActivity extends BridgeActivity {
             activity.scheduleLaunchScreenFallback(LAUNCH_SCREEN_TIMEOUT_MS);
             mainFrameUrl = url;
             mainFrameFailed = false;
+            injectSameOriginHttpPatch(view);
             super.onPageStarted(view, url, favicon);
+        }
+
+        /**
+         * The same-origin contract's forward arms: the local server would
+         * answer every one of these with the SPA fallback (or miss the
+         * mount entirely), so the forwarder gets first refusal and only
+         * what it declines falls through to the stock asset server.
+         */
+        @Override
+        public WebResourceResponse shouldInterceptRequest(
+            WebView view,
+            WebResourceRequest request
+        ) {
+            if (activity.sameOriginForwarder != null) {
+                WebResourceResponse forwarded = activity.sameOriginForwarder.intercept(request);
+                if (forwarded != null) {
+                    return forwarded;
+                }
+            }
+            return super.shouldInterceptRequest(view, request);
+        }
+
+        private void injectSameOriginHttpPatch(WebView view) {
+            String patch = SameOriginHttpPatch.load(bridge.getConfig(), activity);
+            if (!patch.isEmpty()) {
+                view.evaluateJavascript(patch, null);
+            }
         }
 
         @Override
@@ -613,6 +695,7 @@ public class MainActivity extends BridgeActivity {
                 activity.finishPendingConnect(url);
                 activity.scheduleLaunchScreenFallback(LAUNCH_SCREEN_LOAD_FALLBACK_MS);
             }
+            injectSameOriginHttpPatch(view);
         }
 
         @Override

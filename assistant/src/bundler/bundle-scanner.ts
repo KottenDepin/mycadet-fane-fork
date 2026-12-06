@@ -4,8 +4,9 @@
  * Validates zip bundles before they are opened, returning structured results
  * with block-level (reject) and warn-level (flag) findings.
  */
-
 import JSZip from "jszip";
+
+import { parseJsonRecord } from "../util/json.js";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -91,14 +92,11 @@ export async function scanBundle(zipPath: string): Promise<ScanResult> {
     fileData.byteLength,
     findings,
   );
-  if (manifest) {
-    await scanHtmlEntry(zip, manifest.entry as string, findings);
+  const entryName =
+    typeof manifest?.entry === "string" ? manifest.entry : undefined;
+  if (entryName !== undefined) {
+    await scanHtmlEntry(zip, entryName, findings);
   }
-  const entryName = manifest
-    ? typeof manifest.entry === "string"
-      ? manifest.entry
-      : undefined
-    : undefined;
   await scanAssets(zip, findings, entryName);
 
   const passed = !findings.some((f) => f.level === "block");
@@ -212,7 +210,7 @@ async function scanArchiveStructure(
   let manifest: Record<string, unknown>;
   try {
     const manifestText = await manifestFile.async("text");
-    manifest = JSON.parse(manifestText) as Record<string, unknown>;
+    manifest = parseJsonRecord(manifestText);
   } catch {
     findings.push({
       category: "archive",

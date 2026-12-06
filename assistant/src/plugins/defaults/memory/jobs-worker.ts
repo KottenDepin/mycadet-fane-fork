@@ -1157,7 +1157,7 @@ function enqueueSubstrateMaintenanceJobs(
   const consolidateEntry = {
     key: GRAPH_MAINTENANCE_CHECKPOINTS.memoryV2Consolidate,
     intervalMs: tuning.consolidation_interval_hours * 60 * 60 * 1000,
-    jobType: "memory_v2_consolidate" as MemoryJobType,
+    jobType: "memory_v2_consolidate" as const,
   };
 
   const lastRun = parseInt(
@@ -1338,7 +1338,7 @@ function enqueueV1MaintenanceJobs(
       intervalMs: filingConfig.intervalMs,
       jobType: "pkb_filing",
       enabled: filingConfig.enabled,
-      hasWork: () => hasPkbBufferContent(),
+      hasWork: hasPkbBufferContent,
     },
     {
       key: GRAPH_MAINTENANCE_CHECKPOINTS.pkbCompaction,

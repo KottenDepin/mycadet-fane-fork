@@ -186,8 +186,10 @@ export class UserRouteDispatcher {
     request: Request,
   ): Promise<Response> {
     const mod = await this.loadModule(filePath, routesDir);
-    const method = request.method as HttpMethod;
-    const handler = mod.handlers[method];
+    const method = HTTP_METHODS.find(
+      (candidate) => candidate === request.method,
+    );
+    const handler = method === undefined ? undefined : mod.handlers[method];
 
     if (!handler) {
       const allowed = HTTP_METHODS.filter((m) => m in mod.handlers);
@@ -241,9 +243,14 @@ export class UserRouteDispatcher {
       for (const [name, value] of result.headers) {
         responseHeaders.append(name, value);
       }
-      // `Uint8Array` is a valid body at runtime; the cast placates the DOM lib's
-      // `Uint8Array<ArrayBuffer>` vs `ArrayBufferLike` generic mismatch.
-      return new Response(result.body as BodyInit | null, {
+      const bytes = result.body;
+      const responseBody =
+        bytes === null
+          ? null
+          : bytes.buffer instanceof ArrayBuffer
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : bytes.slice();
+      return new Response(responseBody, {
         status: result.status,
         headers: responseHeaders,
       });
@@ -297,8 +304,15 @@ export class UserRouteDispatcher {
 
     const handlers: Partial<Record<HttpMethod, RouteHandler>> = {};
     for (const method of HTTP_METHODS) {
-      if (typeof mod[method] === "function") {
-        handlers[method] = mod[method] as RouteHandler;
+      const handler = mod[method];
+      if (typeof handler === "function") {
+        handlers[method] = async (req, ctx) => {
+          const response: unknown = await handler(req, ctx);
+          if (!(response instanceof Response)) {
+            throw new TypeError("Route handler must return a Response");
+          }
+          return response;
+        };
       }
     }
 

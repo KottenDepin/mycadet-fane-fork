@@ -30,7 +30,7 @@ import { AssistantError, ErrorCode } from "../util/errors.js";
 import { getLogger } from "../util/logger.js";
 import { prepareComputerUseObservation } from "./computer-use-observation.js";
 import { resolveHostCuTarget } from "./host-cu-target.js";
-import { bestEffortModeSessionTracking } from "./mode-session-tracking.js";
+import { resolveHostToolResult } from "./host-tool-result.js";
 
 const log = getLogger("host-cu-proxy");
 
@@ -326,7 +326,6 @@ export class HostCuProxy {
     signal?: AbortSignal,
     targetClientId?: string,
     sourceActorPrincipalId?: string,
-    onValidatedDispatch?: () => void,
   ): Promise<ToolExecutionResult> {
     if (signal?.aborted) {
       return Promise.resolve({
@@ -398,9 +397,6 @@ export class HostCuProxy {
         isError: true,
       });
     }
-    bestEffortModeSessionTracking("computer admission", () =>
-      onValidatedDispatch?.(),
-    );
     const scopedObservation = hasCaptureTarget(input);
     if (scopedObservation) {
       this._previousAXTree = undefined;
@@ -487,7 +483,7 @@ export class HostCuProxy {
           targetClientId: resolvedTargetClientId,
           sourceActorPrincipalId,
         }),
-        rpcResolve: resolve as (v: unknown) => void,
+        rpcResolve: (value) => resolveHostToolResult(value, resolve),
         rpcReject: reject,
         timer,
         detachAbort,
@@ -853,7 +849,7 @@ export class HostCuProxy {
                 : {}),
             },
             conversationId,
-            { targetClientId: entry.targetClientId as string | undefined },
+            { targetClientId: entry.targetClientId },
           );
         }
       } catch {

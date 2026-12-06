@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { supportsForcedToolChoiceWithThinking } from "@mycadet/shared/providers/llm-catalog";
 import OpenAI from "openai";
 import { z } from "zod";
 
@@ -22,7 +23,6 @@ import {
   mediaSourceByteLength,
   resolveMediaReferences,
 } from "../media-resolve.js";
-import { supportsForcedToolChoiceWithThinking } from "../model-catalog.js";
 import { PLACEHOLDER_EMPTY_TURN } from "../placeholder-sentinels.js";
 import { recordProviderRequestDiagnostics } from "../request-diagnostics.js";
 import { createStreamTimeout } from "../stream-timeout.js";
@@ -238,8 +238,7 @@ export interface OpenAIChatCompletionsProviderOptions {
 const log = getLogger("chat-completions");
 
 /** Wire-level reasoning_effort values. The OpenAI SDK type doesn't include
- *  `"max"`, but Fireworks accepts it for DeepSeek V4; the assignment to
- *  `params.reasoning_effort` casts through this union. */
+ *  `"max"`, but Fireworks accepts it for DeepSeek V4. */
 export type ReasoningEffortWire =
   | "none"
   | "low"
@@ -247,6 +246,15 @@ export type ReasoningEffortWire =
   | "high"
   | "xhigh"
   | "max";
+
+type ChatCompletionsWireParams = Omit<
+  OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+  "reasoning_effort"
+> & {
+  reasoning_effort?:
+    | OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming["reasoning_effort"]
+    | "max";
+};
 
 const REASONING_EFFORT_RANK: Record<ReasoningEffortWire, number> = {
   none: 0,
@@ -407,9 +415,10 @@ function carriesReasoningOptOut(params: unknown): boolean {
 }
 
 function stripReasoningParams(params: unknown): void {
-  const p = params as Record<string, unknown>;
-  delete p.reasoning_effort;
-  delete p.reasoning;
+  if (params !== null && typeof params === "object") {
+    Reflect.deleteProperty(params, "reasoning_effort");
+    Reflect.deleteProperty(params, "reasoning");
+  }
 }
 
 /**
@@ -509,15 +518,14 @@ type AssistantReasoningExtras = {
 
 function assistantReasoningExtras(
   msg: OpenAI.Chat.Completions.ChatCompletionMessageParam,
-): AssistantReasoningExtras | null {
+): (AssistantReasoningExtras & { role: "assistant" }) | null {
   if (msg.role !== "assistant") {
     return null;
   }
   // The wire may carry reasoning fields the SDK's assistant-message type lags
   // on; callers mutate through this view (strip/backfill), so it must alias
   // msg rather than a zod copy.
-  return msg as OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam &
-    AssistantReasoningExtras;
+  return msg;
 }
 
 function paramsMessages(
@@ -746,6 +754,8 @@ function flattenContentPartsToStrings(params: unknown): boolean {
   return flattened;
 }
 
+const RESPONSE_TEXT_PART = z.object({ text: z.string() }).loose();
+
 /**
  * Newer Mistral models (mistral-large-latest / large-4) return assistant
  * content as typed blocks — OpenAI's content-part shape,
@@ -753,7 +763,9 @@ function flattenContentPartsToStrings(params: unknown): boolean {
  * string, so concatenating a delta straight onto the running text yields
  * "[object Object]" while the HTTP 200 keeps health checks green. Join the
  * text of every part; non-text parts contribute nothing here (tool calls
- * arrive via `delta.tool_calls`, reasoning via the reasoning fields).
+ * arrive via `delta.tool_calls`, reasoning via the reasoning fields). The
+ * part check is per-part on purpose: one alien part in the array (a typed
+ * block of another kind) must not poison the text parts around it.
  */
 function textFromResponseContent(content: unknown): string | null {
   if (typeof content === "string") {
@@ -762,12 +774,8 @@ function textFromResponseContent(content: unknown): string | null {
   if (!Array.isArray(content)) {
     return null;
   }
-  const textPart = z.object({ text: z.string() }).loose();
   const joined = content
-    .map((part) => {
-      const parsed = textPart.safeParse(part);
-      return parsed.success ? parsed.data.text : "";
-    })
+    .map((part) => RESPONSE_TEXT_PART.safeParse(part).data?.text ?? "")
     .join("");
   return joined.length > 0 ? joined : null;
 }
@@ -783,7 +791,7 @@ type OpenAICompatRetryKind =
 
 function classifyOpenAICompatRetry(
   error: unknown,
-  params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+  params: ChatCompletionsWireParams,
   thoughtSignaturesByCallId: ReadonlyMap<string, string>,
 ): { kind: OpenAICompatRetryKind; message: string; apply: () => void } | null {
   if (isReasoningOptOutRejection(error, params)) {
@@ -902,7 +910,7 @@ const OPENAI_SUPPORTED_IMAGE_TYPES = new Set([
  * out on the wire.
  */
 function inspectableChatCompletionsRequest(
-  params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+  params: ChatCompletionsWireParams,
 ): unknown {
   if (!params.logit_bias) {
     return params;
@@ -1019,14 +1027,13 @@ export class OpenAIChatCompletionsProvider implements Provider {
         model_id: modelOverride ?? this.model,
       });
 
-      const params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming =
-        {
-          model: modelOverride ?? this.model,
-          messages: openaiMessages,
-          stream: true as const,
-          stream_options: { include_usage: true },
-          ...this.buildExtraCreateParams(options),
-        };
+      const params: ChatCompletionsWireParams = {
+        model: modelOverride ?? this.model,
+        messages: openaiMessages,
+        stream: true as const,
+        stream_options: { include_usage: true },
+        ...this.buildExtraCreateParams(options),
+      };
 
       if (maxTokens) {
         params[this.resolveOutputTokenLimitField(modelOverride ?? this.model)] =
@@ -1073,8 +1080,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
         const snapped = supported
           ? snapReasoningEffortToSupported(clamped, supported)
           : clamped;
-        params.reasoning_effort =
-          snapped as OpenAI.Chat.Completions.ChatCompletionCreateParams["reasoning_effort"];
+        params.reasoning_effort = snapped;
       }
 
       const offeredToolNames = new Set((tools ?? []).map((t) => t.name));
@@ -1082,7 +1088,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
 
       if (tools && tools.length > 0) {
         params.tools = tools.map((t) => {
-          let parameters = t.input_schema as OpenAI.FunctionParameters;
+          let parameters: OpenAI.FunctionParameters = { ...t.input_schema };
           if (this.coerceObjectArgsToJsonString) {
             const coerced = coerceObjectParamsToJsonString(t.input_schema);
             parameters = coerced.parameters;
@@ -1279,7 +1285,14 @@ export class OpenAIChatCompletionsProvider implements Provider {
           // Snapshot after extra-body merge and any in-place compat retries
           // so inspector rows match the params that actually went on the wire.
           inspectableRequest = inspectableChatCompletionsRequest(params);
-          return this.client.chat.completions.create(params, {
+          const { reasoning_effort: effortOnWire, ...rest } = params;
+          const sdkParams =
+            effortOnWire === undefined || effortOnWire === "max"
+              ? rest
+              : { ...rest, reasoning_effort: effortOnWire };
+          return this.client.chat.completions.create(sdkParams, {
+            // Use the SDK's explicit request-body option for the Fireworks extension.
+            ...(effortOnWire === "max" ? { body: params } : {}),
             signal: timeoutSignal,
             ...(Object.keys(requestHeaders).length > 0
               ? { headers: requestHeaders }
@@ -1983,11 +1996,11 @@ export class OpenAIChatCompletionsProvider implements Provider {
       }
     }
 
-    const result: OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam =
-      {
-        role: "assistant",
-        content: textParts.length > 0 ? textParts.join("") : null,
-      };
+    const result: OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam &
+      AssistantReasoningExtras = {
+      role: "assistant",
+      content: textParts.length > 0 ? textParts.join("") : null,
+    };
 
     if (toolCalls.length > 0) {
       applyGemini3UnsignedToolCallFallback(toolCalls, model);
@@ -1999,12 +2012,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
     // does not reject an extra key. Empty-field presence for DeepSeek is a
     // one-shot retry, not the default serialization.
     if (reasoningParts.length > 0 && this.assistantReasoningField) {
-      (
-        result as OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam & {
-          reasoning?: string;
-          reasoning_content?: string;
-        }
-      )[this.assistantReasoningField] = reasoningParts.join("");
+      result[this.assistantReasoningField] = reasoningParts.join("");
     }
 
     // An assistant message must carry `content` or `tool_calls`. A turn with

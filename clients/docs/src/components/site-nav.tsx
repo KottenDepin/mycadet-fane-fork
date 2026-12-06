@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Ellipsis } from "lucide-react";
 
 import { navItems } from "@/lib/nav-items";
+import { logoSrc } from "@/lib/environment-brand";
 
 /**
  * Ported from mycadet-cloud's SiteNav. The session-aware account CTA
@@ -16,12 +17,7 @@ export function SiteNav() {
     <header className="nav">
       <div className="nav-brand">
         <Link href="/" aria-label="Cadet home">
-          <Image
-            src="/docs/mycadet-logo.svg"
-            alt="Cadet logo"
-            width={32}
-            height={32}
-          />
+          <Image src={logoSrc()} alt="Cadet logo" width={32} height={32} />
         </Link>
       </div>
       <nav className="nav-links">

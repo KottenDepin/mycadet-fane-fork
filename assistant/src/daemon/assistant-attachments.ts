@@ -7,11 +7,13 @@
 import { readFileSync, statSync } from "node:fs";
 
 import { isPlaceholderSentinelText } from "../providers/placeholder-sentinels.js";
+import type { ContentBlock } from "../providers/types.js";
 import {
   hostPolicy,
   sandboxPolicy,
 } from "../tools/shared/filesystem/path-policy.js";
 import { getErrorCode } from "../util/error-details.js";
+import { isObjectRecord } from "../util/object.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -768,21 +770,6 @@ export async function resolveDirectives(
 // Tool content block → draft conversion
 // ---------------------------------------------------------------------------
 
-interface ImageBlock {
-  type: "image";
-  source: { type: "base64"; media_type: string; data: string };
-}
-
-interface FileBlock {
-  type: "file";
-  source: {
-    type: "base64";
-    media_type: string;
-    data: string;
-    filename: string;
-  };
-}
-
 /**
  * Derive a human-friendly filename from the tool name that produced the
  * content block. Falls back to "tool-output" for unknown tools.
@@ -822,10 +809,20 @@ export function contentBlocksToDrafts(
   const drafts: AssistantAttachmentDraft[] = [];
 
   for (let i = 0; i < blocks.length; i++) {
-    const b = blocks[i] as Record<string, unknown>;
+    const b = blocks[i];
+    if (!isObjectRecord(b)) {
+      continue;
+    }
     const toolName = toolNames?.get(i);
     if (b.type === "image") {
-      const src = b.source as ImageBlock["source"];
+      const src = b.source;
+      if (
+        !isObjectRecord(src) ||
+        typeof src.data !== "string" ||
+        typeof src.media_type !== "string"
+      ) {
+        continue;
+      }
       const data = src.data;
       const mimeType = src.media_type;
       const title = typeof b._title === "string" ? b._title : undefined;
@@ -838,7 +835,15 @@ export function contentBlocksToDrafts(
         kind: "image",
       });
     } else if (b.type === "file") {
-      const src = b.source as FileBlock["source"];
+      const src = b.source;
+      if (
+        !isObjectRecord(src) ||
+        typeof src.data !== "string" ||
+        typeof src.media_type !== "string" ||
+        typeof src.filename !== "string"
+      ) {
+        continue;
+      }
       const data = src.data;
       const mimeType = src.media_type;
       const filename = src.filename;
@@ -864,11 +869,21 @@ export function contentBlocksToDrafts(
  * Parse directives from assistant content blocks, returning cleaned content
  * (tags stripped) and all accumulated directive requests + warnings.
  */
-export function cleanAssistantContent(content: readonly unknown[]): {
-  cleanedContent: unknown[];
+interface CleanAssistantContentResult<T> {
+  cleanedContent: T[];
   directives: DirectiveRequest[];
   warnings: string[];
-} {
+}
+
+export function cleanAssistantContent(
+  content: readonly ContentBlock[],
+): CleanAssistantContentResult<ContentBlock>;
+export function cleanAssistantContent(
+  content: readonly unknown[],
+): CleanAssistantContentResult<unknown>;
+export function cleanAssistantContent(
+  content: readonly unknown[],
+): CleanAssistantContentResult<unknown> {
   const directives: DirectiveRequest[] = [];
   const warnings: string[] = [];
 
@@ -877,19 +892,21 @@ export function cleanAssistantContent(content: readonly unknown[]): {
       // Drop placeholder sentinel text blocks. These are injected by the
       // Anthropic provider to preserve role alternation in outbound requests
       // and must never be persisted or rendered to users.
-      const b = block as Record<string, unknown>;
-      if (b.type !== "text") {
+      if (!isObjectRecord(block) || block.type !== "text") {
         return true;
       }
-      const text = b.text;
+      const text = block.text;
       return typeof text !== "string" || !isPlaceholderSentinelText(text);
     })
     .map((block) => {
-      const b = block as Record<string, unknown>;
-      if (b.type !== "text") {
+      if (
+        !isObjectRecord(block) ||
+        block.type !== "text" ||
+        typeof block.text !== "string"
+      ) {
         return block;
       }
-      const text = b.text as string;
+      const text = block.text;
 
       // Extract cadet:// markdown links (non-destructive — links stay in text)
       if (text.includes("cadet://")) {
@@ -905,7 +922,7 @@ export function cleanAssistantContent(content: readonly unknown[]): {
       const result = parseDirectives(text);
       directives.push(...result.directiveRequests);
       warnings.push(...result.parseWarnings);
-      return { ...b, text: result.cleanText };
+      return { ...block, text: result.cleanText };
     });
 
   return { cleanedContent, directives, warnings };

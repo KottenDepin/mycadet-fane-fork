@@ -2,7 +2,6 @@
  * ACP session manager — orchestrates ACP agent process lifecycles with
  * concurrency control, permission resolution, and session state tracking.
  */
-
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
@@ -11,6 +10,7 @@ import { eq, inArray } from "drizzle-orm";
 
 import { ACP_CLAUDE_AUTH_REQUIRED_CODE } from "../api/events/acp-auth-required.js";
 import type { AcpSessionUpdateEvent } from "../api/events/acp-session-update.js";
+import { AcpSessionUpdateEventSchema } from "../api/events/acp-session-update.js";
 import type { AssistantEvent } from "../api/index.js";
 import { findConversation } from "../daemon/conversation-registry.js";
 import { SYNC_TAGS } from "../daemon/message-types/sync.js";
@@ -879,7 +879,7 @@ export class AcpSessionManager {
     // performResume, after the slot is reserved.
     const resumePromise = this.performResume(
       acpSessionId,
-      row as ResumableHistoryRow,
+      { ...row, cwd: row.cwd },
       sendToCadet,
     );
     this.pendingResumes.set(acpSessionId, resumePromise);
@@ -980,8 +980,12 @@ export class AcpSessionManager {
       const persisted: unknown = JSON.parse(row.eventLogJson);
       if (Array.isArray(persisted)) {
         for (const update of persisted) {
-          this.appendToBuffer(acpSessionId, update as AcpSessionUpdateEvent);
-          const seq = (update as AcpSessionUpdateEvent)?.seq;
+          const parsed = AcpSessionUpdateEventSchema.safeParse(update);
+          if (!parsed.success) {
+            continue;
+          }
+          this.appendToBuffer(acpSessionId, parsed.data);
+          const seq = parsed.data.seq;
           if (typeof seq === "number" && seq > maxSeq) {
             maxSeq = seq;
           }
@@ -1685,7 +1689,7 @@ export class AcpSessionManager {
               // was: several suites stub `prepare-agent-env` with a partial
               // factory, and a new static import from here would break their
               // module resolution rather than their assertions.
-              await import("./prepare-agent-env.js")
+              await import("./acp-claude-oauth.js")
                 .then((m) =>
                   m.resolvedClaudeCredentialDigest(current.state.agentId),
                 )

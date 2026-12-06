@@ -1,4 +1,5 @@
 import { getLogger } from "../../../util/logger.js";
+import { getObjectProperty } from "../../../util/object.js";
 import {
   buildBrowserWsUrl,
   type DevToolsTarget,
@@ -553,7 +554,7 @@ export class CdpInspectClient implements ScopedCdpClient {
   ): Promise<AttachedSession> {
     let attachResult: unknown;
     try {
-      attachResult = await transport.send<unknown>(
+      attachResult = await transport.send(
         "Target.attachToTarget",
         {
           targetId: target.id,
@@ -597,11 +598,11 @@ export class CdpInspectClient implements ScopedCdpClient {
     return { transport, sessionId, target, version };
   }
 
-  async send<T = unknown>(
+  async send(
     method: string,
     params?: Record<string, unknown>,
     signal?: AbortSignal,
-  ): Promise<T> {
+  ): Promise<unknown> {
     if (this.disposed) {
       throw new CdpError("disposed", "CdpInspectClient already disposed", {
         cdpMethod: method,
@@ -650,10 +651,10 @@ export class CdpInspectClient implements ScopedCdpClient {
     }
 
     try {
-      return (await attached.transport.send<T>(method, params, {
+      return await attached.transport.send(method, params, {
         sessionId: attached.sessionId,
         signal,
-      })) as T;
+      });
     } catch (err) {
       if (signal?.aborted) {
         throw new CdpError("aborted", "Aborted during send", {
@@ -883,11 +884,7 @@ function raceAbort<T>(
  * fork cannot silently send us into an un-typed send loop.
  */
 function extractSessionId(result: unknown): string | null {
-  if (!result || typeof result !== "object") {
-    return null;
-  }
-  const record = result as Record<string, unknown>;
-  const sessionId = record.sessionId;
+  const sessionId = getObjectProperty(result, "sessionId");
   if (typeof sessionId === "string" && sessionId.length > 0) {
     return sessionId;
   }

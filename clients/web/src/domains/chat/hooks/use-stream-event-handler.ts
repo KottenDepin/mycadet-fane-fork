@@ -11,6 +11,7 @@ import { useComposerStore } from "@/domains/chat/composer-store";
 import { useStreamStore } from "@/domains/chat/stream-store";
 
 import { recordDiagnostic, summarizeAssistantEvent } from "@/lib/diagnostics";
+import { forwardHostProxyFrame } from "@/lib/forward-host-proxy-frame";
 import { isConversationScopedStreamEvent } from "@/domains/chat/utils/chat";
 import {
   handleOpenUrl,
@@ -111,7 +112,6 @@ export interface UseStreamEventHandlerParams {
 
   // --- UI surfaces ---
   setAssetsRefreshKey: Dispatch<SetStateAction<number>>;
-  observeLiveModeSession?: (sessionId: string) => void;
 }
 
 interface UseStreamEventHandlerReturn {
@@ -149,7 +149,6 @@ export function useStreamEventHandler(
     cancelReconciliation,
     startReconciliationLoop,
     setAssetsRefreshKey,
-    observeLiveModeSession,
   } = params;
 
   // --- Refs owned by this hook (only used inside handleStreamEvent) ---
@@ -212,10 +211,6 @@ export function useStreamEventHandler(
           });
           return;
         }
-      }
-
-      if ("modeSession" in event && event.modeSession) {
-        observeLiveModeSession?.(event.modeSession.id);
       }
 
       // Snapshot store state once per event for the context object.
@@ -358,6 +353,14 @@ export function useStreamEventHandler(
         // it will produce. The placeholder marker folds onto the assistant row
         // in the rolling-snapshot reducer; there is no turn state to move.
         case "ui_surface_pending":
+          break;
+        // A photo or sight frame persisted out-of-band announced itself. It
+        // renders nothing here: the paired `sync_changed` invalidation drives
+        // the refetch that materializes the row (photos as their own turn,
+        // sight frames folded into the following user message), and the
+        // voice room's receipt strip is confirmed by the voice protocol, not
+        // by this stream.
+        case "standalone_image_persisted":
           break;
         case "ui_surface_update":
           handleUISurfaceUpdate(event, ctx);
@@ -536,9 +539,10 @@ export function useStreamEventHandler(
         case "watch_retro_completed":
           break;
         // Host-proxy instructions targeting the desktop client / chrome
-        // extension. The web chat handler is a no-op — host-proxy frames are
-        // delivered to their capability holder by the hub, not through the
-        // conversation stream.
+        // extension. The web UI can't serve them — the executors live in
+        // the desktop main process — so frames aimed at this client go up
+        // to the app shell, which owns the bridge (no-op when not
+        // embedded).
         case "host_bash_request":
         case "host_bash_cancel":
         case "host_cu_request":
@@ -551,6 +555,7 @@ export function useStreamEventHandler(
         case "host_file_cancel":
         case "host_transfer_request":
         case "host_transfer_cancel":
+          forwardHostProxyFrame(event);
           break;
         // Service-group upgrade lifecycle broadcasts announcing a daemon
         // restart. The chat handler is a no-op; no web UI renders them yet.
@@ -616,7 +621,6 @@ export function useStreamEventHandler(
       startReconciliationLoop,
       queryClient,
       setAssetsRefreshKey,
-      observeLiveModeSession,
     ],
   );
 

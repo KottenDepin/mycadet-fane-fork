@@ -31,13 +31,8 @@
  * agree on cluster boundaries without duplicating the merge code.
  */
 
-import type { ModeSessionActivity } from "../api/mode-session.js";
 import type { MessageRow } from "../persistence/conversation-crud.js";
-import { isStandaloneAssistantMessage } from "../persistence/conversation-crud.js";
-import {
-  readMessageSentAt,
-  readModeSessionMetadata,
-} from "../persistence/message-metadata.js";
+import { isStandaloneAssistantMessage } from "../persistence/conversation-types.js";
 import type { ContentBlock } from "../providers/types.js";
 import { getLogger } from "../util/logger.js";
 
@@ -53,15 +48,6 @@ const log = getLogger("message-consolidation");
  */
 function isStandaloneAssistantRow(msg: MessageRow): boolean {
   return isStandaloneAssistantMessage(msg.role, msg.metadata);
-}
-
-function sameModeSessionOwnership(a: MessageRow, b: MessageRow): boolean {
-  const aOwner = readModeSessionMetadata(a.metadata);
-  const bOwner = readModeSessionMetadata(b.metadata);
-  if (!aOwner || !bOwner) {
-    return aOwner === undefined && bOwner === undefined;
-  }
-  return aOwner.id === bOwner.id && aOwner.mode === bOwner.mode;
 }
 
 // ── Block predicates ────────────────────────────────────────────────
@@ -106,6 +92,37 @@ export function isToolResultOnlyUserMessage(msg: MessageRow): boolean {
     return false;
   }
   return sawToolResult;
+}
+
+/**
+ * True when `row` opens a new display turn in the chronological visible
+ * sequence — the unit the paginated history API counts in. A turn opens at
+ * a real user message, at a standalone assistant card, or at an assistant
+ * row whose older neighbor no longer continues its run (the conversation's
+ * first row, or the first row after a completed turn).
+ *
+ * `olderNeighbor` is the visible row immediately before `row`
+ * (chronologically), or undefined when `row` is the oldest row of the
+ * scanned window. Tool-result-only user rows and run-continuation assistant
+ * rows belong to the turn that started older, so they return false.
+ */
+export function isDisplayTurnStart(
+  row: MessageRow,
+  olderNeighbor: MessageRow | undefined,
+): boolean {
+  if (row.role === "user") {
+    return !isToolResultOnlyUserMessage(row);
+  }
+  if (isStandaloneAssistantRow(row)) {
+    return true;
+  }
+  if (!olderNeighbor) {
+    return true;
+  }
+  // A non-standalone assistant row extends the run that reaches older —
+  // it only opens a turn when the older neighbor is a standalone card
+  // closing its own single-row turn.
+  return isStandaloneAssistantRow(olderNeighbor);
 }
 
 // ── Display-turn boundary lookup ────────────────────────────────────
@@ -153,19 +170,11 @@ export function findDisplayTurnEndIndex(
     if (!next) {
       break;
     }
-    if (
-      next.role === "assistant" &&
-      !isStandaloneAssistantRow(next) &&
-      sameModeSessionOwnership(messages[startIdx]!, next)
-    ) {
+    if (next.role === "assistant" && !isStandaloneAssistantRow(next)) {
       endIdx += 1;
       continue;
     }
-    if (
-      next.role === "user" &&
-      isToolResultOnlyUserMessage(next) &&
-      sameModeSessionOwnership(messages[startIdx]!, next)
-    ) {
+    if (next.role === "user" && isToolResultOnlyUserMessage(next)) {
       endIdx += 1;
       continue;
     }
@@ -234,8 +243,7 @@ export function mergeToolResultsIntoAssistantMessages(
     // are silently dropped by renderHistoryContent downstream either way.
     const assistant =
       lastAssistantIdx >= 0 ? result[lastAssistantIdx] : undefined;
-    const canMerge =
-      assistant !== undefined && sameModeSessionOwnership(assistant, msg);
+    const canMerge = assistant !== undefined;
     if (canMerge) {
       let assistantContent = parsedAssistantContent.get(lastAssistantIdx);
       if (!assistantContent) {
@@ -345,8 +353,7 @@ export function mergeConsecutiveAssistantMessages(messages: MessageRow[]): {
       !isStandaloneAssistantRow(msg) &&
       lastIdx >= 0 &&
       result[lastIdx].role === "assistant" &&
-      !isStandaloneAssistantRow(result[lastIdx]) &&
-      sameModeSessionOwnership(result[lastIdx], msg);
+      !isStandaloneAssistantRow(result[lastIdx]);
 
     if (!isConsecutiveAssistant) {
       result.push(msg);
@@ -389,9 +396,7 @@ export function mergeConsecutiveAssistantMessages(messages: MessageRow[]): {
 export function consolidateMessageRows(messages: MessageRow[]): {
   messages: MessageRow[];
   mergedIdMap: Map<string, string[]>;
-  modeSessionActivityMap: Map<string, ModeSessionActivity>;
 } {
-  const rowsById = new Map(messages.map((message) => [message.id, message]));
   const toolMergedIds = new Map<string, string[]>();
   const toolMerged = mergeToolResultsIntoAssistantMessages(
     messages,
@@ -399,7 +404,6 @@ export function consolidateMessageRows(messages: MessageRow[]): {
   );
   const consolidated = mergeConsecutiveAssistantMessages(toolMerged);
   const mergedIdMap = new Map<string, string[]>();
-  const modeSessionActivityMap = new Map<string, ModeSessionActivity>();
 
   for (const message of consolidated.messages) {
     const assistantDonors = consolidated.mergedIdMap.get(message.id) ?? [];
@@ -413,42 +417,7 @@ export function consolidateMessageRows(messages: MessageRow[]): {
     if (aliases.length > 0) {
       mergedIdMap.set(message.id, aliases);
     }
-
-    const owner = readModeSessionMetadata(message.metadata);
-    if (!owner) {
-      continue;
-    }
-    const representedRows = [message.id, ...aliases]
-      .map((id) => rowsById.get(id))
-      .filter((row): row is MessageRow => row !== undefined);
-    if (
-      representedRows.some((row) => {
-        const rowOwner = readModeSessionMetadata(row.metadata);
-        return rowOwner?.id !== owner.id || rowOwner.mode !== owner.mode;
-      })
-    ) {
-      continue;
-    }
-    const activityTimes = representedRows
-      .map((row) => readMessageSentAt(row.metadata) ?? row.createdAt)
-      .filter(
-        (at) =>
-          Number.isInteger(at) &&
-          at >= 0 &&
-          Number.isFinite(new Date(at).getTime()),
-      );
-    if (activityTimes.length !== representedRows.length) {
-      continue;
-    }
-    modeSessionActivityMap.set(message.id, {
-      firstAt: Math.min(...activityTimes),
-      lastAt: Math.max(...activityTimes),
-    });
   }
 
-  return {
-    messages: consolidated.messages,
-    mergedIdMap,
-    modeSessionActivityMap,
-  };
+  return { messages: consolidated.messages, mergedIdMap };
 }

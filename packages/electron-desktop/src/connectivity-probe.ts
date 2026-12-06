@@ -1,6 +1,6 @@
 import { app, BrowserWindow, net, powerMonitor } from "electron";
 
-import { readLockfile } from "@mycadet/local-mode";
+import { findAssistant, getGatewayUrl } from "@mycadet/local-mode";
 import { setBackendReachable } from "./status";
 
 const PROBE_INTERVAL_MS = 10_000;
@@ -10,23 +10,24 @@ let probeTimer: ReturnType<typeof setInterval> | null = null;
 let probing = false;
 
 /**
- * The active assistant's loopback gateway healthz URL, or undefined when
- * there is nothing on this machine to probe: no active entry, a non-loopback
- * cloud (its health rides the platform's operational-status polling), or an
- * entry whose gateway port is not recorded.
+ * The active assistant's gateway healthz URL, or undefined when there is
+ * nothing to probe: no entry at all, or one whose gateway address doesn't
+ * resolve. The entry resolves through the consolidated `findAssistant`
+ * (the active assistant, or the sole entry before a selection) and probes
+ * through its recorded gateway address — loopback for on-machine
+ * topologies, the paired https address for a `cadet connect import`-ed
+ * remote, the platform edge for a cloud kind.
  */
-function activeLoopbackGatewayHealthz(): string | undefined {
-  const { assistants, activeAssistant } = readLockfile();
-  const entry = assistants.find((a) => a.assistantId === activeAssistant);
-  // Cloud wins over resources: merges can leave a stale gatewayPort on a
-  // non-local entry, and it must not be loopback-probed.
-  if (!entry || (entry.cloud !== "local" && entry.cloud !== "docker")) {
+function activeGatewayHealthz(): string | undefined {
+  const entry = findAssistant();
+  if (!entry) {
     return undefined;
   }
-  if (!entry.port) {
+  try {
+    return `${getGatewayUrl(entry)}/healthz`;
+  } catch {
     return undefined;
   }
-  return `http://127.0.0.1:${entry.port}/healthz`;
 }
 
 async function runProbeOnce(): Promise<void> {
@@ -35,7 +36,7 @@ async function runProbeOnce(): Promise<void> {
   }
   probing = true;
   try {
-    const url = activeLoopbackGatewayHealthz();
+    const url = activeGatewayHealthz();
     if (!url) {
       return;
     }
@@ -77,7 +78,6 @@ function stopProbing(): void {
 export function installConnectivityProbe(): () => Promise<void> {
   // Returns the probe's promise so the manual-retry IPC handler can await
   // completion before reporting the post-probe state back to the renderer.
-  const runProbe = () => runProbeOnce();
 
   powerMonitor.on("suspend", stopProbing);
   powerMonitor.on("resume", () => startProbing());
@@ -95,5 +95,5 @@ export function installConnectivityProbe(): () => Promise<void> {
   });
 
   startProbing();
-  return runProbe;
+  return runProbeOnce;
 }

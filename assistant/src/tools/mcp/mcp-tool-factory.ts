@@ -92,7 +92,7 @@ export function createMcpTool(
   metadata: McpToolMetadata,
   serverId: string,
   serverConfig: ResolvedMcpServerConfig,
-  manager: McpServerManager,
+  manager: Pick<McpServerManager, "callTool">,
 ): Tool {
   const namespacedName = mcpToolName(serverId, metadata.name);
   const riskLevel = resolveRiskLevel(metadata, serverConfig);
@@ -117,12 +117,7 @@ export function createMcpTool(
     ): Promise<ToolExecutionResult> {
       try {
         // Strip injected activity before sending to MCP server
-        const { activity: _activity, ...mcpInput } = input as Record<
-          string,
-          unknown
-        > & {
-          activity?: unknown;
-        };
+        const { activity: _activity, ...mcpInput } = input;
         const forwardInput = serverDefinesActivity ? input : mcpInput;
         const result = await manager.callTool(
           serverId,
@@ -152,7 +147,7 @@ export function createMcpToolsFromServer(
   tools: McpToolMetadata[],
   serverId: string,
   serverConfig: ResolvedMcpServerConfig,
-  manager: McpServerManager,
+  manager: Pick<McpServerManager, "callTool">,
 ): Tool[] {
   return tools.map((tool) =>
     createMcpTool(tool, serverId, serverConfig, manager),

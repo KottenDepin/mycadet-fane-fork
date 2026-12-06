@@ -42,7 +42,6 @@
  */
 
 import { GATEWAY_TUNNEL_LOST_WS_CLOSE_CODE } from "@mycadet/service-contracts/ingress";
-import type { ServerWebSocket } from "bun";
 
 import { revokeScopedApprovalGrantsForContext } from "../approvals/scoped-approval-grants.js";
 import { getAssistantName } from "../daemon/identity-helpers.js";
@@ -212,7 +211,7 @@ export class MediaStreamCallSession {
     resolveTelephonySynthesisLanguage(this.sttSession.currentLanguage());
 
   constructor(
-    ws: ServerWebSocket<unknown>,
+    ws: ConstructorParameters<typeof MediaStreamOutput>[0],
     callSessionId: string,
     sttConfig?: MediaStreamSttSessionConfig,
   ) {
@@ -224,17 +223,15 @@ export class MediaStreamCallSession {
 
     // Create STT session with callbacks wired to the controller.
     const callbacks: MediaStreamSttSessionCallbacks = {
-      onSpeechStart: () => this.handleSpeechStart(),
-      onMediaFrame: (hasSpeech, durationMs) =>
-        this.handleMediaFrame(hasSpeech, durationMs),
-      onSpeechEnd: () => this.handleSpeechEnd(),
-      onTranscriptFinal: (text, durationMs) =>
-        this.handleTranscriptFinal(text, durationMs),
-      onTranscriptPartial: (text) => this.handleTranscriptPartial(text),
-      onDtmf: (digit) => this.handleDtmf(digit),
-      onMark: (name) => this.handleMarkEcho(name),
-      onStop: () => this.handleStreamStop(),
-      onError: (category, message) => this.handleSttError(category, message),
+      onSpeechStart: this.handleSpeechStart.bind(this),
+      onMediaFrame: this.handleMediaFrame.bind(this),
+      onSpeechEnd: this.handleSpeechEnd.bind(this),
+      onTranscriptFinal: this.handleTranscriptFinal.bind(this),
+      onTranscriptPartial: this.handleTranscriptPartial.bind(this),
+      onDtmf: this.handleDtmf.bind(this),
+      onMark: this.handleMarkEcho.bind(this),
+      onStop: this.handleStreamStop.bind(this),
+      onError: this.handleSttError.bind(this),
     };
 
     this.sttSession = new MediaStreamSttSession(sttConfig ?? {}, callbacks);

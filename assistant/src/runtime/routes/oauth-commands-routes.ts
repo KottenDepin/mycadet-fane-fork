@@ -4,10 +4,10 @@
  *
  * These routes back the thin IPC wrappers in assistant/src/cli/commands/oauth/.
  */
-
 import { readFileSync } from "node:fs";
 
 import { channelForBotProvider } from "@mycadet/service-contracts/channels";
+import { z } from "zod";
 
 import type {
   OAuthConnectionRequest,
@@ -46,6 +46,7 @@ import {
 import { LOCAL_PRINCIPALS } from "../auth/route-policy.js";
 import { BadRequestError, InternalError, NotFoundError } from "./errors.js";
 import { composeRequestHint } from "./oauth-request-hints.js";
+import { parseBody } from "./parse-body.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -76,11 +77,10 @@ function getAllowedRequestHostPatterns(
           if (
             entry &&
             typeof entry === "object" &&
-            typeof (entry as { hostPattern?: unknown }).hostPattern === "string"
+            "hostPattern" in entry &&
+            typeof entry.hostPattern === "string"
           ) {
-            const hostPattern = (
-              entry as { hostPattern: string }
-            ).hostPattern.trim();
+            const hostPattern = entry.hostPattern.trim();
             if (hostPattern) {
               patterns.push(hostPattern);
             }
@@ -172,11 +172,13 @@ function missingScopesForConnection(
     return [];
   }
   return missingScopesForStoredToken(
-    parseJsonSafe<string[]>(providerRow.defaultScopes ?? "[]") ?? [],
-    parseJsonSafe<Record<string, string>>(providerRow.authorizeParams ?? "") ??
-      undefined,
+    parseJsonSafe(providerRow.defaultScopes ?? "[]", z.array(z.string())) ?? [],
+    parseJsonSafe(
+      providerRow.authorizeParams ?? "",
+      z.record(z.string(), z.string()),
+    ) ?? undefined,
     providerRow.scopeSeparator,
-    parseJsonSafe<string[]>(row.grantedScopes ?? "[]") ?? [],
+    parseJsonSafe(row.grantedScopes ?? "[]", z.array(z.string())) ?? [],
   );
 }
 
@@ -184,16 +186,29 @@ function missingScopesForConnection(
 // Disconnect handler
 // ---------------------------------------------------------------------------
 
-async function handleDisconnect({ body = {} }: RouteHandlerArgs) {
-  const b = body as {
-    provider: string;
-    account?: string;
-    connection_id?: string;
-  };
+const accountOptions = z.object({
+  account: z.string().optional(),
+  client_id: z.string().optional(),
+});
+const disconnectOptions = accountOptions.extend({
+  connection_id: z.string().optional(),
+});
+const requestOptions = accountOptions.extend({
+  method: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  parsed_data: z.unknown().optional(),
+  data: z.string().optional(),
+  body_encoding: z.literal("base64").optional(),
+  force_get: z.boolean().optional(),
+  head: z.boolean().optional(),
+});
 
-  if (!b.provider) {
+async function handleDisconnect({ body = {} }: RouteHandlerArgs) {
+  const provider = body.provider;
+  if (typeof provider !== "string" || !provider) {
     throw new BadRequestError("provider is required");
   }
+  const b = { ...parseBody(disconnectOptions, body), provider };
 
   const providerRow = getProvider(b.provider);
   if (!providerRow) {
@@ -322,15 +337,11 @@ async function handleStatus({ queryParams = {} }: RouteHandlerArgs) {
 // ---------------------------------------------------------------------------
 
 async function handlePing({ body = {} }: RouteHandlerArgs) {
-  const b = body as {
-    provider: string;
-    account?: string;
-    client_id?: string;
-  };
-
-  if (!b.provider) {
+  const provider = body.provider;
+  if (typeof provider !== "string" || !provider) {
     throw new BadRequestError("provider is required");
   }
+  const b = { ...parseBody(accountOptions, body), provider };
 
   const providerRow = getProvider(b.provider);
   if (!providerRow) {
@@ -421,15 +432,11 @@ async function handlePing({ body = {} }: RouteHandlerArgs) {
 // ---------------------------------------------------------------------------
 
 async function handleToken({ body = {} }: RouteHandlerArgs) {
-  const b = body as {
-    provider: string;
-    account?: string;
-    client_id?: string;
-  };
-
-  if (!b.provider) {
+  const provider = body.provider;
+  if (typeof provider !== "string" || !provider) {
     throw new BadRequestError("provider is required");
   }
+  const b = { ...parseBody(accountOptions, body), provider };
 
   let tokenOpts: string | { connectionId: string } | undefined;
 
@@ -486,29 +493,15 @@ function readBodyData(data: string, contentType: string | undefined): unknown {
 }
 
 export async function handleRequest({ body = {} }: RouteHandlerArgs) {
-  const b = body as {
-    provider: string;
-    url: string;
-    method?: string;
-    headers?: Record<string, string>;
-    /** Pre-parsed body data (file/stdin reading happens CLI-side). */
-    parsed_data?: unknown;
-    /** Raw data string (for direct API callers, not the CLI). */
-    data?: string;
-    /** When set to base64, `parsed_data` / `data` is a base64 string of raw bytes. */
-    body_encoding?: "base64";
-    force_get?: boolean;
-    head?: boolean;
-    account?: string;
-    client_id?: string;
-  };
-
-  if (!b.provider) {
+  const provider = body.provider;
+  if (typeof provider !== "string" || !provider) {
     throw new BadRequestError("provider is required");
   }
-  if (!b.url) {
+  const url = body.url;
+  if (typeof url !== "string" || !url) {
     throw new BadRequestError("url is required");
   }
+  const b = { ...parseBody(requestOptions, body), provider, url };
 
   const providerRow = getProvider(b.provider);
   if (!providerRow) {
@@ -624,9 +617,7 @@ export async function handleRequest({ body = {} }: RouteHandlerArgs) {
         !Array.isArray(rawBody) &&
         !isBinaryOAuthBody(rawBody)
       ) {
-        for (const [key, value] of Object.entries(
-          rawBody as Record<string, unknown>,
-        )) {
+        for (const [key, value] of Object.entries(rawBody)) {
           const existing = query[key];
           const strValue = String(value);
           if (existing !== undefined) {
@@ -671,7 +662,16 @@ export async function handleRequest({ body = {} }: RouteHandlerArgs) {
 
   const verdict = judgeProviderResponse(providerRow, response);
 
-  const result: Record<string, unknown> = {
+  const result: {
+    ok: boolean;
+    status: number;
+    headers: Record<string, string>;
+    body: unknown;
+    account: string | null;
+    bodyEncoding?: "base64";
+    accountWarning?: string;
+    hint?: string;
+  } = {
     ok: verdict.ok,
     status: response.status,
     headers: response.headers,

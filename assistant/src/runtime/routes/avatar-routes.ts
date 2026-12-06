@@ -59,10 +59,6 @@ function changeOptions(
   };
 }
 
-function handleGetCharacterComponents() {
-  return getCharacterComponents();
-}
-
 /**
  * Reads the manifest, self-healing once if it is absent.
  *
@@ -132,21 +128,21 @@ async function handleSetAvatarAccent({ body, headers }: RouteHandlerArgs) {
 }
 
 function handleRenderFromTraits({ body, headers }: RouteHandlerArgs) {
-  const traits = body as CharacterTraits | undefined;
+  const parsed = z
+    .looseObject({
+      bodyShape: z.string().min(1),
+      eyeStyle: z.string().min(1),
+      color: z.string().min(1),
+    })
+    .safeParse(body);
 
-  if (
-    !traits ||
-    typeof traits !== "object" ||
-    !traits.bodyShape ||
-    !traits.eyeStyle ||
-    !traits.color
-  ) {
+  if (!parsed.success) {
     throw new BadRequestError(
       "Missing required fields: bodyShape, eyeStyle, color",
     );
   }
 
-  const result = setCharacter(traits, changeOptions(headers));
+  const result = setCharacter(parsed.data, changeOptions(headers));
 
   if (!result.ok) {
     switch (result.reason) {
@@ -225,10 +221,8 @@ async function handleUploadAvatarImage({ body, headers }: RouteHandlerArgs) {
 }
 
 async function handleSetAvatar({ body, headers }: RouteHandlerArgs) {
-  const imagePath = (body as Record<string, unknown>)?.imagePath as
-    | string
-    | undefined;
-  if (!imagePath) {
+  const imagePath = body?.imagePath;
+  if (typeof imagePath !== "string" || !imagePath) {
     throw new BadRequestError("imagePath is required");
   }
   // Path safety: imagePath must resolve inside the workspace dir.
@@ -373,7 +367,7 @@ export const ROUTES: RouteDefinition[] = [
       requiredScopes: ["settings.read"],
       allowedPrincipalTypes: ACTOR_PRINCIPALS,
     },
-    handler: handleGetCharacterComponents,
+    handler: getCharacterComponents,
     summary: "Get character components",
     description: "Return available avatar character components.",
     tags: ["avatar"],

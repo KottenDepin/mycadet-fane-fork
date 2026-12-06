@@ -1,10 +1,11 @@
 import { Loader2, RotateCcw } from "lucide-react";
-import { isRouteErrorResponse, useRouteError } from "react-router";
+import { isRouteErrorResponse, useNavigate, useRouteError } from "react-router";
 
 import { Button } from "@mycadet/design-library/components/button";
 
 import { useTranslation } from "@app/i18n";
 import { isChunkLoadError } from "@app/lib/chunk-errors";
+import { routes } from "@app/utils/routes";
 
 /**
  * Single error boundary used at every level of the route tree. Picks
@@ -30,6 +31,7 @@ import { isChunkLoadError } from "@app/lib/chunk-errors";
  */
 export function RouteErrorBoundary() {
   const error = useRouteError();
+  const navigate = useNavigate();
   const { t } = useTranslation();
 
   if (isChunkLoadError(error)) {
@@ -66,6 +68,12 @@ export function RouteErrorBoundary() {
       ? "The page you requested doesn't exist."
       : "An unexpected error occurred. Try reloading the page.";
 
+  // The raw error rides the console: the boundary's full-page variant is
+  // the one place a routing mystery (a 404 that should have matched, a
+  // scheme-handler response) surfaces, and the inspector's network tab
+  // can't see custom-scheme traffic. QA reads this line.
+  console.error(`Route error (status ${status ?? "unknown"})`, error);
+
   return (
     <div
       data-slot="route-error-boundary"
@@ -76,9 +84,20 @@ export function RouteErrorBoundary() {
         {heading}
       </h1>
       <p className="max-w-md text-[var(--content-secondary)]">{message}</p>
-      <Button variant="primary" onClick={() => window.location.reload()}>
-        {t("routeErrorBoundary.reload")}
-      </Button>
+      {status !== 404 ? (
+        <Button variant="primary" onClick={() => window.location.reload()}>
+          {t("routeErrorBoundary.reload")}
+        </Button>
+      ) : (
+        // A 404 is a dead end otherwise: reloading re-runs the same
+        // match, so the escape path is the assistant selection screen.
+        <Button
+          variant="primary"
+          onClick={() => navigate(routes.account.selectAssistant)}
+        >
+          {t("routeErrorBoundary.chooseAssistant")}
+        </Button>
+      )}
     </div>
   );
 }

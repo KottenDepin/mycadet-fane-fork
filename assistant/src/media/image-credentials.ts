@@ -8,8 +8,8 @@
  * credentials are unavailable.
  */
 
-import { PLATFORM_PROVIDER_META } from "../providers/cloud-proxy/constants.js";
 import { resolveCloudProxyContext } from "../providers/cloud-proxy/context.js";
+import { PLATFORM_PROVIDER_META } from "../providers/cloud-proxy/provider-meta.js";
 import { getProviderKeyAsync } from "../security/secure-keys.js";
 import type { ImageGenCredentials, ImageGenProvider } from "./types.js";
 import { providerForImageModelPrefix, providerForModel } from "./types.js";
@@ -26,11 +26,11 @@ import { providerForImageModelPrefix, providerForModel } from "./types.js";
  * model override re-routing to the model's backend.
  */
 export function resolveImageGenRouting(
-  svc: { provider: string; model: string },
+  svc: { provider: ImageGenProvider | "cadet"; model: string },
   modelOverride?: unknown,
 ): { backendProvider: ImageGenProvider; managed: boolean } {
   const managed = svc.provider === "cadet";
-  if (managed) {
+  if (svc.provider === "cadet") {
     const model =
       typeof modelOverride === "string" && modelOverride
         ? modelOverride
@@ -41,10 +41,7 @@ export function resolveImageGenRouting(
     return { backendProvider: "openrouter", managed: false };
   }
   return {
-    backendProvider: providerForModel(
-      modelOverride,
-      svc.provider as ImageGenProvider,
-    ),
+    backendProvider: providerForModel(modelOverride, svc.provider),
     managed,
   };
 }

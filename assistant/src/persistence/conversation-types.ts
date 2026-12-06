@@ -9,7 +9,9 @@
 import type { ChannelId } from "@mycadet/service-contracts/channels";
 
 import { parseChannelId } from "../channels/types.js";
+import { readProviderMetadata } from "../messaging/read-provider-metadata.js";
 import { parseJsonRecord } from "../util/json.js";
+import { recordParam } from "../util/wire-params.js";
 
 /**
  * Where a conversation came from, stated by whoever creates it.
@@ -72,7 +74,7 @@ export const BACKGROUND_CONVERSATION_TYPES = [
 export function isBackgroundConversationType(
   t: ConversationType | string | null | undefined,
 ): boolean {
-  return (BACKGROUND_CONVERSATION_TYPES as readonly string[]).includes(t ?? "");
+  return BACKGROUND_CONVERSATION_TYPES.some((type) => type === t);
 }
 
 /**
@@ -195,6 +197,79 @@ export function isReactionMessageMetadata(
 }
 
 /**
+ * `messageKind` value marking the synthetic assistant row the agent loop
+ * persists when a turn terminates on the provider-error path (see the
+ * `messageKind` field on {@link messageMetadataSchema}). The row's text stays
+ * in LLM history like any assistant message; the marker (plus the
+ * `providerErrorCode`/`providerErrorCategory` fields stamped next to it) lets
+ * clients render the row as a themed notice instead of persona speech.
+ */
+export const PROVIDER_ERROR_MESSAGE_KIND = "provider_error";
+
+/**
+ * Shared predicate for the provider-error marker on assistant-message
+ * metadata. One definition so persistence stamping and wire projection
+ * cannot drift.
+ */
+export function isProviderErrorMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): boolean {
+  return metadata?.messageKind === PROVIDER_ERROR_MESSAGE_KIND;
+}
+
+/**
+ * True when the row was deleted on its channel after it was stored. The
+ * marker lives in the provider envelope rather than in `messageKind`, so a
+ * merged run would take the anchor's envelope and either drop the deletion
+ * or claim it over text that is still visible. The substring guard keeps the
+ * envelope parse off rows that cannot carry it.
+ */
+export function isChannelDeletedMetadata(metadata: string): boolean {
+  return (
+    metadata.includes("deletedAt") &&
+    readProviderMetadata(metadata)?.deletedAt !== undefined
+  );
+}
+
+/**
+ * True when an assistant row is a standalone display turn: a system card, a
+ * provider-error notice, a deliberate-silence marker, a reaction, or a row
+ * deleted on its channel. Standalone rows never merge with adjacent
+ * assistant rows, and turn grouping closes on them, so display merging and
+ * the turn resolver agree on boundaries. Takes the raw persisted `metadata`
+ * JSON string; malformed JSON and non-assistant roles are never standalone.
+ *
+ * The web folds adjacent assistant rows again after pagination and reads the
+ * same rule off the wire projection in its own `isStandaloneAssistantMessage`
+ * (clients/web/src/domains/chat/utils/is-standalone-assistant-message.ts). A
+ * kind added here without a matching flag and check there merges on the
+ * client anyway.
+ */
+export function isStandaloneAssistantMessage(
+  role: string,
+  metadata: string | null,
+): boolean {
+  if (role !== "assistant" || !metadata) {
+    return false;
+  }
+  try {
+    const parsed = recordParam(JSON.parse(metadata));
+    if (!parsed) {
+      return false;
+    }
+    return (
+      isSystemCardMetadata(parsed) ||
+      isProviderErrorMetadata(parsed) ||
+      isNoResponseMetadata(parsed) ||
+      isReactionMessageMetadata(parsed) ||
+      isChannelDeletedMetadata(metadata)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when a role-`"user"` row is internal scaffolding rather than a person's
  * prompt: a daemon-injected run lifecycle notification (subagent
  * `subagentNotification`, ACP run `acpNotification`, or any wake trigger, the
@@ -207,7 +282,7 @@ export function isReactionMessageMetadata(
  * a terminal card for a backgrounded bash run), not a chat turn. One
  * definition so the sites that must agree cannot drift: the
  * `user_message_echo` broadcast (never render a live user bubble), the retry
- * route's hidden-prompt re-run, and {@link isReplyPushIneligibleUserMessage}
+ * route's hidden-prompt re-run, queue events and snapshots, and {@link isReplyPushIneligibleUserMessage}
  * (a turn opened by one of these rows is not a user prompt awaiting a reply).
  */
 export function isEchoSuppressedUserMessage(
@@ -219,29 +294,6 @@ export function isEchoSuppressedUserMessage(
     metadata?.acpNotification != null ||
     isBackgroundEventMetadata(metadata)
   );
-}
-
-/**
- * True when a queued message has no client-visible queued row, so every event
- * and snapshot that describes the queue to clients must skip it.
- *
- * Same set as {@link isEchoSuppressedUserMessage}: a row that never renders as
- * a user bubble must not render as a queued one either. A subagent's
- * completion notification injected into a busy parent (`subagent/notify.ts`)
- * is the common case — the user sees that run through its inline card, and a
- * `[Subagent "…" — …]` row in the queue drawer is daemon scaffolding leaking
- * into the transcript's place.
- *
- * Named separately from the echo predicate for the queue sites that must
- * agree: the `message_queued` ack and its visible-position count, the
- * corrective `message_requeued` position, the terminal
- * `message_queued_deleted` on user delete and on abort discard, and the
- * list-messages queued snapshot a cold reload reads.
- */
-export function isSuppressedQueuedMessage(
-  metadata: Record<string, unknown> | undefined,
-): boolean {
-  return isEchoSuppressedUserMessage(metadata);
 }
 
 /**

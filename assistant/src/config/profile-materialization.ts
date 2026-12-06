@@ -1,3 +1,9 @@
+import {
+  catalogMaxOutputTokens,
+  getCatalogProviderForModel,
+  isModelInCatalog,
+} from "@mycadet/shared/providers/llm-catalog";
+
 import { getDb } from "../persistence/db-connection.js";
 import {
   CADET_CLOUD_CONNECTION_NAME,
@@ -8,12 +14,7 @@ import { catalogProviderForProfile } from "../providers/connection-resolution.js
 import { ROUTING_IDENTITY_PROVIDERS } from "../providers/inference/auth.js";
 import { getConnection } from "../providers/inference/connections.js";
 import {
-  catalogMaxOutputTokens,
-  getCatalogProviderForModel,
-  isModelInCatalog,
-} from "../providers/model-catalog.js";
-import {
-  type LLMConfigBase,
+  LLMConfigBase,
   type ProfileEntry,
   routingIdentityModelIssue,
 } from "./schemas/llm.js";
@@ -75,14 +76,14 @@ export function completeCustomProfile(
     completed.topP = dflt.topP;
   }
 
-  completed.thinking = mergeNestedFragment(dflt.thinking, profile.thinking);
-  completed.contextWindow = mergeNestedFragment(
-    dflt.contextWindow,
-    profile.contextWindow,
+  completed.thinking = LLMConfigBase.shape.thinking.parse(
+    mergeNestedFragment(dflt.thinking, profile.thinking),
   );
-  completed.openrouter = mergeNestedFragment(
-    dflt.openrouter,
-    profile.openrouter,
+  completed.contextWindow = LLMConfigBase.shape.contextWindow.parse(
+    mergeNestedFragment(dflt.contextWindow, profile.contextWindow),
+  );
+  completed.openrouter = LLMConfigBase.shape.openrouter.parse(
+    mergeNestedFragment(dflt.openrouter, profile.openrouter),
   );
 
   // A routing-identity fill base serves any model its route can dispatch —
@@ -227,12 +228,12 @@ function isPlainObject(value: unknown): value is PlainObject {
  * evolves. (Mirrors the resolver's self-contained `seededUnitFloat`
  * rationale.)
  */
-function mergeNestedFragment<T>(base: T, fragment: unknown): T {
+function mergeNestedFragment(base: unknown, fragment: unknown): unknown {
   if (fragment === undefined) {
     return base;
   }
   if (!isPlainObject(base) || !isPlainObject(fragment)) {
-    return fragment as T;
+    return fragment;
   }
   const out: PlainObject = { ...base };
   for (const [key, value] of Object.entries(fragment)) {
@@ -245,5 +246,5 @@ function mergeNestedFragment<T>(base: T, fragment: unknown): T {
         ? mergeNestedFragment(existing, value)
         : value;
   }
-  return out as T;
+  return out;
 }

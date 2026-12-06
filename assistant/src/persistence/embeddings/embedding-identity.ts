@@ -2,6 +2,7 @@ import { QdrantClient } from "@qdrant/js-client-rest";
 
 import { AssistantConfig } from "../../config/schema.js";
 import { getLogger } from "../../util/logger.js";
+import { getObjectProperty } from "../../util/object.js";
 import {
   resolveBackendDimension,
   selectEmbeddingBackend,
@@ -16,9 +17,9 @@ const log = getLogger("embedding-identity");
 // belongs to the concept-page SUBSTRATE (which outlives the v2 engine) despite
 // the `v2` spelling — see `plugins/defaults/memory/AGENTS.md`. Inlined rather
 // than imported from `memory/substrate/qdrant.ts`'s `MEMORY_V2_COLLECTION`: the
-// persistence layer must not import from the memory feature layer (enforced by
-// persistence-layering-guard). The dependency direction is memory →
-// persistence. This copy and the substrate's must change together or never.
+// persistence layer must not import from the memory feature layer. The
+// dependency direction is memory → persistence. This copy and the substrate's
+// must change together or never.
 const MEMORY_V2_COLLECTION = "memory_v2_concept_pages";
 
 export interface BackendDimensionProbe {
@@ -99,10 +100,8 @@ export async function readConceptPageCollectionDim(
   }
 
   const info = await client.getCollection(MEMORY_V2_COLLECTION);
-  const vectors = info.config?.params?.vectors as
-    | Record<string, { size?: number } | undefined>
-    | undefined;
-  const size = vectors?.dense?.size;
+  const vectors = info.config?.params?.vectors;
+  const size = getObjectProperty(getObjectProperty(vectors, "dense"), "size");
   if (typeof size !== "number") {
     throw new Error(
       `v2 concept-page collection "${MEMORY_V2_COLLECTION}" exists but its dense-vector size is unreadable`,

@@ -14,13 +14,13 @@
  *   via the provider API, streamed through the audio store, and played
  *   via `sendPlayUrl()`.
  */
-import { getCatalogProvider } from "../tts/provider-catalog.js";
+import { getProviderDefinition } from "../tts/provider-catalog.js";
 import {
   type AudioStoreSink,
   createAudioStoreSink,
   synthesizeAndEmit,
 } from "../tts/synthesis-stream.js";
-import type { TtsProvider, TtsProviderId } from "../tts/types.js";
+import type { TtsProvider } from "../tts/types.js";
 import { getErrorCode } from "../util/error-details.js";
 import { getLogger } from "../util/logger.js";
 import type { CallAudioFormat } from "./audio-store.js";
@@ -242,7 +242,7 @@ async function synthesizeAndPlay(
     // this prompt — rather than degrading to a mismatched voice.
     // Callers use fire-and-forget (`void speakSystemPrompt(...)`) so
     // throwing here would produce an unhandled promise rejection.
-    const catalogEntry = getCatalogProvider(provider.id as TtsProviderId);
+    const catalogEntry = getProviderDefinition(provider.id);
     if (!catalogEntry.allowNativeFallback) {
       log.error(
         { err, provider: provider.id, errName, errCode },

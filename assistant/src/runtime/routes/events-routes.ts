@@ -28,7 +28,10 @@ import { parseInterfaceId, supportsHostProxy } from "../../channels/types.js";
 import { notifyContactsChanged } from "../../contacts/notify-contacts-changed.js";
 import { getConversation } from "../../persistence/conversation-crud.js";
 import { getOrCreateConversation } from "../../persistence/conversation-key-store.js";
-import { HostProxyCapability } from "../../types/host-capabilities.js";
+import {
+  HOST_PROXY_CAPABILITIES,
+  type HostProxyCapability,
+} from "../../types/host-capabilities.js";
 import { getLogger } from "../../util/logger.js";
 import { formatSseFrame, formatSseHeartbeat } from "../assistant-event.js";
 import type {
@@ -58,14 +61,6 @@ import { startActorPrincipalHeal } from "./sse-actor-principal-heal.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 const log = getLogger("events-routes");
-
-const ALL_CAPABILITIES: HostProxyCapability[] = [
-  "host_bash",
-  "host_file",
-  "host_cu",
-  "host_browser",
-  "host_ui_snapshot",
-];
 
 /**
  * Resolution of the event-loop delay histogram, per
@@ -312,6 +307,8 @@ export function handleSubscribeAssistantEvents(
   );
   const sseWatchdog = headers?.["x-cadet-sse-watchdog"]?.trim() === "1";
 
+  const clientCapabilities = registrationCapabilities(interfaceId);
+
   if (clientId && !interfaceId) {
     log.error(
       { clientId, rawInterfaceId: headers?.["x-cadet-interface-id"] },
@@ -432,23 +429,7 @@ export function handleSubscribeAssistantEvents(
             type: "client" as const,
             clientId,
             interfaceId,
-            capabilities: [
-              ...ALL_CAPABILITIES.filter((cap) =>
-                supportsHostProxy(interfaceId, cap),
-              ),
-              ...(interfaceId === "macos" &&
-              headers?.["x-cadet-cu-window-capture"] === "1"
-                ? ["host_cu_window_capture" as const]
-                : []),
-              ...(interfaceId === "macos" &&
-              headers?.["x-cadet-cu-sequence"] === "1"
-                ? ["host_cu_sequence" as const]
-                : []),
-              ...(interfaceId === "macos" &&
-              headers?.["x-cadet-cu-annotate"] === "1"
-                ? ["host_cu_annotate" as const]
-                : []),
-            ],
+            capabilities: clientCapabilities,
             machineName: rawMachineName?.trim() || undefined,
             actorPrincipalId,
             clientVersion,
@@ -598,9 +579,27 @@ function readClientIdentity(headers: Record<string, string> | undefined): {
 }
 
 /**
+ * The host-proxy capabilities a client registration advertises, derived
+ * server-side purely from the registration's interface id (the
+ * `HOST_PROXY_SUPPORT` table). Clients negotiate nothing: a renderer
+ * registers as `web` and answers no host tools, while each desktop shell's
+ * own registration carries its shell's full grant.
+ */
+export function registrationCapabilities(
+  interfaceId: InterfaceId | null,
+): HostProxyCapability[] {
+  if (interfaceId == null) {
+    return [];
+  }
+  return HOST_PROXY_CAPABILITIES.filter((cap) =>
+    supportsHostProxy(interfaceId, cap),
+  );
+}
+
+/**
  * The identity a replay filter checks targeted events against: the client a
- * live SSE subscription with these headers would register, or a process
- * subscriber when the caller names no client. Shared by the reconnect replay
+ * live SSE subscription would register, or a process subscriber when the
+ * caller names no client. Shared by the reconnect replay
  * and the tail route so both deliver exactly what live fanout would have.
  */
 function replaySubscriberFor(
@@ -615,9 +614,7 @@ function replaySubscriberFor(
     type: "client",
     clientId,
     interfaceId,
-    capabilities: ALL_CAPABILITIES.filter((cap) =>
-      supportsHostProxy(interfaceId, cap),
-    ),
+    capabilities: registrationCapabilities(interfaceId),
     actorPrincipalId,
   };
 }
@@ -640,10 +637,7 @@ function replaySubscriberFor(
  * headers, mirroring the SSE replay path, so targeted events do not leak
  * outside their delivery set.
  */
-function handleEventsTail({
-  queryParams,
-  headers,
-}: RouteHandlerArgs): Record<string, unknown> {
+function handleEventsTail({ queryParams, headers }: RouteHandlerArgs) {
   const conversationId = queryParams?.conversationId?.trim();
   if (!conversationId) {
     throw new BadRequestError("conversationId query parameter is required");
@@ -704,7 +698,7 @@ const EmitEventBodySchema = z.object({
   kind: z.enum(["contacts_changed"]),
 });
 
-export const ROUTES: RouteDefinition[] = [
+export const ROUTES = [
   {
     operationId: "emit_event",
     endpoint: "events/emit",
@@ -760,7 +754,7 @@ export const ROUTES: RouteDefinition[] = [
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     },
-    handler: (args) => handleSubscribeAssistantEvents(args),
+    handler: handleSubscribeAssistantEvents,
   },
   {
     operationId: "events_tail_get",
@@ -809,6 +803,6 @@ export const ROUTES: RouteDefinition[] = [
           "Seq of the last returned event (or fromSeq when the tail is empty but contiguous). Null when complete is false.",
         ),
     }),
-    handler: (args) => handleEventsTail(args),
+    handler: handleEventsTail,
   },
-];
+] as const satisfies RouteDefinition[];

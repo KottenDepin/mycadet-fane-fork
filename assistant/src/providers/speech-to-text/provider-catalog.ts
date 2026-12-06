@@ -167,7 +167,7 @@ const DEEPGRAM_CREDENTIALS_GUIDE: SttCredentialsGuide = {
  * 3. Wire up the adapter in `daemon-batch-transcriber.ts` (and/or a
  *    future realtime adapter) for the boundaries the provider supports.
  */
-const CATALOG: ReadonlyMap<SttProviderId, SttProviderEntry> = new Map<
+const CATALOG: ReadonlyMap<string, SttProviderEntry> = new Map<
   SttProviderId,
   SttProviderEntry
 >([
@@ -322,9 +322,7 @@ const CATALOG: ReadonlyMap<SttProviderId, SttProviderEntry> = new Map<
  * Returns `undefined` when the ID is not present in the catalog (e.g. an
  * unknown runtime value that passed schema validation).
  */
-export function getProviderEntry(
-  id: SttProviderId,
-): SttProviderEntry | undefined {
+export function getProviderEntry(id: string): SttProviderEntry | undefined {
   return CATALOG.get(id);
 }
 
@@ -362,7 +360,7 @@ export function pinnedListeningLanguage(
   configuredLanguage: string | undefined,
 ): string | undefined {
   const providerHonorsLanguagePin =
-    getProviderEntry(provider as SttProviderId)?.languageSelection === "manual";
+    getProviderEntry(provider)?.languageSelection === "manual";
   if (!providerHonorsLanguagePin || configuredLanguage?.trim() === "multi") {
     return undefined;
   }
@@ -378,7 +376,7 @@ export function pinnedListeningLanguage(
  * Convenience wrapper around `getProviderEntry` for callers that only need
  * the credential mapping. Returns `undefined` when the provider is unknown.
  */
-export function getCredentialProvider(id: SttProviderId): string | undefined {
+export function getCredentialProvider(id: string): string | undefined {
   return CATALOG.get(id)?.credentialProvider;
 }
 
@@ -387,10 +385,7 @@ export function getCredentialProvider(id: SttProviderId): string | undefined {
  *
  * Returns `false` for unknown provider IDs.
  */
-export function supportsBoundary(
-  id: SttProviderId,
-  boundary: SttBoundaryId,
-): boolean {
+export function supportsBoundary(id: string, boundary: SttBoundaryId): boolean {
   return CATALOG.get(id)?.supportedBoundaries.has(boundary) ?? false;
 }
 
@@ -403,7 +398,7 @@ export function supportsBoundary(
  * problem. This names the provider and, where one exists, the batch-capable
  * provider on the same credential, so acting on it needs no catalog reading.
  */
-export function batchBoundaryGapReason(id: SttProviderId): string {
+export function batchBoundaryGapReason(id: string): string {
   const entry = CATALOG.get(id);
   const label = entry?.displayName ?? id;
   const alternative = entry
@@ -427,7 +422,7 @@ export function batchBoundaryGapReason(id: SttProviderId): string {
  * whether to request speaker labels from the provider's streaming or
  * batch configuration.
  */
-export function supportsDiarization(id: SttProviderId): boolean {
+export function supportsDiarization(id: string): boolean {
   return CATALOG.get(id)?.supportsDiarization ?? false;
 }
 
@@ -447,13 +442,13 @@ export function supportsDiarization(id: SttProviderId): boolean {
  * a model setting a provider does not implement is inert rather than fatal.
  * The parameter is structural to keep the catalog free of config imports.
  */
-export function resolveSttCatalogKey(stt: {
-  readonly provider: string;
+export function resolveSttCatalogKey<TProvider extends string>(stt: {
+  readonly provider: TProvider;
   readonly providers?:
     | Record<string, { readonly model?: unknown } | undefined>
     | undefined;
-}): SttProviderId {
-  const provider = stt.provider as SttProviderId;
+}): SttProviderId | TProvider {
+  const provider = stt.provider;
   return sttCatalogKeyFor(provider, stt.providers?.[provider]?.model);
 }
 
@@ -465,10 +460,10 @@ export function resolveSttCatalogKey(stt: {
  * own provider and family, and has to reach the same row that pair would
  * reach anywhere else.
  */
-export function sttCatalogKeyFor(
-  provider: SttProviderId,
+export function sttCatalogKeyFor<TProvider extends string>(
+  provider: TProvider,
   model: unknown,
-): SttProviderId {
+): SttProviderId | TProvider {
   if (typeof model !== "string") {
     return provider;
   }
@@ -486,15 +481,15 @@ export function sttCatalogKeyFor(
  * `model` on it is a configuration error rather than a silent no-op.
  */
 export function listProviderModelFamilies(
-  id: SttProviderId,
+  id: string,
 ): readonly SttModelFamily[] {
   const base = CATALOG.get(id);
   if (!base || base.variantOf !== undefined) {
     return [];
   }
-  const families = [...CATALOG.values()]
-    .filter((entry) => entry.variantOf === id && entry.variantModel)
-    .map((entry) => entry.variantModel as SttModelFamily);
+  const families = [...CATALOG.values()].flatMap((entry) =>
+    entry.variantOf === id && entry.variantModel ? [entry.variantModel] : [],
+  );
   return families.length > 0
     ? [base.baseModelFamily ?? "nova-3", ...families]
     : [];
@@ -566,7 +561,7 @@ export function supportsProviderTurnDetection(id: SttProviderId): boolean {
  * Return all canonical provider IDs in deterministic (insertion) order.
  */
 export function listProviderIds(): readonly SttProviderId[] {
-  return [...CATALOG.keys()];
+  return [...CATALOG.values()].map((entry) => entry.id);
 }
 
 /**

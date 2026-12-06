@@ -6,8 +6,45 @@ import Anthropic from "@anthropic-ai/sdk";
  * superset carrying beta-only block kinds like compaction).
  */
 type FinalMessage = Anthropic.Message | ParsedBetaMessage<null>;
-type FinalContentBlock = FinalMessage["content"][number];
+type SalvagedMessage = SalvagedStream["message"] & {
+  model: string;
+};
+type CompletedMessage = FinalMessage | SalvagedMessage;
+
+const providerContentSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), text: z.string() }),
+  z.object({
+    type: z.literal("thinking"),
+    thinking: z.string(),
+    signature: z.string(),
+  }),
+  z.object({ type: z.literal("redacted_thinking"), data: z.string() }),
+  z.object({
+    type: z.literal("tool_use"),
+    id: z.string(),
+    name: z.string(),
+    input: z.preprocess(
+      (value) => value ?? {},
+      z.record(z.string(), z.unknown()),
+    ),
+  }),
+  z.object({
+    type: z.literal("server_tool_use"),
+    id: z.string(),
+    name: z.string(),
+    input: z.preprocess(
+      (value) => value ?? {},
+      z.record(z.string(), z.unknown()),
+    ),
+  }),
+  z.object({
+    type: z.literal("web_search_tool_result"),
+    tool_use_id: z.string(),
+    content: z.unknown(),
+  }),
+]);
 import type { ParsedBetaMessage } from "@anthropic-ai/sdk/lib/beta-parser.js";
+import { isEffortSupported } from "@mycadet/shared/providers/llm-catalog";
 import { z } from "zod";
 
 import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../prompts/cache-boundary.js";
@@ -28,7 +65,6 @@ import {
 } from "../content-block-size.js";
 import { fileBlockToProviderText } from "../file-block-text.js";
 import { base64Source, resolveMediaReferences } from "../media-resolve.js";
-import { isEffortSupported } from "../model-catalog.js";
 import {
   couldBePlaceholderSentinelPrefix,
   isPlaceholderSentinelText,
@@ -55,6 +91,7 @@ import {
   extractOverflowTokensFromMessage,
 } from "../types.js";
 import {
+  type SalvagedStream,
   StreamContentShadow,
   toShadowStreamEvent,
 } from "./stream-content-shadow.js";
@@ -384,10 +421,14 @@ function isToolResultBlock(
  * Build a short diagnostic summary of a message array for error logging.
  * Shows role + block types (with tool_use/tool_result IDs) for each message.
  */
-function summarizeMessages(messages: Anthropic.MessageParam[]): string[] {
+type MessageForDiagnostics = { role: string; content: unknown };
+
+function summarizeMessages(
+  messages: readonly MessageForDiagnostics[],
+): string[] {
   return messages.map((m, idx) => {
     const content = Array.isArray(m.content) ? m.content : [{ type: "text" }];
-    const blockDescs = content.map((b) => {
+    const blockDescs = content.map((b: unknown) => {
       if (typeof b !== "object" || b == null) {
         return "(non-object block)";
       }
@@ -1023,8 +1064,11 @@ export class AnthropicProvider implements Provider {
     // cost without a future hit.
     const disableTurnStartCache = config?.disableTurnStartCache === true;
     // When true, the latest user message carries per-turn-volatile content
-    // (e.g. an injected memory block), so the long-TTL anchor must skip it and
-    // land on the most recent stable user message instead. See the breakpoint
+    // (e.g. an injected memory block that is strip-and-replaced on the
+    // latest message each turn). The volatile block itself is only ever
+    // marked by the advancing-tail breakpoint; the turn-start anchor still
+    // lands on the latest message but at the configured TTL, since the
+    // message's bytes are frozen once it enters history. See the breakpoint
     // block below.
     const mutableLatestUserMessage = config?.mutableLatestUserMessage === true;
     // Full prompt-caching opt-out: send no cache breakpoints at all and strip
@@ -1033,6 +1077,7 @@ export class AnthropicProvider implements Provider {
     // every breakpoint is a paid cache write with no future read.
     const disableCache = config?.disableCache === true;
     let sentMessages: Anthropic.MessageParam[] | undefined;
+    let continuedMessages: MessageForDiagnostics[] | undefined;
     const startedAt = Date.now();
     // Hoisted so the catch block can distinguish our inner stream timeout
     // (30 min default) from an external transport abort (bun fetch deadline,
@@ -1084,10 +1129,11 @@ export class AnthropicProvider implements Provider {
         /claude-opus-5(-5)?\b/.test(effectiveModel) ||
         /claude-sonnet-5\b/.test(effectiveModel) ||
         /claude-fable-/.test(effectiveModel);
-      const mergedOutputConfig = {
+      const useExtendedEffort = effort === "xhigh" && supportsEffort;
+      const mergedOutputConfig: Anthropic.OutputConfig = {
         ...(output_config ?? {}),
-        ...(effort && effort !== "none" && supportsEffort
-          ? { effort: effort as Anthropic.OutputConfig["effort"] }
+        ...(effort && effort !== "none" && effort !== "xhigh" && supportsEffort
+          ? { effort }
           : {}),
       };
       // Build cache_control objects: Haiku doesn't support the extended
@@ -1095,11 +1141,18 @@ export class AnthropicProvider implements Provider {
       const cacheControl = isHaiku
         ? { type: "ephemeral" as const }
         : { type: "ephemeral" as const, ttl: cacheTtl };
+      // Same TTL as the anchors: the "short" breakpoints below (volatile
+      // turn-start, advancing tail) used to hardcode 5m, which defeated a
+      // caller's configured `cacheTtl` — with "1h" configured, turn content
+      // was re-created wholesale whenever a reply came more than 5 minutes
+      // later. The configured TTL is the caller's opt-in to the write
+      // premium for exactly this reuse window; the two variables remain
+      // separate to document the two breakpoint roles.
       const tailCacheControl = isHaiku
         ? { type: "ephemeral" as const }
-        : { type: "ephemeral" as const, ttl: "5m" as const };
+        : { type: "ephemeral" as const, ttl: cacheTtl };
 
-      let params: Anthropic.MessageStreamParams = {
+      const params: Anthropic.MessageStreamParams = {
         model: this.model,
         max_tokens: isHaiku
           ? Math.min(
@@ -1254,14 +1307,18 @@ export class AnthropicProvider implements Provider {
       };
       const turnStartIdx = findUserTextMsgIdx(msgs.length - 1);
       // Turn-start anchor. A volatile turn start (`mutableLatestUserMessage`:
-      // the message carries a per-turn block that will not recur next turn)
-      // takes the SHORT TTL instead of the long one. The long TTL would buy
-      // nothing: the bytes change next turn, so that entry can never be read
-      // across turns, and the only reads it can serve are this turn's tool-loop
-      // iterations, which the short TTL already serves, refreshing on each
-      // hit. Marking the same boundary at two different TTLs across a turn
-      // bills two writes for one reusable prefix, the long one at the higher
-      // write multiplier.
+      // the message carries a per-turn block that is strip-and-replaced on
+      // the LATEST message each turn) still keeps the configured TTL. The
+      // message's bytes are frozen once it enters history — turn N's payload
+      // recurs byte-identically as a prefix of turn N+1's (see
+      // prompt-cache-cross-turn-stability.test.ts) — so the entry written
+      // here is readable across turns, not just by this turn's tool-loop
+      // iterations, and a hardcoded short TTL would force a full rewrite of
+      // everything after the previous turn's anchor whenever a reply came
+      // after that short window. Keeping one TTL at this boundary across the
+      // turn also avoids billing two writes for one reusable prefix (the
+      // long one at the higher write multiplier), and matches the configured
+      // `cacheTtl` instead of overriding it.
       //
       // The signal is turn-scoped, not request-scoped: it describes the
       // turn-starting user message, so it holds for every request in the turn
@@ -1296,17 +1353,19 @@ export class AnthropicProvider implements Provider {
         }
       }
 
-      // Advancing tail: place a short-lived 5m cache breakpoint on the last
-      // block of the last message. This caches the growing tail cheaply
-      // without conflicting with the long-TTL breakpoints above. It fires
-      // during tool-use loops, where the tail falls after the turn-starting
-      // user message: without it the next iteration's anchor can land far
-      // ahead of the last written boundary and Anthropic's ~20-block cache
-      // lookback can't bridge the gap, forcing a full re-creation of the
-      // prefix. On a first-of-turn request the tail IS the turn-start message,
-      // which the anchor above already marks, so no bridge is needed. Skip
-      // thinking/redacted_thinking blocks — Anthropic doesn't allow
-      // cache_control on those types.
+      // Advancing tail: place a cache breakpoint on the last block of the
+      // last message at the configured TTL. This caches the growing tail so
+      // the next tool-loop iteration's anchor doesn't land far ahead of the
+      // last written boundary — Anthropic's ~20-block cache lookback can't
+      // bridge the gap, forcing a full re-creation of the prefix. At the
+      // configured (long) TTL the final iteration's entry also survives the
+      // gap to the next human turn, so turn content isn't re-created
+      // wholesale when a reply comes after a short-lived TTL would have
+      // expired. It fires during tool-use loops, where the tail falls after
+      // the turn-starting user message; on a first-of-turn request the tail
+      // IS the turn-start message, which the anchor above already marks, so
+      // no bridge is needed. Skip thinking/redacted_thinking blocks —
+      // Anthropic doesn't allow cache_control on those types.
       if (
         !disableCache &&
         turnStartIdx >= 0 &&
@@ -1427,7 +1486,7 @@ export class AnthropicProvider implements Provider {
         betas.push("fast-mode-2026-02-01");
       }
 
-      let response: FinalMessage;
+      let response: CompletedMessage;
       // Paused segments accumulated by the `pause_turn` continuation loop,
       // in stream order, excluding the final response. Empty for the normal
       // single-request case.
@@ -1450,27 +1509,55 @@ export class AnthropicProvider implements Provider {
         // accumulators) instead of inheriting a prior segment's buffers.
         const streamOnce = async (
           streamParams: Anthropic.MessageStreamParams,
-        ): Promise<FinalMessage> => {
-          inspectableRequest = streamParams;
+        ): Promise<CompletedMessage> => {
+          const extendedOutputConfig = useExtendedEffort
+            ? { ...streamParams.output_config, effort: "xhigh" }
+            : undefined;
+          const wireOverrides =
+            extendedOutputConfig || continuedMessages
+              ? {
+                  ...(extendedOutputConfig
+                    ? { output_config: extendedOutputConfig }
+                    : {}),
+                  ...(continuedMessages ? { messages: continuedMessages } : {}),
+                }
+              : undefined;
+          inspectableRequest = wireOverrides
+            ? { ...streamParams, ...wireOverrides }
+            : streamParams;
           let stream: UnifiedStream;
           if (useFastMode || betas.length > 0) {
             // The beta endpoint carries fast mode and the explicit beta
             // headers; its param type is a superset of MessageStreamParams.
-            const { stream: _stream, ...baseParams } = streamParams;
-            // The beta wire accepts effort tiers and output_config shapes the
-            // SDK's beta param types lag behind on — one documented boundary
-            // instead of field-by-field casts.
-            const betaParams = {
+            const {
+              stream: _stream,
+              output_config,
+              ...baseParams
+            } = streamParams;
+            const betaBody = {
               ...baseParams,
+              ...(output_config == null ? {} : { output_config }),
               ...(useFastMode ? { speed: "fast" as const } : {}),
-              ...(betas.length > 0 ? { betas } : {}),
-            } as Anthropic.Beta.Messages.MessageCreateParamsNonStreaming;
+            };
             stream = this.client.beta.messages.stream(
-              betaParams,
-              requestOptions,
+              { ...betaBody, ...(betas.length > 0 ? { betas } : {}) },
+              wireOverrides
+                ? {
+                    ...requestOptions,
+                    body: { ...betaBody, ...wireOverrides, stream: true },
+                  }
+                : requestOptions,
             );
           } else {
-            stream = this.client.messages.stream(streamParams, requestOptions);
+            stream = this.client.messages.stream(
+              streamParams,
+              wireOverrides
+                ? {
+                    ...requestOptions,
+                    body: { ...streamParams, ...wireOverrides, stream: true },
+                  }
+                : requestOptions,
+            );
           }
 
           // Shadow the streamed content blocks so a mid-stream SDK accumulator
@@ -1705,7 +1792,7 @@ export class AnthropicProvider implements Provider {
             return {
               ...salvaged.message,
               model: streamParams.model,
-            } as unknown as Anthropic.Message;
+            };
           }
         };
 
@@ -1732,25 +1819,12 @@ export class AnthropicProvider implements Provider {
             },
             "Anthropic pause_turn — re-sending paused assistant content to resume the turn",
           );
-          params = {
-            ...params,
-            messages: [
-              ...params.messages,
-              // The paused content re-sends VERBATIM on whichever endpoint
-              // produced it — the continuation pins as-is resend, so the
-              // array passes through by reference. The beta block union is
-              // wire-valid there even though the shared params type models
-              // only the standard endpoint (the beta bridge already narrows
-              // params at its own boundary below).
-              {
-                role: "assistant" as const,
-                content: response.content as Anthropic.MessageParam["content"],
-              },
-            ],
-          };
-          // Keep the 400-diagnostics dump in the catch block accurate for
-          // continuation requests.
-          sentMessages = params.messages;
+          // Send the original blocks back to the endpoint that produced
+          // them, including beta-only blocks outside the standard SDK type.
+          continuedMessages = [
+            ...(continuedMessages ?? params.messages),
+            { role: "assistant", content: response.content },
+          ];
           response = await streamOnce(params);
         }
         if (response.stop_reason === "pause_turn") {
@@ -1775,9 +1849,9 @@ export class AnthropicProvider implements Provider {
           ? values.reduce<number>((acc, v) => acc + (v ?? 0), 0)
           : undefined;
       return {
-        content: segments
-          .flatMap((segment): FinalContentBlock[] => [...segment.content])
-          .map((block) => this.fromAnthropicBlock(block)),
+        content: segments.flatMap((segment) =>
+          segment.content.map((block) => this.fromAnthropicBlock(block)),
+        ),
         model: response.model,
         resolvedEndpoint: this.client.baseURL,
         usage: {
@@ -1785,8 +1859,12 @@ export class AnthropicProvider implements Provider {
             (acc, segment) =>
               acc +
               segment.usage.input_tokens +
-              (segment.usage.cache_creation_input_tokens ?? 0) +
-              (segment.usage.cache_read_input_tokens ?? 0),
+              ("cache_creation_input_tokens" in segment.usage
+                ? (segment.usage.cache_creation_input_tokens ?? 0)
+                : 0) +
+              ("cache_read_input_tokens" in segment.usage
+                ? (segment.usage.cache_read_input_tokens ?? 0)
+                : 0),
             0,
           ),
           outputTokens: segments.reduce(
@@ -1794,12 +1872,18 @@ export class AnthropicProvider implements Provider {
             0,
           ),
           cacheCreationInputTokens: sumOptional(
-            segments.map(
-              (segment) => segment.usage.cache_creation_input_tokens,
+            segments.map((segment) =>
+              "cache_creation_input_tokens" in segment.usage
+                ? segment.usage.cache_creation_input_tokens
+                : undefined,
             ),
           ),
           cacheReadInputTokens: sumOptional(
-            segments.map((segment) => segment.usage.cache_read_input_tokens),
+            segments.map((segment) =>
+              "cache_read_input_tokens" in segment.usage
+                ? segment.usage.cache_read_input_tokens
+                : undefined,
+            ),
           ),
         },
         stopReason: response.stop_reason ?? "unknown",
@@ -1822,16 +1906,17 @@ export class AnthropicProvider implements Provider {
       const innerTimeoutFired =
         innerTimeoutSignal?.aborted === true && !callerAborted;
       if (error instanceof Anthropic.APIError) {
+        const diagnosticMessages = continuedMessages ?? sentMessages;
         // Log detailed message structure for tool_use/tool_result ordering errors
         if (
           error.status === 400 &&
           /tool_use.*tool_result|tool_result.*tool_use/i.test(error.message) &&
-          sentMessages
+          diagnosticMessages
         ) {
           log.error(
             {
-              messageSummary: summarizeMessages(sentMessages),
-              messageCount: sentMessages.length,
+              messageSummary: summarizeMessages(diagnosticMessages),
+              messageCount: diagnosticMessages.length,
             },
             "Anthropic 400: tool_use/tool_result pairing error — dumping message structure",
           );
@@ -2015,7 +2100,23 @@ export class AnthropicProvider implements Provider {
     // Swap any persisted attachment references back to inline base64 before
     // serializing, so the block transforms below can read `source.data`.
     messages = await resolveMediaReferences(messages);
-    const formatted = messages
+    // The Anthropic wire has no system-role message (the system prompt
+    // travels in `params.system`), so a `system` row — skill-authored
+    // agent-context scaffolding the loader passes through — cannot be sent.
+    // Drop it loudly rather than remap or ship a 400.
+    const wireMessages = messages.filter(
+      (m): m is Message & { role: "user" | "assistant" } => {
+        if (m.role === "system") {
+          log.warn(
+            { role: m.role, blockCount: m.content.length },
+            "anthropic: dropping system-role message the wire cannot carry",
+          );
+          return false;
+        }
+        return true;
+      },
+    );
+    const formatted = wireMessages
       .map((m) => {
         // Track whether an unknown block was dropped during filtering
         let droppedUnknownBlock = false;
@@ -2371,51 +2472,11 @@ export class AnthropicProvider implements Provider {
     }
   }
 
-  private fromAnthropicBlock(block: FinalContentBlock): ContentBlock {
-    switch (block.type) {
-      case "text":
-        return { type: "text", text: block.text };
-      case "thinking":
-        return {
-          type: "thinking",
-          thinking: block.thinking,
-          signature: block.signature,
-        };
-      case "redacted_thinking":
-        return {
-          type: "redacted_thinking",
-          data: block.data,
-        };
-      case "tool_use": {
-        return {
-          type: "tool_use",
-          id: block.id,
-          name: block.name,
-          input: z.record(z.string(), z.unknown()).parse(block.input ?? {}),
-        };
-      }
-      case "server_tool_use": {
-        return {
-          type: "server_tool_use",
-          id: block.id,
-          name: block.name,
-          input: z.record(z.string(), z.unknown()).parse(block.input ?? {}),
-        };
-      }
-      case "web_search_tool_result": {
-        return {
-          type: "web_search_tool_result",
-          tool_use_id: block.tool_use_id,
-          content: block.content,
-        };
-      }
-      default:
-        // All Anthropic.ContentBlock members are handled above; this arm is
-        // unreachable (block: never) and kept for exhaustiveness.
-        return {
-          type: "text",
-          text: "[unsupported block type]",
-        };
+  private fromAnthropicBlock(block: unknown): ContentBlock {
+    const result = providerContentSchema.safeParse(block);
+    if (result.success) {
+      return result.data;
     }
+    return { type: "text", text: "[unsupported block type]" };
   }
 }

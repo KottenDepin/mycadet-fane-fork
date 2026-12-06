@@ -11,8 +11,8 @@
  * mechanics a serving host can run.
  */
 
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { arch, platform } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { arch, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDevVersion } from "@mycadet/shared";
 import {
@@ -41,10 +41,7 @@ import { configureHatchProviderApiKey } from "../../provider-credentials";
 import { saveLockfileAssistant } from "../../lockfile";
 import { exec, execOutput } from "../../exec";
 import { buildImage, serviceImageConfigs, startFileWatcher } from "./watch";
-import type {
-  DockerAssistant,
-  LockfileAssistant,
-} from "../../lockfile-contract";
+import type { LockfileAssistant } from "../../lockfile-contract";
 import { getGatewayUrl } from "../../lockfile-contract";
 import { getOrCreateHostDeviceId } from "../../device-id";
 import {
@@ -315,6 +312,15 @@ export async function ensureDockerInstalled(): Promise<void> {
   // Always add ~/.local/bin to PATH so previously installed binaries are found.
   ensureLocalBinOnPath();
 
+  // If Docker already answers (Docker Desktop, OrbStack, a running Colima,
+  // Linux), there's nothing to install.
+  try {
+    await exec("docker", ["info"]);
+    return;
+  } catch {
+    // Docker isn't running yet. Install or start it below.
+  }
+
   const isLinux = platform() === "linux";
 
   // On Linux, Docker runs natively — only need the docker CLI + daemon.
@@ -569,7 +575,6 @@ export interface HatchDockerParams {
   /** Build from a local source tree and hot-reload on change. */
   watch?: boolean;
   /** Hatch-time config values (key → value). */
-  configValues?: Record<string, string>;
   /**
    * The provider the caller's interactive flow settled on. `undefined` =
    * skip provider credential setup entirely (internal hatches); `null` =
@@ -626,7 +631,7 @@ export interface HatchDockerParams {
 export async function hatchDocker(
   params: HatchDockerParams,
 ): Promise<HatchAssistantResult> {
-  const { name = null, configValues = {} } = params;
+  const { name = null } = params;
   let watch = params.watch ?? false;
   const reporter = params.reporter ?? consoleLifecycleReporter;
   const log = (msg: string) => reporter.log(msg);
@@ -825,7 +830,7 @@ export async function hatchDocker(
     // The hatch's config values ride the assistant's public config API once
     // the container is up (see the `if (ready)` block below) — no side
     // channel, the same route a local hatch and the web client use.
-    const hatchConfigValues = buildHatchConfigValues(configValues, provider);
+    const hatchConfigValues = buildHatchConfigValues(provider);
     const extraAssistantEnv: Record<string, string> = {};
 
     const hostDeviceId = getOrCreateHostDeviceId();
@@ -989,6 +994,94 @@ export async function hatchDocker(
     };
   }
 }
+
+/** When the ready-wait gives up, the containers usually hold the reason in
+ * their own logs — a crash-looping entrypoint, a failed migration, a gateway
+ * that never bound its port. Dump the tails inline so a hatch that fails
+ * somewhere unreachable (CI, a support ticket) carries its own evidence
+ * instead of asking for a `docker logs` follow-up. */
+async function dumpContainerLogTails(
+  instanceName: string,
+  log: (msg: string) => void,
+): Promise<void> {
+  const names = dockerResourceNames(instanceName);
+  for (const container of [
+    names.gatewayContainer,
+    names.assistantContainer,
+    names.cesContainer,
+  ]) {
+    try {
+      const state = await execOutput(
+        "docker",
+        [
+          "inspect",
+          "--format",
+          "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} err={{.State.Error}}",
+          container,
+        ],
+        { timeoutMs: 15_000 },
+      );
+      log(`--- docker state ${container}: ${state.trim()}`);
+    } catch (error) {
+      log(
+        `--- docker state ${container}: unavailable (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+    try {
+      const tail = await execOutput(
+        "docker",
+        ["logs", "--tail", "40", container],
+        {
+          timeoutMs: 15_000,
+        },
+      );
+      const trimmed = tail.trimEnd();
+      log(
+        `--- docker logs (tail) ${container} ${"-".repeat(Math.max(0, 50 - container.length))}`,
+      );
+      log(trimmed === "" ? "(no log output)" : trimmed);
+    } catch (error) {
+      log(
+        `--- docker logs (tail) ${container}: unavailable (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+    // The gateway logs to files only — `docker logs` is empty even when the
+    // process failed loudly. Its security volume survives the exit, so copy
+    // the log dir out of the (possibly exited) container and tail it.
+    if (container === names.gatewayContainer) {
+      try {
+        const copied = mkdtempSync(join(tmpdir(), "gateway-logs-"));
+        await execOutput(
+          "docker",
+          ["cp", `${container}:/gateway-security/logs/.`, `${copied}/`],
+          { timeoutMs: 30_000 },
+        );
+        const latest = readdirSync(copied)
+          .filter((f) => f.endsWith(".log"))
+          .sort()
+          .pop();
+        if (latest) {
+          const fileTail = readFileSync(join(copied, latest), "utf8")
+            .trimEnd()
+            .split("\n")
+            .slice(-40)
+            .join("\n");
+          log(`--- gateway file logs (${latest} tail) ----------`);
+          log(fileTail === "" ? "(no log output)" : fileTail);
+        } else {
+          log("--- gateway file logs: none written");
+        }
+      } catch (error) {
+        log(
+          `--- gateway file logs: unavailable (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+    }
+  }
+}
+
+export { dumpContainerLogTails };
+
 /**
  * In detached mode, print instance details and return immediately.
  * Otherwise, poll the gateway health check until it responds, then
@@ -1049,6 +1142,7 @@ async function waitForGatewayAndLease(opts: {
       log,
     );
     if (detachedReadiness === "failed") {
+      await dumpContainerLogTails(instanceName, log);
       return {
         ready: false,
         guardianToken,
@@ -1056,6 +1150,7 @@ async function waitForGatewayAndLease(opts: {
       };
     }
     if (detachedReadiness === "timeout") {
+      await dumpContainerLogTails(instanceName, log);
       return { ready: false, guardianToken };
     }
 
@@ -1087,6 +1182,7 @@ async function waitForGatewayAndLease(opts: {
     } else {
       log(`   \u26a0\ufe0f  Timed out waiting for assistant to become ready.`);
     }
+    await dumpContainerLogTails(instanceName, log);
     log(`   The container is still running.`);
     log(`   Check logs with: docker logs -f ${containerName}`);
     log("");

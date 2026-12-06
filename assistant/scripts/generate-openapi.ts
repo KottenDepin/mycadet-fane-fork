@@ -143,13 +143,28 @@ type RouteEntry = z.infer<typeof RouteEntrySchema>;
 
 type ContentSchema = z.ZodType | oas31.SchemaObject;
 
+const httpMethodSchema = z.enum([
+  "get",
+  "post",
+  "put",
+  "patch",
+  "delete",
+  "options",
+  "head",
+  "trace",
+]);
+
 type HttpStatusCode = `${1 | 2 | 3 | 4 | 5}${string}`;
 
+function isHttpStatus(status: string): status is HttpStatusCode {
+  return /^[1-5]\d{2}$/.test(status);
+}
+
 function toHttpStatus(status: string): HttpStatusCode {
-  if (!/^[1-5]\d{2}$/.test(status)) {
+  if (!isHttpStatus(status)) {
     throw new Error(`Invalid HTTP status code: ${status}`);
   }
-  return status as HttpStatusCode;
+  return status;
 }
 
 /**
@@ -159,11 +174,29 @@ function toHttpStatus(status: string): HttpStatusCode {
  * For plain JSON Schema objects (backward compat), pass as-is —
  * createDocument accepts SchemaObject too.
  */
+const jsonSchemaType = z.enum([
+  "integer",
+  "number",
+  "string",
+  "boolean",
+  "object",
+  "null",
+  "array",
+]);
+const inlineSchema = z.looseObject({
+  type: z.union([jsonSchemaType, z.array(jsonSchemaType)]).optional(),
+  format: z.string().optional(),
+});
+
+function isInlineSchema(value: unknown): value is oas31.SchemaObject {
+  return inlineSchema.safeParse(value).success;
+}
+
 function resolveSchemaForDocument(schemaSource: unknown): ContentSchema {
-  if (schemaSource == null || typeof schemaSource !== "object") {
-    return { type: "object" } satisfies oas31.SchemaObject;
+  if (schemaSource instanceof z.ZodType) {
+    return schemaSource;
   }
-  return schemaSource as ContentSchema;
+  return isInlineSchema(schemaSource) ? schemaSource : { type: "object" };
 }
 
 // ---------------------------------------------------------------------------
@@ -400,15 +433,7 @@ function buildSpec(
       paths[route.path] = {};
     }
 
-    const methodLower = route.method.toLowerCase() as
-      | "get"
-      | "post"
-      | "put"
-      | "patch"
-      | "delete"
-      | "options"
-      | "head"
-      | "trace";
+    const methodLower = httpMethodSchema.parse(route.method.toLowerCase());
     const operationId = route.path.startsWith("/v1/")
       ? toOperationId(route.endpoint, route.method)
       : route.path.replace(/^\//, "").replace(/[/{}\-]/g, "_") +
@@ -535,10 +560,9 @@ async function main() {
   const isCheck = process.argv.includes("--check");
 
   // Read package version
-  const pkg = JSON.parse(readFileSync(PKG_PATH, "utf-8")) as {
-    version: string;
-  };
-  const version = pkg.version;
+  const { version } = z
+    .object({ version: z.string() })
+    .parse(JSON.parse(readFileSync(PKG_PATH, "utf-8")));
 
   // Collect routes from the assembled shared route table
   const allRoutes: RouteEntry[] = collectRoutes();

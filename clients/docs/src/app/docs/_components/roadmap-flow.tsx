@@ -29,12 +29,13 @@ export function slugifyStepTitle(title: string): string {
  */
 export function parseRoadmapFlow(md: string): RoadmapFlow {
   const withoutH1 = md.replace(/^# .*\n/, "");
-  const firstSection = withoutH1.indexOf("\n## ");
+  // The first `## ` line opens the steps — searched as a line start so an
+  // H1 sitting directly against the first step still splits cleanly.
+  const firstSection = withoutH1.search(/^## /m);
   const intro = (
-    firstSection === -1 ? withoutH1 : withoutH1.slice(0, firstSection + 1)
+    firstSection === -1 ? withoutH1 : withoutH1.slice(0, firstSection)
   ).trim();
-  const stepsBody =
-    firstSection === -1 ? "" : withoutH1.slice(firstSection + 1);
+  const stepsBody = firstSection === -1 ? "" : withoutH1.slice(firstSection);
 
   const steps: RoadmapFlowStep[] = [];
   for (const chunk of stepsBody.split(/^## /m)) {
@@ -43,9 +44,9 @@ export function parseRoadmapFlow(md: string): RoadmapFlow {
       continue;
     }
     const newline = trimmed.indexOf("\n");
-    const title = (newline === -1 ? trimmed : trimmed.slice(0, newline)).trim();
+    const raw = (newline === -1 ? trimmed : trimmed.slice(0, newline)).trim();
     const body = newline === -1 ? "" : trimmed.slice(newline + 1).trim();
-    steps.push({ title, body, id: slugifyStepTitle(title) });
+    steps.push({ title: raw, body, id: slugifyStepTitle(raw) });
   }
   return { intro, steps };
 }

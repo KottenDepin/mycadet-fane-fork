@@ -1,3 +1,5 @@
+import { getObjectProperty } from "../../../../util/object.js";
+import { isPlainObject } from "../../../../util/object.js";
 /**
  * DevTools discovery helpers for the `cdp-inspect` backend.
  *
@@ -24,7 +26,6 @@
  * cross-origin requests on behalf of an attacker-controlled config
  * value.
  */
-
 import { safeStringSlice } from "../../../../util/unicode.js";
 import type { CdpWsTransport } from "./ws-transport.js";
 
@@ -447,14 +448,14 @@ export async function probeDevToolsJsonVersion(opts: {
   }
 
   const parsed = parseJsonText(text, "/json/version");
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     throw new DevToolsDiscoveryError(
       "invalid_response",
       "DevTools /json/version payload is not a JSON object.",
     );
   }
 
-  const record = parsed as Record<string, unknown>;
+  const record = parsed;
   const browser = readStringField(record, "Browser", "browser");
   const protocolVersion = readStringField(
     record,
@@ -570,10 +571,10 @@ export async function listDevToolsTargets(opts: {
 
   const targets: DevToolsTarget[] = [];
   for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    if (!isPlainObject(entry)) {
       continue;
     }
-    const record = entry as Record<string, unknown>;
+    const record = entry;
     const type = readStringField(record, "type");
     if (type !== "page") {
       continue;
@@ -696,13 +697,6 @@ export function isHttpDiscoveryFallbackEligible(
  * full `TargetInfo` — we only need enough to build a
  * {@link DevToolsTarget} for the attach step.
  */
-interface CdpTargetInfo {
-  targetId: string;
-  type: string;
-  title: string;
-  url: string;
-}
-
 /**
  * Enumerate page targets via a direct WebSocket connection to the
  * browser-level DevTools endpoint. Uses CDP `Target.getTargets` instead
@@ -725,18 +719,20 @@ interface CdpTargetInfo {
  * @param signal - Optional abort signal for the CDP call.
  */
 export async function discoverTargetsViaWs(opts: {
-  transport: CdpWsTransport;
+  transport: {
+    send: (...args: Parameters<CdpWsTransport["send"]>) => Promise<unknown>;
+  };
   host: string;
   port: number;
   signal?: AbortSignal;
 }): Promise<DevToolsTarget[]> {
   assertLoopback(opts.host);
 
-  const result = await opts.transport.send<{
-    targetInfos?: CdpTargetInfo[];
-  }>("Target.getTargets", undefined, { signal: opts.signal });
+  const result = await opts.transport.send("Target.getTargets", undefined, {
+    signal: opts.signal,
+  });
 
-  const targetInfos = result?.targetInfos;
+  const targetInfos = getObjectProperty(result, "targetInfos");
   if (!Array.isArray(targetInfos)) {
     throw new DevToolsDiscoveryError(
       "ws_fallback_failed",
@@ -748,14 +744,7 @@ export async function discoverTargetsViaWs(opts: {
 
   const targets: DevToolsTarget[] = [];
   for (const info of targetInfos) {
-    if (
-      typeof info !== "object" ||
-      info === null ||
-      typeof info.type !== "string"
-    ) {
-      continue;
-    }
-    if (info.type !== "page") {
+    if (!isPlainObject(info) || info.type !== "page") {
       continue;
     }
 

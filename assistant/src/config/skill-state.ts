@@ -38,18 +38,9 @@ export function resolveSkillStates(
     const configKey = skill.id;
     const entry = entries[configKey];
 
-    // Determine enabled state
-    let isEnabled: boolean;
-    if (entry && typeof entry.enabled === "boolean") {
-      isEnabled = entry.enabled;
-    } else {
-      // Default: bundled, managed (user-installed), and plugin-contributed
-      // skills are enabled. Others (workspace, extra) are disabled by default.
-      isEnabled =
-        skill.source === "bundled" ||
-        skill.source === "managed" ||
-        skill.source === "plugin";
-    }
+    // Explicit boolean wins; everything else defaults to enabled.
+    const isEnabled =
+      !entry || typeof entry.enabled !== "boolean" || entry.enabled;
 
     if (!isEnabled) {
       results.push({

@@ -1,16 +1,18 @@
 import { z } from "zod";
 
+import { validateInferenceProfileKey } from "../../config/inference-profile-validation.js";
 import { throwIfCancelled } from "../../plugin-api/tool-cancellation.js";
 import { resolveCapabilities } from "../../runtime/capabilities.js";
-import {
-  formatScheduleInferenceProfile,
-  validateScheduleInferenceProfile,
-} from "../../schedule/inference-profile.js";
+import { formatScheduleInferenceProfile } from "../../schedule/inference-profile.js";
 import { validateRruleSetLines } from "../../schedule/recurrence-engine.js";
 import {
   detectScheduleSyntax,
   normalizeScheduleSyntax,
 } from "../../schedule/recurrence-types.js";
+import {
+  formatScheduleMaxRunCost,
+  validateMaxRunCostUsd,
+} from "../../schedule/run-cost-guard.js";
 import { validateScriptTimeoutMs } from "../../schedule/run-script.js";
 import type {
   RoutingIntent,
@@ -75,6 +77,7 @@ export const scheduleUpdateInputSchema = z.looseObject({
   retry_backoff_ms: z.int().optional(),
   timeout_ms: z.int().nullable().optional(),
   inference_profile: z.string().nullable().optional(),
+  max_run_cost_usd: z.number().nullable().optional(),
   group: z.string().nullable().optional(),
 });
 
@@ -155,8 +158,8 @@ export async function executeScheduleUpdate(
 
   // Mode validation and pass-through
   if (input.mode !== undefined) {
-    const mode = input.mode as ScheduleMode;
-    if (!VALID_MODES.includes(mode)) {
+    const mode = VALID_MODES.find((candidate) => candidate === input.mode);
+    if (mode === undefined) {
       return {
         content: `Error: mode must be one of: ${VALID_MODES.join(", ")}`,
         isError: true,
@@ -178,8 +181,10 @@ export async function executeScheduleUpdate(
 
   // Routing intent validation and pass-through
   if (input.routing_intent !== undefined) {
-    const routingIntent = input.routing_intent as RoutingIntent;
-    if (!VALID_ROUTING_INTENTS.includes(routingIntent)) {
+    const routingIntent = VALID_ROUTING_INTENTS.find(
+      (candidate) => candidate === input.routing_intent,
+    );
+    if (routingIntent === undefined) {
       return {
         content: `Error: routing_intent must be one of: ${VALID_ROUTING_INTENTS.join(", ")}`,
         isError: true,
@@ -217,7 +222,7 @@ export async function executeScheduleUpdate(
     if (parsed.inference_profile === null) {
       updates.inferenceProfile = null;
     } else {
-      const profileError = validateScheduleInferenceProfile(
+      const profileError = validateInferenceProfileKey(
         parsed.inference_profile,
       );
       if (profileError) {
@@ -225,6 +230,18 @@ export async function executeScheduleUpdate(
       }
       updates.inferenceProfile = parsed.inference_profile;
     }
+  }
+
+  // Per-run spending limit (null removes it)
+  if (parsed.max_run_cost_usd !== undefined) {
+    const limitError = validateMaxRunCostUsd(
+      parsed.max_run_cost_usd,
+      "max_run_cost_usd",
+    );
+    if (limitError) {
+      return { content: `Error: ${limitError}`, isError: true };
+    }
+    updates.maxRunCostUsd = parsed.max_run_cost_usd;
   }
 
   // Sidebar group for run conversations (null clears it, reverting to the
@@ -311,11 +328,11 @@ export async function executeScheduleUpdate(
   if (updates.mode !== undefined || updates.workflowName !== undefined) {
     if (existing) {
       const resultingMode =
-        updates.mode !== undefined ? (updates.mode as string) : existing.mode;
+        updates.mode !== undefined ? updates.mode : existing.mode;
       if (resultingMode === "workflow") {
         const resultingWorkflowName =
           updates.workflowName !== undefined
-            ? ((updates.workflowName as string | null) ?? "")
+            ? (updates.workflowName ?? "")
             : (existing.workflowName ?? "");
         if (!resultingWorkflowName) {
           return {
@@ -355,9 +372,10 @@ export async function executeScheduleUpdate(
   const writeOpts = context.signal ? { signal: context.signal } : undefined;
 
   try {
-    const job = isPluginSourced
-      ? await setUserEnabled(jobId, updates.enabled as boolean, writeOpts)
-      : await updateSchedule(jobId, updates, writeOpts);
+    const job =
+      isPluginSourced && parsed.enabled !== undefined
+        ? await setUserEnabled(jobId, parsed.enabled, writeOpts)
+        : await updateSchedule(jobId, updates, writeOpts);
 
     if (!job) {
       return { content: `Error: Schedule not found: ${jobId}`, isError: true };
@@ -378,6 +396,7 @@ export async function executeScheduleUpdate(
         `  Syntax: ${job.syntax}`,
         `  Mode: ${job.mode}`,
         `  Inference profile: ${formatScheduleInferenceProfile(job.inferenceProfile)}`,
+        `  Max run cost: ${formatScheduleMaxRunCost(job.maxRunCostUsd)}`,
         `  Schedule: ${scheduleDescription}${job.timezone ? ` (${job.timezone})` : ""}`,
         `  Enabled: ${job.enabled}`,
         `  Next run: ${job.enabled ? formatLocalDate(job.nextRunAt) : "n/a (disabled)"}`,

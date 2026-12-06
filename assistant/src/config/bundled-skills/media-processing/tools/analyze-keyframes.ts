@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { z } from "zod";
+
 import { getMediaAssetById } from "../../../../persistence/media-store.js";
 import { throwIfCancelled } from "../../../../plugin-api/tool-cancellation.js";
 import { getProviderKeyAsync } from "../../../../security/secure-keys.js";
@@ -9,6 +11,7 @@ import type {
   ToolContext,
   ToolExecutionResult,
 } from "../../../../tools/types.js";
+import { isObjectRecord } from "../../../../util/object.js";
 import { type MapOutput, mapSegments } from "../services/gemini-map.js";
 import { analyzeVideoDirectly } from "../services/gemini-video.js";
 import type { PreprocessManifest } from "../services/preprocess.js";
@@ -54,10 +57,23 @@ export async function mapSegmentsForAsset(
   const pipelineDir = join(dirname(asset.filePath), "pipeline", assetId);
   const manifestPath = join(pipelineDir, "manifest.json");
 
-  let manifest: PreprocessManifest;
+  let manifest: Pick<PreprocessManifest, "segments">;
   try {
     const raw = await readFile(manifestPath, "utf-8");
-    manifest = JSON.parse(raw) as PreprocessManifest;
+    manifest = z
+      .object({
+        segments: z.array(
+          z.object({
+            id: z.string(),
+            startSeconds: z.number(),
+            endSeconds: z.number(),
+            framePaths: z.array(z.string()),
+            frameTimestamps: z.array(z.number()),
+            transcript: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(raw));
   } catch {
     throw new Error(
       "No preprocess manifest found. Run extract_keyframes first.",
@@ -108,16 +124,14 @@ export async function run(
     return { content: "system_prompt is required.", isError: true };
   }
 
-  const outputSchema = input.output_schema as
-    | Record<string, unknown>
-    | undefined;
-  if (!outputSchema) {
+  const outputSchema = input.output_schema;
+  if (!isObjectRecord(outputSchema) || Array.isArray(outputSchema)) {
     return { content: "output_schema is required.", isError: true };
   }
 
   const mode =
     (typeof input.mode === "string" ? input.mode : undefined) ?? "keyframes";
-  const contextObj = input.context as Record<string, unknown> | undefined;
+  const contextObj = isObjectRecord(input.context) ? input.context : undefined;
   const model = typeof input.model === "string" ? input.model : undefined;
   const concurrency =
     typeof input.concurrency === "number" ? input.concurrency : undefined;

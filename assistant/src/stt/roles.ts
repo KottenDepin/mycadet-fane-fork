@@ -106,15 +106,13 @@ export function sttRoleCapabilityGap(
 ): string | null {
   // Capability belongs to the resolved row: "deepgram" batches and
   // "deepgram" running flux does not, and only the pair distinguishes them.
-  const provider = sttCatalogKeyFor(
-    selection.provider as SttProviderId,
-    selection.model,
-  );
-  const entry = getProviderEntry(provider);
-  if (!entry) {
+  const base = getProviderEntry(selection.provider);
+  if (!base) {
     return `"${selection.provider}" is not in the STT provider catalog`;
   }
 
+  const provider = sttCatalogKeyFor(base.id, selection.model);
+  const entry = getProviderEntry(provider) ?? base;
   const requirements = STT_ROLE_REQUIREMENTS[role];
   const missing = requirements.boundaries.filter(
     (boundary) => !entry.supportedBoundaries.has(boundary),
@@ -131,8 +129,8 @@ export function sttRoleCapabilityGap(
 }
 
 /** What a role names: a provider, and optionally which of its model families. */
-export interface SttRoleSelection {
-  readonly provider: string;
+export interface SttRoleSelection<TProvider extends string = string> {
+  readonly provider: TProvider;
   readonly model?: string | undefined;
 }
 
@@ -149,16 +147,20 @@ export interface SttRoleSelection {
  * entries), so importing the schema back would close a cycle, and the cycle
  * would only surface as a module-init failure far from here.
  */
-export function sttSelectionForRole(
-  stt: {
-    readonly provider: string;
-    readonly providers?:
-      | Record<string, { readonly model?: unknown } | undefined>
-      | undefined;
-    readonly roles?: Partial<Record<SttRole, SttRoleSelection>> | undefined;
-  },
+interface SttRoleConfig<TProvider extends string> {
+  readonly provider: TProvider;
+  readonly providers?:
+    | Record<string, { readonly model?: unknown } | undefined>
+    | undefined;
+  readonly roles?:
+    | Partial<Record<SttRole, SttRoleSelection<TProvider>>>
+    | undefined;
+}
+
+export function sttSelectionForRole<TProvider extends string>(
+  stt: SttRoleConfig<TProvider>,
   role: SttRole | undefined,
-): SttRoleSelection {
+): SttRoleSelection<TProvider> {
   const override = role === undefined ? undefined : stt.roles?.[role];
   if (override !== undefined) {
     return override;
@@ -171,10 +173,10 @@ export function sttSelectionForRole(
 }
 
 /** The catalog row a role resolves to, via the pair it names. */
-export function sttCatalogKeyForRole(
-  stt: Parameters<typeof sttSelectionForRole>[0],
+export function sttCatalogKeyForRole<TProvider extends string>(
+  stt: SttRoleConfig<TProvider>,
   role: SttRole | undefined,
-): SttProviderId {
+): SttProviderId | TProvider {
   const selection = sttSelectionForRole(stt, role);
-  return sttCatalogKeyFor(selection.provider as SttProviderId, selection.model);
+  return sttCatalogKeyFor(selection.provider, selection.model);
 }

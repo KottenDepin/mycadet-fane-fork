@@ -38,6 +38,7 @@ import {
 } from "@/domains/chat/prechat";
 import { mapRuntimeToDisplayMessage } from "@/domains/chat/utils/map-runtime-message";
 import { pickConversationIdWireField } from "@/lib/backwards-compat/conversation-id-wire-field";
+import { getClientInterfaceId } from "@/lib/client-identity";
 import { getVisibleAppIdForSend } from "@/domains/chat/utils/visible-app-context";
 import { getEffectiveTimezone } from "@/utils/effective-timezone";
 import { detectClientOs } from "@/runtime/platform-detection";
@@ -545,12 +546,9 @@ export async function postChatMessage(
   const body: MessagesPostData["body"] = {
     content,
     sourceChannel: "cadet",
-    // `interface` is the transport surface, not the OS: the web, mobile, and
-    // desktop apps run this renderer, so the transport is always "web". The
-    // daemon keys host-proxy/transport capability off this value, so it must
-    // NOT carry the OS. The real platform travels in `clientOs` below and only
-    // feeds the assistant's per-turn `client_os` context.
-    interface: "web",
+    // The embedding shell's interface — turns record the desktop client the
+    // user is actually using. "web" in a plain browser.
+    interface: getClientInterfaceId(),
     clientOs: detectClientOs(),
   };
   // Read the effective timezone LIVE at send time (not from cached state) so
