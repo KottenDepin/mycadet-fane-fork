@@ -1,0 +1,115 @@
+name: Tasks vs new Cadet release
+
+# Fork-only workflow (not in upstream Cadet). Once a day, checks whether
+# upstream Cadet published a release that Fane-Work-tasks does not have yet.
+# If so, it merges that release into a throwaway copy of the Tasks branch and
+# runs scripts/check-tasks-plugin.sh. It never pushes: a red run means
+# "the next Cadet upgrade needs Tasks work first" (merge conflict or failed
+# check). GitHub emails a failed scheduled run to whoever last changed the
+# cron line below. Scheduled workflows only run from the default branch,
+# which is why this file lives on main.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Cadet release tag to try (default: the newest vX.Y.Z)"
+        required: false
+concurrency:
+  group: tasks-cadet-release-watch
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: https://github.com/vargasjr-dev/mycadet-temp.git
+  TASKS_BRANCH: Fane-Work-tasks
+
+jobs:
+  trial-merge:
+    name: Trial merge and Tasks check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Checkout the Tasks branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.TASKS_BRANCH }}
+          fetch-depth: 0
+          fetch-tags: false
+
+      - name: Find the Cadet release to try
+        id: release
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          git fetch --no-tags "$UPSTREAM" 'refs/tags/v*:refs/tags/v*'
+          if [ -n "$REQUESTED_TAG" ]; then
+            tag="$REQUESTED_TAG"
+          else
+            # Releases only: vX.Y.Z, no -dev pre-releases.
+            tag="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          fi
+          if [ -z "$tag" ] || ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::No Cadet release tag found (asked for '${REQUESTED_TAG}')"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "$TASKS_BRANCH already contains $tag; nothing to try."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "New Cadet release for Tasks: $tag"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge the release into a throwaway copy
+        if: steps.release.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git config user.name "tasks-release-watch"
+          git config user.email "tasks-release-watch@users.noreply.github.com"
+          if ! git merge --no-edit "$TAG"; then
+            echo "::error::Merging $TAG into $TASKS_BRANCH conflicts in:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+
+      - name: Setup Bun
+        if: steps.release.outputs.skip == 'false'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.3.11"
+
+      - name: Install dependencies
+        if: steps.release.outputs.skip == 'false'
+        # Not frozen: the release may change dependencies the merge brings in.
+        run: bun install --filter=@mycadet/web --filter=@mycadet/assistant --filter=@mycadet/gateway
+
+      - name: Check the Tasks plugin against the release
+        if: steps.release.outputs.skip == 'false'
+        env:
+          BASE_REF: ${{ steps.release.outputs.tag }}
+        run: scripts/check-tasks-plugin.sh
+
+      - name: Summary
+        if: always()
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SKIP: ${{ steps.release.outputs.skip }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          {
+            echo "### Tasks vs Cadet ${TAG:-?}"
+            if [ "$SKIP" = "true" ]; then
+              echo "Already merged into $TASKS_BRANCH. Nothing to do."
+            elif [ "$OUTCOME" = "success" ]; then
+              echo "Merges cleanly and the Tasks check passes. Safe to merge $TAG into $TASKS_BRANCH and upgrade."
+            else
+              echo "**Needs work before upgrading:** see the failed step above."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
