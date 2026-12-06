@@ -91,7 +91,7 @@ describe("todo_* tools", () => {
             title: "Ship v1",
             due_on: "friday",
             due_time: "17:00",
-            priority: "high",
+            priority: "asap",
             labels: ["work"],
             subtasks: [{ title: "Write docs", estimate_minutes: 30 }],
           },

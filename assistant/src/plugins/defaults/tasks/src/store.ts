@@ -81,10 +81,15 @@ export function todoContext(opts: TodoStoreOptions = {}): Ctx {
 
 // ─── Seeding ──────────────────────────────────────────────────────────────
 
+/**
+ * The scale a new store starts with, highest first (SkedPal-style relative
+ * priority). Only seeded once: an existing store keeps the scale it has, and
+ * the guardian can change it with `todo_priority_scale`.
+ */
 export const DEFAULT_PRIORITY_LEVELS = [
-  { key: "high", name: "High", color: "#E5484D" },
-  { key: "medium", name: "Medium", color: "#F5A524" },
-  { key: "low", name: "Low", color: "#8B8D98" },
+  { key: "asap", name: "ASAP", color: "#E5484D" },
+  { key: "next", name: "NEXT", color: "#F5A524" },
+  { key: "norm", name: "NORM", color: "#8B8D98" },
 ] as const;
 
 /**

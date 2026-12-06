@@ -67,9 +67,9 @@ describe("tasks store", () => {
     expect(detail.project.name).toBe("Inbox");
     expect(detail.task.originConversationId).toBe("conv-1");
     expect(listPriorityLevels(opts).map((l) => l.key)).toEqual([
-      "high",
-      "medium",
-      "low",
+      "asap",
+      "next",
+      "norm",
     ]);
   });
 
@@ -147,8 +147,8 @@ describe("tasks store", () => {
       {
         tasks: [
           { title: "Late invoice", dueOn: "2026-11-28" },
-          { title: "Call bank", doOn: "today", priority: "low" },
-          { title: "Urgent", doOn: "today", priority: "High" },
+          { title: "Call bank", doOn: "today", priority: "norm" },
+          { title: "Urgent", doOn: "today", priority: "ASAP" },
           { title: "Yesterday's plan", doOn: "yesterday" },
           { title: "Next week", doOn: "+7d" },
           { title: "Parked", doOn: "today", someday: true },
@@ -161,7 +161,7 @@ describe("tasks store", () => {
     expect(titles(today, "overdue")).toEqual(["Late invoice"]);
     expect(titles(today, "today")).toEqual(["Urgent", "Call bank"]);
     expect(titles(today, "rolled_over")).toEqual(["Yesterday's plan"]);
-    expect(listView({ view: "today", priority: ["high"] }, opts).total).toBe(1);
+    expect(listView({ view: "today", priority: ["asap"] }, opts).total).toBe(1);
   });
 
   test("a custom priority scale is used by name and key", () => {
@@ -169,43 +169,43 @@ describe("tasks store", () => {
     setPriorityScale(
       {
         levels: [
-          { key: "asap", name: "ASAP", color: "#f00" },
-          { key: "next", name: "NEXT" },
-          { key: "norm", name: "NORM", isDefault: true },
+          { key: "a", name: "A", color: "#f00" },
+          { key: "b", name: "B" },
+          { key: "c", name: "C", isDefault: true },
         ],
       },
       assistant,
       opts,
     );
     const { moved } = setPriorityScale(
-      { remove: { key: "high", moveTo: "asap" } },
+      { remove: { key: "asap", moveTo: "a" } },
       assistant,
       opts,
     );
     expect(moved).toBe(0);
-    setPriorityScale({ remove: { key: "medium" } }, assistant, opts);
-    setPriorityScale({ remove: { key: "low" } }, assistant, opts);
+    setPriorityScale({ remove: { key: "next" } }, assistant, opts);
+    setPriorityScale({ remove: { key: "norm" } }, assistant, opts);
     expect(listPriorityLevels(opts).map((l) => l.name)).toEqual([
-      "ASAP",
-      "NEXT",
-      "NORM",
+      "A",
+      "B",
+      "C",
     ]);
     const { created } = createTasks(
       {
-        tasks: [{ title: "Default level" }, { title: "Hot", priority: "asap" }],
+        tasks: [{ title: "Default level" }, { title: "Hot", priority: "a" }],
       },
       assistant,
       opts,
     );
-    expect(getTaskDetail(created[0]!.id, opts).priority?.name).toBe("NORM");
-    expect(getTaskDetail(created[1]!.id, opts).priority?.name).toBe("ASAP");
+    expect(getTaskDetail(created[0]!.id, opts).priority?.name).toBe("C");
+    expect(getTaskDetail(created[1]!.id, opts).priority?.name).toBe("A");
     expect(() =>
       createTasks(
-        { tasks: [{ title: "x", priority: "High" }] },
+        { tasks: [{ title: "x", priority: "ASAP" }] },
         assistant,
         opts,
       ),
-    ).toThrow(/ASAP \(asap\)/);
+    ).toThrow(/A \(a\)/);
   });
 
   test("a weekly task rolls forward, keeps series memory and shows one preview row", () => {
@@ -522,15 +522,15 @@ describe("tasks store", () => {
           {
             title: "Complete",
             dueOn: "friday",
-            priority: "high",
+            priority: "asap",
             estimateMinutes: 30,
           },
-          { title: "No duration", dueOn: "friday", priority: "high" },
+          { title: "No duration", dueOn: "friday", priority: "asap" },
           { title: "Parked at work", someday: true },
           {
             title: "Weekly sync",
             recurrence: "FREQ=WEEKLY",
-            priority: "low",
+            priority: "norm",
             estimateMinutes: 15,
           },
           {
@@ -539,7 +539,7 @@ describe("tasks store", () => {
               {
                 title: "Leaf",
                 dueOn: "friday",
-                priority: "low",
+                priority: "norm",
                 estimateMinutes: 5,
               },
             ],
