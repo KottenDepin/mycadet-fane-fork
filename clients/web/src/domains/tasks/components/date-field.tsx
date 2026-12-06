@@ -105,8 +105,17 @@ export function DateField({ value, onChange, label }: DateFieldProps) {
             onBlur={commit}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
-                commit();
-              } else if (event.key === "Escape") {
+                // Save and leave the field, so the saved date shows at once
+                // (an invalid date keeps the focus and shows the error).
+                event.preventDefault();
+                if (parseDateInput(draft, today) !== undefined) {
+                  event.currentTarget.blur();
+                } else {
+                  commit();
+                }
+              } else if (event.key === "Escape" && draft !== shown) {
+                // Undo the edit without closing the card.
+                event.preventDefault();
                 setDraft(shown);
                 setInvalid(false);
               }

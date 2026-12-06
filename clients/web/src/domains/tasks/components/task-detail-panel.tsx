@@ -7,7 +7,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type KeyboardEvent, useEffect, useState } from "react";
 
 import { useTranslation } from "@/i18n";
 import {
@@ -76,7 +76,12 @@ export interface TaskDetailPanelProps {
   onOpenConversation: (conversationId: string) => void;
 }
 
-/** Text that saves when it loses focus, if it changed. */
+/**
+ * Text that saves when it loses focus, if it changed. Enter saves too (in a
+ * multi-line field, Cmd/Ctrl+Enter, so Enter still starts a new line) and
+ * leaves the field, so the saved value shows at once; Escape undoes the
+ * edit without closing the card.
+ */
 function useDraft(value: string, onCommit: (next: string) => void) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
@@ -87,6 +92,19 @@ function useDraft(value: string, onCommit: (next: string) => void) {
     onBlur: () => {
       if (draft !== value) {
         onCommit(draft);
+      }
+    },
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      const multiLine = event.currentTarget.tagName === "TEXTAREA";
+      if (
+        event.key === "Enter" &&
+        (!multiLine || event.metaKey || event.ctrlKey)
+      ) {
+        event.preventDefault();
+        event.currentTarget.blur();
+      } else if (event.key === "Escape" && draft !== value) {
+        event.preventDefault();
+        setDraft(value);
       }
     },
   };
