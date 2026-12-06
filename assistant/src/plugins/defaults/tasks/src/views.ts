@@ -734,7 +734,8 @@ function inBoardWindow(
  * columns. Only the lowest level of tasks appears (tasks without subtasks),
  * so a card is always something to do; its parent shows as a breadcrumb.
  * `projectRef` null (or "all") gives one board across every project, with
- * status columns. Done cards are limited to the last 30 days.
+ * status columns (To do, Doing, Done, and Waiting only while it holds
+ * cards). Done cards are limited to the last 30 days.
  *
  * Grouped by priority (SkedPal-style), there is one column per level,
  * highest first, then "No priority"; only open tasks appear, and the order
@@ -785,7 +786,7 @@ export function projectBoard(
           key: st,
           name: {
             todo: "To do",
-            in_progress: "In progress",
+            in_progress: "Doing",
             waiting: "Waiting",
             done: "Done",
             cancelled: "Cancelled",
@@ -821,7 +822,13 @@ export function projectBoard(
         columns.find((c) => c.status === t.status);
     column?.items.push(summarize(s, t));
   }
-  return { project, columns };
+  // To do / Doing / Done: the Waiting column only shows while it holds cards.
+  return {
+    project,
+    columns: columns.filter(
+      (c) => !(c.key === "waiting" && c.items.length === 0),
+    ),
+  };
 }
 
 /** Summaries for specific tasks (tool results after a write), in tree order. */

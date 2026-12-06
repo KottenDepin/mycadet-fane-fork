@@ -779,3 +779,22 @@ describe("tasks board grouped by priority and quick filters", () => {
     expect(titlesIn("unplanned")).toEqual(["Unplanned"]);
   });
 });
+
+describe("status board columns", () => {
+  test("To do / Doing / Done; Waiting only while it holds cards", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "Pending reply" }] },
+      assistant,
+      opts,
+    );
+    const names = () => projectBoard("all", opts).columns.map((c) => c.name);
+    expect(names()).toEqual(["To do", "Doing", "Done"]);
+    updateTasks(
+      { ids: [created[0]!.id], set: { status: "waiting" } },
+      assistant,
+      opts,
+    );
+    expect(names()).toEqual(["To do", "Doing", "Waiting", "Done"]);
+  });
+});

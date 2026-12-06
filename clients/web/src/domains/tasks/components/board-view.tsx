@@ -24,6 +24,14 @@ export interface BoardViewProps {
 
 const DRAG_TYPE = "application/x-cadet-task";
 
+const STATUS_LABEL_KEYS = {
+  todo: "status.todo",
+  in_progress: "status.inProgress",
+  waiting: "status.waiting",
+  done: "status.done",
+  cancelled: "status.cancelled",
+} as const;
+
 /**
  * A board: one column per status, or the project's custom columns. Only
  * the lowest level of tasks appears; each card names its parent task.
@@ -60,6 +68,15 @@ export function BoardView({
       });
     }
   };
+
+  // Built-in status columns (key = status) are translated here; custom
+  // columns and priority levels keep their own names.
+  const columnLabel = (column: BoardColumn) =>
+    column.priorityKey === null
+      ? t("board.noPriority")
+      : column.priorityKey === undefined && column.key === column.status
+        ? t(STATUS_LABEL_KEYS[column.status])
+        : column.name;
 
   const card = (item: TaskSummary, column: BoardColumn) => {
     const task = item.task;
@@ -138,7 +155,7 @@ export function BoardView({
       {board.columns.map((column) => (
         <section
           key={column.key}
-          aria-label={column.name}
+          aria-label={columnLabel(column)}
           onDragOver={(event) => {
             event.preventDefault();
             setOverColumn(column.key);
@@ -164,7 +181,7 @@ export function BoardView({
                 }}
               />
             ) : null}
-            {column.priorityKey === null ? t("board.noPriority") : column.name}
+            {columnLabel(column)}
             <span className="ml-2 text-[var(--content-tertiary)]">
               {column.items.length}
             </span>

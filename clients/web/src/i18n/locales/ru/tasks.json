@@ -68,8 +68,9 @@
   },
   "status": {
     "todo": "К выполнению",
-    "inProgress": "В работе",
+    "inProgress": "В процессе",
     "waiting": "В ожидании",
+    "done": "Готово",
     "cancelled": "Отменена"
   },
   "repeat": {

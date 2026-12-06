@@ -70,6 +70,7 @@
     "todo": "待办",
     "inProgress": "进行中",
     "waiting": "等待中",
+    "done": "已完成",
     "cancelled": "已取消"
   },
   "repeat": {

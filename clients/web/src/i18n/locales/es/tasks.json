@@ -68,8 +68,9 @@
   },
   "status": {
     "todo": "Por hacer",
-    "inProgress": "En curso",
+    "inProgress": "Haciendo",
     "waiting": "En espera",
+    "done": "Hecho",
     "cancelled": "Cancelada"
   },
   "repeat": {

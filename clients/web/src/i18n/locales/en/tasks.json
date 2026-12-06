@@ -68,8 +68,9 @@
   },
   "status": {
     "todo": "To do",
-    "inProgress": "In progress",
+    "inProgress": "Doing",
     "waiting": "Waiting",
+    "done": "Done",
     "cancelled": "Cancelled"
   },
   "repeat": {
