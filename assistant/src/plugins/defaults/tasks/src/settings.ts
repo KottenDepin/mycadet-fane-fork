@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import type { TasksDb } from "./db.js";
 import { todoSettings } from "./schema.js";
 
-export type TodoSettingKey = "day_start_hour" | "seeded";
+export type TodoSettingKey = "day_start_hour" | "seeded" | "awareness";
 
 export function readSetting(db: TasksDb, key: TodoSettingKey): string | null {
   const row = db

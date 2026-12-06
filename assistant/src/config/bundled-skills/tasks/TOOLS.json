@@ -151,14 +151,14 @@
     },
     {
       "name": "todo_list",
-      "description": "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox (tasks still missing a project, duration, deadline or priority), outline (all projects as a tree), a single project, search, completed, waiting or someday. Filter by project, labels or priority.",
+      "description": "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox (tasks still missing a project, duration, deadline or priority), outline (all projects as a tree), a single project, search, completed, waiting or someday. Filter by project, labels or priority. view=brief gives the Tasks section for a briefing (morning brief, start of day).",
       "category": "tasks",
       "risk": "low",
       "input_schema": {
         "type": "object",
         "properties": {
           "view": {
-            "description": "today (default), upcoming (next days), overdue, inbox (tasks missing project, duration, deadline or priority), outline (every project with its task tree), project, search, completed, waiting, someday.",
+            "description": "today (default), upcoming (next days), overdue, inbox (tasks missing project, duration, deadline or priority), outline (every project with its task tree), project, search, completed, waiting, someday, brief (the Tasks section of a briefing: the task to start with, overdue, due and planned today, other top-priority tasks, deadlines in the next 7 days, Inbox count, done yesterday; other filters are ignored).",
             "type": "string",
             "enum": [
               "today",
@@ -170,7 +170,8 @@
               "search",
               "completed",
               "waiting",
-              "someday"
+              "someday",
+              "brief"
             ]
           },
           "project": {

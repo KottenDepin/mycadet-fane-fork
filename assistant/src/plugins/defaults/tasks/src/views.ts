@@ -285,6 +285,11 @@ function openDescendants(s: Snapshot, id: string): number {
  * What a task still lacks to leave the Inbox (the Inbox view's rule), for
  * the task card. Done, cancelled and unknown tasks lack nothing.
  */
+/** A project's name; the container of unfiled tasks reads "No project". */
+function projectTitle(project: ProjectRow): string {
+  return project.isInbox ? "No project" : project.name;
+}
+
 export function taskMissingFields(
   id: string,
   opts: TodoStoreOptions = {},
@@ -566,7 +571,7 @@ export function listView(
         params.includeDone || isOpenStatus(t.status);
       groups = projects.map((project) => ({
         key: project.id,
-        title: project.name,
+        title: projectTitle(project),
         items: outline(
           s,
           s.tasks.filter((t) => t.projectId === project.id && !t.parentId),
@@ -598,7 +603,7 @@ export function listView(
       groups = [
         {
           key: "open",
-          title: project.name,
+          title: projectTitle(project),
           items: outline(
             s,
             roots.filter((t) => !t.someday),
@@ -698,7 +703,7 @@ export function listView(
       }
       groups = [...byProject.entries()].map(([projectId, list]) => ({
         key: projectId,
-        title: s.projects.get(projectId)!.name,
+        title: projectTitle(s.projects.get(projectId)!),
         items: list.map((t) => summarize(s, t)),
       }));
       break;

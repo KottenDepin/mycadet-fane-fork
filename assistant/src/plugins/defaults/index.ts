@@ -88,6 +88,7 @@ import taskProgressNudgePkg from "./task-progress-nudge/package.json" with { typ
 import tasksConversationDeleted from "./tasks/hooks/conversation-deleted.js";
 import tasksInit from "./tasks/hooks/init.js";
 import tasksShutdown from "./tasks/hooks/shutdown.js";
+import tasksUserPromptSubmit from "./tasks/hooks/user-prompt-submit.js";
 import tasksPkg from "./tasks/package.json" with { type: "json" };
 import titleGenerateStop from "./title-generate/hooks/stop.js";
 import titleGenerateUserPromptSubmit from "./title-generate/hooks/user-prompt-submit.js";
@@ -466,6 +467,7 @@ const defaultTasksPlugin: Plugin = {
     init: tasksInit,
     shutdown: tasksShutdown,
     "conversation-deleted": tasksConversationDeleted,
+    "user-prompt-submit": tasksUserPromptSubmit,
   },
 };
 

@@ -171,7 +171,7 @@ not invite anyone.
 
 | Step | Content                                                                  | Depends on |
 | ---- | ------------------------------------------------------------------------ | ---------- |
-| A1   | Awareness injector + briefing Tasks section (store only)                 | T2 done    |
+| A1 ✅ | Awareness injector + briefing Tasks section (store only), built 12-06   | T2 done    |
 | A2   | Inbox suggestions and "Plan this"                                        | A1         |
 | A3   | Capture from chat and email (T3)                                         | A1         |
 | T4a  | Calendars and hours settings, read-only calendar in Today/Next 7         | T2m        |
@@ -179,6 +179,25 @@ not invite anyone.
 | A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
 
 A1 is small and immediately useful; it could come before the iPhone work.
+
+### A1 as built (2026-12-06)
+
+- **Tasks glance:** a `user-prompt-submit` hook of `default-tasks`
+  (`src/awareness.ts`, composer in `src/glance.ts`). When the text the
+  guardian typed this turn has a cue about tasks, time or plans (English and
+  French word list, accents optional), a `<tasks_glance>` block is added to
+  the turn. It has one line of counts (overdue, due today, planned today,
+  other top-priority, Inbox, next deadline) and at most five tasks. The
+  previous block is removed each turn, it is never saved in the transcript,
+  and hidden (system-made) turns get none.
+  Off with `PATCH todo/settings {"awareness": false}`. Tried with the local
+  model: the reply used the glance.
+- **Briefing:** `todo_list view=brief` returns the Tasks section (the task to
+  start with, overdue, due today, planned today, other top-priority tasks,
+  deadlines in the next 7 days, Inbox count, done yesterday). The skill tells
+  the assistant to use it in any briefing. Briefing skills themselves are
+  unchanged.
+- Cadet seam: one more line in `plugins/defaults/index.ts` (the hook).
 
 ## 8. Questions
 

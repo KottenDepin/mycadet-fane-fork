@@ -21,6 +21,7 @@ import type {
 import { isPluginDisabled } from "../../../disabled-state.js";
 import { TasksSchemaTooNewError } from "./db.js";
 import { formatDetail, formatSummaryLine, formatView } from "./format.js";
+import { formatBrief, tasksGlance } from "./glance.js";
 import { notifyTasksChanged } from "./notify.js";
 import {
   completeTasks,
@@ -45,6 +46,9 @@ import {
   type TodoStoreOptions,
 } from "./types.js";
 import { listView, summariesFor, todayOf, VIEW_NAMES } from "./views.js";
+
+/** The list views, plus `brief`: the Tasks section of a briefing. */
+const TOOL_VIEW_NAMES = [...VIEW_NAMES, "brief"] as const;
 
 export const TASKS_PLUGIN_NAME = "default-tasks";
 
@@ -141,8 +145,8 @@ export const todoCreateInputSchema = z.object({
 });
 
 export const todoListInputSchema = z.object({
-  view: nullAsOmitted(z.enum(VIEW_NAMES)).describe(
-    "today (default), upcoming (next days), overdue, inbox (tasks missing project, duration, deadline or priority), outline (every project with its task tree), project, search, completed, waiting, someday.",
+  view: nullAsOmitted(z.enum(TOOL_VIEW_NAMES)).describe(
+    "today (default), upcoming (next days), overdue, inbox (tasks missing project, duration, deadline or priority), outline (every project with its task tree), project, search, completed, waiting, someday, brief (the Tasks section of a briefing: the task to start with, overdue, due and planned today, other top-priority tasks, deadlines in the next 7 days, Inbox count, done yesterday; other filters are ignored).",
   ),
   project: optString.describe(
     "Project name or id (required for view=project; filters other views).",
@@ -415,6 +419,9 @@ export function executeTodoList(
   opts: TodoStoreOptions = {},
 ) {
   return run("todo_list", todoListInputSchema, input, (p) => {
+    if (p.view === "brief") {
+      return formatBrief(tasksGlance(opts), todayOf(opts).timeZone);
+    }
     const result = listView(
       {
         view: p.view ?? "today",

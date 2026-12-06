@@ -14,6 +14,7 @@ metadata:
       - "User wants a repeating task on their list (e.g. weekly review, pay rent monthly)"
       - "User wants to park an idea for someday, or change their priority labels"
       - "User wants to turn an email or this conversation into a task"
+      - "A briefing, morning brief or start-of-day summary is being composed"
     avoid-when:
       - "User wants the assistant to do something automatically at a time (use the schedule skill)"
       - "User asks about the assistant's own progress on the current job"
@@ -21,6 +22,11 @@ metadata:
 ---
 
 The guardian's task list lives in Cadet. It is not synced with Google Tasks, Apple Reminders or any other app; never offer to sync. The guardian sees the same list in the Tasks view of the Cadet app and on widgets, and changes made there show up here.
+
+## Briefings and the tasks glance
+
+- **Briefings:** when composing a briefing (morning brief, start of the day, daily briefing), call `todo_list` with `view: "brief"` and include its Tasks section. It lists the task to start with, overdue, due and planned today, other top-priority tasks, deadlines in the next 7 days, the Inbox count and what was done yesterday. Keep its order; leave the section out when it says there is nothing.
+- **Tasks glance:** a message about tasks, time or plans may carry a `<tasks_glance>` block. It is the guardian's tasks right now, added by Cadet, not typed by the guardian. Use it to answer "what should I do?" or to notice a deadline that matters to the conversation. Don't recite it unprompted, and load this skill's tools before changing anything.
 
 ## Model
 

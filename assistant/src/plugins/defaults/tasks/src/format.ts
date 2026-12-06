@@ -44,7 +44,8 @@ export function formatSummaryLine(
   }
   const parts = [`${STATUS_MARK[t.status] ?? "[?]"} ${t.id} ${t.title}`];
   if (opts.showProject !== false) {
-    parts.push(item.project.name);
+    // The hidden container of unfiled tasks is "no project", not a project.
+    parts.push(item.project.isInbox ? "no project" : item.project.name);
   }
   if (item.parentTitle && item.depth === 0) {
     parts.push(`in "${item.parentTitle}"`);
@@ -131,7 +132,7 @@ export function formatDetail(
   const t = detail.task;
   const lines = [`${STATUS_MARK[t.status]} ${t.id} ${t.title}`];
   const path = [
-    detail.project.name,
+    detail.project.isInbox ? "No project" : detail.project.name,
     ...detail.parentChain.map((p) => p.title),
   ].join(" › ");
   lines.push(`Project: ${path}`);

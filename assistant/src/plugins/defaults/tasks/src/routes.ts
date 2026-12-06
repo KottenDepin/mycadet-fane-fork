@@ -25,6 +25,7 @@ import type {
 } from "../../../../runtime/routes/types.js";
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
+import { isAwarenessOn, setAwareness } from "./awareness.js";
 import { readCalendarDay } from "./calendar-day.js";
 import { resolveTodoClock } from "./clock.js";
 import { isLocalDate } from "./dates.js";
@@ -157,6 +158,11 @@ function jsonBody(schema: z.ZodType): RouteRequestBody {
 }
 
 const OkSchema = z.object({ ok: z.literal(true) });
+
+const settingsPatchSchema = z.object({
+  dayStartHour: z.number().int().min(0).max(12).optional(),
+  awareness: z.boolean().optional(),
+});
 const Loose = z.record(z.string(), z.unknown());
 
 /**
@@ -780,12 +786,14 @@ export const ROUTES: RouteDefinition[] = [
     endpoint: "todo/settings",
     method: "GET",
     policy: READ,
-    summary: "Tasks settings: timezone in use and the hour the task day starts",
+    summary:
+      "Tasks settings: timezone in use, the hour the task day starts, and whether the assistant sees a tasks glance on turns about work and plans",
     tags: ["tasks"],
     responseBody: z.object({
       timeZone: z.string(),
       dayStartHour: z.number(),
       today: z.string(),
+      awareness: z.boolean(),
     }),
     handler: guarded(() => {
       const clock = resolveTodoClock();
@@ -793,6 +801,7 @@ export const ROUTES: RouteDefinition[] = [
         timeZone: clock.timeZone,
         dayStartHour: clock.dayStartHour,
         today: clock.today,
+        awareness: isAwarenessOn(),
       };
     }),
   },
@@ -801,16 +810,19 @@ export const ROUTES: RouteDefinition[] = [
     endpoint: "todo/settings",
     method: "PATCH",
     policy: WRITE,
-    summary: "Change the hour the task day starts (0–12)",
+    summary:
+      "Change the hour the task day starts (0–12) and/or switch the tasks glance on or off",
     tags: ["tasks"],
-    requestBody: z.object({ dayStartHour: z.number().int().min(0).max(12) }),
+    requestBody: settingsPatchSchema,
     responseBody: OkSchema,
     handler: guarded((args) => {
-      const body = parseBody(
-        z.object({ dayStartHour: z.number().int().min(0).max(12) }),
-        args.body,
-      );
-      setDayStartHour(body.dayStartHour);
+      const body = parseBody(settingsPatchSchema, args.body);
+      if (body.dayStartHour !== undefined) {
+        setDayStartHour(body.dayStartHour);
+      }
+      if (body.awareness !== undefined) {
+        setAwareness(body.awareness);
+      }
       notifyTasksChanged();
       return { ok: true as const };
     }),

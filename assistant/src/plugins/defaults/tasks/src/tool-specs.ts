@@ -37,7 +37,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_list",
     description:
-      "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox (tasks still missing a project, duration, deadline or priority), outline (all projects as a tree), a single project, search, completed, waiting or someday. Filter by project, labels or priority.",
+      "List the guardian's tasks: today (overdue, today, rolled over), upcoming (by day, with a greyed preview of each repeating task's next time), overdue, inbox (tasks still missing a project, duration, deadline or priority), outline (all projects as a tree), a single project, search, completed, waiting or someday. Filter by project, labels or priority. view=brief gives the Tasks section for a briefing (morning brief, start of day).",
     risk: "low",
     schema: todoListInputSchema,
   },

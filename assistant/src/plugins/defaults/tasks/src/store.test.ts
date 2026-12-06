@@ -585,7 +585,10 @@ describe("tasks store", () => {
       opts,
     );
     const outline = listView({ view: "outline" }, opts);
-    expect(outline.groups.map((g) => g.title)).toEqual(["Inbox", "Launch"]);
+    expect(outline.groups.map((g) => g.title)).toEqual([
+      "No project",
+      "Launch",
+    ]);
     expect(
       outline.groups[1]!.items.map(
         (i) =>
