@@ -111,3 +111,15 @@ The v0 is good enough to run as is. Items to review next:
     - An inherited priority shows the label greyed out. Picking a level overrides it.
     - Clearing: an ✕ on the label removes the task's own priority, so it inherits again (SkedPal-style). Decided 2026-12-06.
     - Rows and board cards get the same label, with the same look and the same click behaviour. Decided 2026-12-06.
+13. **Outline: drag and drop between parent tasks and, above all, between projects.**
+    What works today (tested 2026-12-06):
+    - Dropping on a task places the dragged task right after it, at the same level and in the same project. This works across projects and parents.
+    - Dropping on a project's header line moves the task to the end of that project.
+
+    Gaps to fix:
+    - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
+    - **The project drop zone is only the header line.** Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
+    - **No placement indicator and no "before".** The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
+    - Same for the left Projects list: dropping a task on a project name should move it there.
+
+    Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
