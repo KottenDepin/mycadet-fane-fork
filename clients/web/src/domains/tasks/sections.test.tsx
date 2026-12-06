@@ -76,7 +76,7 @@ describe("Tasks sections", () => {
     expect(getAllByRole("button", { name: "Launch" })).toHaveLength(1);
   });
 
-  test("unfiled tasks read as No project, with no project chip on rows", () => {
+  test("unfiled tasks: no project chip on rows; the Outline calls their group Inbox", () => {
     const unfiled = makeSummary(
       { id: "u", title: "Call the bank" },
       {
@@ -135,7 +135,8 @@ describe("Tasks sections", () => {
         />
       </MemoryRouter>,
     );
-    expect(outline.getByRole("button", { name: "No project" })).toBeTruthy();
-    expect(outline.queryByText("Inbox")).toBeNull();
+    // In the Outline the unfiled tasks are the Inbox group (user, 12-06).
+    expect(outline.getByRole("button", { name: "Inbox" })).toBeTruthy();
+    expect(outline.queryByText("No project")).toBeNull();
   });
 });

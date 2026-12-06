@@ -6,7 +6,10 @@ import {
   relativeDay,
   shortDate,
 } from "@/domains/tasks/utils/dates";
-import { PriorityLabel } from "@/domains/tasks/components/priority-label";
+import {
+  PriorityLabel,
+  SomedayLabel,
+} from "@/domains/tasks/components/priority-label";
 import { TaskRowMenu } from "@/domains/tasks/components/task-actions";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
@@ -221,11 +224,15 @@ export function TaskRow({
         ) : null}
       </div>
       <div className="ml-auto flex min-h-6 max-w-full flex-wrap items-center justify-end gap-2">
-        <PriorityLabel
-          taskId={task.id}
-          priority={item.priority}
-          readOnly={preview}
-        />
+        {task.someday && !preview ? (
+          <SomedayLabel />
+        ) : (
+          <PriorityLabel
+            taskId={task.id}
+            priority={item.priority}
+            readOnly={preview}
+          />
+        )}
         {preview && item.previewOn ? (
           <DateLabel date={item.previewOn} today={today} kind="do" />
         ) : null}

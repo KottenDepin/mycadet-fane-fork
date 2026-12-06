@@ -135,3 +135,41 @@ describe("Row actions", () => {
     ).toBeTruthy();
   });
 });
+
+describe("Someday rows", () => {
+  test("a Someday task shows Someday where its priority goes; the priority is kept", () => {
+    const priority = {
+      key: "next",
+      name: "NEXT",
+      rank: 1,
+      color: null,
+      inherited: false,
+    };
+    const idea = makeSummary(
+      { id: "s", title: "Learn Rust", someday: 1 },
+      { priority },
+    );
+    const planned = makeSummary(
+      { id: "p", title: "Send invoice" },
+      { priority },
+    );
+    const { getByText, queryAllByText } = render(
+      <TaskListView
+        result={{
+          view: "today",
+          today,
+          total: 2,
+          truncated: 0,
+          groups: [{ key: "today", title: "Today", items: [idea, planned] }],
+        }}
+        selectedTaskId={null}
+        showProject={false}
+        onSelect={() => {}}
+        onToggleDone={() => {}}
+      />,
+    );
+    expect(getByText("Someday")).toBeTruthy();
+    // Only the planned task shows its NEXT label.
+    expect(queryAllByText("NEXT")).toHaveLength(1);
+  });
+});

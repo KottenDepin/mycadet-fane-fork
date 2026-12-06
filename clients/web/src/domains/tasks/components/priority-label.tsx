@@ -152,3 +152,20 @@ export function PriorityLabel({
     </span>
   );
 }
+
+/**
+ * In place of the priority label on a Someday task (rows and board cards):
+ * Someday is out of scheduling and priority, so its priority is not shown.
+ * The priority stays saved and shows again when the task leaves Someday.
+ */
+export function SomedayLabel() {
+  const { t } = useTranslation("tasks");
+  return (
+    <span
+      className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--tag-bg-neutral)] px-2 text-body-small-default text-[var(--content-tertiary)]"
+      title={t("detail.somedayHelp")}
+    >
+      {t("detail.someday")}
+    </span>
+  );
+}

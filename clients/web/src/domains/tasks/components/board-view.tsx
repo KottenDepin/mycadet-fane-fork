@@ -1,7 +1,10 @@
 import { useState, type DragEvent } from "react";
 
 import { DateLabel } from "@/domains/tasks/components/task-row";
-import { PriorityLabel } from "@/domains/tasks/components/priority-label";
+import {
+  PriorityLabel,
+  SomedayLabel,
+} from "@/domains/tasks/components/priority-label";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
@@ -140,7 +143,11 @@ export function BoardView({
         <div className="flex flex-wrap items-center gap-2 pl-6">
           {column.priorityKey === undefined ? (
             // On a priority board the column already says it.
-            <PriorityLabel taskId={task.id} priority={item.priority} />
+            task.someday ? (
+              <SomedayLabel />
+            ) : (
+              <PriorityLabel taskId={task.id} priority={item.priority} />
+            )
           ) : null}
           {task.dueOn ? (
             <DateLabel

@@ -97,10 +97,10 @@ export function ProjectsOutline({
     });
   };
 
-  // The container for unfiled tasks reads "No project": the Inbox is the
-  // triage view, not a project.
+  // The container for unfiled tasks is titled "Inbox" in the Outline
+  // (user, 2026-12-06); rows and the card still say "No project".
   const titleOf = (group: { key: string; title: string }) =>
-    group.key === inboxProjectId ? t("project.none") : group.title;
+    group.key === inboxProjectId ? t("nav.inbox") : group.title;
   const groups = focusProjectId
     ? result.groups.filter((g) => g.key === focusProjectId)
     : result.groups;
