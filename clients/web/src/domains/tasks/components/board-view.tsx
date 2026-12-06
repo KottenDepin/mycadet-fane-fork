@@ -91,8 +91,11 @@ export function BoardView({
         }}
         onDragOver={(event) => event.preventDefault()}
         onDrop={(event) => dropOn(event, column, task.id)}
+        // A click anywhere on the card opens it (the title button is the
+        // keyboard path); the tick box stops its click so it only ticks.
+        onClick={() => onSelect(task.id)}
         className={cn(
-          "flex cursor-grab flex-col gap-1 rounded-[var(--app-radius-md,8px)] border border-[var(--border-default)] bg-[var(--surface-base,var(--background))] p-2",
+          "flex cursor-pointer flex-col gap-1 rounded-[var(--app-radius-md,8px)] border border-[var(--border-default)] bg-[var(--surface-base,var(--background))] p-2 hover:border-[var(--border-active)] active:cursor-grabbing",
           selectedTaskId === task.id && "border-[var(--border-active)]",
         )}
       >
@@ -100,6 +103,7 @@ export function BoardView({
           <Checkbox
             checked={done}
             aria-label={done ? t("row.markOpen") : t("row.markDone")}
+            onClick={(event) => event.stopPropagation()}
             onCheckedChange={(value) => onToggleDone(task.id, value === true)}
           />
           <Button
