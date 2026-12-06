@@ -120,6 +120,5 @@ The v0 is good enough to run as is. Items to review next:
     - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
     - **The project drop zone is only the header line.** Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
     - **No placement indicator and no "before".** The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
-    - Same for the left Projects list: dropping a task on a project name should move it there.
 
     Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
