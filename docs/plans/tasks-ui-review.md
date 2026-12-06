@@ -119,7 +119,7 @@ The v0 is good enough to run as is. Items to review next:
     Gaps to fix:
     - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
     - **The project drop zone is only the header line.** Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
-    - **No placement indicator and no "before".** The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
+    - ✅ **No placement indicator and no "before".** Done 2026-12-06: the top half of a row drops above it, the bottom half below, with a line marker. The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
 
     Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
 14. **The Inbox is not a project.** It is a workspace view that gathers every task still missing something: project, duration, deadline or priority (user, 2026-12-06).
@@ -132,3 +132,6 @@ The v0 is good enough to run as is. Items to review next:
     - **Migration:** move the Inbox project's tasks to "no project", then retire the system project.
     - **Assistant tools:** `project` omitted means "no project", and the skill text is updated. Dropping a task on the "No project" group clears its project.
     - Size: a schema and migration change touching store, views, tool handlers and the web (16 places use `isInbox` today). Worth a small plan and tests of its own.
+15. ✅ **Date fields: edit the whole date at once.** The browser's date box made you set day, month and year one part at a time. Now you type the full date (in your locale's order, or ISO, or day/month without a year) or pick it on a calendar. An empty Do on / Due on shows a greyed "No date". Done 2026-12-06.
+16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
+17. ✅ **Duration: a bare number means minutes** ("30" → 00:30). Done 2026-12-06.
