@@ -123,7 +123,13 @@ export function BoardView({
         <div className="flex flex-wrap items-center gap-2 pl-6">
           {item.priority && column.priorityKey === undefined ? (
             <span
-              className="text-body-small-default"
+              className={cn(
+                "text-body-small-default",
+                item.priority.inherited && "opacity-60",
+              )}
+              title={
+                item.priority.inherited ? t("row.priorityInherited") : undefined
+              }
               style={{ color: item.priority.color ?? undefined }}
             >
               {item.priority.name}

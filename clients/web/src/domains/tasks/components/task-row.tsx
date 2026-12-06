@@ -208,7 +208,13 @@ export function TaskRow({
       <div className="flex min-h-6 shrink-0 flex-wrap items-center justify-end gap-2">
         {item.priority ? (
           <span
-            className="rounded-full px-2 text-body-small-default"
+            className={cn(
+              "rounded-full px-2 text-body-small-default",
+              item.priority.inherited && "opacity-60",
+            )}
+            title={
+              item.priority.inherited ? t("row.priorityInherited") : undefined
+            }
             style={{
               color: item.priority.color ?? "var(--content-secondary)",
               background: "var(--tag-bg-neutral)",

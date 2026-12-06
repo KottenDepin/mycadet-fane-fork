@@ -51,7 +51,8 @@
     "emailLinked": "Linked to an email",
     "label": "@{label}",
     "summary": "Has subtasks",
-    "hasNotes": "Has notes"
+    "hasNotes": "Has notes",
+    "priorityInherited": "Inherited from the parent task"
   },
   "outline": {
     "label": "Project outline",
@@ -128,7 +129,8 @@
     "completeAllTitle": "Complete “{title}”?",
     "completeAllBody": "{count, plural, one {Its # open subtask will be closed too.} other {Its # open subtasks will be closed too.}}",
     "completeAllConfirm": "Complete all",
-    "toProject": "Turn into a project"
+    "toProject": "Turn into a project",
+    "priorityFromParent": "From parent: {name}"
   },
   "boards": {
     "all": "All",

@@ -51,7 +51,8 @@
     "emailLinked": "Связана с письмом",
     "label": "@{label}",
     "summary": "Есть подзадачи",
-    "hasNotes": "Есть заметки"
+    "hasNotes": "Есть заметки",
+    "priorityInherited": "Унаследован от родительской задачи"
   },
   "outline": {
     "label": "Структура проекта",
@@ -128,7 +129,8 @@
     "completeAllTitle": "Завершить «{title}»?",
     "completeAllBody": "{count, plural, one {Также будет закрыта # открытая подзадача.} few {Также будут закрыты # открытые подзадачи.} many {Также будут закрыты # открытых подзадач.} other {Также будут закрыты # открытой подзадачи.}}",
     "completeAllConfirm": "Завершить всё",
-    "toProject": "Превратить в проект"
+    "toProject": "Превратить в проект",
+    "priorityFromParent": "От родительской задачи: {name}"
   },
   "boards": {
     "all": "Все",

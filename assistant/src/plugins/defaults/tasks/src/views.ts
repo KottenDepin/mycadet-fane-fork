@@ -51,7 +51,12 @@ export interface TaskSummary {
   task: TaskRow;
   depth: number;
   project: Pick<ProjectRow, "id" | "name" | "color" | "icon">;
-  priority: Pick<PriorityLevelRow, "key" | "name" | "color" | "rank"> | null;
+  /** Own or inherited from the nearest parent (`inherited` true). */
+  priority:
+    | (Pick<PriorityLevelRow, "key" | "name" | "color" | "rank"> & {
+        inherited: boolean;
+      })
+    | null;
   labels: string[];
   progress: { done: number; total: number } | null;
   /** Sentence for a repeating task ("every week on Monday"), else null. */
@@ -175,10 +180,31 @@ function bySortKey(a: TaskRow, b: TaskRow): number {
   return a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0;
 }
 
+/**
+ * The priority a task works with: its own, else the nearest parent's
+ * (SkedPal-style inheritance). `inherited` says it came from a parent.
+ */
+function effectivePriority(
+  s: Snapshot,
+  t: TaskRow,
+): { level: PriorityLevelRow; inherited: boolean } | null {
+  let cur: TaskRow | undefined = t;
+  let inherited = false;
+  while (cur) {
+    const level = cur.priorityLevelId
+      ? s.priorities.get(cur.priorityLevelId)
+      : undefined;
+    if (level) {
+      return { level, inherited };
+    }
+    cur = cur.parentId ? s.byId.get(cur.parentId) : undefined;
+    inherited = true;
+  }
+  return null;
+}
+
 function rankOf(s: Snapshot, t: TaskRow): number {
-  return t.priorityLevelId
-    ? (s.priorities.get(t.priorityLevelId)?.rank ?? 999)
-    : 999;
+  return effectivePriority(s, t)?.level.rank ?? 999;
 }
 
 function byPriorityThenOrder(s: Snapshot) {
@@ -190,9 +216,8 @@ function byPriorityThenOrder(s: Snapshot) {
 
 function summarize(s: Snapshot, t: TaskRow, depth = 0): TaskSummary {
   const project = s.projects.get(t.projectId)!;
-  const level = t.priorityLevelId
-    ? s.priorities.get(t.priorityLevelId)
-    : undefined;
+  const effective = effectivePriority(s, t);
+  const level = effective?.level;
   const kids = s.children.get(t.id) ?? [];
   const counted = kids.filter((k) => k.status !== "cancelled" && !k.someday);
   const series = t.seriesId ? s.series.get(t.seriesId) : undefined;
@@ -211,6 +236,7 @@ function summarize(s: Snapshot, t: TaskRow, depth = 0): TaskSummary {
           name: level.name,
           color: level.color,
           rank: level.rank,
+          inherited: effective.inherited,
         }
       : null,
     labels: s.labels.get(t.id) ?? [],
@@ -269,7 +295,7 @@ function missingFields(s: Snapshot, t: TaskRow): MissingField[] {
   if (!t.dueOn && !repeating) {
     out.push("deadline");
   }
-  if (!t.priorityLevelId) {
+  if (!effectivePriority(s, t)) {
     out.push("priority");
   }
   return out;
@@ -293,9 +319,7 @@ function applyFilters(s: Snapshot, tasks: TaskRow[], p: ViewParams): TaskRow[] {
   if (p.priority?.length) {
     const wanted = new Set(p.priority.map((k) => k.toLowerCase()));
     out = out.filter((t) => {
-      const level = t.priorityLevelId
-        ? s.priorities.get(t.priorityLevelId)
-        : undefined;
+      const level = effectivePriority(s, t)?.level;
       return (
         !!level &&
         (wanted.has(level.key) || wanted.has(level.name.toLowerCase()))
@@ -813,9 +837,7 @@ export function projectBoard(
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
   for (const t of cards) {
-    const levelKey = t.priorityLevelId
-      ? (s.priorities.get(t.priorityLevelId)?.key ?? null)
-      : null;
+    const levelKey = effectivePriority(s, t)?.level.key ?? null;
     const column = byPriority
       ? columns.find((c) => c.priorityKey === levelKey)
       : (t.boardColumnId && columns.find((c) => c.key === t.boardColumnId)) ||

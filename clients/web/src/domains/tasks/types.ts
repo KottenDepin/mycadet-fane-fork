@@ -6,11 +6,7 @@
  */
 
 export type TaskStatus =
-  | "todo"
-  | "in_progress"
-  | "waiting"
-  | "done"
-  | "cancelled";
+  "todo" | "in_progress" | "waiting" | "done" | "cancelled";
 
 export interface TaskRow {
   id: string;
@@ -53,6 +49,8 @@ export interface TaskSummary {
     name: string;
     color: string | null;
     rank: number;
+    /** From the nearest parent, not set on the task itself. */
+    inherited: boolean;
   } | null;
   labels: string[];
   progress: { done: number; total: number } | null;
@@ -70,11 +68,7 @@ export interface TaskSummary {
 }
 
 export type MissingField =
-  | "title"
-  | "project"
-  | "duration"
-  | "deadline"
-  | "priority";
+  "title" | "project" | "duration" | "deadline" | "priority";
 
 export interface ViewGroup {
   key: string;
@@ -178,7 +172,10 @@ export interface TaskEvent {
 export interface TaskDetail {
   task: TaskRow;
   project: Project;
+  /** The task's own priority. */
   priority: PriorityLevel | null;
+  /** Without its own: the nearest parent's, which the task uses. */
+  inheritedPriority: PriorityLevel | null;
   labels: string[];
   parentChain: TaskRow[];
   subtree: { task: TaskRow; depth: number }[];

@@ -338,7 +338,15 @@ export function TaskDetailPanel({
             value={detail.priority?.key ?? null}
             placeholder={t("detail.noPriority")}
             options={[
-              { value: null, label: t("detail.noPriority") },
+              {
+                value: null,
+                // No own priority: say which one it takes from its parent.
+                label: detail.inheritedPriority
+                  ? t("detail.priorityFromParent", {
+                      name: detail.inheritedPriority.name,
+                    })
+                  : t("detail.noPriority"),
+              },
               ...priorities.map((level) => ({
                 value: level.key,
                 label: level.name,

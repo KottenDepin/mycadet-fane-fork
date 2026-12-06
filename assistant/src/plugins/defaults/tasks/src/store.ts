@@ -720,7 +720,10 @@ function linksOfSeries(ctx: Ctx, seriesId: string): LinkRow[] {
 export interface TaskDetail {
   task: TaskRow;
   project: ProjectRow;
+  /** The task's own priority. */
   priority: PriorityLevelRow | null;
+  /** Without its own: the nearest parent's priority, which it uses. */
+  inheritedPriority: PriorityLevelRow | null;
   labels: string[];
   parentChain: TaskRow[];
   subtree: { task: TaskRow; depth: number }[];
@@ -762,6 +765,16 @@ export function getTaskDetail(
     parentChain.unshift(parent);
     parentId = parent.parentId;
   }
+  const inheritedFrom = priority
+    ? undefined
+    : [...parentChain].reverse().find((p) => p.priorityLevelId);
+  const inheritedPriority = inheritedFrom?.priorityLevelId
+    ? (ctx.db
+        .select()
+        .from(todoPriorityLevels)
+        .where(eq(todoPriorityLevels.id, inheritedFrom.priorityLevelId))
+        .get() ?? null)
+    : null;
   const s = seriesRow(ctx, task.seriesId);
   let previousSessions: TaskDetail["previousSessions"] = [];
   if (s) {
@@ -779,6 +792,7 @@ export function getTaskDetail(
     task,
     project,
     priority,
+    inheritedPriority,
     labels: labelNamesOf(ctx, task.id),
     parentChain,
     subtree: subtreeOf(ctx, task.id),

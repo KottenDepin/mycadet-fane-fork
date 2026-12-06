@@ -798,3 +798,40 @@ describe("status board columns", () => {
     expect(names()).toEqual(["To do", "Doing", "Waiting", "Done"]);
   });
 });
+
+describe("priority inheritance", () => {
+  test("a subtask without its own priority uses its nearest parent's", () => {
+    const opts = setup();
+    createTasks(
+      {
+        tasks: [
+          {
+            title: "Launch",
+            priority: "asap",
+            subtasks: [
+              { title: "Write copy" },
+              { title: "Ship", priority: "norm" },
+            ],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const all = projectBoard("all", opts, { groupBy: "priority" });
+    const byName = Object.fromEntries(
+      all.columns.map((c) => [c.name, c.items.map((i) => i.task.title)]),
+    );
+    expect(byName.ASAP).toEqual(["Write copy"]);
+    expect(byName.NORM).toEqual(["Ship"]);
+    const copy = all.columns[0]!.items[0]!;
+    expect(copy.priority?.inherited).toBe(true);
+    const detail = getTaskDetail(copy.task.id, opts);
+    expect(detail.priority).toBeNull();
+    expect(detail.inheritedPriority?.key).toBe("asap");
+    const inbox = listView({ view: "inbox" }, opts).groups[0]!.items;
+    expect(
+      inbox.find((i) => i.task.id === copy.task.id)?.missing ?? [],
+    ).not.toContain("priority");
+  });
+});

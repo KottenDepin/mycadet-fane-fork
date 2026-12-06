@@ -51,7 +51,8 @@
     "emailLinked": "已連結郵件",
     "label": "@{label}",
     "summary": "有子任務",
-    "hasNotes": "有筆記"
+    "hasNotes": "有筆記",
+    "priorityInherited": "繼承自父任務"
   },
   "outline": {
     "label": "專案大綱",
@@ -128,7 +129,8 @@
     "completeAllTitle": "完成「{title}」？",
     "completeAllBody": "{count, plural, other {它的 # 個未完成子任務也會被關閉。}}",
     "completeAllConfirm": "全部完成",
-    "toProject": "轉為專案"
+    "toProject": "轉為專案",
+    "priorityFromParent": "來自父任務：{name}"
   },
   "boards": {
     "all": "全部",
