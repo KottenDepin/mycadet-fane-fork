@@ -8,7 +8,7 @@ import {
   setAwareness,
 } from "./awareness.js";
 import { createTasksDb } from "./db.js";
-import { formatBrief, tasksGlance } from "./glance.js";
+import { formatBrief, startWith, tasksGlance } from "./glance.js";
 import { completeTasks, createTasks } from "./store.js";
 import type { TodoActor, TodoStoreOptions } from "./types.js";
 
@@ -160,6 +160,18 @@ describe("tasks awareness", () => {
     expect(brief).toContain("Start with: [ ]");
     expect(brief.indexOf("Start with")).toBeLessThan(brief.indexOf("Overdue"));
     expect(brief).toMatch(/Start with: .*Pay URSSAF/);
+    // Priority wins over lateness: an ASAP task planned today comes before
+    // an overdue NORM one.
+    const late = {
+      ...g,
+      overdue: g.overdue.map((i) => ({
+        ...i,
+        priority: g.plannedToday[0]?.priority ?? null,
+      })),
+    };
+    expect(startWith({ ...late, urgent: g.urgent })?.task.title).toBe(
+      "Renew passport",
+    );
     expect(brief).toContain("Other ASAP tasks (1)");
     expect(brief).toMatch(/Inbox: \d+ task/);
     expect(brief).toContain("Done yesterday (1)");

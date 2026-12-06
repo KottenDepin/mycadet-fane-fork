@@ -118,20 +118,24 @@ export function isGlanceEmpty(g: TasksGlance): boolean {
   );
 }
 
-/** The one task to start with: overdue first, then due today, then urgent. */
+/**
+ * The one task to start with: the highest priority among overdue, due
+ * today, urgent and planned; at equal priority, in that order.
+ */
 export function startWith(g: TasksGlance): TaskSummary | null {
-  const byRank = (items: TaskSummary[]) =>
-    [...items].sort(
-      (a, b) =>
-        (a.priority?.rank ?? Number.POSITIVE_INFINITY) -
-        (b.priority?.rank ?? Number.POSITIVE_INFINITY),
-    )[0] ?? null;
-  return (
-    byRank(g.overdue) ??
-    byRank(g.dueToday) ??
-    byRank(g.urgent) ??
-    byRank(g.plannedToday)
-  );
+  const rank = (i: TaskSummary) => i.priority?.rank ?? Number.POSITIVE_INFINITY;
+  let best: TaskSummary | null = null;
+  for (const item of [
+    ...g.overdue,
+    ...g.dueToday,
+    ...g.urgent,
+    ...g.plannedToday,
+  ]) {
+    if (!best || rank(item) < rank(best)) {
+      best = item;
+    }
+  }
+  return best;
 }
 
 export const GLANCE_TAG = "tasks_glance";
