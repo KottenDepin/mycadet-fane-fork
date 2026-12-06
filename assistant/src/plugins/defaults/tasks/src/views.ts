@@ -8,7 +8,7 @@
 
 import { eq } from "drizzle-orm";
 
-import { addDays } from "./dates.js";
+import { addDays, weekdayOf } from "./dates.js";
 import { describeRrule, nextOccurrence, parseRrule } from "./rrule.js";
 import { todoTaskLinks } from "./schema.js";
 import {
@@ -685,7 +685,48 @@ export interface BoardColumn {
   key: string;
   name: string;
   status: TaskStatus;
+  /** Priority-grouped board: the level key, null for "No priority". */
+  priorityKey?: string | null;
+  /** Priority-grouped board: the level's color. */
+  color?: string | null;
   items: TaskSummary[];
+}
+
+/** How a board's columns are made: by status (or custom columns) or by priority. */
+export const BOARD_GROUPS = ["status", "priority"] as const;
+export type BoardGroup = (typeof BOARD_GROUPS)[number];
+
+/** Quick filters on the do-on date of the cards a board loads. */
+export const BOARD_WINDOWS = ["next7", "week", "unplanned"] as const;
+export type BoardWindow = (typeof BOARD_WINDOWS)[number];
+
+export interface BoardOptions {
+  groupBy?: BoardGroup;
+  window?: BoardWindow | null;
+}
+
+/**
+ * Whether a task's do-on date falls in a board quick filter. "next7" runs
+ * to today + 6 and "week" to this Sunday (Monday-to-Sunday weeks). Earlier
+ * days count too: a task planned for a past day and still on the board is
+ * due now. "unplanned" is a task with no do-on date.
+ */
+function inBoardWindow(
+  doOn: string | null,
+  window: BoardWindow,
+  today: string,
+): boolean {
+  if (window === "unplanned") {
+    return doOn === null;
+  }
+  if (doOn === null) {
+    return false;
+  }
+  const end =
+    window === "next7"
+      ? addDays(today, 6)
+      : addDays(today, (7 - weekdayOf(today)) % 7);
+  return doOn <= end;
 }
 
 /**
@@ -694,35 +735,64 @@ export interface BoardColumn {
  * so a card is always something to do; its parent shows as a breadcrumb.
  * `projectRef` null (or "all") gives one board across every project, with
  * status columns. Done cards are limited to the last 30 days.
+ *
+ * Grouped by priority (SkedPal-style), there is one column per level,
+ * highest first, then "No priority"; only open tasks appear, and the order
+ * inside a column is the relative priority. A quick filter (`window`) keeps
+ * only the cards whose do-on date it covers.
  */
 export function projectBoard(
   projectRef: string | null,
   opts: TodoStoreOptions = {},
+  board: BoardOptions = {},
 ): { project: ProjectRow | null; columns: BoardColumn[] } {
   const s = snapshot(opts);
   const project =
     projectRef && projectRef !== "all" ? findProjectIn(s, projectRef) : null;
+  const byPriority = board.groupBy === "priority";
   const custom =
-    project?.boardMode === "custom" ? listBoardColumns(project.id, opts) : [];
-  const columns: BoardColumn[] = custom.length
-    ? custom.map((c) => ({
-        key: c.id,
-        name: c.name,
-        status: c.mapsToStatus,
-        items: [],
-      }))
-    : TASK_STATUSES.filter((st) => st !== "cancelled").map((st) => ({
-        key: st,
-        name: {
-          todo: "To do",
-          in_progress: "In progress",
-          waiting: "Waiting",
-          done: "Done",
-          cancelled: "Cancelled",
-        }[st],
-        status: st,
-        items: [],
-      }));
+    project?.boardMode === "custom" && !byPriority
+      ? listBoardColumns(project.id, opts)
+      : [];
+  const levels = [...s.priorities.values()].sort((a, b) => a.rank - b.rank);
+  const columns: BoardColumn[] = byPriority
+    ? [
+        ...levels.map((l) => ({
+          key: `priority:${l.key}`,
+          name: l.name,
+          status: "todo" as const,
+          priorityKey: l.key,
+          color: l.color,
+          items: [],
+        })),
+        {
+          key: "priority:none",
+          name: "No priority",
+          status: "todo" as const,
+          priorityKey: null,
+          color: null,
+          items: [],
+        },
+      ]
+    : custom.length
+      ? custom.map((c) => ({
+          key: c.id,
+          name: c.name,
+          status: c.mapsToStatus,
+          items: [],
+        }))
+      : TASK_STATUSES.filter((st) => st !== "cancelled").map((st) => ({
+          key: st,
+          name: {
+            todo: "To do",
+            in_progress: "In progress",
+            waiting: "Waiting",
+            done: "Done",
+            cancelled: "Cancelled",
+          }[st],
+          status: st,
+          items: [],
+        }));
   const doneSince = s.now - 30 * 86_400_000;
   const cards = s.tasks
     .filter(
@@ -731,7 +801,10 @@ export function projectBoard(
         !t.someday &&
         (s.children.get(t.id) ?? []).length === 0 &&
         (isOpenStatus(t.status) ||
-          (t.status === "done" && (t.completedAt ?? 0) >= doneSince)),
+          (!byPriority &&
+            t.status === "done" &&
+            (t.completedAt ?? 0) >= doneSince)) &&
+        (!board.window || inBoardWindow(t.doOn, board.window, s.today)),
     )
     .sort((a, b) => {
       const ka = a.boardSortKey ?? a.sortKey;
@@ -739,9 +812,13 @@ export function projectBoard(
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
   for (const t of cards) {
-    const column =
-      (t.boardColumnId && columns.find((c) => c.key === t.boardColumnId)) ||
-      columns.find((c) => c.status === t.status);
+    const levelKey = t.priorityLevelId
+      ? (s.priorities.get(t.priorityLevelId)?.key ?? null)
+      : null;
+    const column = byPriority
+      ? columns.find((c) => c.priorityKey === levelKey)
+      : (t.boardColumnId && columns.find((c) => c.key === t.boardColumnId)) ||
+        columns.find((c) => c.status === t.status);
     column?.items.push(summarize(s, t));
   }
   return { project, columns };

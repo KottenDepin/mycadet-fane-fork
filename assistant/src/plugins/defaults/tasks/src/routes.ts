@@ -64,7 +64,13 @@ import {
   TodoInputError,
   TodoNotFoundError,
 } from "./types.js";
-import { listView, projectBoard, VIEW_NAMES } from "./views.js";
+import {
+  BOARD_GROUPS,
+  BOARD_WINDOWS,
+  listView,
+  projectBoard,
+  VIEW_NAMES,
+} from "./views.js";
 import { buildTasksWidgetSnapshot } from "./widget-snapshot.js";
 
 const READ: RoutePolicy = {
@@ -151,6 +157,21 @@ function jsonBody(schema: z.ZodType): RouteRequestBody {
 
 const OkSchema = z.object({ ok: z.literal(true) });
 const Loose = z.record(z.string(), z.unknown());
+
+/**
+ * The Tasks view's move body: the todo_move tool's input plus `priority`,
+ * which only the priority-grouped board sends (the tool keeps its schema).
+ */
+const boardMoveSchema = todoMoveInputSchema.extend({
+  source: SourceSchema,
+  priority: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      'Priority level key of the board column dropped on; null for "No priority"',
+    ),
+});
 
 const BatchOpSchema = z.discriminatedUnion("op", [
   z.object({
@@ -288,8 +309,38 @@ export const ROUTES: RouteDefinition[] = [
       'Get a board (lowest-level tasks only); id "all" for every project',
     tags: ["tasks"],
     pathParams: [{ name: "id", description: 'Project id or name, or "all"' }],
+    queryParams: [
+      {
+        name: "group",
+        description: 'Columns by "status" (default) or "priority"',
+      },
+      {
+        name: "window",
+        description:
+          'Quick filter on do-on dates: "next7", "week" or "unplanned"',
+      },
+    ],
     responseBody: Loose,
-    handler: guarded((args) => projectBoard(pathParam(args, "id"))),
+    handler: guarded((args) => {
+      const q = args.queryParams ?? {};
+      const group = q.group ?? "status";
+      const window = q.window || null;
+      if (!isOneOf(BOARD_GROUPS, group)) {
+        throw new BadRequestError(
+          `Unknown board group "${group}". Groups: ${BOARD_GROUPS.join(", ")}.`,
+        );
+      }
+      if (window !== null && !isOneOf(BOARD_WINDOWS, window)) {
+        throw new BadRequestError(
+          `Unknown board filter "${window}". Filters: ${BOARD_WINDOWS.join(", ")}.`,
+        );
+      }
+      return projectBoard(
+        pathParam(args, "id"),
+        {},
+        { groupBy: group, window },
+      );
+    }),
   },
   {
     operationId: "getTodoTask",
@@ -400,19 +451,17 @@ export const ROUTES: RouteDefinition[] = [
     summary:
       "Reorder, reparent, change project or board column (same body as todo_move)",
     tags: ["tasks"],
-    requestBody: jsonBody(todoMoveInputSchema.extend({ source: SourceSchema })),
+    requestBody: jsonBody(boardMoveSchema),
     responseBody: Loose,
     handler: guarded((args) => {
-      const body = parseBody(
-        todoMoveInputSchema.extend({ source: SourceSchema }),
-        args.body,
-      );
+      const body = parseBody(boardMoveSchema, args.body);
       const result = moveTasks(
         {
           ids: body.ids,
           parentId: body.parent_id,
           project: body.project,
           column: body.column,
+          priority: body.priority,
           beforeId: body.before_id,
           afterId: body.after_id,
         },

@@ -686,3 +686,96 @@ describe("tasks store", () => {
     ).toThrow(/todo_complete/);
   });
 });
+
+describe("tasks board grouped by priority and quick filters", () => {
+  const cardTitles = (board: ReturnType<typeof projectBoard>) =>
+    Object.fromEntries(
+      board.columns.map((c) => [c.name, c.items.map((i) => i.task.title)]),
+    );
+
+  test("one column per level, highest first, then No priority; open tasks only", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          { title: "Hot", priority: "asap" },
+          { title: "Routine", priority: "norm", status: "in_progress" },
+          { title: "Loose" },
+          { title: "Finished", priority: "asap" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    completeTasks(
+      { ids: [created[3]!.id], action: "complete" },
+      assistant,
+      opts,
+    );
+    const board = projectBoard("all", opts, { groupBy: "priority" });
+    expect(board.columns.map((c) => c.name)).toEqual([
+      "ASAP",
+      "NEXT",
+      "NORM",
+      "No priority",
+    ]);
+    expect(cardTitles(board)).toEqual({
+      ASAP: ["Hot"],
+      NEXT: [],
+      NORM: ["Routine"],
+      "No priority": ["Loose"],
+    });
+  });
+
+  test("dropping on a priority column sets priority and order, never status", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          { title: "Hot", priority: "asap" },
+          { title: "Routine", priority: "norm", status: "in_progress" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const [hot, routine] = created;
+    moveTasks(
+      { ids: [routine!.id], priority: "asap", beforeId: hot!.id },
+      assistant,
+      opts,
+    );
+    const detail = getTaskDetail(routine!.id, opts);
+    expect(detail.priority?.key).toBe("asap");
+    expect(detail.task.status).toBe("in_progress");
+    expect(
+      cardTitles(projectBoard("all", opts, { groupBy: "priority" })).ASAP,
+    ).toEqual(["Routine", "Hot"]);
+    moveTasks({ ids: [routine!.id], priority: null }, assistant, opts);
+    expect(getTaskDetail(routine!.id, opts).priority).toBeNull();
+  });
+
+  test("quick filters: next 7 days, this week (to Sunday) and unplanned", () => {
+    const opts = setup(); // Tue 2026-12-01; the week ends Sun 2026-12-06
+    createTasks(
+      {
+        tasks: [
+          { title: "Rolled over", doOn: "2026-11-30" },
+          { title: "Sunday", doOn: "2026-12-06" },
+          { title: "Next Monday", doOn: "2026-12-07" },
+          { title: "Later", doOn: "2026-12-20" },
+          { title: "Unplanned" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const titlesIn = (window: "next7" | "week" | "unplanned") =>
+      projectBoard("all", opts, { window })
+        .columns.flatMap((c) => c.items.map((i) => i.task.title))
+        .sort();
+    expect(titlesIn("next7")).toEqual(["Next Monday", "Rolled over", "Sunday"]);
+    expect(titlesIn("week")).toEqual(["Rolled over", "Sunday"]);
+    expect(titlesIn("unplanned")).toEqual(["Unplanned"]);
+  });
+});

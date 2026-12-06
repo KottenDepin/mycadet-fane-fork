@@ -1756,6 +1756,12 @@ export interface MoveTasksInput {
   parentId?: string | null;
   project?: string;
   column?: string;
+  /**
+   * Priority-grouped board: the level key (or null for "No priority") of
+   * the column the card was dropped on. Sets the priority and the board
+   * order only; status is left alone.
+   */
+  priority?: string | null;
   beforeId?: string;
   afterId?: string;
 }
@@ -1824,7 +1830,8 @@ export function moveTasks(
         input.beforeId ||
         input.afterId ||
         previousKey;
-      if (!input.column && positionChanged) {
+      const boardDrop = !!input.column || input.priority !== undefined;
+      if (!boardDrop && positionChanged) {
         if (previousKey) {
           patch.sortKey = keyBetween(
             previousKey,
@@ -1855,9 +1862,19 @@ export function moveTasks(
           null,
         );
       }
-      if (input.column) {
-        const target = resolveColumn(ctx, projectId, input.column);
-        patch.boardColumnId = target.columnId;
+      if (boardDrop) {
+        const target = input.column
+          ? resolveColumn(ctx, projectId, input.column)
+          : null;
+        if (target) {
+          patch.boardColumnId = target.columnId;
+        }
+        if (input.priority !== undefined) {
+          patch.priorityLevelId =
+            input.priority === null
+              ? null
+              : resolvePriority(ctx, input.priority).id;
+        }
         const boardKeys = ctx.db
           .select({ k: todoTasks.boardSortKey })
           .from(todoTasks)
@@ -1892,10 +1909,10 @@ export function moveTasks(
           );
         }
         previousBoardKey = patch.boardSortKey;
-        if (isOpenStatus(target.status)) {
+        if (target && isOpenStatus(target.status)) {
           patch.status = target.status;
           patch.completedAt = null;
-        } else if (isOpenStatus(task.status)) {
+        } else if (target && isOpenStatus(task.status)) {
           toComplete.push(task.id);
         }
       }
@@ -1919,7 +1936,7 @@ export function moveTasks(
         actor,
         "moved",
         { taskId: task.id, seriesId: task.seriesId },
-        { parentId, projectId, column: input.column },
+        { parentId, projectId, column: input.column, priority: input.priority },
       );
       moved.push(taskRow(ctx, task.id));
     }
