@@ -103,7 +103,11 @@ Possible fit:
 
 The v0 is good enough to run as is. Items to review next:
 
-11. **Task card: less like a form, more like a card.** Rework the card's look and feel. Today it reads as a list of fields stacked one under another. It should feel like a card: the title, key facts at a glance, and fewer visible form controls.
+11. ✅ **Task card: less like a form, more like a card.** Done 2026-12-06 (v1, to adapt with use):
+    - The header shows project › parent above the title.
+    - Every property is a small label under the title: priority, do date, due date, duration, project, status, repeat, Someday. Clicking one opens its editor; empty ones are greyed and missing ones outlined in amber.
+    - The "To leave the Inbox" links open the right editor.
+    - The body holds notes and subtasks, with history folded away. Rework the card's look and feel. Today it reads as a list of fields stacked one under another. It should feel like a card: the title, key facts at a glance, and fewer visible form controls.
 12. ✅ **Priority as a clickable label on the card** (replacing the dropdown field):
     - The card shows the priority as a label.
     - Clicking the label opens the list of priority levels to choose from.

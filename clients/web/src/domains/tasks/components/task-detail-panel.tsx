@@ -1,9 +1,16 @@
 import {
+  CalendarDays,
+  Check,
+  CircleDot,
   ExternalLink,
+  Flag,
   FolderInput,
   Layers,
+  Lightbulb,
   Mail,
   MessageSquare,
+  Repeat,
+  Timer,
   Trash2,
   X,
 } from "lucide-react";
@@ -17,7 +24,6 @@ import {
   Input,
   Select,
   Textarea,
-  Toggle,
   cn,
 } from "@mycadet/design-library";
 import { Skeleton } from "@mycadet/design-library/components/skeleton";
@@ -25,6 +31,7 @@ import { toast } from "@mycadet/design-library/components/toast";
 
 import { DateField } from "@/domains/tasks/components/date-field";
 import { PriorityLabel } from "@/domains/tasks/components/priority-label";
+import { PropertyChip } from "@/domains/tasks/components/property-chip";
 import type { TaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import type {
   MissingField,
@@ -57,12 +64,6 @@ function isPresetKey(key: string): key is keyof typeof REPEAT_PRESETS {
 }
 
 const EDITABLE_STATUSES = ["todo", "in_progress", "waiting"] as const;
-
-function isEditableStatus(
-  value: string,
-): value is (typeof EDITABLE_STATUSES)[number] {
-  return EDITABLE_STATUSES.some((status) => status === value);
-}
 
 export function presetOf(rule: string | null | undefined): RepeatPreset {
   if (!rule) {
@@ -164,24 +165,35 @@ function LinkLine({
 const MISSING_FIELD_CLASS =
   "rounded-[var(--app-radius-sm,6px)] outline-dashed outline-1 outline-offset-4 outline-[#F5A524]";
 
-/** Wraps a field the Inbox checks, so it can be marked and focused. */
-function Checked({
-  field,
-  missing,
-  children,
-}: {
-  field: MissingField;
-  missing: ReadonlySet<MissingField>;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      data-field={field}
-      className={cn(missing.has(field) && MISSING_FIELD_CLASS)}
-    >
-      {children}
-    </div>
-  );
+const STATUS_KEYS = {
+  todo: "status.todo",
+  in_progress: "status.inProgress",
+  waiting: "status.waiting",
+  done: "status.done",
+  cancelled: "status.cancelled",
+} as const;
+
+const REPEAT_LABEL_KEYS = {
+  none: "repeat.none",
+  daily: "repeat.daily",
+  weekdays: "repeat.weekdays",
+  weekly: "repeat.weekly",
+  monthly: "repeat.monthly",
+  yearly: "repeat.yearly",
+  custom: "repeat.custom",
+} as const;
+
+/** "2026-12-31" → "Thu 31 Dec" (the year only when it isn't this one). */
+function chipDate(iso: string): string {
+  const date = new Date(`${iso}T12:00:00Z`);
+  const thisYear = new Date().getFullYear() === date.getUTCFullYear();
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    ...(thisYear ? {} : { year: "numeric" }),
+    timeZone: "UTC",
+  }).format(date);
 }
 
 function Field({
@@ -321,17 +333,36 @@ export function TaskDetailPanel({
           </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          {detail.parentChain.length ? (
-            <div className="flex flex-wrap gap-1 text-body-small-default text-[var(--content-tertiary)]">
-              {detail.parentChain.map((p) => (
-                <Button
-                  key={p.id}
-                  variant="link"
-                  size="compact"
-                  onClick={() => onSelectTask(p.id)}
-                >
-                  {p.title}
-                </Button>
+          {/* Where it lives: project › parent tasks. */}
+          {detail.parentChain.length || !detail.project.isInbox ? (
+            <div className="flex flex-wrap items-center gap-1 text-body-small-default text-[var(--content-tertiary)]">
+              {!detail.project.isInbox ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="inline-block size-2 rounded-full"
+                    style={{
+                      background:
+                        detail.project.color ?? "var(--content-tertiary)",
+                    }}
+                  />
+                  {detail.project.name}
+                </span>
+              ) : null}
+              {detail.parentChain.map((p, i) => (
+                <span key={p.id} className="inline-flex items-center gap-1">
+                  {i > 0 || !detail.project.isInbox ? (
+                    <span aria-hidden>›</span>
+                  ) : null}
+                  <Button
+                    variant="link"
+                    size="compact"
+                    className="h-auto px-0 text-body-small-default"
+                    onClick={() => onSelectTask(p.id)}
+                  >
+                    {p.title}
+                  </Button>
+                </span>
               ))}
             </div>
           ) : null}
@@ -363,20 +394,24 @@ export function TaskDetailPanel({
       </div>
 
       {missing.size > 0 ? (
-        <div className="mx-4 mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--app-radius-sm,6px)] border border-dashed border-[#F5A524] px-3 py-2 text-body-small-default text-[var(--content-secondary)]">
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--app-radius-sm,6px)] border border-dashed border-[#F5A524] px-3 py-2 text-body-small-default text-[var(--content-secondary)]">
           <span>{t("detail.toLeaveInbox")}</span>
           {[...missing].map((field) => (
             <Button
               key={field}
               variant="link"
               className="h-auto px-0 text-body-small-default"
-              onClick={() =>
-                rootRef.current
-                  ?.querySelector<HTMLElement>(
-                    `[data-field="${field}"] input, [data-field="${field}"] button`,
-                  )
-                  ?.focus()
-              }
+              onClick={() => {
+                // Open that property's editor.
+                const el = rootRef.current?.querySelector(
+                  `[data-field="${field}"]`,
+                );
+                const target =
+                  el instanceof HTMLButtonElement
+                    ? el
+                    : el?.querySelector("button");
+                target?.click();
+              }}
             >
               {t(MISSING_LABEL_KEYS[field])}
             </Button>
@@ -384,16 +419,51 @@ export function TaskDetailPanel({
         </div>
       ) : null}
 
-      <div className="flex flex-col gap-4 p-4">
-        <div className="grid grid-cols-2 gap-3">
-          <Field label={t("detail.doOn")}>
-            <DateField
-              label={t("detail.doOn")}
-              value={task.doOn}
-              onChange={(value) => update({ do_on: value })}
-            />
-          </Field>
-          <Checked field="deadline" missing={missing}>
+      {/* The task's properties as labels under its title; each opens its
+          editor. Empty ones are greyed, missing ones outlined in amber. */}
+      <div className="flex flex-wrap items-center gap-2 px-4 pt-3">
+        <span
+          data-field="priority"
+          className={cn(missing.has("priority") && MISSING_FIELD_CLASS)}
+        >
+          <PriorityLabel
+            taskId={task.id}
+            showEmpty
+            alwaysShowClear
+            priority={
+              detail.priority
+                ? { ...detail.priority, inherited: false }
+                : detail.inheritedPriority
+                  ? { ...detail.inheritedPriority, inherited: true }
+                  : null
+            }
+          />
+        </span>
+        <PropertyChip
+          icon={<CalendarDays size={13} />}
+          text={task.doOn ? chipDate(task.doOn) : t("detail.doOn")}
+          label={`${t("detail.doOn")}: ${task.doOn ? chipDate(task.doOn) : t("detail.noDate")}`}
+          empty={!task.doOn}
+        >
+          {() => (
+            <Field label={t("detail.doOn")}>
+              <DateField
+                label={t("detail.doOn")}
+                value={task.doOn}
+                onChange={(value) => update({ do_on: value })}
+              />
+            </Field>
+          )}
+        </PropertyChip>
+        <PropertyChip
+          field="deadline"
+          icon={<Flag size={13} />}
+          text={task.dueOn ? chipDate(task.dueOn) : t("detail.dueOn")}
+          label={`${t("detail.dueOn")}: ${task.dueOn ? chipDate(task.dueOn) : t("detail.noDate")}`}
+          empty={!task.dueOn}
+          missing={missing.has("deadline")}
+        >
+          {() => (
             <Field label={t("detail.dueOn")}>
               <DateField
                 label={t("detail.dueOn")}
@@ -401,56 +471,26 @@ export function TaskDetailPanel({
                 onChange={(value) => update({ due_on: value })}
               />
             </Field>
-          </Checked>
-          <Checked field="priority" missing={missing}>
-            <Field label={t("detail.priority")}>
-              {/* Own priority, else the parent's (greyed); click to change. */}
-              <div className="flex h-9 items-center">
-                <PriorityLabel
-                  taskId={task.id}
-                  showEmpty
-                  alwaysShowClear
-                  priority={
-                    detail.priority
-                      ? { ...detail.priority, inherited: false }
-                      : detail.inheritedPriority
-                        ? { ...detail.inheritedPriority, inherited: true }
-                        : null
-                  }
-                />
-              </div>
-            </Field>
-          </Checked>
-          <Checked field="project" missing={missing}>
-            <Select
-              label={t("detail.project")}
-              value={task.projectId}
-              options={projects.map((p) => ({
-                value: p.id,
-                label: p.isInbox ? t("project.none") : p.name,
-              }))}
-              onChange={(value) => update({ project: value })}
-            />
-          </Checked>
-          <Select
-            label={t("detail.status")}
-            value={done ? "" : task.status}
-            placeholder={t("detail.statusDone")}
-            options={[
-              { value: "todo", label: t("status.todo") },
-              { value: "in_progress", label: t("status.inProgress") },
-              { value: "waiting", label: t("status.waiting") },
-            ]}
-            onChange={(value) => {
-              if (isEditableStatus(value)) {
-                update({ status: value });
-              }
-            }}
-          />
-          <Checked field="duration" missing={missing}>
+          )}
+        </PropertyChip>
+        <PropertyChip
+          field="duration"
+          icon={<Timer size={13} />}
+          text={
+            task.estimateMinutes
+              ? formatDuration(task.estimateMinutes)
+              : t("detail.estimate")
+          }
+          label={`${t("detail.estimate")}: ${task.estimateMinutes ? formatDuration(task.estimateMinutes) : "—"}`}
+          empty={!task.estimateMinutes}
+          missing={missing.has("duration")}
+          contentClassName="w-56"
+        >
+          {() => (
             <Field label={t("detail.estimate")}>
               <Input
                 fullWidth
+                autoFocus
                 aria-label={t("detail.estimate")}
                 placeholder={t("detail.durationPlaceholder")}
                 errorText={
@@ -459,90 +499,205 @@ export function TaskDetailPanel({
                 {...estimate}
               />
             </Field>
-          </Checked>
-        </div>
-
-        <Toggle
-          checked={!!task.someday}
-          onChange={(next) => update({ someday: next })}
-          label={t("detail.someday")}
-          helperText={t("detail.somedayHelp")}
-        />
-
-        <div className="flex flex-col gap-2">
-          <Select
-            label={t("detail.repeat")}
-            value={customRule !== null ? "custom" : preset}
-            options={[
-              { value: "none", label: t("repeat.none") },
-              { value: "daily", label: t("repeat.daily") },
-              { value: "weekdays", label: t("repeat.weekdays") },
-              { value: "weekly", label: t("repeat.weekly") },
-              { value: "monthly", label: t("repeat.monthly") },
-              { value: "yearly", label: t("repeat.yearly") },
-              { value: "custom", label: t("repeat.custom") },
-            ]}
-            onChange={(value: RepeatPreset) => {
-              if (value === "custom") {
-                setCustomRule(
-                  repeatActive ? series.row.rule : "FREQ=WEEKLY;BYDAY=MO",
-                );
-                return;
-              }
-              setCustomRule(null);
-              update({
-                recurrence: value === "none" ? null : REPEAT_PRESETS[value],
-              });
-            }}
-          />
-          {customRule !== null || preset === "custom" ? (
-            <Input
-              fullWidth
-              aria-label={t("detail.rule")}
-              helperText={t("detail.ruleHelp")}
-              value={customRule ?? series?.row.rule ?? ""}
-              onChange={(event) => setCustomRule(event.target.value)}
-              onBlur={() => {
-                if (customRule && customRule !== series?.row.rule) {
-                  update({ recurrence: customRule });
-                }
-                setCustomRule(null);
+          )}
+        </PropertyChip>
+        <PropertyChip
+          field="project"
+          icon={
+            <span
+              className="inline-block size-2.5 rounded-full"
+              style={{
+                background:
+                  (!detail.project.isInbox && detail.project.color) ||
+                  "var(--content-tertiary)",
               }}
             />
-          ) : null}
-          {repeatActive ? (
-            <div className="flex gap-2">
-              <Button
-                variant="outlined"
-                size="compact"
-                onClick={() =>
-                  mutations.complete.mutate({
-                    ids: [id],
-                    action: "skip_occurrence",
-                  })
-                }
-              >
-                {t("detail.skip")}
-              </Button>
-              <Select
-                size="compact"
-                fullWidth={false}
-                aria-label={t("detail.repeatMode")}
-                value={
-                  series.row.mode === "after_completion"
-                    ? "after_completion"
-                    : "schedule"
-                }
-                options={[
-                  { value: "schedule", label: t("repeat.modeSchedule") },
-                  { value: "after_completion", label: t("repeat.modeAfter") },
-                ]}
-                onChange={(value) => update({ recurrence_mode: value })}
-              />
+          }
+          text={
+            detail.project.isInbox ? t("project.none") : detail.project.name
+          }
+          label={`${t("detail.project")}: ${detail.project.isInbox ? t("project.none") : detail.project.name}`}
+          empty={!!detail.project.isInbox}
+          missing={missing.has("project")}
+          contentClassName="w-56 p-1"
+        >
+          {(close) => (
+            <div role="menu" className="flex max-h-72 flex-col overflow-y-auto">
+              {projects.map((p) => (
+                <Button
+                  key={p.id}
+                  role="menuitemradio"
+                  aria-checked={p.id === task.projectId}
+                  variant="ghost"
+                  className="justify-start gap-2"
+                  onClick={() => {
+                    update({ project: p.id });
+                    close();
+                  }}
+                >
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "inline-block size-2.5 rounded-full",
+                      (p.isInbox || !p.color) &&
+                        "border border-dashed border-[var(--content-tertiary)]",
+                    )}
+                    style={
+                      !p.isInbox && p.color
+                        ? { background: p.color }
+                        : undefined
+                    }
+                  />
+                  <span className="flex-1 text-left">
+                    {p.isInbox ? t("project.none") : p.name}
+                  </span>
+                  {p.id === task.projectId ? (
+                    <Check size={14} aria-hidden />
+                  ) : null}
+                </Button>
+              ))}
             </div>
-          ) : null}
-        </div>
+          )}
+        </PropertyChip>
+        <PropertyChip
+          icon={<CircleDot size={13} />}
+          text={done ? t("status.done") : t(STATUS_KEYS[task.status])}
+          label={`${t("detail.status")}: ${done ? t("status.done") : t(STATUS_KEYS[task.status])}`}
+          contentClassName="w-44 p-1"
+        >
+          {(close) => (
+            <div role="menu" className="flex flex-col">
+              {EDITABLE_STATUSES.map((value) => (
+                <Button
+                  key={value}
+                  role="menuitemradio"
+                  aria-checked={!done && task.status === value}
+                  variant="ghost"
+                  className="justify-start"
+                  onClick={() => {
+                    update({ status: value });
+                    close();
+                  }}
+                >
+                  <span className="flex-1 text-left">
+                    {t(STATUS_KEYS[value])}
+                  </span>
+                  {!done && task.status === value ? (
+                    <Check size={14} aria-hidden />
+                  ) : null}
+                </Button>
+              ))}
+            </div>
+          )}
+        </PropertyChip>
+        <PropertyChip
+          icon={<Repeat size={13} />}
+          text={t(
+            customRule !== null || preset === "custom"
+              ? "repeat.custom"
+              : REPEAT_LABEL_KEYS[preset],
+          )}
+          label={`${t("detail.repeat")}: ${t(customRule !== null || preset === "custom" ? "repeat.custom" : REPEAT_LABEL_KEYS[preset])}`}
+          empty={!repeatActive}
+          contentClassName="w-80"
+        >
+          {() => (
+            <div className="flex flex-col gap-2">
+              <Select
+                label={t("detail.repeat")}
+                value={customRule !== null ? "custom" : preset}
+                options={[
+                  { value: "none", label: t("repeat.none") },
+                  { value: "daily", label: t("repeat.daily") },
+                  { value: "weekdays", label: t("repeat.weekdays") },
+                  { value: "weekly", label: t("repeat.weekly") },
+                  { value: "monthly", label: t("repeat.monthly") },
+                  { value: "yearly", label: t("repeat.yearly") },
+                  { value: "custom", label: t("repeat.custom") },
+                ]}
+                onChange={(value: RepeatPreset) => {
+                  if (value === "custom") {
+                    setCustomRule(
+                      repeatActive ? series.row.rule : "FREQ=WEEKLY;BYDAY=MO",
+                    );
+                    return;
+                  }
+                  setCustomRule(null);
+                  update({
+                    recurrence: value === "none" ? null : REPEAT_PRESETS[value],
+                  });
+                }}
+              />
+              {customRule !== null || preset === "custom" ? (
+                <Input
+                  fullWidth
+                  aria-label={t("detail.rule")}
+                  helperText={t("detail.ruleHelp")}
+                  value={customRule ?? series?.row.rule ?? ""}
+                  onChange={(event) => setCustomRule(event.target.value)}
+                  onBlur={() => {
+                    if (customRule && customRule !== series?.row.rule) {
+                      update({ recurrence: customRule });
+                    }
+                    setCustomRule(null);
+                  }}
+                />
+              ) : null}
+              {repeatActive ? (
+                <div className="flex gap-2">
+                  <Button
+                    variant="outlined"
+                    size="compact"
+                    onClick={() =>
+                      mutations.complete.mutate({
+                        ids: [id],
+                        action: "skip_occurrence",
+                      })
+                    }
+                  >
+                    {t("detail.skip")}
+                  </Button>
+                  <Select
+                    size="compact"
+                    fullWidth={false}
+                    aria-label={t("detail.repeatMode")}
+                    value={
+                      series.row.mode === "after_completion"
+                        ? "after_completion"
+                        : "schedule"
+                    }
+                    options={[
+                      { value: "schedule", label: t("repeat.modeSchedule") },
+                      {
+                        value: "after_completion",
+                        label: t("repeat.modeAfter"),
+                      },
+                    ]}
+                    onChange={(value) => update({ recurrence_mode: value })}
+                  />
+                </div>
+              ) : null}
+            </div>
+          )}
+        </PropertyChip>
+        <Button
+          variant="ghost"
+          aria-pressed={!!task.someday}
+          title={t("detail.somedayHelp")}
+          onClick={() => update({ someday: !task.someday })}
+          className={cn(
+            "h-7 gap-1.5 rounded-full border px-2.5 text-body-small-default font-normal",
+            task.someday
+              ? "border-[var(--border-subtle)] bg-[var(--tag-bg-neutral)] text-[var(--content-secondary)]"
+              : "border-dashed border-[var(--border-default)] text-[var(--content-tertiary)]",
+          )}
+        >
+          <Lightbulb size={13} aria-hidden />
+          {t("detail.someday")}
+        </Button>
+      </div>
 
+      <div className="flex flex-col gap-4 p-4">
         {repeatActive ? (
           <Field label={t("detail.keptNotes")}>
             <Textarea
@@ -669,23 +824,29 @@ export function TaskDetailPanel({
         ) : null}
 
         {detail.history.length ? (
-          <Field label={t("detail.history")}>
-            {detail.history.slice(0, 8).map((event) => (
-              <span
-                key={event.id}
-                className="text-body-small-default text-[var(--content-tertiary)]"
-              >
-                {t("detail.historyLine", {
-                  when: fmtDateTime(event.createdAt),
-                  what: event.kind,
-                  who:
-                    event.actor === "assistant"
-                      ? t("detail.byCadet")
-                      : t("detail.byYou"),
-                })}
-              </span>
-            ))}
-          </Field>
+          // Folded away: rarely needed.
+          <details className="group">
+            <summary className="cursor-pointer text-label-small-default text-[var(--content-tertiary)]">
+              {t("detail.history")}
+            </summary>
+            <div className="mt-1 flex flex-col">
+              {detail.history.slice(0, 8).map((event) => (
+                <span
+                  key={event.id}
+                  className="text-body-small-default text-[var(--content-tertiary)]"
+                >
+                  {t("detail.historyLine", {
+                    when: fmtDateTime(event.createdAt),
+                    what: event.kind,
+                    who:
+                      event.actor === "assistant"
+                        ? t("detail.byCadet")
+                        : t("detail.byYou"),
+                  })}
+                </span>
+              ))}
+            </div>
+          </details>
         ) : null}
 
         <div className="flex flex-wrap gap-2">
