@@ -52,7 +52,8 @@
     "label": "@{label}",
     "summary": "Has subtasks",
     "hasNotes": "Has notes",
-    "priorityInherited": "Inherited from the parent task"
+    "priorityInherited": "Inherited from the parent task",
+    "actions": "More actions for “{title}”"
   },
   "outline": {
     "label": "Project outline",
@@ -138,7 +139,9 @@
     "nextMonth": "Next month",
     "today": "Today",
     "clearDate": "Clear",
-    "toLeaveInbox": "To leave the Inbox, add:"
+    "toLeaveInbox": "To leave the Inbox, add:",
+    "more": "More",
+    "fewer": "Fewer"
   },
   "boards": {
     "all": "All",
@@ -202,5 +205,13 @@
   },
   "project": {
     "none": "No project"
+  },
+  "actions": {
+    "cancel": "Cancel task",
+    "cancelHelp": "No longer applicable: closed without counting as done",
+    "cancelled": "Cancelled “{title}”",
+    "cancelAllTitle": "Cancel “{title}”?",
+    "cancelAllBody": "{count, plural, one {Its open subtask is cancelled too.} other {Its # open subtasks are cancelled too.}}",
+    "cancelAllConfirm": "Cancel all"
   }
 }

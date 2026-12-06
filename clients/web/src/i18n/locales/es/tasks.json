@@ -52,7 +52,8 @@
     "label": "@{label}",
     "summary": "Tiene subtareas",
     "hasNotes": "Tiene notas",
-    "priorityInherited": "Heredada de la tarea principal"
+    "priorityInherited": "Heredada de la tarea principal",
+    "actions": "Más acciones para «{title}»"
   },
   "outline": {
     "label": "Esquema del proyecto",
@@ -138,7 +139,9 @@
     "nextMonth": "Mes siguiente",
     "today": "Hoy",
     "clearDate": "Borrar",
-    "toLeaveInbox": "Para salir de la bandeja de entrada, añade:"
+    "toLeaveInbox": "Para salir de la bandeja de entrada, añade:",
+    "more": "Más",
+    "fewer": "Menos"
   },
   "boards": {
     "all": "Todos",
@@ -202,5 +205,13 @@
   },
   "project": {
     "none": "Sin proyecto"
+  },
+  "actions": {
+    "cancel": "Cancelar tarea",
+    "cancelHelp": "Ya no aplica: se cierra sin contar como hecha",
+    "cancelled": "«{title}» cancelada",
+    "cancelAllTitle": "¿Cancelar «{title}»?",
+    "cancelAllBody": "{count, plural, one {Su subtarea abierta también se cancela.} other {Sus # subtareas abiertas también se cancelan.}}",
+    "cancelAllConfirm": "Cancelar todo"
   }
 }

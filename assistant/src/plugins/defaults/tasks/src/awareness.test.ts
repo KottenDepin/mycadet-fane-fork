@@ -11,6 +11,7 @@ import { createTasksDb } from "./db.js";
 import { formatBrief, startWith, tasksGlance } from "./glance.js";
 import { completeTasks, createTasks } from "./store.js";
 import type { TodoActor, TodoStoreOptions } from "./types.js";
+import { listView } from "./views.js";
 
 const you: TodoActor = { kind: "guardian", source: "ui" };
 
@@ -145,6 +146,8 @@ describe("tasks awareness", () => {
     const opts = setup("2026-12-06");
     const created = seed(opts);
     completeTasks({ ids: [created[2]!.id] }, you, opts);
+    // Cancelled yesterday: listed apart, never counted as done.
+    completeTasks({ ids: [created[5]!.id], action: "cancel" }, you, opts);
     opts.clock = {
       ...opts.clock!,
       today: "2026-12-07",
@@ -175,5 +178,9 @@ describe("tasks awareness", () => {
     expect(brief).toContain("Other ASAP tasks (1)");
     expect(brief).toMatch(/Inbox: \d+ task/);
     expect(brief).toContain("Done yesterday (1)");
+    expect(brief).not.toContain("Someday idea");
+    const closed = listView({ view: "completed" }, opts).groups;
+    expect(closed.map((g) => g.key)).toEqual(["completed", "cancelled"]);
+    expect(closed[1]!.items.map((i) => i.task.title)).toEqual(["Someday idea"]);
   });
 });

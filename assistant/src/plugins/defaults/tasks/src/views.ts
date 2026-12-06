@@ -653,22 +653,37 @@ export function listView(
     case "completed": {
       const days = Math.min(Math.max(params.days ?? 7, 1), 60);
       const since = s.now - days * 86_400_000;
-      const items = applyFilters(
-        s,
-        s.tasks.filter(
-          (t) =>
-            t.status === "done" &&
-            keepDepth(t) &&
-            (t.completedAt ?? 0) >= since,
-        ),
-        params,
-      ).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0));
+      const closed = (status: "done" | "cancelled") =>
+        applyFilters(
+          s,
+          s.tasks.filter(
+            (t) =>
+              t.status === status &&
+              keepDepth(t) &&
+              (t.completedAt ?? 0) >= since,
+          ),
+          params,
+        )
+          .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+          .map((t) => summarize(s, t));
+      const cancelled = closed("cancelled");
       groups = [
         {
           key: "completed",
           title: `Completed (last ${days} days)`,
-          items: items.map((t) => summarize(s, t)),
+          items: closed("done"),
         },
+        // Cancelled tasks (no longer applicable) are listed apart from the
+        // done ones, never counted as done.
+        ...(cancelled.length
+          ? [
+              {
+                key: "cancelled",
+                title: `Cancelled (last ${days} days)`,
+                items: cancelled,
+              },
+            ]
+          : []),
       ];
       break;
     }

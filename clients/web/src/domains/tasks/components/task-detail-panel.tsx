@@ -1,4 +1,5 @@
 import {
+  Ban,
   CalendarDays,
   Check,
   CircleDot,
@@ -9,6 +10,7 @@ import {
   Lightbulb,
   Mail,
   MessageSquare,
+  Plus,
   Repeat,
   Timer,
   Trash2,
@@ -38,6 +40,7 @@ import type {
   Project,
   TaskDetail,
   TaskLink,
+  TaskStatus,
 } from "@/domains/tasks/types";
 
 const MISSING_LABEL_KEYS = {
@@ -64,6 +67,7 @@ function isPresetKey(key: string): key is keyof typeof REPEAT_PRESETS {
 }
 
 const EDITABLE_STATUSES = ["todo", "in_progress", "waiting"] as const;
+const CLOSED_STATUSES = ["done", "cancelled"] as const;
 
 export function presetOf(rule: string | null | undefined): RepeatPreset {
   if (!rule) {
@@ -225,7 +229,11 @@ export function TaskDetailPanel({
   const { t, i18n } = useTranslation("tasks");
   const [newSubtask, setNewSubtask] = useState("");
   const [customRule, setCustomRule] = useState<string | null>(null);
-  const [confirmCloseAll, setConfirmCloseAll] = useState(false);
+  // Closing a task that still has open subtasks asks first.
+  const [closeAll, setCloseAll] = useState<"complete" | "cancel" | null>(null);
+  // Unset properties stay folded behind "More" (the ones the Inbox still
+  // needs always show).
+  const [showAllProps, setShowAllProps] = useState(false);
   const task = detail?.task;
   const rootRef = useRef<HTMLDivElement>(null);
   const missing: ReadonlySet<MissingField> = new Set(detail?.missing ?? []);
@@ -282,6 +290,52 @@ export function TaskDetailPanel({
       dateStyle: "medium",
       timeStyle: "short",
     }).format(ms);
+
+  // Which property labels show: the set ones, the ones the Inbox still
+  // needs, or all of them after "More".
+  const shown = [
+    !!detail.priority || !!detail.inheritedPriority || missing.has("priority"),
+    !!task.doOn,
+    !!task.dueOn || missing.has("deadline"),
+    !!task.estimateMinutes || missing.has("duration"),
+    !detail.project.isInbox || missing.has("project"),
+    task.status !== "todo",
+    !!repeatActive || customRule !== null,
+    !!task.someday,
+  ];
+  const hiddenProps = shown.filter((on) => !on).length;
+  const show = (isSet: boolean) => isSet || showAllProps;
+
+  // Status menu: open statuses update the task; Done and Cancelled close
+  // it (asking first when subtasks are still open); an open status on a
+  // closed task reopens it.
+  const closeTask = (action: "complete" | "cancel") =>
+    openSubtasks > 0
+      ? setCloseAll(action)
+      : mutations.complete.mutate({ ids: [id], action });
+  const setStatus = (value: TaskStatus) => {
+    if (value === task.status) {
+      return;
+    }
+    if (value === "done" || value === "cancelled") {
+      closeTask(value === "done" ? "complete" : "cancel");
+      return;
+    }
+    if (done) {
+      mutations.complete.mutate(
+        { ids: [id], action: "reopen" },
+        {
+          onSuccess: () => {
+            if (value !== "todo") {
+              update({ status: value });
+            }
+          },
+        },
+      );
+      return;
+    }
+    update({ status: value });
+  };
 
   const remove = () => {
     mutations.remove.mutate(id, {
@@ -422,279 +476,330 @@ export function TaskDetailPanel({
       {/* The task's properties as labels under its title; each opens its
           editor. Empty ones are greyed, missing ones outlined in amber. */}
       <div className="flex flex-wrap items-center gap-2 px-4 pt-3">
-        <span
-          data-field="priority"
-          className={cn(missing.has("priority") && MISSING_FIELD_CLASS)}
-        >
-          <PriorityLabel
-            taskId={task.id}
-            showEmpty
-            alwaysShowClear
-            priority={
-              detail.priority
-                ? { ...detail.priority, inherited: false }
-                : detail.inheritedPriority
-                  ? { ...detail.inheritedPriority, inherited: true }
-                  : null
-            }
-          />
-        </span>
-        <PropertyChip
-          icon={<CalendarDays size={13} />}
-          text={task.doOn ? chipDate(task.doOn) : t("detail.doOn")}
-          label={`${t("detail.doOn")}: ${task.doOn ? chipDate(task.doOn) : t("detail.noDate")}`}
-          empty={!task.doOn}
-        >
-          {() => (
-            <Field label={t("detail.doOn")}>
-              <DateField
-                label={t("detail.doOn")}
-                value={task.doOn}
-                onChange={(value) => update({ do_on: value })}
-              />
-            </Field>
-          )}
-        </PropertyChip>
-        <PropertyChip
-          field="deadline"
-          icon={<Flag size={13} />}
-          text={task.dueOn ? chipDate(task.dueOn) : t("detail.dueOn")}
-          label={`${t("detail.dueOn")}: ${task.dueOn ? chipDate(task.dueOn) : t("detail.noDate")}`}
-          empty={!task.dueOn}
-          missing={missing.has("deadline")}
-        >
-          {() => (
-            <Field label={t("detail.dueOn")}>
-              <DateField
-                label={t("detail.dueOn")}
-                value={task.dueOn}
-                onChange={(value) => update({ due_on: value })}
-              />
-            </Field>
-          )}
-        </PropertyChip>
-        <PropertyChip
-          field="duration"
-          icon={<Timer size={13} />}
-          text={
-            task.estimateMinutes
-              ? formatDuration(task.estimateMinutes)
-              : t("detail.estimate")
-          }
-          label={`${t("detail.estimate")}: ${task.estimateMinutes ? formatDuration(task.estimateMinutes) : "—"}`}
-          empty={!task.estimateMinutes}
-          missing={missing.has("duration")}
-          contentClassName="w-56"
-        >
-          {() => (
-            <Field label={t("detail.estimate")}>
-              <Input
-                fullWidth
-                autoFocus
-                aria-label={t("detail.estimate")}
-                placeholder={t("detail.durationPlaceholder")}
-                errorText={
-                  estimateInvalid ? t("detail.durationInvalid") : undefined
-                }
-                {...estimate}
-              />
-            </Field>
-          )}
-        </PropertyChip>
-        <PropertyChip
-          field="project"
-          icon={
-            <span
-              className="inline-block size-2.5 rounded-full"
-              style={{
-                background:
-                  (!detail.project.isInbox && detail.project.color) ||
-                  "var(--content-tertiary)",
-              }}
+        {show(
+          !!detail.priority ||
+            !!detail.inheritedPriority ||
+            missing.has("priority"),
+        ) ? (
+          <span
+            data-field="priority"
+            className={cn(missing.has("priority") && MISSING_FIELD_CLASS)}
+          >
+            <PriorityLabel
+              taskId={task.id}
+              showEmpty
+              alwaysShowClear
+              priority={
+                detail.priority
+                  ? { ...detail.priority, inherited: false }
+                  : detail.inheritedPriority
+                    ? { ...detail.inheritedPriority, inherited: true }
+                    : null
+              }
             />
-          }
-          text={
-            detail.project.isInbox ? t("project.none") : detail.project.name
-          }
-          label={`${t("detail.project")}: ${detail.project.isInbox ? t("project.none") : detail.project.name}`}
-          empty={!!detail.project.isInbox}
-          missing={missing.has("project")}
-          contentClassName="w-56 p-1"
-        >
-          {(close) => (
-            <div role="menu" className="flex max-h-72 flex-col overflow-y-auto">
-              {projects.map((p) => (
-                <Button
-                  key={p.id}
-                  role="menuitemradio"
-                  aria-checked={p.id === task.projectId}
-                  variant="ghost"
-                  className="justify-start gap-2"
-                  onClick={() => {
-                    update({ project: p.id });
-                    close();
-                  }}
-                >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      "inline-block size-2.5 rounded-full",
-                      (p.isInbox || !p.color) &&
-                        "border border-dashed border-[var(--content-tertiary)]",
-                    )}
-                    style={
-                      !p.isInbox && p.color
-                        ? { background: p.color }
-                        : undefined
-                    }
-                  />
-                  <span className="flex-1 text-left">
-                    {p.isInbox ? t("project.none") : p.name}
-                  </span>
-                  {p.id === task.projectId ? (
-                    <Check size={14} aria-hidden />
-                  ) : null}
-                </Button>
-              ))}
-            </div>
-          )}
-        </PropertyChip>
-        <PropertyChip
-          icon={<CircleDot size={13} />}
-          text={done ? t("status.done") : t(STATUS_KEYS[task.status])}
-          label={`${t("detail.status")}: ${done ? t("status.done") : t(STATUS_KEYS[task.status])}`}
-          contentClassName="w-44 p-1"
-        >
-          {(close) => (
-            <div role="menu" className="flex flex-col">
-              {EDITABLE_STATUSES.map((value) => (
-                <Button
-                  key={value}
-                  role="menuitemradio"
-                  aria-checked={!done && task.status === value}
-                  variant="ghost"
-                  className="justify-start"
-                  onClick={() => {
-                    update({ status: value });
-                    close();
-                  }}
-                >
-                  <span className="flex-1 text-left">
-                    {t(STATUS_KEYS[value])}
-                  </span>
-                  {!done && task.status === value ? (
-                    <Check size={14} aria-hidden />
-                  ) : null}
-                </Button>
-              ))}
-            </div>
-          )}
-        </PropertyChip>
-        <PropertyChip
-          icon={<Repeat size={13} />}
-          text={t(
-            customRule !== null || preset === "custom"
-              ? "repeat.custom"
-              : REPEAT_LABEL_KEYS[preset],
-          )}
-          label={`${t("detail.repeat")}: ${t(customRule !== null || preset === "custom" ? "repeat.custom" : REPEAT_LABEL_KEYS[preset])}`}
-          empty={!repeatActive}
-          contentClassName="w-80"
-        >
-          {() => (
-            <div className="flex flex-col gap-2">
-              <Select
-                label={t("detail.repeat")}
-                value={customRule !== null ? "custom" : preset}
-                options={[
-                  { value: "none", label: t("repeat.none") },
-                  { value: "daily", label: t("repeat.daily") },
-                  { value: "weekdays", label: t("repeat.weekdays") },
-                  { value: "weekly", label: t("repeat.weekly") },
-                  { value: "monthly", label: t("repeat.monthly") },
-                  { value: "yearly", label: t("repeat.yearly") },
-                  { value: "custom", label: t("repeat.custom") },
-                ]}
-                onChange={(value: RepeatPreset) => {
-                  if (value === "custom") {
-                    setCustomRule(
-                      repeatActive ? series.row.rule : "FREQ=WEEKLY;BYDAY=MO",
-                    );
-                    return;
-                  }
-                  setCustomRule(null);
-                  update({
-                    recurrence: value === "none" ? null : REPEAT_PRESETS[value],
-                  });
-                }}
-              />
-              {customRule !== null || preset === "custom" ? (
+          </span>
+        ) : null}
+        {show(!!task.doOn) ? (
+          <PropertyChip
+            icon={<CalendarDays size={13} />}
+            text={task.doOn ? chipDate(task.doOn) : t("detail.doOn")}
+            label={`${t("detail.doOn")}: ${task.doOn ? chipDate(task.doOn) : t("detail.noDate")}`}
+            empty={!task.doOn}
+          >
+            {() => (
+              <Field label={t("detail.doOn")}>
+                <DateField
+                  label={t("detail.doOn")}
+                  value={task.doOn}
+                  onChange={(value) => update({ do_on: value })}
+                />
+              </Field>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(!!task.dueOn || missing.has("deadline")) ? (
+          <PropertyChip
+            field="deadline"
+            icon={<Flag size={13} />}
+            text={task.dueOn ? chipDate(task.dueOn) : t("detail.dueOn")}
+            label={`${t("detail.dueOn")}: ${task.dueOn ? chipDate(task.dueOn) : t("detail.noDate")}`}
+            empty={!task.dueOn}
+            missing={missing.has("deadline")}
+          >
+            {() => (
+              <Field label={t("detail.dueOn")}>
+                <DateField
+                  label={t("detail.dueOn")}
+                  value={task.dueOn}
+                  onChange={(value) => update({ due_on: value })}
+                />
+              </Field>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(!!task.estimateMinutes || missing.has("duration")) ? (
+          <PropertyChip
+            field="duration"
+            icon={<Timer size={13} />}
+            text={
+              task.estimateMinutes
+                ? formatDuration(task.estimateMinutes)
+                : t("detail.estimate")
+            }
+            label={`${t("detail.estimate")}: ${task.estimateMinutes ? formatDuration(task.estimateMinutes) : "—"}`}
+            empty={!task.estimateMinutes}
+            missing={missing.has("duration")}
+            contentClassName="w-56"
+          >
+            {() => (
+              <Field label={t("detail.estimate")}>
                 <Input
                   fullWidth
-                  aria-label={t("detail.rule")}
-                  helperText={t("detail.ruleHelp")}
-                  value={customRule ?? series?.row.rule ?? ""}
-                  onChange={(event) => setCustomRule(event.target.value)}
-                  onBlur={() => {
-                    if (customRule && customRule !== series?.row.rule) {
-                      update({ recurrence: customRule });
+                  autoFocus
+                  aria-label={t("detail.estimate")}
+                  placeholder={t("detail.durationPlaceholder")}
+                  errorText={
+                    estimateInvalid ? t("detail.durationInvalid") : undefined
+                  }
+                  {...estimate}
+                />
+              </Field>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(!detail.project.isInbox || missing.has("project")) ? (
+          <PropertyChip
+            field="project"
+            icon={
+              <span
+                className="inline-block size-2.5 rounded-full"
+                style={{
+                  background:
+                    (!detail.project.isInbox && detail.project.color) ||
+                    "var(--content-tertiary)",
+                }}
+              />
+            }
+            text={
+              detail.project.isInbox ? t("project.none") : detail.project.name
+            }
+            label={`${t("detail.project")}: ${detail.project.isInbox ? t("project.none") : detail.project.name}`}
+            empty={!!detail.project.isInbox}
+            missing={missing.has("project")}
+            contentClassName="w-56 p-1"
+          >
+            {(close) => (
+              <div
+                role="menu"
+                className="flex max-h-72 flex-col overflow-y-auto"
+              >
+                {projects.map((p) => (
+                  <Button
+                    key={p.id}
+                    role="menuitemradio"
+                    aria-checked={p.id === task.projectId}
+                    variant="ghost"
+                    className="justify-start gap-2"
+                    onClick={() => {
+                      update({ project: p.id });
+                      close();
+                    }}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn(
+                        "inline-block size-2.5 rounded-full",
+                        (p.isInbox || !p.color) &&
+                          "border border-dashed border-[var(--content-tertiary)]",
+                      )}
+                      style={
+                        !p.isInbox && p.color
+                          ? { background: p.color }
+                          : undefined
+                      }
+                    />
+                    <span className="flex-1 text-left">
+                      {p.isInbox ? t("project.none") : p.name}
+                    </span>
+                    {p.id === task.projectId ? (
+                      <Check size={14} aria-hidden />
+                    ) : null}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(task.status !== "todo") ? (
+          <PropertyChip
+            icon={
+              task.status === "cancelled" ? (
+                <Ban size={13} />
+              ) : (
+                <CircleDot size={13} />
+              )
+            }
+            text={t(STATUS_KEYS[task.status])}
+            label={`${t("detail.status")}: ${t(STATUS_KEYS[task.status])}`}
+            contentClassName="w-44 p-1"
+          >
+            {(close) => (
+              <div role="menu" className="flex flex-col">
+                {[...EDITABLE_STATUSES, ...CLOSED_STATUSES].map((value) => (
+                  <Button
+                    key={value}
+                    role="menuitemradio"
+                    aria-checked={task.status === value}
+                    variant="ghost"
+                    className={cn(
+                      "justify-start",
+                      value === "done" &&
+                        "mt-1 border-t border-[var(--border-subtle)]",
+                    )}
+                    onClick={() => {
+                      setStatus(value);
+                      close();
+                    }}
+                  >
+                    <span className="flex-1 text-left">
+                      {t(STATUS_KEYS[value])}
+                    </span>
+                    {task.status === value ? (
+                      <Check size={14} aria-hidden />
+                    ) : null}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(!!repeatActive || customRule !== null) ? (
+          <PropertyChip
+            icon={<Repeat size={13} />}
+            text={t(
+              customRule !== null || preset === "custom"
+                ? "repeat.custom"
+                : REPEAT_LABEL_KEYS[preset],
+            )}
+            label={`${t("detail.repeat")}: ${t(customRule !== null || preset === "custom" ? "repeat.custom" : REPEAT_LABEL_KEYS[preset])}`}
+            empty={!repeatActive}
+            contentClassName="w-80"
+          >
+            {() => (
+              <div className="flex flex-col gap-2">
+                <Select
+                  label={t("detail.repeat")}
+                  value={customRule !== null ? "custom" : preset}
+                  options={[
+                    { value: "none", label: t("repeat.none") },
+                    { value: "daily", label: t("repeat.daily") },
+                    { value: "weekdays", label: t("repeat.weekdays") },
+                    { value: "weekly", label: t("repeat.weekly") },
+                    { value: "monthly", label: t("repeat.monthly") },
+                    { value: "yearly", label: t("repeat.yearly") },
+                    { value: "custom", label: t("repeat.custom") },
+                  ]}
+                  onChange={(value: RepeatPreset) => {
+                    if (value === "custom") {
+                      setCustomRule(
+                        repeatActive ? series.row.rule : "FREQ=WEEKLY;BYDAY=MO",
+                      );
+                      return;
                     }
                     setCustomRule(null);
+                    update({
+                      recurrence:
+                        value === "none" ? null : REPEAT_PRESETS[value],
+                    });
                   }}
                 />
-              ) : null}
-              {repeatActive ? (
-                <div className="flex gap-2">
-                  <Button
-                    variant="outlined"
-                    size="compact"
-                    onClick={() =>
-                      mutations.complete.mutate({
-                        ids: [id],
-                        action: "skip_occurrence",
-                      })
-                    }
-                  >
-                    {t("detail.skip")}
-                  </Button>
-                  <Select
-                    size="compact"
-                    fullWidth={false}
-                    aria-label={t("detail.repeatMode")}
-                    value={
-                      series.row.mode === "after_completion"
-                        ? "after_completion"
-                        : "schedule"
-                    }
-                    options={[
-                      { value: "schedule", label: t("repeat.modeSchedule") },
-                      {
-                        value: "after_completion",
-                        label: t("repeat.modeAfter"),
-                      },
-                    ]}
-                    onChange={(value) => update({ recurrence_mode: value })}
+                {customRule !== null || preset === "custom" ? (
+                  <Input
+                    fullWidth
+                    aria-label={t("detail.rule")}
+                    helperText={t("detail.ruleHelp")}
+                    value={customRule ?? series?.row.rule ?? ""}
+                    onChange={(event) => setCustomRule(event.target.value)}
+                    onBlur={() => {
+                      if (customRule && customRule !== series?.row.rule) {
+                        update({ recurrence: customRule });
+                      }
+                      setCustomRule(null);
+                    }}
                   />
-                </div>
-              ) : null}
-            </div>
-          )}
-        </PropertyChip>
-        <Button
-          variant="ghost"
-          aria-pressed={!!task.someday}
-          title={t("detail.somedayHelp")}
-          onClick={() => update({ someday: !task.someday })}
-          className={cn(
-            "h-7 gap-1.5 rounded-full border px-2.5 text-body-small-default font-normal",
-            task.someday
-              ? "border-[var(--border-subtle)] bg-[var(--tag-bg-neutral)] text-[var(--content-secondary)]"
-              : "border-dashed border-[var(--border-default)] text-[var(--content-tertiary)]",
-          )}
-        >
-          <Lightbulb size={13} aria-hidden />
-          {t("detail.someday")}
-        </Button>
+                ) : null}
+                {repeatActive ? (
+                  <div className="flex gap-2">
+                    <Button
+                      variant="outlined"
+                      size="compact"
+                      onClick={() =>
+                        mutations.complete.mutate({
+                          ids: [id],
+                          action: "skip_occurrence",
+                        })
+                      }
+                    >
+                      {t("detail.skip")}
+                    </Button>
+                    <Select
+                      size="compact"
+                      fullWidth={false}
+                      aria-label={t("detail.repeatMode")}
+                      value={
+                        series.row.mode === "after_completion"
+                          ? "after_completion"
+                          : "schedule"
+                      }
+                      options={[
+                        { value: "schedule", label: t("repeat.modeSchedule") },
+                        {
+                          value: "after_completion",
+                          label: t("repeat.modeAfter"),
+                        },
+                      ]}
+                      onChange={(value) => update({ recurrence_mode: value })}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </PropertyChip>
+        ) : null}
+        {show(!!task.someday) ? (
+          <Button
+            variant="ghost"
+            aria-pressed={!!task.someday}
+            title={t("detail.somedayHelp")}
+            onClick={() => update({ someday: !task.someday })}
+            className={cn(
+              "h-7 gap-1.5 rounded-full border px-2.5 text-body-small-default font-normal",
+              task.someday
+                ? "border-[var(--border-subtle)] bg-[var(--tag-bg-neutral)] text-[var(--content-secondary)]"
+                : "border-dashed border-[var(--border-default)] text-[var(--content-tertiary)]",
+            )}
+          >
+            <Lightbulb size={13} aria-hidden />
+            {t("detail.someday")}
+          </Button>
+        ) : null}
+        {hiddenProps > 0 || showAllProps ? (
+          <Button
+            variant="ghost"
+            aria-expanded={showAllProps}
+            onClick={() => setShowAllProps((v) => !v)}
+            className="h-7 gap-1 rounded-full px-2 text-body-small-default font-normal text-[var(--content-tertiary)]"
+          >
+            {showAllProps ? (
+              t("detail.fewer")
+            ) : (
+              <>
+                <Plus size={13} aria-hidden />
+                {t("detail.more")}
+              </>
+            )}
+          </Button>
+        ) : null}
       </div>
 
       <div className="flex flex-col gap-4 p-4">
@@ -851,8 +956,18 @@ export function TaskDetailPanel({
 
         <div className="flex flex-wrap gap-2">
           {openSubtasks > 0 && !done ? (
-            <Button variant="outlined" onClick={() => setConfirmCloseAll(true)}>
+            <Button variant="outlined" onClick={() => setCloseAll("complete")}>
               {t("detail.completeAll")}
+            </Button>
+          ) : null}
+          {!done ? (
+            <Button
+              variant="outlined"
+              leftIcon={<Ban size={14} />}
+              title={t("actions.cancelHelp")}
+              onClick={() => closeTask("cancel")}
+            >
+              {t("actions.cancel")}
             </Button>
           ) : null}
           {!task.parentId && !task.seriesId ? (
@@ -875,19 +990,28 @@ export function TaskDetailPanel({
           </Button>
         </div>
         <ConfirmDialog
-          open={confirmCloseAll}
-          title={t("detail.completeAllTitle", { title: task.title })}
-          message={t("detail.completeAllBody", { count: openSubtasks })}
-          confirmLabel={t("detail.completeAllConfirm")}
+          open={closeAll !== null}
+          title={
+            closeAll === "cancel"
+              ? t("actions.cancelAllTitle", { title: task.title })
+              : t("detail.completeAllTitle", { title: task.title })
+          }
+          message={
+            closeAll === "cancel"
+              ? t("actions.cancelAllBody", { count: openSubtasks })
+              : t("detail.completeAllBody", { count: openSubtasks })
+          }
+          confirmLabel={
+            closeAll === "cancel"
+              ? t("actions.cancelAllConfirm")
+              : t("detail.completeAllConfirm")
+          }
           destructive
-          onCancel={() => setConfirmCloseAll(false)}
+          onCancel={() => setCloseAll(null)}
           onConfirm={() => {
-            setConfirmCloseAll(false);
-            mutations.complete.mutate({
-              ids: [id],
-              action: "complete",
-              cascade: true,
-            });
+            const action = closeAll ?? "complete";
+            setCloseAll(null);
+            mutations.complete.mutate({ ids: [id], action, cascade: true });
           }}
         />
       </div>

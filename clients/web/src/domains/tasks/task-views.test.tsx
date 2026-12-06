@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 
+import { TaskActionsProvider } from "@/domains/tasks/components/task-actions";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
 import { addDays, relativeDay } from "@/domains/tasks/utils/dates";
 
@@ -89,5 +90,48 @@ describe("TaskListView", () => {
       />,
     );
     expect(getByText("Nothing planned for today.")).toBeTruthy();
+  });
+});
+
+describe("Row actions", () => {
+  test("rows get a … menu only where actions exist; cancelled rows say so", () => {
+    const open = makeSummary({ id: "a", title: "Book venue", doOn: today });
+    const cancelled = makeSummary({
+      id: "b",
+      title: "Old idea",
+      status: "cancelled",
+    });
+    const result = {
+      view: "today" as const,
+      today,
+      total: 2,
+      truncated: 0,
+      groups: [{ key: "today", title: "Today", items: [open, cancelled] }],
+    };
+    const list = (
+      <TaskListView
+        result={result}
+        selectedTaskId={null}
+        showProject={false}
+        onSelect={() => {}}
+        onToggleDone={() => {}}
+      />
+    );
+    const plain = render(list);
+    expect(plain.queryByLabelText("More actions for “Book venue”")).toBeNull();
+    expect(plain.getByText("Cancelled")).toBeTruthy();
+    cleanup();
+
+    const withActions = render(
+      <TaskActionsProvider actions={{ cancel: () => {}, remove: () => {} }}>
+        {list}
+      </TaskActionsProvider>,
+    );
+    expect(
+      withActions.getByLabelText("More actions for “Book venue”"),
+    ).toBeTruthy();
+    expect(
+      withActions.getByLabelText("More actions for “Old idea”"),
+    ).toBeTruthy();
   });
 });

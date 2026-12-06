@@ -10,6 +10,10 @@ import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
 import { CalendarDayView } from "@/domains/tasks/components/calendar-day-view";
 import { PriorityEditContext } from "@/domains/tasks/components/priority-label";
+import {
+  type TaskActions,
+  TaskActionsProvider,
+} from "@/domains/tasks/components/task-actions";
 import { ProjectsOutline } from "@/domains/tasks/components/projects-outline";
 import { TaskDetailPanel } from "@/domains/tasks/components/task-detail-panel";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
@@ -34,6 +38,7 @@ import { isOneOf } from "@/domains/tasks/utils/is-one-of";
 import { useTranslation } from "@/i18n";
 import { routes } from "@/utils/routes";
 import {
+  ConfirmDialog,
   FilterChip,
   Input,
   SegmentControl,
@@ -187,6 +192,52 @@ export function TasksPage() {
     (id: string | null) => setParam("task", id),
     [setParam],
   );
+  // Row "…" menu: cancel (no longer applicable) and delete, each with an
+  // Undo. A task with open subtasks asks first: they are cancelled too.
+  const [cancelWithSubtasks, setCancelWithSubtasks] =
+    useState<TaskSummary | null>(null);
+  const cancelTask = useCallback(
+    (item: TaskSummary, cascade = false) =>
+      mutations.complete.mutate(
+        { ids: [item.task.id], action: "cancel", cascade },
+        {
+          onSuccess: () =>
+            toast.info(t("actions.cancelled", { title: item.task.title }), {
+              action: {
+                label: t("detail.undo"),
+                onClick: () =>
+                  mutations.complete.mutate({
+                    ids: [item.task.id],
+                    action: "reopen",
+                  }),
+              },
+            }),
+        },
+      ),
+    [mutations.complete, t],
+  );
+  const rowActions: TaskActions = {
+    cancel: (item) =>
+      item.hasChildren &&
+      item.progress &&
+      item.progress.done < item.progress.total
+        ? setCancelWithSubtasks(item)
+        : cancelTask(item),
+    remove: (item) =>
+      mutations.remove.mutate(item.task.id, {
+        onSuccess: () => {
+          if (selectedTaskId === item.task.id) {
+            selectTask(null);
+          }
+          toast.info(t("detail.deleted", { title: item.task.title }), {
+            action: {
+              label: t("detail.undo"),
+              onClick: () => mutations.restore.mutate(item.task.id),
+            },
+          });
+        },
+      }),
+  };
   const toggleDone = useCallback(
     (id: string, done: boolean) =>
       mutations.complete.mutate({
@@ -502,24 +553,49 @@ export function TasksPage() {
   }
   return (
     <PriorityEditContext.Provider value={priorityEdit}>
-      <div ref={pageRef} className="flex h-full min-h-0 min-w-0 flex-1">
-        {!detailPanel ? (
-          sectionPanel
-        ) : roomForSplit ? (
-          // Wide: the list stays on the left, the task card docks on the right.
-          <DetailDrawer
-            storageKey="tasksDetailDrawerWidth"
-            detailKey={selectedTaskId ?? undefined}
-            section={sectionPanel}
-            detail={<div className="h-full py-4 pr-4">{detailPanel}</div>}
-          />
-        ) : (
-          // Narrow (e.g. a half-screen window): the card alone, full width.
-          <div className="flex min-h-0 min-w-0 flex-1 p-4">
-            <div className="mx-auto h-full w-full max-w-2xl">{detailPanel}</div>
-          </div>
-        )}
-      </div>
+      <TaskActionsProvider actions={rowActions}>
+        <div ref={pageRef} className="flex h-full min-h-0 min-w-0 flex-1">
+          {!detailPanel ? (
+            sectionPanel
+          ) : roomForSplit ? (
+            // Wide: the list stays on the left, the task card docks on the right.
+            <DetailDrawer
+              storageKey="tasksDetailDrawerWidth"
+              detailKey={selectedTaskId ?? undefined}
+              section={sectionPanel}
+              detail={<div className="h-full py-4 pr-4">{detailPanel}</div>}
+            />
+          ) : (
+            // Narrow (e.g. a half-screen window): the card alone, full width.
+            <div className="flex min-h-0 min-w-0 flex-1 p-4">
+              <div className="mx-auto h-full w-full max-w-2xl">
+                {detailPanel}
+              </div>
+            </div>
+          )}
+        </div>
+        <ConfirmDialog
+          open={cancelWithSubtasks !== null}
+          title={t("actions.cancelAllTitle", {
+            title: cancelWithSubtasks?.task.title ?? "",
+          })}
+          message={t("actions.cancelAllBody", {
+            count: cancelWithSubtasks?.progress
+              ? cancelWithSubtasks.progress.total -
+                cancelWithSubtasks.progress.done
+              : 0,
+          })}
+          confirmLabel={t("actions.cancelAllConfirm")}
+          destructive
+          onCancel={() => setCancelWithSubtasks(null)}
+          onConfirm={() => {
+            if (cancelWithSubtasks) {
+              cancelTask(cancelWithSubtasks, true);
+            }
+            setCancelWithSubtasks(null);
+          }}
+        />
+      </TaskActionsProvider>
     </PriorityEditContext.Provider>
   );
 }

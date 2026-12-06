@@ -52,7 +52,8 @@
     "label": "@{label}",
     "summary": "有子任务",
     "hasNotes": "有笔记",
-    "priorityInherited": "继承自父任务"
+    "priorityInherited": "继承自父任务",
+    "actions": "“{title}”的更多操作"
   },
   "outline": {
     "label": "项目大纲",
@@ -138,7 +139,9 @@
     "nextMonth": "下个月",
     "today": "今天",
     "clearDate": "清除",
-    "toLeaveInbox": "要离开收件箱，请补充："
+    "toLeaveInbox": "要离开收件箱，请补充：",
+    "more": "更多",
+    "fewer": "收起"
   },
   "boards": {
     "all": "全部",
@@ -202,5 +205,13 @@
   },
   "project": {
     "none": "无项目"
+  },
+  "actions": {
+    "cancel": "取消任务",
+    "cancelHelp": "不再适用：关闭但不计为已完成",
+    "cancelled": "已取消“{title}”",
+    "cancelAllTitle": "取消“{title}”？",
+    "cancelAllBody": "{count, plural, other {其 # 个未完成的子任务也会被取消。}}",
+    "cancelAllConfirm": "全部取消"
   }
 }

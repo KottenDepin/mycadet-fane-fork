@@ -88,6 +88,7 @@ export function tasksGlance(opts: TodoStoreOptions = {}): TasksGlance {
     .groups.flatMap((g) => g.items)
     .filter(
       (i) =>
+        i.task.status === "done" &&
         i.task.completedAt !== null &&
         localDateAt(i.task.completedAt, timeZone) === yesterday,
     );

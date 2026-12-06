@@ -7,6 +7,7 @@ import {
   shortDate,
 } from "@/domains/tasks/utils/dates";
 import { PriorityLabel } from "@/domains/tasks/components/priority-label";
+import { TaskRowMenu } from "@/domains/tasks/components/task-actions";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
@@ -186,6 +187,11 @@ export function TaskRow({
             {task.title}
           </Button>
         )}
+        {task.status === "cancelled" ? (
+          <span className="rounded-full border border-[var(--border-subtle)] px-2 text-body-small-default text-[var(--content-tertiary)]">
+            {t("status.cancelled")}
+          </span>
+        ) : null}
         {outline && task.estimateMinutes ? (
           <span className="rounded-full bg-[var(--tag-bg-neutral)] px-2 text-body-small-default text-[var(--content-secondary)]">
             {formatDuration(task.estimateMinutes)}
@@ -280,6 +286,7 @@ export function TaskRow({
             {t("row.label", { label })}
           </span>
         ))}
+        <TaskRowMenu item={item} />
       </div>
     </div>
   );
