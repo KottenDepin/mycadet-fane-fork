@@ -23,8 +23,14 @@ describe("parseDuration", () => {
     expect(parseDuration("  ")).toBeNull();
   });
 
+  test("a bare number is minutes", () => {
+    expect(parseDuration("30")).toBe(30);
+    expect(parseDuration(" 90 ")).toBe(90);
+    expect(formatDuration(parseDuration("90")!)).toBe("01:30");
+  });
+
   test("rejects anything else", () => {
-    for (const text of ["1:75", "90", "1h30", "0:00", ":30", "1:3"]) {
+    for (const text of ["1:75", "0", "1h30", "0:00", ":30", "1:3", "12345"]) {
       expect(parseDuration(text)).toBeUndefined();
     }
   });

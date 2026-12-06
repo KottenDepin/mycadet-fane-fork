@@ -98,7 +98,7 @@
     "statusDone": "已完成",
     "estimate": "時長",
     "durationPlaceholder": "HH:MM",
-    "durationInvalid": "請使用 HH:MM，例如 01:30",
+    "durationInvalid": "請使用 HH:MM（01:30）或分鐘數（90）",
     "someday": "將來某天",
     "somedayHelp": "作為長期想法擱置：在你取回之前，不參與行程和優先順序。",
     "repeat": "重複",

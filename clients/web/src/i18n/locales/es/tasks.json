@@ -98,7 +98,7 @@
     "statusDone": "Hecha",
     "estimate": "Duración",
     "durationPlaceholder": "HH:MM",
-    "durationInvalid": "Usa HH:MM, p. ej. 01:30",
+    "durationInvalid": "Usa HH:MM (01:30) o minutos (90)",
     "someday": "Algún día",
     "somedayHelp": "Guárdala como idea a largo plazo: fuera de la planificación y la prioridad hasta que la recuperes.",
     "repeat": "Repetir",

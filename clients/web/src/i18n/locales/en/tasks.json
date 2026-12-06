@@ -98,7 +98,7 @@
     "statusDone": "Done",
     "estimate": "Duration",
     "durationPlaceholder": "HH:MM",
-    "durationInvalid": "Use HH:MM, e.g. 01:30",
+    "durationInvalid": "Use HH:MM (01:30) or minutes (90)",
     "someday": "Someday",
     "somedayHelp": "Park it as a long-term idea: out of scheduling and priority until you bring it back.",
     "repeat": "Repeat",

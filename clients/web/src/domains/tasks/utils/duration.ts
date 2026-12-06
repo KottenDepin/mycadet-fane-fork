@@ -12,14 +12,19 @@ export function formatDuration(minutes: number): string {
 }
 
 /**
- * Parse `H:MM` / `HH:MM` (up to 3 hour digits) into minutes. Empty text
+ * Parse `H:MM` / `HH:MM` (up to 3 hour digits) into minutes; a bare number
+ * is minutes ("30" → 30, "90" → 90, shown back as 01:30). Empty text
  * clears the duration (`null`); anything else that is not a positive
- * duration, such as "1:75", "90" or "0:00", is rejected (`undefined`).
+ * duration, such as "1:75", "0" or "0:00", is rejected (`undefined`).
  */
 export function parseDuration(text: string): number | null | undefined {
   const value = text.trim();
   if (!value) {
     return null;
+  }
+  if (/^\d{1,4}$/.test(value)) {
+    const minutes = Number(value);
+    return minutes > 0 ? minutes : undefined;
   }
   const match = /^(\d{1,3}):([0-5]\d)$/.exec(value);
   if (!match) {

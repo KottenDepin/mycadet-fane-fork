@@ -98,7 +98,7 @@
     "statusDone": "已完成",
     "estimate": "时长",
     "durationPlaceholder": "HH:MM",
-    "durationInvalid": "请使用 HH:MM，例如 01:30",
+    "durationInvalid": "请使用 HH:MM（01:30）或分钟数（90）",
     "someday": "将来某天",
     "somedayHelp": "作为长期想法搁置：在你取回之前，不参与日程和优先级。",
     "repeat": "重复",
