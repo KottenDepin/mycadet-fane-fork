@@ -75,4 +75,67 @@ describe("Tasks sections", () => {
     expect(getAllByRole("checkbox")).toHaveLength(1);
     expect(getAllByRole("button", { name: "Launch" })).toHaveLength(1);
   });
+
+  test("unfiled tasks read as No project, with no project chip on rows", () => {
+    const unfiled = makeSummary(
+      { id: "u", title: "Call the bank" },
+      {
+        project: {
+          id: "prj_inbox",
+          name: "Inbox",
+          color: null,
+          icon: null,
+          isInbox: true,
+        },
+      },
+    );
+    const filed = makeSummary({ id: "f", title: "Write copy" });
+    const list = render(
+      <TaskListView
+        result={{
+          view: "inbox",
+          today,
+          total: 2,
+          truncated: 0,
+          groups: [{ key: "today", title: "Today", items: [unfiled, filed] }],
+        }}
+        selectedTaskId={null}
+        showProject
+        onSelect={noop}
+        onToggleDone={noop}
+      />,
+    );
+    expect(list.queryByText("Inbox")).toBeNull();
+    expect(list.getByText("Launch")).toBeTruthy();
+    cleanup();
+    const outline = render(
+      <MemoryRouter>
+        <ProjectsOutline
+          result={{
+            view: "outline",
+            today,
+            total: 1,
+            truncated: 0,
+            groups: [{ key: "prj_inbox", title: "Inbox", items: [unfiled] }],
+          }}
+          focusProjectId={null}
+          selectedTaskId={null}
+          onFocus={noop}
+          onSelect={noop}
+          onToggleDone={noop}
+          onToggleCollapse={noop}
+          onMove={noop}
+          onRename={noop}
+          onCreateAfter={noop}
+          onCreateProject={noop}
+          onProjectToTask={noop}
+          inboxProjectId="prj_inbox"
+          projectColors={{}}
+          onSetProjectColor={noop}
+        />
+      </MemoryRouter>,
+    );
+    expect(outline.getByRole("button", { name: "No project" })).toBeTruthy();
+    expect(outline.queryByText("Inbox")).toBeNull();
+  });
 });

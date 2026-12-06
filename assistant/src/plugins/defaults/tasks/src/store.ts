@@ -227,12 +227,15 @@ function findProject(db: TasksDb, ref: string): ProjectRow | undefined {
     .find((p) => p.name.toLowerCase() === wanted);
 }
 
+/** Words that mean "no project" (kept: "Inbox" was its old name). */
+const NO_PROJECT_REFS = new Set(["inbox", "no project", "none"]);
+
 function resolveProject(
   ctx: Ctx,
   ref: string | undefined | null,
   create: boolean,
 ): ProjectRow {
-  if (!ref) {
+  if (!ref || NO_PROJECT_REFS.has(ref.trim().toLowerCase())) {
     return inboxOf(ctx.db);
   }
   const found = findProject(ctx.db, ref);

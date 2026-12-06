@@ -97,6 +97,10 @@ export function ProjectsOutline({
     });
   };
 
+  // The container for unfiled tasks reads "No project": the Inbox is the
+  // triage view, not a project.
+  const titleOf = (group: { key: string; title: string }) =>
+    group.key === inboxProjectId ? t("project.none") : group.title;
   const groups = focusProjectId
     ? result.groups.filter((g) => g.key === focusProjectId)
     : result.groups;
@@ -131,7 +135,7 @@ export function ProjectsOutline({
         return (
           <section
             key={group.key}
-            aria-label={group.title}
+            aria-label={titleOf(group)}
             // The whole project block takes a dropped task; a drop on a task
             // row is handled (and stopped) by the row.
             className={cn(
@@ -202,7 +206,7 @@ export function ProjectsOutline({
                 onClick={() => onFocus(group.key)}
                 className="text-left text-title-small text-[var(--content-default)] no-underline"
               >
-                {group.title}
+                {titleOf(group)}
               </Button>
               <span className="text-body-small-default text-[var(--content-tertiary)]">
                 {group.items.filter((i) => i.task.status !== "done").length}

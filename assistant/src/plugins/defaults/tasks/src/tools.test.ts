@@ -178,7 +178,9 @@ describe("todo_* tools", () => {
     expect(scale.content).toContain("NORM (key norm) — default for new tasks");
     await executeTodoCreate({ tasks: [{ title: "A" }] }, context, opts);
     const projects = await executeTodoProjectList({}, context, opts);
-    expect(projects.content).toMatch(/Inbox \(Inbox\) · 1 open/);
+    expect(projects.content).toMatch(
+      /\(no project: tasks not filed yet\) · 1 open/,
+    );
   });
 
   test("bad input is reported as a fixable tool error", async () => {

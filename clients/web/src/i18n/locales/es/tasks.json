@@ -199,5 +199,8 @@
     "change": "Cambiar la prioridad",
     "changeNamed": "Prioridad: {name}. Cambiarla",
     "clear": "Quitar (heredar de la tarea principal)"
+  },
+  "project": {
+    "none": "Sin proyecto"
   }
 }

@@ -122,17 +122,14 @@ The v0 is good enough to run as is. Items to review next:
     - ✅ **No placement indicator and no "before".** Done 2026-12-06: the top half of a row drops above it, the bottom half below, with a line marker. The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
 
     Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
-14. **The Inbox is not a project.** It is a workspace view that gathers every task still missing something: project, duration, deadline or priority (user, 2026-12-06).
-    Today it is also a system project (`is_inbox`). Tasks created without a project are filed in it, and it shows up as a project in the Outline, the board selector and the task card's project list. That's why "Inbox" appears under every sample task.
-    Proposed change:
-    - A task can have **no project** (`project_id` nullable). "Missing project" becomes one of the triage reasons, like the other three.
-    - **Inbox view:** lists all open tasks with something missing, whatever their project, New tasks land there as well. No special rule is needed: a new task is nearly always missing something (project, duration, deadline or priority), so the triage rule already catches it, and it leaves once everything is filled in (user, 2026-12-06). No "triaged" flag.
-    - **Outline:** the real projects, plus a "No project" group at the top for tasks not yet filed. Inbox is no longer a project node.
-    - **Board selector and the card's project list:** real projects only, with "No project" as the empty choice.
-    - **Migration:** move the Inbox project's tasks to "no project", then retire the system project.
-    - **Assistant tools:** `project` omitted means "no project", and the skill text is updated. Dropping a task on the "No project" group clears its project.
-    - Seen again by the user while reviewing (2026-12-06): Inbox still shows up in the list of projects. Expected until item 14 is built.
-    - Size: a schema and migration change touching store, views, tool handlers and the web (16 places use `isInbox` today). Worth a small plan and tests of its own.
+14. ✅ **The Inbox is not a project.** It is a workspace view that gathers every task still missing something: project, duration, deadline or priority (user, 2026-12-06). New tasks land there through that same rule, since a new task is nearly always missing something. No "triaged" flag.
+    **Done 2026-12-06, as a presentation change.** Storage is unchanged: tasks with no project still sit in the hidden system container (`is_inbox`).
+    - Why not make `project_id` nullable: it would gain nothing visible and break the sibling and ordering lookups (`projectId = …` never matches NULL), and it would need a data migration.
+    - What changed:
+      - The container reads **"No project"** in the Outline, the task card's project list and the board selector.
+      - Rows and board cards show no project name for unfiled tasks.
+      - The sidebar's **Inbox** stays: it's the triage view.
+      - Fane: omitting `project` means no project, and `"none"`, `"no project"` and the old `"Inbox"` all work. The project list says "(no project: tasks not filed yet)", and the skill text no longer talks about an "Inbox project".
 15. ✅ **Date fields: edit the whole date at once.** The browser's date box made you set day, month and year one part at a time. Now you type the full date (in your locale's order, or ISO, or day/month without a year) or pick it on a calendar. An empty Do on / Due on shows a greyed "No date". Done 2026-12-06.
 16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
 17. ✅ **Duration: a bare number means minutes** ("30" → 00:30). Done 2026-12-06.

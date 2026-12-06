@@ -43,6 +43,8 @@ export interface TaskSummary {
     name: string;
     color: string | null;
     icon: string | null;
+    /** The container for tasks with no project yet ("No project"). */
+    isInbox?: boolean;
   };
   priority: {
     key: string;

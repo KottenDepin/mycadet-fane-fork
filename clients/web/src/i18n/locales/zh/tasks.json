@@ -199,5 +199,8 @@
     "change": "更改优先级",
     "changeNamed": "优先级：{name}。更改",
     "clear": "清除（继承父任务）"
+  },
+  "project": {
+    "none": "无项目"
   }
 }

@@ -50,7 +50,10 @@ export type ViewName = (typeof VIEW_NAMES)[number];
 export interface TaskSummary {
   task: TaskRow;
   depth: number;
-  project: Pick<ProjectRow, "id" | "name" | "color" | "icon">;
+  /** `isInbox`: the container for tasks with no project yet. */
+  project: Pick<ProjectRow, "id" | "name" | "color" | "icon"> & {
+    isInbox: boolean;
+  };
   /** Own or inherited from the nearest parent (`inherited` true). */
   priority:
     | (Pick<PriorityLevelRow, "key" | "name" | "color" | "rank"> & {
@@ -229,6 +232,9 @@ function summarize(s: Snapshot, t: TaskRow, depth = 0): TaskSummary {
       name: project.name,
       color: project.color,
       icon: project.icon,
+      // The system container for tasks with no project yet (shown as
+      // "No project"); the Inbox itself is the triage view.
+      isInbox: project.isInbox === 1,
     },
     priority: level
       ? {

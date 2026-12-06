@@ -247,7 +247,7 @@ export function TasksPage() {
       .filter((p) => p.archivedAt === null)
       .map((p) => ({
         value: p.id,
-        label: p.isInbox ? t("nav.inbox") : p.name,
+        label: p.isInbox ? t("project.none") : p.name,
         icon: p.color ? (
           <span
             aria-hidden

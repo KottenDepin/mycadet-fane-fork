@@ -132,7 +132,9 @@ export const todoCreateInputSchema = z.object({
     .max(50)
     .describe("Tasks to create, each optionally with nested subtasks."),
   parent_id: optString.describe("Create the tasks as subtasks of this task."),
-  project: optString.describe("Project name or id. Omit for the Inbox."),
+  project: optString.describe(
+    "Project name or id. Omit for no project (the task shows in the Inbox view until filed).",
+  ),
   create_project: nullAsOmitted(z.boolean()).describe(
     "Create the project if no project has that name.",
   ),
@@ -626,7 +628,7 @@ export function executeTodoProjectList(
     return projects
       .map(
         (pr) =>
-          `${pr.id} ${pr.icon ? `${pr.icon} ` : ""}${pr.name}${pr.isInbox ? " (Inbox)" : ""} · ${counts.get(pr.id) ?? 0} open · board: ${pr.boardMode}${pr.archivedAt ? " · archived" : ""}`,
+          `${pr.id} ${pr.icon ? `${pr.icon} ` : ""}${pr.isInbox ? "(no project: tasks not filed yet)" : pr.name} · ${counts.get(pr.id) ?? 0} open · board: ${pr.boardMode}${pr.archivedAt ? " · archived" : ""}`,
       )
       .join("\n");
   });

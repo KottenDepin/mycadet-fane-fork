@@ -201,7 +201,7 @@ export function TaskRow({
             {t("row.inParent", { parent: item.parentTitle })}
           </span>
         ) : null}
-        {showProject ? (
+        {showProject && !item.project.isInbox ? (
           <span className="flex items-center gap-1 text-body-small-default text-[var(--content-tertiary)]">
             <span
               aria-hidden

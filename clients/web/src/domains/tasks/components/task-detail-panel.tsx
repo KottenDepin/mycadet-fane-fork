@@ -427,7 +427,7 @@ export function TaskDetailPanel({
               value={task.projectId}
               options={projects.map((p) => ({
                 value: p.id,
-                label: p.isInbox ? t("nav.inbox") : p.name,
+                label: p.isInbox ? t("project.none") : p.name,
               }))}
               onChange={(value) => update({ project: value })}
             />

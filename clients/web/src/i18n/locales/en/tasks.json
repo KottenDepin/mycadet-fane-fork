@@ -199,5 +199,8 @@
     "change": "Change the priority",
     "changeNamed": "Priority: {name}. Change it",
     "clear": "Clear (inherit from parent)"
+  },
+  "project": {
+    "none": "No project"
   }
 }

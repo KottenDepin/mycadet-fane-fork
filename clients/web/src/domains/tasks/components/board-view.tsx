@@ -118,9 +118,9 @@ export function BoardView({
             {task.title}
           </Button>
         </div>
-        {item.parentTitle || showProject ? (
+        {item.parentTitle || (showProject && !item.project.isInbox) ? (
           <span className="flex min-w-0 items-center gap-1.5 pl-6 text-body-small-default text-[var(--content-tertiary)]">
-            {showProject && item.project.color ? (
+            {showProject && !item.project.isInbox && item.project.color ? (
               <span
                 aria-hidden
                 className="inline-block size-2 shrink-0 rounded-full"
@@ -128,7 +128,10 @@ export function BoardView({
               />
             ) : null}
             <span className="truncate">
-              {[showProject ? item.project.name : null, item.parentTitle]
+              {[
+                showProject && !item.project.isInbox ? item.project.name : null,
+                item.parentTitle,
+              ]
                 .filter(Boolean)
                 .join(" › ")}
             </span>

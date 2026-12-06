@@ -867,3 +867,19 @@ describe("task card: what is missing to leave the Inbox", () => {
     ]);
   });
 });
+
+describe("no project", () => {
+  test('"none", "no project" and the old "Inbox" all mean no project', () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "Filed" }], project: "Work", createProject: true },
+      assistant,
+      opts,
+    );
+    for (const ref of ["none", "No project", "Inbox"]) {
+      moveTasks({ ids: [created[0]!.id], project: "Work" }, assistant, opts);
+      moveTasks({ ids: [created[0]!.id], project: ref }, assistant, opts);
+      expect(getTaskDetail(created[0]!.id, opts).project.isInbox).toBe(1);
+    }
+  });
+});

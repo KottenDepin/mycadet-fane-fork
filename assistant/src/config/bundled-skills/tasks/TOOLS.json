@@ -23,7 +23,7 @@
             "type": "string"
           },
           "project": {
-            "description": "Project name or id. Omit for the Inbox.",
+            "description": "Project name or id. Omit for no project (the task shows in the Inbox view until filed).",
             "type": "string"
           },
           "create_project": {
