@@ -88,7 +88,7 @@ export function placeEvents(
   return timed;
 }
 
-function formatTime(iso: string, timeZone: string): string {
+export function formatTime(iso: string, timeZone: string): string {
   return new Intl.DateTimeFormat(undefined, {
     timeZone,
     hour: "numeric",

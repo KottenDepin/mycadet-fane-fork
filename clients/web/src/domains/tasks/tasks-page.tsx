@@ -10,6 +10,7 @@ import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
 import { CalendarDayView } from "@/domains/tasks/components/calendar-day-view";
 import { CalendarSettingsView } from "@/domains/tasks/components/calendar-settings";
+import { DayLoad, WeekView } from "@/domains/tasks/components/week-view";
 import { PriorityEditContext } from "@/domains/tasks/components/priority-label";
 import {
   type TaskActions,
@@ -28,6 +29,7 @@ import {
   useCalendarSettings,
   useCalendarSettingsMutations,
   useCalendarToday,
+  useCalendarWeek,
   usePriorityLevels,
   useProjects,
   useTaskDetail,
@@ -76,6 +78,9 @@ const SECTION_TITLE_KEYS = {
   someday: "nav.someday",
   calendars: "nav.calendars",
 } as const;
+
+const NEXT7_LAYOUTS = ["days", "week", "projects"] as const;
+type Next7Layout = (typeof NEXT7_LAYOUTS)[number];
 
 const SECTION_VIEW: Record<
   Exclude<TaskSection, "boards" | "calendars">,
@@ -161,6 +166,14 @@ export function TasksPage() {
     section === "calendars" && !query,
   );
   const calendarMutations = useCalendarSettingsMutations(assistantId);
+  // Next 7 days: Days (list with each day's load), Week (calendar grid) or
+  // Projects (the week's tasks by project). In the URL as ?layout=.
+  const layoutParam = search.get("layout") ?? "";
+  const next7Layout: Next7Layout = isOneOf(NEXT7_LAYOUTS, layoutParam)
+    ? layoutParam
+    : "days";
+  const showWeek = section === "next7" && !query && next7Layout !== "projects";
+  const week = useCalendarWeek(assistantId, showWeek);
   const [searchDraft, setSearchDraft] = useState(query);
   const [exporting, setExporting] = useState(false);
 
@@ -409,6 +422,122 @@ export function TasksPage() {
         />
       );
     }
+    if (viewName === "upcoming" && !query) {
+      const result = view.data;
+      const byDay = Object.fromEntries(
+        result.groups.map((g) => [g.date ?? g.key, g.items]),
+      );
+      const weekDays = Object.fromEntries(
+        (week.data?.days ?? []).map((d) => [d.date, d]),
+      );
+      const timeZone = week.data?.timeZone ?? "UTC";
+      const weekNotice = week.isError ? (
+        <Notice tone="warning">{t("week.calendarError")}</Notice>
+      ) : (
+        (week.data?.errors ?? []).map((e) => (
+          <Notice key={e.account} tone="warning">
+            {t("calendars.accountError", {
+              account: e.account,
+              message: e.message,
+            })}
+          </Notice>
+        ))
+      );
+      if (next7Layout === "week") {
+        if (week.isLoading) {
+          return loading;
+        }
+        return (
+          <div className="flex flex-col gap-2">
+            {weekNotice}
+            {week.data ? (
+              <div className="overflow-x-auto">
+                <WeekView
+                  days={week.data.days}
+                  today={week.data.today}
+                  timeZone={timeZone}
+                  tasksByDay={byDay}
+                  selectedTaskId={selectedTaskId}
+                  onSelect={selectTask}
+                  onMoveToDay={(id, date) =>
+                    mutations.update.mutate({ id, set: { do_on: date } })
+                  }
+                />
+              </div>
+            ) : null}
+          </div>
+        );
+      }
+      if (next7Layout === "projects") {
+        // The week's tasks by project, in day order.
+        const projectsMap = new Map<
+          string,
+          {
+            key: string;
+            title: string;
+            items: (typeof result.groups)[number]["items"];
+          }
+        >();
+        for (const g of result.groups) {
+          for (const item of g.items) {
+            const key = item.project.id;
+            const title = item.project.isInbox
+              ? t("nav.inbox")
+              : item.project.name;
+            const entry = projectsMap.get(key) ?? { key, title, items: [] };
+            entry.items.push(item);
+            projectsMap.set(key, entry);
+          }
+        }
+        // Inbox first, then projects by name.
+        const inboxId = projects.data?.find((p) => p.isInbox)?.id;
+        const groups = [...projectsMap.values()].sort(
+          (a, b) =>
+            Number(b.key === inboxId) - Number(a.key === inboxId) ||
+            a.title.localeCompare(b.title),
+        );
+        if (!groups.length) {
+          return (
+            <PageEmptyState
+              icon={ListChecks}
+              title={t("empty.title")}
+              description={t("empty.description")}
+            />
+          );
+        }
+        return (
+          <TaskListView
+            result={{ ...result, groups }}
+            selectedTaskId={selectedTaskId}
+            showProject={false}
+            onSelect={selectTask}
+            onToggleDone={toggleDone}
+          />
+        );
+      }
+      return (
+        <div className="flex flex-col gap-2">
+          {weekNotice}
+          <TaskListView
+            result={result}
+            selectedTaskId={selectedTaskId}
+            showProject
+            onSelect={selectTask}
+            onToggleDone={toggleDone}
+            showEmptyDays={!!week.data}
+            dayHeader={(date, items) =>
+              weekDays[date] ? (
+                <DayLoad
+                  day={weekDays[date]}
+                  items={items}
+                  timeZone={timeZone}
+                />
+              ) : null
+            }
+          />
+        </div>
+      );
+    }
     if (view.data.total === 0 && viewName === "inbox") {
       return (
         <PageEmptyState
@@ -536,6 +665,21 @@ export function TasksPage() {
             <h1 className="text-title-small text-[var(--content-default)]">
               {title}
             </h1>
+            {section === "next7" && !query ? (
+              <SegmentControl
+                className="w-64"
+                ariaLabel={t("week.layout")}
+                items={[
+                  { value: "days", label: t("week.days") },
+                  { value: "week", label: t("week.week") },
+                  { value: "projects", label: t("week.projects") },
+                ]}
+                value={next7Layout}
+                onChange={(next) =>
+                  setParam("layout", next === "days" ? null : next)
+                }
+              />
+            ) : null}
             <div className="ml-auto w-56">{searchBox}</div>
           </header>
         )}

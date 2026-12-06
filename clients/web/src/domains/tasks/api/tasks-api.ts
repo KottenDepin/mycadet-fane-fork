@@ -7,6 +7,7 @@ import {
   todoCalendarsGet,
   todoCalendarsPut,
   todoCalendarTodayGet,
+  todoCalendarWeekGet,
   todoExportGet,
   todoPrioritylevelsGet,
   todoProjectsByIdTotaskPost,
@@ -40,6 +41,7 @@ import type {
   CalendarChoice,
   CalendarDay,
   CalendarSettings,
+  CalendarWeek,
   MoveRequest,
   NewTask,
   PriorityLevel,
@@ -402,5 +404,20 @@ export function setProjectTimebox(
       throwOnError: false,
     }),
     "Failed to save the project's calendar.",
+  );
+}
+
+/** The next days: events, hours and free time per day (read-only). */
+export function fetchCalendarWeek(
+  assistantId: string,
+  days = 7,
+): Promise<CalendarWeek> {
+  return unwrap(
+    todoCalendarWeekGet({
+      path: path(assistantId),
+      query: { days: String(days) },
+      throwOnError: false,
+    }),
+    "Failed to load the calendar.",
   );
 }

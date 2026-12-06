@@ -26,7 +26,11 @@ import type {
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
 import { isAwarenessOn, setAwareness } from "./awareness.js";
-import { discoverCalendars, readCalendarDay } from "./calendar-day.js";
+import {
+  discoverCalendars,
+  readCalendarDay,
+  readCalendarRange,
+} from "./calendar-day.js";
 import {
   calendarsConfigured,
   deleteTimeMap,
@@ -84,6 +88,7 @@ import {
   taskMissingFields,
   VIEW_NAMES,
 } from "./views.js";
+import { buildWeek } from "./week.js";
 import { buildTasksWidgetSnapshot } from "./widget-snapshot.js";
 
 const READ: RoutePolicy = {
@@ -921,6 +926,48 @@ export const ROUTES: RouteDefinition[] = [
         undefined,
         todayCalendarRefs(),
       );
+    }),
+  },
+  {
+    operationId: "getTodoCalendarWeek",
+    endpoint: "todo/calendar/week",
+    method: "GET",
+    policy: READ,
+    summary:
+      "The days ahead for Next 7 days: each day's events (read-only), the default hours, and the free minutes left in them after busy events",
+    tags: ["tasks"],
+    queryParams: [
+      { name: "from", description: "First local date (default: the task day)" },
+      { name: "days", description: "Number of days, 1–31 (default 7)" },
+    ],
+    responseBody: Loose,
+    handler: guardedAsync(async (args) => {
+      const clock = resolveTodoClock();
+      const fromParam = args.queryParams?.from;
+      const from =
+        fromParam && isLocalDate(fromParam) ? fromParam : clock.today;
+      const days = Math.min(
+        Math.max(Number(args.queryParams?.days) || 7, 1),
+        31,
+      );
+      const hours =
+        listTimeMaps().find((m) => m.isDefault) ?? listTimeMaps()[0]!;
+      const range = await readCalendarRange(
+        from,
+        days,
+        clock.timeZone,
+        undefined,
+        todayCalendarRefs(),
+      );
+      return {
+        from,
+        today: clock.today,
+        timeZone: clock.timeZone,
+        hoursName: hours.name,
+        days: buildWeek(from, days, clock.timeZone, range.events, hours),
+        accounts: range.accounts,
+        errors: range.errors,
+      };
     }),
   },
   {

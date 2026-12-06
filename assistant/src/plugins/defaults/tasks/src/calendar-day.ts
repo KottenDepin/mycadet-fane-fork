@@ -36,6 +36,9 @@ export interface DayEvent {
   start: string | null;
   end: string | null;
   allDay: boolean;
+  /** All-day events: first day and the day after the last (exclusive). */
+  startDate?: string | null;
+  endDate?: string | null;
   /** Busy time (solid) vs free or tentative (drawn lighter). */
   blocking: boolean;
   provider: CalendarProvider;
@@ -161,7 +164,7 @@ async function googleDay(
       timeMax,
       singleEvents: "true",
       orderBy: "startTime",
-      maxResults: "250",
+      maxResults: "2500",
     },
   });
   if (res.status >= 400) {
@@ -186,6 +189,8 @@ async function googleDay(
         : null,
       end: e.end?.dateTime ? new Date(e.end.dateTime).toISOString() : null,
       allDay,
+      startDate: allDay ? (e.start?.date ?? null) : null,
+      endDate: allDay ? (e.end?.date ?? null) : null,
       blocking:
         e.transparency !== "transparent" &&
         e.status !== "tentative" &&
@@ -217,7 +222,7 @@ async function outlookDay(
       $select:
         "id,subject,start,end,isAllDay,isCancelled,showAs,responseStatus",
       $orderby: "start/dateTime",
-      $top: "250",
+      $top: "1000",
     },
     headers: { Prefer: 'outlook.timezone="UTC"' },
   });
@@ -243,6 +248,8 @@ async function outlookDay(
       start: e.isAllDay ? null : iso(e.start?.dateTime),
       end: e.isAllDay ? null : iso(e.end?.dateTime),
       allDay: !!e.isAllDay,
+      startDate: e.isAllDay ? (e.start?.dateTime?.slice(0, 10) ?? null) : null,
+      endDate: e.isAllDay ? (e.end?.dateTime?.slice(0, 10) ?? null) : null,
       blocking:
         (e.showAs === "busy" ||
           e.showAs === "oof" ||
@@ -284,13 +291,41 @@ export async function readCalendarDay(
   deps: CalendarDeps = defaultDeps,
   calendars?: CalendarRef[],
 ): Promise<CalendarDay> {
-  const timeMin = new Date(zonedToEpoch(date, "00:00", timeZone)).toISOString();
+  const range = await readCalendarRange(date, 1, timeZone, deps, calendars);
+  return {
+    date,
+    timeZone,
+    events: range.events,
+    accounts: range.accounts,
+    errors: range.errors,
+  };
+}
+
+export interface CalendarRange {
+  from: string;
+  days: number;
+  timeZone: string;
+  events: DayEvent[];
+  accounts: CalendarDay["accounts"];
+  errors: CalendarDay["errors"];
+}
+
+/** Events of `days` local days from `from` (same rules as `readCalendarDay`). */
+export async function readCalendarRange(
+  from: string,
+  days: number,
+  timeZone: string,
+  deps: CalendarDeps = defaultDeps,
+  calendars?: CalendarRef[],
+): Promise<CalendarRange> {
+  const timeMin = new Date(zonedToEpoch(from, "00:00", timeZone)).toISOString();
   const timeMax = new Date(
-    zonedToEpoch(addDays(date, 1), "00:00", timeZone),
+    zonedToEpoch(addDays(from, days), "00:00", timeZone),
   ).toISOString();
   const accounts = connectedAccounts(deps);
-  const day: CalendarDay = {
-    date,
+  const day: CalendarRange = {
+    from,
+    days,
     timeZone,
     events: [],
     accounts,

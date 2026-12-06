@@ -20,6 +20,7 @@ import {
   fetchCalendarSettings,
   fetchBoard,
   fetchCalendarToday,
+  fetchCalendarWeek,
   fetchPriorityLevels,
   fetchProjects,
   fetchTaskDetail,
@@ -88,6 +89,17 @@ export function useCalendarToday(assistantId: string, enabled: boolean) {
   return useQuery({
     queryKey: ["todoCalendar", assistantId, "today"],
     queryFn: () => fetchCalendarToday(assistantId),
+    enabled,
+    staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
+    retry: false,
+  });
+}
+
+export function useCalendarWeek(assistantId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["todoCalendar", assistantId, "week"],
+    queryFn: () => fetchCalendarWeek(assistantId),
     enabled,
     staleTime: 60_000,
     refetchInterval: 5 * 60_000,

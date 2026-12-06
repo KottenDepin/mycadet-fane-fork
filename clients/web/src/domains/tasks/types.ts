@@ -243,6 +243,9 @@ export interface CalendarEvent {
   start: string | null;
   end: string | null;
   allDay: boolean;
+  /** All-day events: first day and the day after the last. */
+  startDate?: string | null;
+  endDate?: string | null;
   /** Busy (solid) vs free or tentative (lighter). */
   blocking: boolean;
   provider: "google" | "outlook";
@@ -314,4 +317,25 @@ export interface CalendarSettings {
   calendars: CalendarChoice[];
   timeMaps: TimeMap[];
   projects: ProjectTimebox[];
+}
+
+/** One day of Next 7 days: its events and the free time in its hours. */
+export interface WeekDay {
+  date: string;
+  events: CalendarEvent[];
+  hours: { start: string; end: string }[];
+  workMinutes: number;
+  busyMinutes: number;
+  freeMinutes: number;
+  meetings: number;
+}
+
+export interface CalendarWeek {
+  from: string;
+  today: string;
+  timeZone: string;
+  hoursName: string;
+  days: WeekDay[];
+  accounts: CalendarDay["accounts"];
+  errors: CalendarDay["errors"];
 }

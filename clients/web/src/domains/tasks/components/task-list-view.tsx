@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 import {
   RELATIVE_DAY_KEYS,
   relativeDay,
@@ -6,7 +8,7 @@ import {
 import { TaskRow } from "@/domains/tasks/components/task-row";
 import { useTranslation } from "@/i18n";
 
-import type { ViewResult } from "@/domains/tasks/types";
+import type { TaskSummary, ViewResult } from "@/domains/tasks/types";
 
 export interface TaskListViewProps {
   result: ViewResult;
@@ -14,6 +16,10 @@ export interface TaskListViewProps {
   showProject: boolean;
   onSelect: (taskId: string) => void;
   onToggleDone: (taskId: string, done: boolean) => void;
+  /** Next 7 days: drawn under each day heading (its load and events). */
+  dayHeader?: (date: string, items: TaskSummary[]) => ReactNode;
+  /** Keep days without tasks (they still have meetings and free time). */
+  showEmptyDays?: boolean;
 }
 
 const GROUP_TITLE_KEYS: Record<
@@ -42,6 +48,8 @@ export function TaskListView({
   showProject,
   onSelect,
   onToggleDone,
+  dayHeader,
+  showEmptyDays = false,
 }: TaskListViewProps) {
   const { t, i18n } = useTranslation("tasks");
 
@@ -57,7 +65,10 @@ export function TaskListView({
   };
 
   const visibleGroups = result.groups.filter(
-    (g) => g.items.length > 0 || (result.view === "today" && g.key === "today"),
+    (g) =>
+      g.items.length > 0 ||
+      (result.view === "today" && g.key === "today") ||
+      (showEmptyDays && !!g.date),
   );
 
   return (
@@ -73,9 +84,10 @@ export function TaskListView({
               <span className="ml-2">{group.items.length}</span>
             ) : null}
           </h3>
+          {dayHeader && group.date ? dayHeader(group.date, group.items) : null}
           {group.items.length === 0 ? (
             <p className="px-2 text-body-small-default text-[var(--content-tertiary)]">
-              {t("list.nothingToday")}
+              {group.date ? t("week.nothingPlanned") : t("list.nothingToday")}
             </p>
           ) : (
             group.items.map((item) => (
