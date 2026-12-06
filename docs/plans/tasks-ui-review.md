@@ -170,3 +170,8 @@ Possible fit for us, kept simpler:
 - Clicking a label edits that property in place.
 - Later, with "build your day": a small "scheduled / not scheduled (why)" marker.
 21. **Task card: rework where the labels go.** All the property labels at once, on two rows, feel clunky (user, 2026-12-06, after trying the v1 card). Later: group them (e.g. planning: do / due / duration; organising: project / priority / status; less used: repeat / Someday behind a "more" control), or show only the ones that are set or missing.
+22. **Abandoned, separate from Done (next release).** A task the guardian or the assistant created that no longer applies must be closed as **Abandoned**, not Done (user, 2026-12-06). The store already has it: status `cancelled`, set with `todo_complete action=cancel`, shown `[-]` in the assistant's lists and greyed like Done in the UI. Missing:
+    - A way to abandon from the UI: an "Abandon" action next to Done on the card and in the row menu, and Abandoned in the status menu. Reopen works the same as for Done.
+    - The word: show "Abandoned" / "Abandonnée" instead of "Cancelled".
+    - Kept apart from Done: not counted in "Done yesterday" (briefing) or completion stats; the Completed view shows it with its own mark, or a filter.
+    - Tasks linked to an email: abandoning takes the email out of the actions. See task-ai-integration.md §3b.

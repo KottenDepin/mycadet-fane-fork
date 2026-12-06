@@ -44,6 +44,30 @@ conversation, not only after loading the Tasks skill.
 - **From the briefing**: any briefing item can be turned into a task.
 - **From the widget/quick add**: raw capture, triaged later.
 
+## 3b. Abandoned tasks and their email (next release, asked 2026-12-06)
+
+When a task linked to an email is abandoned (status `cancelled`), the email
+must leave the guardian's actions too. The user's setup: mail waiting for
+action sits in the Gmail label/folder **"01 - En Attente"**. They will create
+a **"To delete"** folder; when a mail-linked task is marked Abandoned in
+Tasks, Fane moves that mail from "01 - En Attente" to "To delete" (never
+deletes it).
+
+- **Tasks side (this plugin):** the Abandoned status in the UI (UI review
+  item 22), and a `todo_list` way to find recently abandoned tasks that carry
+  an email (e.g. view `completed` with a status filter, or `include_done` on
+  search, returning the status). Optional: an event when a task with an email
+  link is abandoned, so the assistant can act at once instead of at the next
+  run.
+- **Fane side (workspace, not this repo):** in `morning-brief` Phase 2, a step
+  next to "archived mail → task done": abandoned task whose `Source:` mail is
+  still in 01 - En Attente → move it to "To delete" with brief-tools (needs
+  a `BT` command that swaps the label). Mail-born tasks carry
+  `Source: gmail:<id>` / `mail:<id>` in their notes since 2026-12-06, which
+  is how the mail is found.
+- Done vs Abandoned for mail stays different: Done means the action
+  happened (the guardian archives the mail himself); Abandoned means drop it.
+
 ## 4. Triage and planning help (the Inbox and the outline)
 
 - **Fill the gaps**: on Inbox tasks, Cadet suggests the missing project,
@@ -172,6 +196,7 @@ not invite anyone.
 | Step | Content                                                                  | Depends on |
 | ---- | ------------------------------------------------------------------------ | ---------- |
 | A1 ✅ | Awareness injector + briefing Tasks section (store only), built 12-06   | T2 done    |
+| T5   | Abandoned status in the UI; abandoned mail-linked tasks move their mail to "To delete" (§3b) | A1 |
 | A2   | Inbox suggestions and "Plan this"                                        | A1         |
 | A3   | Capture from chat and email (T3)                                         | A1         |
 | T4a  | Calendars and hours settings, read-only calendar in Today/Next 7         | T2m        |
