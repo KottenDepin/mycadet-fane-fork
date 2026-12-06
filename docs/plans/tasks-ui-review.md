@@ -131,6 +131,7 @@ The v0 is good enough to run as is. Items to review next:
     - **Board selector and the card's project list:** real projects only, with "No project" as the empty choice.
     - **Migration:** move the Inbox project's tasks to "no project", then retire the system project.
     - **Assistant tools:** `project` omitted means "no project", and the skill text is updated. Dropping a task on the "No project" group clears its project.
+    - Seen again by the user while reviewing (2026-12-06): Inbox still shows up in the list of projects. Expected until item 14 is built.
     - Size: a schema and migration change touching store, views, tool handlers and the web (16 places use `isInbox` today). Worth a small plan and tests of its own.
 15. ✅ **Date fields: edit the whole date at once.** The browser's date box made you set day, month and year one part at a time. Now you type the full date (in your locale's order, or ISO, or day/month without a year) or pick it on a calendar. An empty Do on / Due on shows a greyed "No date". Done 2026-12-06.
 16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
