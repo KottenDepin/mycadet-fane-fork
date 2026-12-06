@@ -19,6 +19,12 @@ import type {
   ToolExecutionResult,
 } from "../../../../tools/types.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
+import {
+  listLinkedCalendars,
+  listTimeMaps,
+  resolveTimebox,
+  type TimeWindow,
+} from "./calendars.js";
 import { TasksSchemaTooNewError } from "./db.js";
 import { formatDetail, formatSummaryLine, formatView } from "./format.js";
 import { formatBrief, tasksGlance } from "./glance.js";
@@ -43,6 +49,7 @@ import {
   TASK_STATUSES,
   type TodoActor,
   TodoInputError,
+  TodoNotFoundError,
   type TodoStoreOptions,
 } from "./types.js";
 import { listView, summariesFor, todayOf, VIEW_NAMES } from "./views.js";
@@ -259,6 +266,13 @@ export const todoDeleteInputSchema = z.object({
 
 export const todoProjectListInputSchema = z.object({
   include_archived: nullAsOmitted(z.boolean()),
+});
+
+export const todoTimeboxSettingsInputSchema = z.object({
+  project: optString.describe(
+    "Project id or name: where its time blocks go and its hours. Omit (and task_id) for the overview.",
+  ),
+  task_id: optString.describe("A task: the settings of its project."),
 });
 
 export const todoProjectUpsertInputSchema = z.object({
@@ -712,6 +726,80 @@ export function executeTodoPriorityScale(
         )
         .join("\n");
       return `Priority scale, most urgent first:\n${scale}${p.remove ? `\n${moved} task(s) moved off "${p.remove.key}".` : ""}`;
+    },
+  );
+}
+
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function formatWindows(windows: TimeWindow[]): string {
+  if (!windows.length) {
+    return "no hours";
+  }
+  return windows
+    .map(
+      (w) =>
+        `${w.days.map((d) => WEEKDAYS[d - 1]).join(",")} ${w.start}–${w.end}`,
+    )
+    .join("; ");
+}
+
+/**
+ * Read-only: the calendars Tasks uses and the hours for time blocks, as the
+ * guardian set them in Calendars & hours; for a project or task, the
+ * resolved calendar, hours and busy calendars.
+ */
+export function executeTodoTimeboxSettings(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run(
+    "todo_timebox_settings",
+    todoTimeboxSettingsInputSchema,
+    input,
+    (p) => {
+      if (p.project || p.task_id) {
+        const projectId = p.project
+          ? listProjects(opts).find(
+              (x) => x.id === p.project || x.name === p.project,
+            )?.id
+          : undefined;
+        if (p.project && !projectId) {
+          throw new TodoNotFoundError(`No project "${p.project}".`);
+        }
+        const r = resolveTimebox(
+          { projectId, taskId: p.task_id ?? undefined },
+          opts,
+        );
+        return [
+          `Time blocks for ${r.project.name}:`,
+          `- Calendar: ${r.calendar ? `${r.calendar.name} (${r.calendar.account}, ${r.calendar.source === "project" ? "the project's" : "the default for blocks"})` : "none chosen yet — ask the guardian to pick one in Tasks › Calendars & hours"}`,
+          `- Hours: ${r.hours.name} (${formatWindows(r.hours.windows)}; ${r.hours.source === "project" ? "the project's" : r.hours.source === "calendar" ? "the calendar's" : "default"})`,
+          `- Blocks show as: ${r.showAs}`,
+          `- Busy time from: ${r.busyCalendars.map((c) => `${c.name} (${c.account})`).join(", ") || "each account's primary calendar"}`,
+        ].join("\n");
+      }
+      const calendars = listLinkedCalendars(opts);
+      const maps = listTimeMaps(opts);
+      const lines = [
+        "Calendars linked to Tasks:",
+        ...(calendars.length
+          ? calendars.map(
+              (c) =>
+                `- ${c.name} (${c.provider}, ${c.account}): ${[c.useForBusy && "shown in Today, counts as busy", c.useForBlocks && "time blocks allowed", c.isDefaultTarget && "default for blocks"].filter(Boolean).join("; ") || "unused"}`,
+            )
+          : [
+              "- none chosen yet: Today shows each connected account's primary calendar",
+            ]),
+        "Hours:",
+        ...maps.map(
+          (m) =>
+            `- ${m.name}${m.isDefault ? " (default)" : ""}: ${formatWindows(m.windows)}`,
+        ),
+        "Per project: call again with project.",
+      ];
+      return lines.join("\n");
     },
   );
 }

@@ -11,6 +11,7 @@
 import { getTasksDb, TASKS_SCHEMA_VERSION, type TasksDb } from "./db.js";
 import {
   todoBoardColumns,
+  todoCalendars,
   todoEvents,
   todoLabels,
   todoPriorityLevels,
@@ -21,6 +22,7 @@ import {
   todoTaskLinks,
   todoTasks,
   todoTimeBlocks,
+  todoTimeMaps,
 } from "./schema.js";
 
 export const EXPORT_FORMAT = "cadet-tasks";
@@ -52,6 +54,8 @@ export function exportTasksData(
       taskLabels: tx.select().from(todoTaskLabels).all(),
       events: tx.select().from(todoEvents).all(),
       settings: tx.select().from(todoSettings).all(),
+      calendars: tx.select().from(todoCalendars).all(),
+      timeMaps: tx.select().from(todoTimeMaps).all(),
     };
     const counts = Object.fromEntries(
       Object.entries(data).map(([k, rows]) => [k, rows.length]),

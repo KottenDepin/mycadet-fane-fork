@@ -29,6 +29,10 @@ export const todoProjects = sqliteTable(
     sortKey: text("sort_key").notNull(),
     isInbox: integer("is_inbox").notNull().default(0),
     archivedAt: integer("archived_at"),
+    /** Calendars and hours (T4a): where its time blocks go, and when. */
+    targetCalendarId: text("target_calendar_id"),
+    timeMapId: text("time_map_id"),
+    blockShowAs: text("block_show_as").notNull().default("busy"), // 'busy' | 'free'
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -203,6 +207,37 @@ export const todoSettings = sqliteTable("todo_settings", {
   value: text("value").notNull(),
 });
 
+/**
+ * A calendar of a connected Google or Outlook account that the guardian
+ * linked to Tasks: shown in Today and counted as busy, and/or allowed to
+ * receive time blocks (T4b).
+ */
+export const todoCalendars = sqliteTable("todo_calendars", {
+  id: text("id").primaryKey(),
+  provider: text("provider").$type<"google" | "outlook">().notNull(),
+  account: text("account").notNull(),
+  externalId: text("external_id").notNull(),
+  name: text("name").notNull(),
+  color: text("color"),
+  useForBusy: integer("use_for_busy").notNull().default(1),
+  useForBlocks: integer("use_for_blocks").notNull().default(0),
+  isDefaultTarget: integer("is_default_target").notNull().default(0),
+  timeMapId: text("time_map_id"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** Named hours when time blocks may be placed (Skedpal's "time map"). */
+export const todoTimeMaps = sqliteTable("todo_time_maps", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  /** JSON: [{ days: [1..7, Monday = 1], start: "HH:MM", end: "HH:MM" }]. */
+  windows: text("windows").notNull(),
+  isDefault: integer("is_default").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 /** Every table, for drizzle's typed client (`db.ts`). */
 export const tasksSchema = {
   todoProjects,
@@ -216,4 +251,6 @@ export const tasksSchema = {
   todoTaskLabels,
   todoEvents,
   todoSettings,
+  todoCalendars,
+  todoTimeMaps,
 };

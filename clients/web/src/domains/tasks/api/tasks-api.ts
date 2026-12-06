@@ -4,12 +4,15 @@
  * on a non-2xx answer, so mutations can toast it as is.
  */
 import {
+  todoCalendarsGet,
+  todoCalendarsPut,
   todoCalendarTodayGet,
   todoExportGet,
   todoPrioritylevelsGet,
   todoProjectsByIdTotaskPost,
   todoTasksByIdToprojectPost,
   todoProjectsByIdBoardGet,
+  todoProjectsByIdTimeboxPatch,
   todoProjectsGet,
   todoProjectsPost,
   todoTasksBatchPost,
@@ -20,6 +23,8 @@ import {
   todoTasksCompletePost,
   todoTasksMovePost,
   todoTasksPost,
+  todoTimemapsByIdDelete,
+  todoTimemapsPut,
   todoViewsByViewGet,
 } from "@/generated/daemon/sdk.gen";
 import {
@@ -32,13 +37,17 @@ import type {
   BoardGroup,
   BoardResult,
   BoardWindow,
+  CalendarChoice,
   CalendarDay,
+  CalendarSettings,
   MoveRequest,
   NewTask,
   PriorityLevel,
   Project,
   TaskDetail,
   TaskPatch,
+  TimeMap,
+  TimeWindow,
   ViewName,
   ViewResult,
 } from "@/domains/tasks/types";
@@ -306,5 +315,92 @@ export function convertProjectToTask(
       throwOnError: false,
     }),
     "Failed to turn the project into a task.",
+  );
+}
+
+/** Calendars & hours: every calendar of each account, the hours, per project. */
+export function fetchCalendarSettings(
+  assistantId: string,
+): Promise<CalendarSettings> {
+  return unwrap(
+    todoCalendarsGet({ path: path(assistantId), throwOnError: false }),
+    "Failed to load calendars.",
+  );
+}
+
+export function saveCalendars(
+  assistantId: string,
+  calendars: CalendarChoice[],
+): Promise<unknown> {
+  return unwrap(
+    todoCalendarsPut({
+      path: path(assistantId),
+      body: {
+        calendars: calendars.map((c) => ({
+          provider: c.provider,
+          account: c.account,
+          externalId: c.externalId,
+          name: c.name,
+          color: c.color,
+          useForBusy: c.useForBusy,
+          useForBlocks: c.useForBlocks,
+          isDefaultTarget: c.isDefaultTarget,
+          timeMapId: c.timeMapId,
+        })),
+      },
+      throwOnError: false,
+    }),
+    "Failed to save calendars.",
+  );
+}
+
+export function saveTimeMap(
+  assistantId: string,
+  map: {
+    id?: string;
+    name: string;
+    windows: TimeWindow[];
+    isDefault?: boolean;
+  },
+): Promise<{ timeMap: TimeMap }> {
+  return unwrap(
+    todoTimemapsPut({
+      path: path(assistantId),
+      body: map,
+      throwOnError: false,
+    }),
+    "Failed to save hours.",
+  );
+}
+
+export function deleteTimeMap(
+  assistantId: string,
+  id: string,
+): Promise<unknown> {
+  return unwrap(
+    todoTimemapsByIdDelete({
+      path: { ...path(assistantId), id },
+      throwOnError: false,
+    }),
+    "Failed to remove hours.",
+  );
+}
+
+export function setProjectTimebox(
+  assistantId: string,
+  projectId: string,
+  body: {
+    targetCalendarId?: string | null;
+    timeMapId?: string | null;
+    blockShowAs?: "busy" | "free";
+  },
+): Promise<unknown> {
+  return unwrap(
+    todoProjectsByIdTimeboxPatch({
+      path: { ...path(assistantId), id: projectId },
+      body,
+      throwOnError: false,
+    }),
+    "Failed to save the project's calendar.",
   );
 }

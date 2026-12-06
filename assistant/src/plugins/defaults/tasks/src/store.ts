@@ -273,6 +273,9 @@ function insertProject(
     sortKey: keyBetween(last?.sortKey ?? null, null),
     isInbox: 0,
     archivedAt: null,
+    targetCalendarId: null,
+    timeMapId: null,
+    blockShowAs: "busy",
     createdAt: ctx.clock.now,
     updatedAt: ctx.clock.now,
   };

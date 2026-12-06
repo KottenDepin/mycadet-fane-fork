@@ -171,6 +171,37 @@ const MIGRATIONS: string[] = [
     value TEXT NOT NULL
   );
   `,
+  /* v2: calendars and hours (T4a) */ /*sql*/ `
+  CREATE TABLE IF NOT EXISTS todo_calendars (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    color TEXT,
+    use_for_busy INTEGER NOT NULL DEFAULT 1,
+    use_for_blocks INTEGER NOT NULL DEFAULT 0,
+    is_default_target INTEGER NOT NULL DEFAULT 0,
+    time_map_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_todo_calendars_ref
+    ON todo_calendars (provider, account, external_id);
+
+  CREATE TABLE IF NOT EXISTS todo_time_maps (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    windows TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  ALTER TABLE todo_projects ADD COLUMN target_calendar_id TEXT;
+  ALTER TABLE todo_projects ADD COLUMN time_map_id TEXT;
+  ALTER TABLE todo_projects ADD COLUMN block_show_as TEXT NOT NULL DEFAULT 'busy';
+  `,
 ];
 
 export const TASKS_SCHEMA_VERSION = MIGRATIONS.length;

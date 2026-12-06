@@ -1,4 +1,5 @@
 import {
+  CalendarClock,
   CalendarDays,
   Download,
   Inbox,
@@ -18,6 +19,7 @@ export const TASK_SECTIONS = [
   "outline",
   "boards",
   "someday",
+  "calendars",
 ] as const;
 export type TaskSection = (typeof TASK_SECTIONS)[number];
 
@@ -55,6 +57,11 @@ export function TasksSidebar({
     { key: "boards", label: t("nav.boards"), icon: Kanban },
     { key: "someday", label: t("nav.someday"), icon: Lightbulb },
   ] as const;
+  const settingsEntry = {
+    key: "calendars",
+    label: t("nav.calendars"),
+    icon: CalendarClock,
+  } as const;
 
   return (
     <nav aria-label={t("nav.label")} className="flex flex-col gap-1">
@@ -68,8 +75,17 @@ export function TasksSidebar({
           onSelect={() => onNavigate(entry.key)}
         />
       ))}
+      <div className="mt-4">
+        <PanelItem
+          shape="pill"
+          icon={settingsEntry.icon}
+          label={settingsEntry.label}
+          active={section === settingsEntry.key}
+          onSelect={() => onNavigate(settingsEntry.key)}
+        />
+      </div>
       {onExport ? (
-        <div className="mt-4">
+        <div className="mt-2">
           <Button
             variant="ghost"
             size="compact"

@@ -16,7 +16,9 @@ export type TodoIdPrefix =
   | "tln"
   | "tbk"
   | "lbl"
-  | "tev";
+  | "tev"
+  | "cal"
+  | "tmp";
 
 export function newTodoId(prefix: TodoIdPrefix, now = Date.now()): string {
   let time = "";

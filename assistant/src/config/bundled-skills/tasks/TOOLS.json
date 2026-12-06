@@ -681,6 +681,27 @@
       },
       "executor": "tools/todo-priority-scale.ts",
       "execution_target": "host"
+    },
+    {
+      "name": "todo_timebox_settings",
+      "description": "Read the guardian's Calendars & hours settings: which calendars Tasks shows in Today and counts as busy, where time blocks may go, and the hours (time maps). With a project or task: the calendar its blocks go to, its hours and the busy calendars. Read-only; the guardian changes these in Tasks › Calendars & hours.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "description": "Project id or name: where its time blocks go and its hours. Omit (and task_id) for the overview.",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "A task: the settings of its project.",
+            "type": "string"
+          }
+        }
+      },
+      "executor": "tools/todo-timebox-settings.ts",
+      "execution_target": "host"
     }
   ]
 }

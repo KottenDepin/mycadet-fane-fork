@@ -9,6 +9,7 @@ import { DetailDrawer, MobileDetailOverlay } from "@/components/detail-drawer";
 import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
 import { CalendarDayView } from "@/domains/tasks/components/calendar-day-view";
+import { CalendarSettingsView } from "@/domains/tasks/components/calendar-settings";
 import { PriorityEditContext } from "@/domains/tasks/components/priority-label";
 import {
   type TaskActions,
@@ -24,6 +25,8 @@ import {
 } from "@/domains/tasks/components/tasks-sidebar";
 import {
   useBoard,
+  useCalendarSettings,
+  useCalendarSettingsMutations,
   useCalendarToday,
   usePriorityLevels,
   useProjects,
@@ -71,9 +74,13 @@ const SECTION_TITLE_KEYS = {
   outline: "nav.outline",
   boards: "nav.boards",
   someday: "nav.someday",
+  calendars: "nav.calendars",
 } as const;
 
-const SECTION_VIEW: Record<Exclude<TaskSection, "boards">, ViewName> = {
+const SECTION_VIEW: Record<
+  Exclude<TaskSection, "boards" | "calendars">,
+  ViewName
+> = {
   today: "today",
   inbox: "inbox",
   next7: "upcoming",
@@ -127,7 +134,7 @@ export function TasksPage() {
 
   const viewName: ViewName | null = query
     ? "search"
-    : section === "boards"
+    : section === "boards" || section === "calendars"
       ? null
       : SECTION_VIEW[section];
   const view = useTaskView(
@@ -141,7 +148,7 @@ export function TasksPage() {
   );
   const board = useBoard(
     assistantId,
-    viewName === null ? boardTab : null,
+    viewName === null && section === "boards" ? boardTab : null,
     boardGroup,
     boardWindow,
   );
@@ -149,6 +156,11 @@ export function TasksPage() {
   // Today shows the day's meetings beside the tasks (events, never tasks).
   const showCalendar = section === "today" && !query;
   const calendar = useCalendarToday(assistantId, showCalendar);
+  const calendarSettings = useCalendarSettings(
+    assistantId,
+    section === "calendars" && !query,
+  );
+  const calendarMutations = useCalendarSettingsMutations(assistantId);
   const [searchDraft, setSearchDraft] = useState(query);
   const [exporting, setExporting] = useState(false);
 
@@ -334,6 +346,28 @@ export function TasksPage() {
   };
 
   const renderBody = () => {
+    if (section === "calendars" && !query) {
+      if (calendarSettings.isLoading) {
+        return loading;
+      }
+      if (calendarSettings.isError || !calendarSettings.data) {
+        return <Notice tone="error">{t("errors.load")}</Notice>;
+      }
+      return (
+        <CalendarSettingsView
+          settings={calendarSettings.data}
+          saving={
+            calendarMutations.calendars.isPending ||
+            calendarMutations.timeMap.isPending ||
+            calendarMutations.removeTimeMap.isPending
+          }
+          onSaveCalendars={(c) => calendarMutations.calendars.mutate(c)}
+          onSaveTimeMap={(m) => calendarMutations.timeMap.mutate(m)}
+          onDeleteTimeMap={(id) => calendarMutations.removeTimeMap.mutate(id)}
+          onSetProject={(a) => calendarMutations.project.mutate(a)}
+        />
+      );
+    }
     if (viewName === null) {
       return renderBoards();
     }
@@ -446,7 +480,7 @@ export function TasksPage() {
       {/* A size container: the Today calendar column follows this pane's own
           width, which the detail drawer narrows, not the window's. */}
       <main className="@container flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
-        {viewName === null ? (
+        {viewName === null && section === "boards" ? (
           // Boards: which board on top, then its title, then the view
           // settings (grouping and quick filters), Notion-style.
           <header className="flex flex-col gap-3">

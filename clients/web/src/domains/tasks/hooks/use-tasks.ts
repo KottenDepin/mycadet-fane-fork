@@ -16,6 +16,8 @@ import {
   convertTaskToProject,
   createTasks,
   deleteTask,
+  deleteTimeMap,
+  fetchCalendarSettings,
   fetchBoard,
   fetchCalendarToday,
   fetchPriorityLevels,
@@ -24,6 +26,9 @@ import {
   fetchTaskView,
   moveTasks,
   restoreTask,
+  saveCalendars,
+  saveTimeMap,
+  setProjectTimebox,
   updateTask,
   upsertProject,
   type ViewQuery,
@@ -35,6 +40,8 @@ import { toast } from "@mycadet/design-library/components/toast";
 
 import type {
   BoardGroup,
+  CalendarChoice,
+  TimeWindow,
   BoardWindow,
   MoveRequest,
   NewTask,
@@ -238,3 +245,60 @@ export function useTaskMutations(assistantId: string) {
 }
 
 export type TaskMutations = ReturnType<typeof useTaskMutations>;
+
+/** Calendars & hours settings (lists each account's calendars live). */
+export function useCalendarSettings(assistantId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...tasksRootKey(assistantId), "calendarSettings"],
+    queryFn: () => fetchCalendarSettings(assistantId),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+export function useCalendarSettingsMutations(assistantId: string) {
+  const queryClient = useQueryClient();
+  const options = (context: string) => ({
+    onError: (error: unknown) => reportFailure(error, context),
+    onSuccess: () => toast.success(t("tasks:calendars.saved")),
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: tasksRootKey(assistantId) }),
+        queryClient.invalidateQueries({
+          queryKey: ["todoCalendar", assistantId],
+        }),
+      ]),
+  });
+  const calendars = useMutation({
+    mutationFn: (choices: CalendarChoice[]) =>
+      saveCalendars(assistantId, choices),
+    ...options("tasks_calendars_save"),
+  });
+  const timeMap = useMutation({
+    mutationFn: (map: {
+      id?: string;
+      name: string;
+      windows: TimeWindow[];
+      isDefault?: boolean;
+    }) => saveTimeMap(assistantId, map),
+    ...options("tasks_time_map_save"),
+  });
+  const removeTimeMap = useMutation({
+    mutationFn: (id: string) => deleteTimeMap(assistantId, id),
+    ...options("tasks_time_map_delete"),
+  });
+  const project = useMutation({
+    mutationFn: (args: {
+      projectId: string;
+      targetCalendarId?: string | null;
+      timeMapId?: string | null;
+      blockShowAs?: "busy" | "free";
+    }) => {
+      const { projectId, ...body } = args;
+      return setProjectTimebox(assistantId, projectId, body);
+    },
+    ...options("tasks_project_timebox"),
+  });
+  return { calendars, timeMap, removeTimeMap, project };
+}

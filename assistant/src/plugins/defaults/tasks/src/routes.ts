@@ -26,7 +26,18 @@ import type {
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
 import { isAwarenessOn, setAwareness } from "./awareness.js";
-import { readCalendarDay } from "./calendar-day.js";
+import { discoverCalendars, readCalendarDay } from "./calendar-day.js";
+import {
+  calendarsConfigured,
+  deleteTimeMap,
+  listLinkedCalendars,
+  listTimeMaps,
+  saveLinkedCalendars,
+  saveTimeMap,
+  setProjectTimebox,
+  timeWindowSchema,
+  todayCalendarRefs,
+} from "./calendars.js";
 import { resolveTodoClock } from "./clock.js";
 import { isLocalDate } from "./dates.js";
 import { TasksSchemaTooNewError } from "./db.js";
@@ -164,6 +175,35 @@ const settingsPatchSchema = z.object({
   awareness: z.boolean().optional(),
 });
 const Loose = z.record(z.string(), z.unknown());
+
+const calendarsPutSchema = z.object({
+  calendars: z.array(
+    z.object({
+      provider: z.enum(["google", "outlook"]),
+      account: z.string().min(1),
+      externalId: z.string().min(1),
+      name: z.string(),
+      color: z.string().nullish(),
+      useForBusy: z.boolean(),
+      useForBlocks: z.boolean(),
+      isDefaultTarget: z.boolean().optional(),
+      timeMapId: z.string().nullish(),
+    }),
+  ),
+});
+
+const timeMapPutSchema = z.object({
+  id: z.string().optional(),
+  name: z.string(),
+  windows: z.array(timeWindowSchema),
+  isDefault: z.boolean().optional(),
+});
+
+const projectTimeboxSchema = z.object({
+  targetCalendarId: z.string().nullish(),
+  timeMapId: z.string().nullish(),
+  blockShowAs: z.enum(["busy", "free"]).optional(),
+});
 
 /**
  * The Tasks view's move body: the todo_move tool's input plus `priority`,
@@ -844,7 +884,7 @@ export const ROUTES: RouteDefinition[] = [
     method: "GET",
     policy: READ,
     summary:
-      "Read-only events of the task day from the primary calendar of each connected Google and Outlook account (events are not tasks)",
+      "Read-only events of the task day from the calendars chosen in Calendars & hours, or the primary calendar of each connected Google and Outlook account until a choice is saved (events are not tasks)",
     tags: ["tasks"],
     queryParams: [
       {
@@ -859,7 +899,145 @@ export const ROUTES: RouteDefinition[] = [
       return readCalendarDay(
         date && isLocalDate(date) ? date : clock.today,
         clock.timeZone,
+        undefined,
+        todayCalendarRefs(),
       );
+    }),
+  },
+  {
+    operationId: "getTodoCalendars",
+    endpoint: "todo/calendars",
+    method: "GET",
+    policy: READ,
+    summary:
+      "Calendars & hours settings: every calendar of each connected account (live) with the guardian's choice, the hours (time maps), and each project's calendar and hours",
+    tags: ["tasks"],
+    responseBody: Loose,
+    handler: guarded(async () => {
+      const live = await discoverCalendars();
+      const linked = listLinkedCalendars();
+      const configured = calendarsConfigured();
+      const key = (c: {
+        provider: string;
+        account: string;
+        externalId: string;
+      }) => `${c.provider}:${c.account}:${c.externalId}`;
+      const byKey = new Map(linked.map((c) => [key(c), c]));
+      const calendars = live.calendars.map((c) => {
+        const row = byKey.get(key(c));
+        byKey.delete(key(c));
+        return {
+          ...c,
+          id: row?.id ?? null,
+          // Until a choice is saved, Today reads each account's primary calendar.
+          useForBusy: row ? row.useForBusy === 1 : !configured && c.primary,
+          useForBlocks: row ? row.useForBlocks === 1 : false,
+          isDefaultTarget: row ? row.isDefaultTarget === 1 : false,
+          timeMapId: row?.timeMapId ?? null,
+          missing: false,
+        };
+      });
+      // Linked calendars the provider did not list (account unreachable or
+      // calendar removed): kept, flagged.
+      for (const row of byKey.values()) {
+        calendars.push({
+          provider: row.provider,
+          account: row.account,
+          externalId: row.externalId,
+          name: row.name,
+          color: row.color,
+          primary: row.externalId === "primary",
+          canWrite: row.useForBlocks === 1,
+          id: row.id,
+          useForBusy: row.useForBusy === 1,
+          useForBlocks: row.useForBlocks === 1,
+          isDefaultTarget: row.isDefaultTarget === 1,
+          timeMapId: row.timeMapId,
+          missing: true,
+        });
+      }
+      return {
+        configured,
+        accounts: live.accounts,
+        errors: live.errors,
+        calendars,
+        timeMaps: listTimeMaps(),
+        projects: listProjects({}).map((p) => ({
+          id: p.id,
+          name: p.name,
+          isInbox: p.isInbox === 1,
+          targetCalendarId: p.targetCalendarId,
+          timeMapId: p.timeMapId,
+          blockShowAs: p.blockShowAs,
+        })),
+      };
+    }),
+  },
+  {
+    operationId: "saveTodoCalendars",
+    endpoint: "todo/calendars",
+    method: "PUT",
+    policy: WRITE,
+    summary:
+      "Save which calendars Tasks uses: shown in Today and counted as busy, allowed for time blocks, the default for blocks, and their hours",
+    tags: ["tasks"],
+    requestBody: calendarsPutSchema,
+    responseBody: Loose,
+    handler: guarded((args) => {
+      const body = parseBody(calendarsPutSchema, args.body);
+      const calendars = saveLinkedCalendars(body.calendars);
+      notifyTasksChanged();
+      return { calendars };
+    }),
+  },
+  {
+    operationId: "saveTodoTimeMap",
+    endpoint: "todo/time-maps",
+    method: "PUT",
+    policy: WRITE,
+    summary:
+      "Create or change hours (a time map): named weekly windows when time blocks may be placed",
+    tags: ["tasks"],
+    requestBody: timeMapPutSchema,
+    responseBody: Loose,
+    handler: guarded((args) => {
+      const body = parseBody(timeMapPutSchema, args.body);
+      const timeMap = saveTimeMap(body);
+      notifyTasksChanged();
+      return { timeMap };
+    }),
+  },
+  {
+    operationId: "deleteTodoTimeMap",
+    endpoint: "todo/time-maps/:id",
+    method: "DELETE",
+    policy: WRITE,
+    summary: "Remove hours that are not the default",
+    tags: ["tasks"],
+    pathParams: [{ name: "id" }],
+    responseBody: OkSchema,
+    handler: guarded((args) => {
+      deleteTimeMap(pathParam(args, "id"));
+      notifyTasksChanged();
+      return { ok: true as const };
+    }),
+  },
+  {
+    operationId: "setTodoProjectTimebox",
+    endpoint: "todo/projects/:id/timebox",
+    method: "PATCH",
+    policy: WRITE,
+    summary:
+      "Set where a project's time blocks go, its hours, and whether blocks show as busy or free",
+    tags: ["tasks"],
+    pathParams: [{ name: "id" }],
+    requestBody: projectTimeboxSchema,
+    responseBody: OkSchema,
+    handler: guarded((args) => {
+      const body = parseBody(projectTimeboxSchema, args.body);
+      setProjectTimebox(pathParam(args, "id"), body);
+      notifyTasksChanged();
+      return { ok: true as const };
     }),
   },
   {

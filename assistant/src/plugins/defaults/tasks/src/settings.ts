@@ -3,7 +3,12 @@ import { eq } from "drizzle-orm";
 import type { TasksDb } from "./db.js";
 import { todoSettings } from "./schema.js";
 
-export type TodoSettingKey = "day_start_hour" | "seeded" | "awareness";
+export type TodoSettingKey =
+  | "day_start_hour"
+  | "seeded"
+  | "awareness"
+  /** Set once the guardian saved their calendar choice (T4a). */
+  | "calendars_configured";
 
 export function readSetting(db: TasksDb, key: TodoSettingKey): string | null {
   const row = db

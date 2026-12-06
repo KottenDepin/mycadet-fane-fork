@@ -260,3 +260,58 @@ export interface CalendarDay {
     message: string;
   }[];
 }
+
+// ─── Calendars & hours (T4a) ──────────────────────────────────────────────
+
+export type CalendarProvider = "google" | "outlook";
+
+/** A calendar of a connected account, with the guardian's choice for it. */
+export interface CalendarChoice {
+  provider: CalendarProvider;
+  account: string;
+  externalId: string;
+  name: string;
+  color: string | null;
+  primary: boolean;
+  canWrite: boolean;
+  /** Set once the calendar is linked to Tasks. */
+  id: string | null;
+  useForBusy: boolean;
+  useForBlocks: boolean;
+  isDefaultTarget: boolean;
+  timeMapId: string | null;
+  /** Linked but no longer listed by its account. */
+  missing: boolean;
+}
+
+export interface TimeWindow {
+  /** ISO weekdays, Monday = 1 … Sunday = 7. */
+  days: number[];
+  start: string;
+  end: string;
+}
+
+export interface TimeMap {
+  id: string;
+  name: string;
+  windows: TimeWindow[];
+  isDefault: boolean;
+}
+
+export interface ProjectTimebox {
+  id: string;
+  name: string;
+  isInbox: boolean;
+  targetCalendarId: string | null;
+  timeMapId: string | null;
+  blockShowAs: "busy" | "free";
+}
+
+export interface CalendarSettings {
+  configured: boolean;
+  accounts: { provider: CalendarProvider; account: string }[];
+  errors: { provider: CalendarProvider; account: string; message: string }[];
+  calendars: CalendarChoice[];
+  timeMaps: TimeMap[];
+  projects: ProjectTimebox[];
+}

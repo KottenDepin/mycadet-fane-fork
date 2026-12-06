@@ -16,6 +16,7 @@ import {
   todoPriorityScaleInputSchema,
   todoProjectListInputSchema,
   todoProjectUpsertInputSchema,
+  todoTimeboxSettingsInputSchema,
   todoUpdateInputSchema,
 } from "./tool-handlers.js";
 
@@ -96,5 +97,12 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
       "Read the guardian's priority scale (call with no arguments), or add, rename, reorder and remove levels (e.g. ASAP / NEXT / NORM) and choose the default level for new tasks.",
     risk: "low",
     schema: todoPriorityScaleInputSchema,
+  },
+  {
+    name: "todo_timebox_settings",
+    description:
+      "Read the guardian's Calendars & hours settings: which calendars Tasks shows in Today and counts as busy, where time blocks may go, and the hours (time maps). With a project or task: the calendar its blocks go to, its hours and the busy calendars. Read-only; the guardian changes these in Tasks › Calendars & hours.",
+    risk: "low",
+    schema: todoTimeboxSettingsInputSchema,
   },
 ];
