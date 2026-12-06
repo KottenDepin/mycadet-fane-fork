@@ -98,3 +98,15 @@ Possible fit:
 - Priority chips on rows and cards, with an inherited priority shown dimmed (subtask from its parent).
 - **Conflict to settle:** today a subtask without its own priority stays in the Inbox. With inheritance, a subtask whose parent has a priority would leave the Inbox.
 - Our "do on" date plays the role of a flexible plan. "Deadline" stays the hard date.
+
+## Next review (after the v0, 2026-12-06)
+
+The v0 is good enough to run as is. Items to review next:
+
+11. **Task card: less like a form, more like a card.** Rework the card's look and feel. Today it reads as a list of fields stacked one under another. It should feel like a card: the title, key facts at a glance, and fewer visible form controls.
+12. **Priority as a clickable label on the card** (replacing the dropdown field):
+    - The card shows the priority as a label.
+    - Clicking the label opens the list of priority levels to choose from.
+    - A chosen priority shows the level's color on the label (ASAP red, NEXT amber, NORM grey).
+    - An inherited priority shows the label greyed out. Picking a level overrides it.
+    - Open questions: how to clear an override so the task inherits again (e.g. an ✕ on the label, like SkedPal), and whether rows and board cards get the same clickable label.
