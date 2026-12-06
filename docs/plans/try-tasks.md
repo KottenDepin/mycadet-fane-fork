@@ -120,6 +120,18 @@ Watch out:
 - `cadet upgrade` 0.14.1 itself fails ("Invalid runtime version 'vv0.14.1'")
   and its pre-upgrade backup failed (ENOTEMPTY in the temp folder).
 
-Go back to stock: remove the `runtime/0.14.1-tasks-fork` link, `cadet sleep &&
-cadet wake`, `cadet app restart`. The Tasks tables stay in the database,
-unused; restoring the backup above returns everything to its 06/12 state.
+Go back to stock: the fork is 0.14.1 code and ran one 0.14.1 database
+migration (`migrateScheduleMaxRunCost`) on Fane's database, while the stock
+0.14.1 upgrade is broken. So the clean way back is the backup:
+
+```bash
+cadet sleep
+mv ~/.local/share/cadet/assistants/Fane-Cadet ~/.local/share/cadet/assistants/Fane-Cadet.fork
+tar -xzf ~/.local/share/cadet/backups/Fane-Cadet-pre-tasks-fork-2026-12-06.tar.gz -C ~/.local/share/cadet
+cadet wake && cadet app restart
+```
+
+Everything since the switch is lost that way (move anything worth keeping
+from `Fane-Cadet.fork`). The embedding models are not in the backup and are
+downloaded again. Nothing on this Mac restarts Cadet at login (no launch
+agent): after a reboot run `cadet wake` and the checkout's `app restart`.
