@@ -65,3 +65,35 @@ Fit with notes 6–9: the "by priority" board view would be ASAP / NEXT / NORM c
     - Next 7 days: do-on date within today to today + 6.
     - This week: do-on date within the current Monday–Sunday.
     - Unplanned: no do-on date.
+
+## Reference: SkedPal task properties (https://docs.skedpal.com/planning/understanding-task-properties)
+
+Inspiration only. SkedPal is more complicated than what we want. Summary, read 2026-12-06:
+
+- **Priority is relative.** It sets which tasks get scheduled first. It isn't a hard rule.
+- **How priority is set (the part worth keeping):**
+  - Click the priority chip on the line to pick a level.
+  - A line without its own priority inherits it from the line above it in the Outline, otherwise it gets the board's default.
+  - An inherited value shows as a dimmed chip with an arrow. Clicking the chip overrides it, and its ✕ removes the override.
+  - A triage tool can set priorities in bulk.
+- **Plan vs deadline:**
+  - The plan is what schedules the task: time-bound (must finish by a date) or flexible, with an optional start date before which nothing is scheduled.
+  - The deadline is for reference only.
+  - SkedPal recommends flexible plans plus priority over hard dates, unless a date is truly hard.
+- **Duration:**
+  - Each task has its own duration; it is not passed down to subtasks.
+  - A parent task's duration is the sum of its subtasks'.
+  - A task shorter than the scheduling step counts as a "small task" and is grouped with others.
+- **For "build your day" later, probably simplified or skipped:**
+  - Time Maps: preferred times of day.
+  - Zones and budgets: time caps per day or week.
+  - Time block vs bundle: how a task is placed in time.
+  - Minimum block length when a task is split.
+  - Buffer after a task.
+  - Auto-defer: pushes a missed task to a later date.
+  - Parent task options: plan passed down to subtasks; subtasks in sequence or in parallel.
+
+Possible fit:
+- Priority chips on rows and cards, with an inherited priority shown dimmed (subtask from its parent).
+- **Conflict to settle:** today a subtask without its own priority stays in the Inbox. With inheritance, a subtask whose parent has a priority would leave the Inbox.
+- Our "do on" date plays the role of a flexible plan. "Deadline" stays the hard date.
