@@ -231,8 +231,17 @@ export function TaskDetailPanel({
   };
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto">
-      <div className="flex items-start gap-2 border-b border-[var(--border-default)] p-4">
+    <div
+      role="dialog"
+      aria-label={task.title}
+      className="flex h-full flex-col overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-lift)] shadow-sm"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented) {
+          onClose();
+        }
+      }}
+    >
+      <div className="sticky top-0 z-10 flex items-start gap-3 rounded-t-xl border-b border-[var(--border-subtle)] bg-[var(--surface-lift)] px-4 pb-3 pt-4">
         {openSubtasks > 0 && !done ? (
           /* No tick box on a summary task with open subtasks: closing it
              goes through "Complete with its subtasks" and a confirmation. */
@@ -242,6 +251,7 @@ export function TaskDetailPanel({
             className="mt-2 shrink-0 text-[var(--content-tertiary)]"
           />
         ) : (
+          <span className="flex h-9 shrink-0 items-center">
           <Checkbox
             checked={done}
             aria-label={done ? t("row.markOpen") : t("row.markDone")}
@@ -252,6 +262,7 @@ export function TaskDetailPanel({
               })
             }
           />
+          </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           {detail.parentChain.length ? (
@@ -272,7 +283,12 @@ export function TaskDetailPanel({
             fullWidth
             aria-label={t("detail.title")}
             {...title}
-            className={cn(done && "line-through")}
+            // Reads as the card's heading; the field outline shows on
+            // hover and focus only.
+            className={cn(
+              "h-9 border-transparent bg-transparent px-1 text-title-small text-[var(--content-default)] shadow-none hover:border-[var(--border-subtle)] focus:border-[var(--border-active)]",
+              done && "text-[var(--content-tertiary)] line-through",
+            )}
           />
           {task.createdBy === "assistant" ? (
             <span className="text-body-small-default text-[var(--content-tertiary)]">
@@ -281,10 +297,12 @@ export function TaskDetailPanel({
           ) : null}
         </div>
         <Button
-          variant="ghost"
+          variant="outlined"
           iconOnly={<X />}
           aria-label={t("detail.close")}
+          title={t("detail.close")}
           onClick={onClose}
+          className="shrink-0"
         />
       </div>
 

@@ -121,7 +121,9 @@ export function TaskRow({
       {...dragProps}
       className={cn(
         dropTarget && "border-b-2 border-[var(--border-active)]",
-        "group flex min-h-9 items-center gap-2 rounded-[var(--app-radius-sm,6px)] px-2 py-1 outline-none",
+        // Top-aligned so the tick box and the right-hand details line up
+        // with the title's first line, whatever wraps underneath it.
+        "group flex min-h-9 items-start gap-3 rounded-[var(--app-radius-sm,6px)] px-2 py-1.5 outline-none",
         selected && "bg-[var(--surface-selected,var(--surface-hover))]",
         focused && "ring-1 ring-[var(--border-active)]",
         !selected && "hover:bg-[var(--surface-hover)]",
@@ -130,7 +132,7 @@ export function TaskRow({
       style={outline ? { paddingLeft: `${8 + item.depth * 20}px` } : undefined}
     >
       {outline ? (
-        <span className="flex w-4 shrink-0 justify-center">
+        <span className="flex h-6 w-4 shrink-0 items-center justify-center">
           {hasChildren ? (
             <Button
               variant="ghost"
@@ -149,6 +151,7 @@ export function TaskRow({
           ) : null}
         </span>
       ) : null}
+      <span className="flex h-6 shrink-0 items-center">
       {preview ? (
         <Repeat
           size={14}
@@ -170,13 +173,14 @@ export function TaskRow({
           onCheckedChange={(value) => onToggleDone?.(value === true)}
         />
       )}
+      </span>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
         {titleSlot ?? (
           <Button
             variant="link"
             onClick={onSelect}
             className={cn(
-              "min-w-0 truncate text-left text-body-medium-default text-[var(--content-default)] no-underline",
+              "h-6 min-w-0 truncate px-0 text-left text-body-medium-default text-[var(--content-default)] no-underline",
               done && "text-[var(--content-tertiary)] line-through",
             )}
           >
@@ -211,7 +215,7 @@ export function TaskRow({
           </span>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex min-h-6 shrink-0 flex-wrap items-center justify-end gap-2">
         {item.priority ? (
           <span
             className="rounded-full px-2 text-body-small-default"

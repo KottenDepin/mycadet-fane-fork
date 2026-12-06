@@ -27,6 +27,7 @@ import {
   useTasksSync,
   useTaskView,
 } from "@/domains/tasks/hooks/use-tasks";
+import { useElementSize } from "@/hooks/use-element-size";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useTranslation } from "@/i18n";
 import { routes } from "@/utils/routes";
@@ -67,6 +68,10 @@ export function TasksPage() {
   const [search, setSearch] = useSearchParams();
   const assistantId = useActiveAssistantId();
   const isMobile = useIsMobile();
+  // The page's own width, which a half-screen window or the app's side
+  // panels shrink well below the viewport.
+  const { ref: pageRef, size: pageSize } = useElementSize();
+  const roomForSplit = pageSize.w >= SPLIT_MIN_WIDTH;
   useTasksSync(assistantId);
 
   const query = search.get("q") ?? "";
@@ -334,7 +339,9 @@ export function TasksPage() {
           />
         </aside>
       ) : null}
-      <main className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
+      {/* A size container: the Today calendar column follows this pane's own
+          width, which the detail drawer narrows, not the window's. */}
+      <main className="@container flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
         <header className="flex flex-wrap items-center gap-3">
           <h1 className="text-title-small text-[var(--content-default)]">
             {title}
@@ -359,9 +366,9 @@ export function TasksPage() {
           <QuickAdd onAdd={quickAdd} placeholder={t("quickAdd.placeholder")} />
         ) : null}
         {showCalendar ? (
-          <div className="flex min-h-0 flex-col gap-6 lg:flex-row lg:items-start">
+          <div className="flex min-h-0 flex-col gap-6 @3xl:flex-row @3xl:items-start">
             <div className="min-w-0 flex-1">{renderBody()}</div>
-            <aside className="w-full shrink-0 lg:w-72">
+            <aside className="w-full shrink-0 @3xl:w-72">
               <CalendarDayView
                 day={calendar.data}
                 isLoading={calendar.isLoading}
@@ -392,17 +399,34 @@ export function TasksPage() {
   if (detailPanel && isMobile) {
     return <MobileDetailOverlay>{detailPanel}</MobileDetailOverlay>;
   }
-  return detailPanel ? (
-    <DetailDrawer
-      storageKey="tasksDetailDrawerWidth"
-      detailKey={selectedTaskId ?? undefined}
-      section={sectionPanel}
-      detail={detailPanel}
-    />
-  ) : (
-    sectionPanel
+  return (
+    <div ref={pageRef} className="flex h-full min-h-0 min-w-0 flex-1">
+      {!detailPanel ? (
+        sectionPanel
+      ) : roomForSplit ? (
+        // Wide: the list stays on the left, the task card docks on the right.
+        <DetailDrawer
+          storageKey="tasksDetailDrawerWidth"
+          detailKey={selectedTaskId ?? undefined}
+          section={sectionPanel}
+          detail={<div className="h-full py-4 pr-4">{detailPanel}</div>}
+        />
+      ) : (
+        // Narrow (e.g. a half-screen window): the card alone, full width.
+        <div className="flex min-h-0 min-w-0 flex-1 p-4">
+          <div className="mx-auto h-full w-full max-w-2xl">{detailPanel}</div>
+        </div>
+      )}
+    </div>
   );
 }
+
+/**
+ * Below this page width the task card replaces the list instead of docking
+ * beside it: the Tasks rail (12rem), a usable list (~22rem) and the card's
+ * 400px minimum no longer fit side by side.
+ */
+const SPLIT_MIN_WIDTH = 960;
 
 function QuickAdd({
   onAdd,
