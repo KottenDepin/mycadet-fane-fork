@@ -8,6 +8,7 @@ come; nothing here is changed until the review is done.
 
 - Tasks are assigned to a date only, with no time of day. Times are set later in "build your day".
 - Duration is entered as `HH:MM` (hours:minutes).
+- No default priority: a new task has none and stays in the Inbox (triage) until one is set, along with its project, duration and deadline.
 - **One job per view:**
   - **Board** is for prioritizing tasks.
   - **Outline** is for reviewing, editing and organizing tasks.
