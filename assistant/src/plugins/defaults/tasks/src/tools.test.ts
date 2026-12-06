@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { expectNoSchemaDrift } from "../../../../tools/__tests__/tool-schema-drift-harness.js";
 import { toToolInputSchema } from "../../../../tools/shared/zod-tool-schema.js";
 import type { ToolContext } from "../../../../tools/types.js";
-import { createTasksDb } from "../src/db.js";
+import { createTasksDb } from "./db.js";
 import {
   executeTodoComplete,
   executeTodoCreate,
@@ -14,9 +14,9 @@ import {
   executeTodoPriorityScale,
   executeTodoProjectList,
   executeTodoUpdate,
-} from "../src/tool-handlers.js";
-import { TODO_TOOL_SPECS } from "../src/tool-specs.js";
-import type { TodoStoreOptions } from "../src/types.js";
+} from "./tool-handlers.js";
+import { TODO_TOOL_SPECS } from "./tool-specs.js";
+import type { TodoStoreOptions } from "./types.js";
 
 const SKILL_DIR = join(
   import.meta.dir,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { type CalendarDeps, readCalendarDay } from "../src/calendar-day.js";
+import { type CalendarDeps, readCalendarDay } from "./calendar-day.js";
 
 function deps(
   responses: Record<string, { status: number; body: unknown }>,

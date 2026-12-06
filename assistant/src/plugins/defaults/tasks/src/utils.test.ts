@@ -6,7 +6,7 @@ import {
   resolveDateInput,
   taskDayAt,
   zonedToEpoch,
-} from "../src/dates.js";
+} from "./dates.js";
 import {
   describeRrule,
   firstOccurrenceFrom,
@@ -14,8 +14,8 @@ import {
   parseRrule,
   RruleError,
   serializeRrule,
-} from "../src/rrule.js";
-import { keyBetween, keysAfter } from "../src/sort-key.js";
+} from "./rrule.js";
+import { keyBetween, keysAfter } from "./sort-key.js";
 
 describe("sort keys", () => {
   test("keys between neighbours always sort between them", () => {

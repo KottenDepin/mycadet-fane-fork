@@ -13,8 +13,8 @@ import {
   NotFoundError,
 } from "../../../../runtime/routes/errors.js";
 import type { RouteHandlerArgs } from "../../../../runtime/routes/types.js";
-import { openTasksStore } from "../src/db.js";
-import { ROUTES } from "../src/routes.js";
+import { openTasksStore } from "./db.js";
+import { ROUTES } from "./routes.js";
 
 openTasksStore(mkdtempSync(join(tmpdir(), "tasks-routes-")));
 

@@ -23,11 +23,11 @@ import {
   TASKS_DB_FILENAME,
   TASKS_SCHEMA_VERSION,
   TasksSchemaTooNewError,
-} from "../src/db.js";
-import { exportTasksData } from "../src/export.js";
-import { getTaskDetail } from "../src/store.js";
-import type { TodoStoreOptions } from "../src/types.js";
-import { listView } from "../src/views.js";
+} from "./db.js";
+import { exportTasksData } from "./export.js";
+import { getTaskDetail } from "./store.js";
+import type { TodoStoreOptions } from "./types.js";
+import { listView } from "./views.js";
 
 const FIXTURE_V1 = join(import.meta.dir, "fixtures", "tasks-v1.sql");
 const dirs: string[] = [];

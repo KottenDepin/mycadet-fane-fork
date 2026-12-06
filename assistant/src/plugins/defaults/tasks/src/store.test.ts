@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { createTasksDb } from "../src/db.js";
+import { createTasksDb } from "./db.js";
 import {
   clearOriginConversation,
   completeTasks,
@@ -15,9 +15,9 @@ import {
   setPriorityScale,
   updateTasks,
   upsertProject,
-} from "../src/store.js";
-import type { TodoActor, TodoStoreOptions } from "../src/types.js";
-import { listView, projectBoard } from "../src/views.js";
+} from "./store.js";
+import type { TodoActor, TodoStoreOptions } from "./types.js";
+import { listView, projectBoard } from "./views.js";
 
 const assistant: TodoActor = {
   kind: "assistant",
