@@ -14,6 +14,8 @@
  * - skipped: cancelled, or declined by the guardian.
  */
 
+import { z } from "zod";
+
 import type { OAuthConnection } from "../../../../oauth/connection.js";
 import { resolveOAuthConnection } from "../../../../oauth/connection-resolver.js";
 import { listActiveConnectionsByProvider } from "../../../../oauth/oauth-store.js";
@@ -60,31 +62,61 @@ const defaultDeps: CalendarDeps = {
   connect: (provider, account) => resolveOAuthConnection(provider, { account }),
 };
 
-interface GoogleEvent {
-  id: string;
-  summary?: string;
-  status?: string;
-  transparency?: string;
-  start?: { dateTime?: string; date?: string };
-  end?: { dateTime?: string; date?: string };
-  attendees?: { self?: boolean; responseStatus?: string }[];
-}
+// Provider replies are checked field by field: an event that does not have
+// the expected shape is skipped rather than breaking the whole day.
+const googleTime = z
+  .object({ dateTime: z.string().nullish(), date: z.string().nullish() })
+  .nullish();
+const googleEventSchema = z.object({
+  id: z.string(),
+  summary: z.string().nullish(),
+  status: z.string().nullish(),
+  transparency: z.string().nullish(),
+  start: googleTime,
+  end: googleTime,
+  attendees: z
+    .array(
+      z.object({
+        self: z.boolean().nullish(),
+        responseStatus: z.string().nullish(),
+      }),
+    )
+    .nullish(),
+});
+const googleListSchema = z.object({ items: z.array(z.unknown()).nullish() });
 
-interface OutlookEvent {
-  id: string;
-  subject?: string;
-  isAllDay?: boolean;
-  isCancelled?: boolean;
-  showAs?: string;
-  start?: { dateTime?: string };
-  end?: { dateTime?: string };
-  responseStatus?: { response?: string };
+const outlookTime = z.object({ dateTime: z.string().nullish() }).nullish();
+const outlookEventSchema = z.object({
+  id: z.string(),
+  subject: z.string().nullish(),
+  isAllDay: z.boolean().nullish(),
+  isCancelled: z.boolean().nullish(),
+  showAs: z.string().nullish(),
+  start: outlookTime,
+  end: outlookTime,
+  responseStatus: z.object({ response: z.string().nullish() }).nullish(),
+});
+const outlookListSchema = z.object({ value: z.array(z.unknown()).nullish() });
+
+/** The entries of `raw` that match `schema`; the others are skipped. */
+function validEvents<T>(
+  raw: unknown[] | null | undefined,
+  schema: z.ZodType<T>,
+): T[] {
+  const out: T[] = [];
+  for (const entry of raw ?? []) {
+    const parsed = schema.safeParse(entry);
+    if (parsed.success) {
+      out.push(parsed.data);
+    }
+  }
+  return out;
 }
 
 function errorMessage(status: number, body: unknown): string {
   const detail =
     typeof body === "object" && body !== null && "error" in body
-      ? JSON.stringify((body as { error: unknown }).error).slice(0, 200)
+      ? JSON.stringify(body.error).slice(0, 200)
       : "";
   return `HTTP ${status}${detail ? `: ${detail}` : ""}`;
 }
@@ -109,8 +141,10 @@ async function googleDay(
   if (res.status >= 400) {
     throw new Error(errorMessage(res.status, res.body));
   }
-  const items = ((res.body as { items?: GoogleEvent[] })?.items ??
-    []) as GoogleEvent[];
+  const items = validEvents(
+    googleListSchema.safeParse(res.body).data?.items,
+    googleEventSchema,
+  );
   const out: DayEvent[] = [];
   for (const e of items) {
     const mine = e.attendees?.find((a) => a.self)?.responseStatus;
@@ -160,8 +194,10 @@ async function outlookDay(
   if (res.status >= 400) {
     throw new Error(errorMessage(res.status, res.body));
   }
-  const items = ((res.body as { value?: OutlookEvent[] })?.value ??
-    []) as OutlookEvent[];
+  const items = validEvents(
+    outlookListSchema.safeParse(res.body).data?.value,
+    outlookEventSchema,
+  );
   const out: DayEvent[] = [];
   for (const e of items) {
     const response = e.responseStatus?.response;
@@ -169,7 +205,7 @@ async function outlookDay(
       continue;
     }
     // Graph returns UTC wall time without a zone when Prefer asks for UTC.
-    const iso = (v?: string) =>
+    const iso = (v?: string | null) =>
       v ? new Date(v.endsWith("Z") ? v : `${v}Z`).toISOString() : null;
     out.push({
       id: `outlook:${account}:${e.id}`,
@@ -209,7 +245,7 @@ export async function readCalendarDay(
   };
   const jobs: Promise<void>[] = [];
   for (const provider of ["google", "outlook"] as const) {
-    let accounts: string[] = [];
+    let accounts: string[];
     try {
       accounts = deps.listAccounts(provider);
     } catch {

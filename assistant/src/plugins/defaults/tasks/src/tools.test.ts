@@ -36,7 +36,18 @@ function setup(): TodoStoreOptions {
   };
 }
 
-const context = { conversationId: "conv-9" } as ToolContext;
+const context: ToolContext = {
+  workingDir: "/tmp",
+  conversationId: "conv-9",
+  trustClass: "guardian",
+};
+
+function textOf(result: { content: unknown }): string {
+  if (typeof result.content !== "string") {
+    throw new Error("expected text content");
+  }
+  return result.content;
+}
 
 function idOf(text: string, title: string): string {
   const line = text.split("\n").find((l) => l.includes(title));
@@ -93,7 +104,7 @@ describe("todo_* tools", () => {
     expect(created.content).toContain("Created 2 task(s)");
     expect(created.content).toContain("due Fri 4 Dec 17:00");
     expect(created.content).toContain("@work");
-    const shipId = idOf(created.content as string, "Ship v1");
+    const shipId = idOf(textOf(created), "Ship v1");
 
     const upcoming = await executeTodoList({ view: "upcoming" }, context, opts);
     expect(upcoming.content).toContain("Fri 4 Dec");
@@ -131,7 +142,7 @@ describe("todo_* tools", () => {
       opts,
     );
     expect(created.content).toContain("↻ every month on day 1");
-    const id = idOf(created.content as string, "Monthly invoice");
+    const id = idOf(textOf(created), "Monthly invoice");
     await executeTodoUpdate(
       { ids: [id], append_notes: "Sent with Q4 figures" },
       context,
@@ -140,11 +151,10 @@ describe("todo_* tools", () => {
     const done = await executeTodoComplete({ ids: [id] }, context, opts);
     expect(done.content).toContain("Next occurrence(s) created:");
     const nextId = idOf(
-      (done.content as string).split("Next occurrence(s) created:")[1]!,
+      textOf(done).split("Next occurrence(s) created:")[1]!,
       "Monthly invoice",
     );
-    const detail = (await executeTodoGet({ id: nextId }, context, opts))
-      .content as string;
+    const detail = textOf(await executeTodoGet({ id: nextId }, context, opts));
     expect(detail).toContain("Kept for every time (series):");
     expect(detail).toContain("Notes: Send to accounting@");
     expect(detail).toContain("Sent with Q4 figures");

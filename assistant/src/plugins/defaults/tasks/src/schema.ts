@@ -15,6 +15,8 @@ import {
   text,
 } from "drizzle-orm/sqlite-core";
 
+import type { TaskStatus } from "./types.js";
+
 export const todoProjects = sqliteTable(
   "todo_projects",
   {
@@ -42,7 +44,7 @@ export const todoBoardColumns = sqliteTable(
       .references(() => todoProjects.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     sortKey: text("sort_key").notNull(),
-    mapsToStatus: text("maps_to_status").notNull(),
+    mapsToStatus: text("maps_to_status").$type<TaskStatus>().notNull(),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [index("idx_todo_board_columns_project").on(table.projectId)],
@@ -200,3 +202,18 @@ export const todoSettings = sqliteTable("todo_settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+/** Every table, for drizzle's typed client (`db.ts`). */
+export const tasksSchema = {
+  todoProjects,
+  todoBoardColumns,
+  todoPriorityLevels,
+  todoSeries,
+  todoTasks,
+  todoTaskLinks,
+  todoTimeBlocks,
+  todoLabels,
+  todoTaskLabels,
+  todoEvents,
+  todoSettings,
+};

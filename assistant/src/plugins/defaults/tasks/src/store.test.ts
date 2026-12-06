@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
+import { z } from "zod";
+
 import { createTasksDb } from "./db.js";
 import {
   clearOriginConversation,
@@ -448,7 +450,9 @@ describe("tasks store", () => {
       assistant,
       opts,
     );
-    const [a, b, c] = created.map((t) => t.id) as [string, string, string];
+    const [a, b, c] = z
+      .tuple([z.string(), z.string(), z.string()])
+      .parse(created.map((t) => t.id));
     moveTasks({ ids: [c], beforeId: a }, assistant, opts);
     expect(
       titles(listView({ view: "project", project: "Home" }, opts), "open"),

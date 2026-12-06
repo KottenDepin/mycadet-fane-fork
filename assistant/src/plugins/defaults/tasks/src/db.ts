@@ -17,9 +17,9 @@ import { Database } from "bun:sqlite";
 import { type BunSQLiteDatabase, drizzle } from "drizzle-orm/bun-sqlite";
 
 import { getWorkspaceDir } from "../../../../util/layout.js";
-import * as schema from "./schema.js";
+import { tasksSchema } from "./schema.js";
 
-export type TasksDb = BunSQLiteDatabase<typeof schema>;
+export type TasksDb = BunSQLiteDatabase<typeof tasksSchema>;
 
 export const TASKS_DB_FILENAME = "tasks.sqlite";
 
@@ -241,7 +241,7 @@ export function createTasksDb(path: string): { db: TasksDb; sqlite: Database } {
     sqlite.close();
     throw err;
   }
-  return { db: drizzle(sqlite, { schema }), sqlite };
+  return { db: drizzle(sqlite, { schema: tasksSchema }), sqlite };
 }
 
 let current: { db: TasksDb; sqlite: Database; path: string } | null = null;

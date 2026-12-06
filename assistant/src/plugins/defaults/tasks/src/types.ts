@@ -22,8 +22,16 @@ export const OPEN_STATUSES: readonly TaskStatus[] = [
   "waiting",
 ];
 
+/** Whether `value` is one of `list`, narrowing it to the list's member type. */
+export function isOneOf<T extends string>(
+  list: readonly T[],
+  value: string,
+): value is T {
+  return list.some((item) => item === value);
+}
+
 export function isOpenStatus(status: string): boolean {
-  return (OPEN_STATUSES as readonly string[]).includes(status);
+  return isOneOf(OPEN_STATUSES, status);
 }
 
 export const LINK_KINDS = [

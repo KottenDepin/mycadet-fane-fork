@@ -58,7 +58,12 @@ import {
   todoProjectUpsertInputSchema,
   todoUpdateInputSchema,
 } from "./tool-handlers.js";
-import { type TodoActor, TodoInputError, TodoNotFoundError } from "./types.js";
+import {
+  isOneOf,
+  type TodoActor,
+  TodoInputError,
+  TodoNotFoundError,
+} from "./types.js";
 import { listView, projectBoard, VIEW_NAMES } from "./views.js";
 import { buildTasksWidgetSnapshot } from "./widget-snapshot.js";
 
@@ -219,7 +224,7 @@ const toLink = (l: {
   url?: string;
   title?: string;
 }) => ({
-  kind: l.kind as never,
+  kind: l.kind,
   provider: l.provider,
   externalId: l.external_id,
   threadId: l.thread_id,
@@ -255,14 +260,14 @@ export const ROUTES: RouteDefinition[] = [
     responseBody: Loose,
     handler: guarded((args) => {
       const view = pathParam(args, "view");
-      if (!(VIEW_NAMES as readonly string[]).includes(view)) {
+      if (!isOneOf(VIEW_NAMES, view)) {
         throw new BadRequestError(
           `Unknown view "${view}". Views: ${VIEW_NAMES.join(", ")}.`,
         );
       }
       const q = args.queryParams ?? {};
       return listView({
-        view: view as (typeof VIEW_NAMES)[number],
+        view,
         project: q.project,
         query: q.query,
         labels: csv(q.labels),

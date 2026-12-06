@@ -22,7 +22,7 @@ function deps(
         seen.push({
           provider,
           path: req.path,
-          query: req.query as Record<string, unknown>,
+          query: req.query,
         });
         const res = responses[provider];
         if (!res) {

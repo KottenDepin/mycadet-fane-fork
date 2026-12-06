@@ -15,7 +15,8 @@ export function readSetting(db: TasksDb, key: TodoSettingKey): string | null {
 }
 
 export function writeSetting(
-  db: TasksDb,
+  /** The store or an open transaction on it. */
+  db: Pick<TasksDb, "insert">,
   key: TodoSettingKey,
   value: string,
 ): void {

@@ -123,7 +123,7 @@ const newTaskSchema: z.ZodType<NewTaskShape> = z.object({
       "Nested subtasks (same shape).",
     );
   },
-}) as z.ZodType<NewTaskShape>;
+});
 
 export const todoCreateInputSchema = z.object({
   tasks: z

@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
+import { z } from "zod";
+
 import {
   BadRequestError,
   NotFoundError,
@@ -17,6 +19,15 @@ import { openTasksStore } from "./db.js";
 import { ROUTES } from "./routes.js";
 
 openTasksStore(mkdtempSync(join(tmpdir(), "tasks-routes-")));
+
+/** Calls a route and checks its reply against `shape`. */
+function callAs<T>(
+  shape: z.ZodType<T>,
+  operationId: string,
+  args: RouteHandlerArgs = {},
+): T {
+  return shape.parse(call(operationId, args));
+}
 
 function call(operationId: string, args: RouteHandlerArgs = {}): unknown {
   const route = ROUTES.find((r) => r.operationId === operationId);
@@ -28,25 +39,40 @@ function call(operationId: string, args: RouteHandlerArgs = {}): unknown {
 
 describe("tasks routes", () => {
   test("create, view, update, batch-complete and widget snapshot", () => {
-    const created = call("createTodoTasks", {
-      body: {
-        project: "Routes test",
-        create_project: true,
-        tasks: [
-          {
-            title: "Write tests",
-            do_on: "today",
-            subtasks: [{ title: "Edge cases" }],
-          },
-        ],
+    const created = callAs(
+      z.object({ ids: z.array(z.string()) }),
+      "createTodoTasks",
+      {
+        body: {
+          project: "Routes test",
+          create_project: true,
+          tasks: [
+            {
+              title: "Write tests",
+              do_on: "today",
+              subtasks: [{ title: "Edge cases" }],
+            },
+          ],
+        },
       },
-    }) as { ids: string[] };
+    );
     expect(created.ids).toHaveLength(2);
-    const [parentId, childId] = created.ids as [string, string];
+    const [parentId, childId] = z
+      .tuple([z.string(), z.string()])
+      .parse(created.ids);
 
-    const today = call("listTodoView", { pathParams: { view: "today" } }) as {
-      groups: { key: string; items: { task: { id: string } }[] }[];
-    };
+    const today = callAs(
+      z.object({
+        groups: z.array(
+          z.object({
+            key: z.string(),
+            items: z.array(z.object({ task: z.object({ id: z.string() }) })),
+          }),
+        ),
+      }),
+      "listTodoView",
+      { pathParams: { view: "today" } },
+    );
     expect(
       today.groups.find((g) => g.key === "today")!.items.map((i) => i.task.id),
     ).toContain(parentId);
@@ -55,32 +81,47 @@ describe("tasks routes", () => {
       pathParams: { id: childId },
       body: { set: { status: "in_progress" } },
     });
-    const detail = call("getTodoTask", { pathParams: { id: parentId } }) as {
-      subtree: { task: { status: string } }[];
-      history: unknown[];
-    };
+    const detail = callAs(
+      z.object({
+        subtree: z.array(z.object({ task: z.object({ status: z.string() }) })),
+        history: z.array(z.unknown()),
+      }),
+      "getTodoTask",
+      { pathParams: { id: parentId } },
+    );
     expect(detail.subtree[0]!.task.status).toBe("in_progress");
     expect(detail.history.length).toBeGreaterThan(0);
 
     // A widget outbox drain: one real tick and one for a task that is gone.
-    const batch = call("batchTodoTasks", {
-      body: {
-        source: "widget",
-        skip_missing: true,
-        ops: [
-          { op: "complete", ids: [parentId], cascade: true },
-          { op: "complete", ids: ["tsk_gone"] },
-        ],
+    const batch = callAs(
+      z.object({
+        results: z.array(
+          z.object({ ok: z.boolean(), skipped: z.boolean().optional() }),
+        ),
+      }),
+      "batchTodoTasks",
+      {
+        body: {
+          source: "widget",
+          skip_missing: true,
+          ops: [
+            { op: "complete", ids: [parentId], cascade: true },
+            { op: "complete", ids: ["tsk_gone"] },
+          ],
+        },
       },
-    }) as { results: { ok: boolean; skipped?: boolean }[] };
+    );
     expect(batch.results.map((r) => r.ok)).toEqual([true, false]);
     expect(batch.results[1]!.skipped).toBe(true);
 
-    const snapshot = call("getTodoWidgetSnapshot") as {
-      schemaVersion: number;
-      counts: { doneToday: number };
-      tasks: Record<string, unknown>;
-    };
+    const snapshot = callAs(
+      z.object({
+        schemaVersion: z.number(),
+        counts: z.object({ doneToday: z.number() }),
+        tasks: z.record(z.string(), z.unknown()),
+      }),
+      "getTodoWidgetSnapshot",
+    );
     expect(snapshot.schemaVersion).toBe(1);
     expect(snapshot.counts.doneToday).toBeGreaterThanOrEqual(2);
     expect(snapshot.tasks[parentId]).toBeUndefined();
@@ -103,20 +144,29 @@ describe("tasks routes", () => {
   test("settings and priority scale", () => {
     call("updateTodoSettings", { body: { dayStartHour: 5 } });
     expect(
-      (call("getTodoSettings") as { dayStartHour: number }).dayStartHour,
+      callAs(z.object({ dayStartHour: z.number() }), "getTodoSettings")
+        .dayStartHour,
     ).toBe(5);
-    const scale = call("setTodoPriorityScale", {
-      body: { levels: [{ key: "asap", name: "ASAP" }] },
-    }) as { levels: { key: string }[] };
+    const scale = callAs(
+      z.object({ levels: z.array(z.object({ key: z.string() })) }),
+      "setTodoPriorityScale",
+      { body: { levels: [{ key: "asap", name: "ASAP" }] } },
+    );
     expect(scale.levels.map((l) => l.key)).toContain("asap");
   });
   test("export returns the whole store as versioned JSON", () => {
     call("createTodoTasks", { body: { tasks: [{ title: "Exported" }] } });
-    const out = call("getTodoExport") as {
-      format: string;
-      schemaVersion: number;
-      data: { tasks: { title: string }[]; projects: unknown[] };
-    };
+    const out = callAs(
+      z.object({
+        format: z.string(),
+        schemaVersion: z.number(),
+        data: z.object({
+          tasks: z.array(z.object({ title: z.string() })),
+          projects: z.array(z.unknown()),
+        }),
+      }),
+      "getTodoExport",
+    );
     expect(out.format).toBe("cadet-tasks");
     expect(out.schemaVersion).toBeGreaterThanOrEqual(1);
     expect(out.data.tasks.map((t) => t.title)).toContain("Exported");

@@ -708,7 +708,7 @@ export function projectBoard(
     ? custom.map((c) => ({
         key: c.id,
         name: c.name,
-        status: c.mapsToStatus as TaskStatus,
+        status: c.mapsToStatus,
         items: [],
       }))
     : TASK_STATUSES.filter((st) => st !== "cancelled").map((st) => ({

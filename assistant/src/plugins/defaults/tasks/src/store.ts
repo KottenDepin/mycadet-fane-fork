@@ -45,9 +45,9 @@ import {
 import { readSetting, writeSetting } from "./settings.js";
 import { keyBetween } from "./sort-key.js";
 import {
+  isOneOf,
   isOpenStatus,
   LINK_KINDS,
-  type LinkKind,
   type LinkRow,
   type PriorityLevelRow,
   type ProjectRow,
@@ -131,7 +131,7 @@ export function ensureSeeded(db: TasksDb, now: number): void {
           .run();
       });
     }
-    writeSetting(tx as unknown as TasksDb, "seeded", "1");
+    writeSetting(tx, "seeded", "1");
   });
 }
 
@@ -341,7 +341,7 @@ export function upsertProject(
         .run();
       let prev: string | null = null;
       for (const col of input.columns) {
-        if (!(TASK_STATUSES as readonly string[]).includes(col.mapsToStatus)) {
+        if (!isOneOf(TASK_STATUSES, col.mapsToStatus)) {
           throw new TodoInputError(
             `Column "${col.name}" must map to one of: ${TASK_STATUSES.join(", ")}.`,
           );
@@ -839,7 +839,8 @@ function lastSiblingKey(
 }
 
 export interface LinkInput {
-  kind: LinkKind;
+  /** Checked against LINK_KINDS when the link is stored. */
+  kind: string;
   provider?: string;
   externalId?: string;
   threadId?: string;
@@ -856,13 +857,14 @@ function insertLink(
   owner: { taskId?: string; seriesId?: string },
   actor: TodoActor,
 ): void {
-  if (!(LINK_KINDS as readonly string[]).includes(link.kind)) {
+  const kind = link.kind;
+  if (!isOneOf(LINK_KINDS, kind)) {
     throw new TodoInputError(
       `Link kind must be one of: ${LINK_KINDS.join(", ")}.`,
     );
   }
   let externalId = link.externalId ?? null;
-  if (link.kind === "conversation" && !externalId) {
+  if (kind === "conversation" && !externalId) {
     externalId = actor.conversationId ?? null;
   }
   ctx.db
@@ -871,7 +873,7 @@ function insertLink(
       id: newTodoId("tln", ctx.clock.now),
       taskId: owner.seriesId ? null : (owner.taskId ?? null),
       seriesId: owner.seriesId ?? null,
-      kind: link.kind,
+      kind,
       provider: link.provider ?? null,
       externalId,
       threadId: link.threadId ?? null,
@@ -2012,13 +2014,13 @@ function resolveColumn(
         `Project "${project.name}" has no column "${ref}". Columns: ${columns.map((c) => c.name).join(", ")}.`,
       );
     }
-    return { columnId: col.id, status: col.mapsToStatus as TaskStatus };
+    return { columnId: col.id, status: col.mapsToStatus };
   }
   const status = ref
     .trim()
     .toLowerCase()
-    .replace(/[\s-]+/g, "_") as TaskStatus;
-  if (!(TASK_STATUSES as readonly string[]).includes(status)) {
+    .replace(/[\s-]+/g, "_");
+  if (!isOneOf(TASK_STATUSES, status)) {
     throw new TodoInputError(
       `Column must be a status: ${TASK_STATUSES.join(", ")}.`,
     );
