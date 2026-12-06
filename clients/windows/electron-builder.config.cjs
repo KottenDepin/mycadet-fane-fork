@@ -1,26 +1,21 @@
 // @ts-check
 
 const { spawnSync } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const path = require("node:path");
 
-const env = process.env.CADET_ENVIRONMENT || "local";
-const bucketEnv = env === "production" ? "prod" : env;
+const { resolveDesktopIdentity } = require("@mycadet/electron-desktop/electron-builder");
+
+const { environment, bucketEnv, productName, appId, schemes } =
+  resolveDesktopIdentity();
+
 const targetArch =
   process.env.ELECTRON_TARGET_ARCH ||
   (process.arch === "arm64" ? "arm64" : "x64");
 const msbuildPlatform = targetArch === "arm64" ? "ARM64" : "x64";
 
-const productName =
-  env === "production"
-    ? "Cadet"
-    : `Cadet ${env.charAt(0).toUpperCase() + env.slice(1)}`;
-
-const appId =
-  env === "production" ? "ai.mycadet.electron" : `ai.mycadet.electron-${env}`;
-
-const schemes = env === "production" ? ["cadet"] : [`cadet-${env}`];
-
-const iconEnvironment = ["local", "dev", "staging", "production"].includes(env)
-  ? env
+const iconEnvironment = ["local", "dev", "staging", "production"].includes(environment)
+  ? environment
   : "production";
 const appIcon = `build-resources/icons/${iconEnvironment}/icon.ico`;
 
@@ -117,8 +112,14 @@ const runBun = (args, label) => {
 const enumerateSignableFiles = (args) =>
   runBun(["scripts/after-pack.ts", ...args], "after-pack enumeration");
 
-const buildElectronEntrypoints = () =>
-  runBun(["run", "build"], "Electron build");
+const buildElectronEntrypoints = () => {
+  if (!existsSync(path.join(__dirname, "resources", "app-dist", "index.html"))) {
+    throw new Error(
+      "resources/app-dist/index.html is missing — run `bun run build:app` before packing, else the packaged app cannot serve its renderer over app:// (white screen)",
+    );
+  }
+  return runBun(["run", "build"], "Electron build");
+};
 
 /** @type {import("electron-builder").Configuration} */
 module.exports = {
@@ -144,9 +145,10 @@ module.exports = {
   files: ["out/main/**", "out/preload/**", "package.json"],
   // Requires `bun run build:web` (resources/web-dist), `bun run build:runtime`
   // (resources/cli-runtime), `bun run build:native-helper` (resources/
-  // native-helper/<arch>), and `bun run build:preview-handler` (native COM
-  // build output) to exist before packing. The renderer bundle ships once,
-  // inside cli-runtime/web-dist.
+  // native-helper/<arch>), `bun run build:preview-handler` (native COM
+  // build output), and `bun run build:app` (resources/app-dist — the app
+  // shell document app:// serves) to exist before packing. The assistant
+  // web bundle ships once, inside cli-runtime/web-dist.
   extraResources: [
     {
       from: `resources/native-helper/${targetArch}`,

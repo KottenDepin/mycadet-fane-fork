@@ -154,6 +154,7 @@ jobs:
           tar -cf native-build.tar \
             package.json \
             resources/cli-runtime \
+            resources/app-dist \
             "resources/native-helper/$ELECTRON_TARGET_ARCH" \
             native/Cadet.PreviewHandler/build/*/Release/Cadet.PreviewHandler.dll \
             native/Cadet.PreviewHandler/build/*/Release/registration.json
