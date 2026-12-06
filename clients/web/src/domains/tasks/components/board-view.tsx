@@ -118,10 +118,19 @@ export function BoardView({
           </Button>
         </div>
         {item.parentTitle || showProject ? (
-          <span className="truncate pl-6 text-body-small-default text-[var(--content-tertiary)]">
-            {[showProject ? item.project.name : null, item.parentTitle]
-              .filter(Boolean)
-              .join(" › ")}
+          <span className="flex min-w-0 items-center gap-1.5 pl-6 text-body-small-default text-[var(--content-tertiary)]">
+            {showProject && item.project.color ? (
+              <span
+                aria-hidden
+                className="inline-block size-2 shrink-0 rounded-full"
+                style={{ background: item.project.color }}
+              />
+            ) : null}
+            <span className="truncate">
+              {[showProject ? item.project.name : null, item.parentTitle]
+                .filter(Boolean)
+                .join(" › ")}
+            </span>
           </span>
         ) : null}
         <div className="flex flex-wrap items-center gap-2 pl-6">

@@ -6,6 +6,7 @@ import {
   OutlineView,
 } from "@/domains/tasks/components/outline-view";
 import { useTranslation } from "@/i18n";
+import { ProjectColorPicker } from "@/domains/tasks/components/project-color-picker";
 import { getLocalSetting, setLocalSetting } from "@/utils/local-settings";
 import { Button, Input, cn } from "@mycadet/design-library";
 
@@ -51,6 +52,9 @@ export interface ProjectsOutlineProps {
   onProjectToTask: (projectId: string) => void;
   /** The Inbox project, which cannot be converted. */
   inboxProjectId?: string;
+  /** Each project's color (by id), and how to change it. */
+  projectColors: Record<string, string | null>;
+  onSetProjectColor: (projectId: string, color: string | null) => void;
 }
 
 /**
@@ -72,6 +76,8 @@ export function ProjectsOutline({
   onCreateProject,
   onProjectToTask,
   inboxProjectId,
+  projectColors,
+  onSetProjectColor,
 }: ProjectsOutlineProps) {
   const { t } = useTranslation("tasks");
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
@@ -182,6 +188,13 @@ export function ProjectsOutline({
                   }
                   aria-label={isCollapsed ? t("row.expand") : t("row.collapse")}
                   onClick={() => toggleProject(group.key)}
+                />
+              )}
+              {group.key === inboxProjectId ? null : (
+                <ProjectColorPicker
+                  projectName={group.title}
+                  color={projectColors[group.key] ?? null}
+                  onChange={(color) => onSetProjectColor(group.key, color)}
                 />
               )}
               <Button

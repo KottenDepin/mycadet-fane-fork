@@ -247,6 +247,13 @@ export function TasksPage() {
       .map((p) => ({
         value: p.id,
         label: p.isInbox ? t("nav.inbox") : p.name,
+        icon: p.color ? (
+          <span
+            aria-hidden
+            className="inline-block size-2.5 rounded-full"
+            style={{ background: p.color }}
+          />
+        ) : undefined,
       })),
   ];
   const boardName =
@@ -303,6 +310,12 @@ export function TasksPage() {
           onCreateAfter={createAfter}
           onCreateProject={(name) => mutations.saveProject.mutate({ name })}
           inboxProjectId={projects.data?.find((p) => p.isInbox)?.id}
+          projectColors={Object.fromEntries(
+            (projects.data ?? []).map((p) => [p.id, p.color]),
+          )}
+          onSetProjectColor={(id, color) =>
+            mutations.saveProject.mutate({ id, color })
+          }
           onProjectToTask={(id) => {
             mutations.toTask.mutate(id);
             setParam("focus", null);

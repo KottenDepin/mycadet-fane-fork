@@ -178,5 +178,20 @@
   },
   "navItem": {
     "label": "任务"
+  },
+  "projectColor": {
+    "change": "{name} 的颜色",
+    "palette": "项目颜色",
+    "none": "无颜色",
+    "pink": "粉色",
+    "yellow": "黄色",
+    "red": "红色",
+    "orange": "橙色",
+    "green": "绿色",
+    "teal": "青色",
+    "blue": "蓝色",
+    "violet": "紫色",
+    "brown": "棕色",
+    "grey": "灰色"
   }
 }

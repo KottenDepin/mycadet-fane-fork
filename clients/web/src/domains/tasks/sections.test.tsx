@@ -66,6 +66,8 @@ describe("Tasks sections", () => {
           onCreateAfter={noop}
           onCreateProject={noop}
           onProjectToTask={noop}
+          projectColors={{}}
+          onSetProjectColor={noop}
         />
       </MemoryRouter>,
     );

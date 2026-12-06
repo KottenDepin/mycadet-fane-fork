@@ -178,5 +178,20 @@
   },
   "navItem": {
     "label": "Tareas"
+  },
+  "projectColor": {
+    "change": "Color de {name}",
+    "palette": "Colores del proyecto",
+    "none": "Sin color",
+    "pink": "Rosa",
+    "yellow": "Amarillo",
+    "red": "Rojo",
+    "orange": "Naranja",
+    "green": "Verde",
+    "teal": "Turquesa",
+    "blue": "Azul",
+    "violet": "Violeta",
+    "brown": "Marrón",
+    "grey": "Gris"
   }
 }

@@ -178,5 +178,20 @@
   },
   "navItem": {
     "label": "Tasks"
+  },
+  "projectColor": {
+    "change": "Color of {name}",
+    "palette": "Project colors",
+    "none": "No color",
+    "pink": "Pink",
+    "yellow": "Yellow",
+    "red": "Red",
+    "orange": "Orange",
+    "green": "Green",
+    "teal": "Teal",
+    "blue": "Blue",
+    "violet": "Violet",
+    "brown": "Brown",
+    "grey": "Grey"
   }
 }

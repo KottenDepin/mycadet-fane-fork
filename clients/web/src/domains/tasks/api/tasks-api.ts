@@ -258,6 +258,8 @@ export function upsertProject(
     new_name?: string;
     board_mode?: "status" | "custom";
     archived?: boolean;
+    /** Hex color, null to clear it. */
+    color?: string | null;
   },
 ): Promise<{ project: Project; created: boolean }> {
   return unwrap(
