@@ -10,6 +10,7 @@ import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
 import type { TaskSummary } from "@/domains/tasks/types";
+import { formatDuration } from "@/domains/tasks/utils/duration";
 
 export interface TaskRowProps {
   item: TaskSummary;
@@ -100,17 +101,6 @@ export function TaskRow({
   const task = item.task;
   const done = task.status === "done" || task.status === "cancelled";
   const preview = item.isPreview;
-  /** "1 hr 30 min", "45 min", "2 hrs". */
-  const durationLabel = (minutes: number) => {
-    const h = Math.floor(minutes / 60);
-    const m = minutes % 60;
-    if (!h) {
-      return t("duration.minutes", { m });
-    }
-    return m
-      ? t("duration.hoursMinutes", { h, m })
-      : t("duration.hours", { h });
-  };
 
   return (
     <div
@@ -189,7 +179,7 @@ export function TaskRow({
         )}
         {outline && task.estimateMinutes ? (
           <span className="rounded-full bg-[var(--tag-bg-neutral)] px-2 text-body-small-default text-[var(--content-secondary)]">
-            {durationLabel(task.estimateMinutes)}
+            {formatDuration(task.estimateMinutes)}
           </span>
         ) : null}
         {outline && task.notes ? (

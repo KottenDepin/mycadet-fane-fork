@@ -93,8 +93,9 @@
     "project": "Proyecto",
     "status": "Estado",
     "statusDone": "Hecha",
-    "estimate": "Estimación",
-    "minutes": "Minutos",
+    "estimate": "Duración",
+    "durationPlaceholder": "HH:MM",
+    "durationInvalid": "Usa HH:MM, p. ej. 01:30",
     "someday": "Algún día",
     "somedayHelp": "Guárdala como idea a largo plazo: fuera de la planificación y la prioridad hasta que la recuperes.",
     "repeat": "Repetir",
@@ -143,11 +144,6 @@
     "duration": "duración",
     "deadline": "fecha límite",
     "priority": "prioridad"
-  },
-  "duration": {
-    "hours": "{h, plural, one {# h} other {# h}}",
-    "minutes": "{m} min",
-    "hoursMinutes": "{h} h {m} min"
   },
   "calendar": {
     "title": "Calendario de hoy",

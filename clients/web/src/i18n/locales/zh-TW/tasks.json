@@ -93,8 +93,9 @@
     "project": "專案",
     "status": "狀態",
     "statusDone": "已完成",
-    "estimate": "預估時長",
-    "minutes": "分鐘",
+    "estimate": "時長",
+    "durationPlaceholder": "HH:MM",
+    "durationInvalid": "請使用 HH:MM，例如 01:30",
     "someday": "將來某天",
     "somedayHelp": "作為長期想法擱置：在你取回之前，不參與行程和優先順序。",
     "repeat": "重複",
@@ -143,11 +144,6 @@
     "duration": "時長",
     "deadline": "截止日期",
     "priority": "優先順序"
-  },
-  "duration": {
-    "hours": "{h} 小時",
-    "minutes": "{m} 分鐘",
-    "hoursMinutes": "{h} 小時 {m} 分鐘"
   },
   "calendar": {
     "title": "今日行事曆",

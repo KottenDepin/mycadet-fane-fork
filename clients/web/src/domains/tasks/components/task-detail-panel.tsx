@@ -30,6 +30,7 @@ import type {
   TaskDetail,
   TaskLink,
 } from "@/domains/tasks/types";
+import { formatDuration, parseDuration } from "@/domains/tasks/utils/duration";
 
 /** Repeat presets offered in the picker; anything else shows as "Custom". */
 export const REPEAT_PRESETS = {
@@ -183,16 +184,18 @@ export function TaskDetailPanel({
       notesScope: "series",
     }),
   );
+  // Duration is typed as HH:MM and stored in minutes. Text that is not a
+  // duration is kept in the field with an error instead of being saved.
   const estimate = useDraft(
-    task?.estimateMinutes ? String(task.estimateMinutes) : "",
+    task?.estimateMinutes ? formatDuration(task.estimateMinutes) : "",
     (next) => {
-      const n = Number(next);
-      update({
-        estimate_minutes:
-          next.trim() && Number.isInteger(n) && n > 0 ? n : null,
-      });
+      const minutes = parseDuration(next);
+      if (minutes !== undefined) {
+        update({ estimate_minutes: minutes });
+      }
     },
   );
+  const estimateInvalid = parseDuration(estimate.value) === undefined;
 
   if (isLoading || !detail || !task) {
     return (
@@ -371,9 +374,11 @@ export function TaskDetailPanel({
           <Field label={t("detail.estimate")}>
             <Input
               fullWidth
-              inputMode="numeric"
               aria-label={t("detail.estimate")}
-              placeholder={t("detail.minutes")}
+              placeholder={t("detail.durationPlaceholder")}
+              errorText={
+                estimateInvalid ? t("detail.durationInvalid") : undefined
+              }
               {...estimate}
             />
           </Field>

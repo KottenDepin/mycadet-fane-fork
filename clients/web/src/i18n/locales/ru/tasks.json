@@ -93,8 +93,9 @@
     "project": "Проект",
     "status": "Статус",
     "statusDone": "Выполнена",
-    "estimate": "Оценка",
-    "minutes": "Минуты",
+    "estimate": "Длительность",
+    "durationPlaceholder": "ЧЧ:ММ",
+    "durationInvalid": "Формат ЧЧ:ММ, например 01:30",
     "someday": "Когда-нибудь",
     "somedayHelp": "Отложите как долгосрочную идею: без планирования и приоритета, пока вы её не вернёте.",
     "repeat": "Повтор",
@@ -143,11 +144,6 @@
     "duration": "длительность",
     "deadline": "срок",
     "priority": "приоритет"
-  },
-  "duration": {
-    "hours": "{h} ч",
-    "minutes": "{m} мин",
-    "hoursMinutes": "{h} ч {m} мин"
   },
   "calendar": {
     "title": "Календарь на сегодня",

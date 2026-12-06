@@ -93,8 +93,9 @@
     "project": "Project",
     "status": "Status",
     "statusDone": "Done",
-    "estimate": "Estimate",
-    "minutes": "Minutes",
+    "estimate": "Duration",
+    "durationPlaceholder": "HH:MM",
+    "durationInvalid": "Use HH:MM, e.g. 01:30",
     "someday": "Someday",
     "somedayHelp": "Park it as a long-term idea: out of scheduling and priority until you bring it back.",
     "repeat": "Repeat",
@@ -143,11 +144,6 @@
     "duration": "duration",
     "deadline": "deadline",
     "priority": "priority"
-  },
-  "duration": {
-    "hours": "{h, plural, one {# hr} other {# hrs}}",
-    "minutes": "{m} min",
-    "hoursMinutes": "{h} hr {m} min"
   },
   "calendar": {
     "title": "Today's calendar",
