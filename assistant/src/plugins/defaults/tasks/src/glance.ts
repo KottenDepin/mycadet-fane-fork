@@ -139,7 +139,7 @@ const MAX_GLANCE_LINES = 5;
 
 /**
  * The compact block added to a turn about work and plans: one line of
- * counts, then at most five tasks. Kept small on purpose (~80 tokens).
+ * counts, then at most five tasks. Kept small on purpose (about 150–250 tokens).
  */
 export function formatGlanceBlock(g: TasksGlance, timeZone?: string): string {
   const day = formatShortDate(g.today, dateParts(g.today).year);
