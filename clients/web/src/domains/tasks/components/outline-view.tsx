@@ -68,7 +68,7 @@ export function OutlineView({
   // Where a dragged task would land: above or below the row under it.
   const [dropOn, setDropOn] = useState<{
     id: string;
-    place: "before" | "after";
+    place: "before" | "inside" | "after";
   } | null>(null);
   const containerId = useId();
 
@@ -241,12 +241,12 @@ export function OutlineView({
               onDragOver: (event) => {
                 if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
                   event.preventDefault();
-                  // Top half of the row: above it; bottom half: below it.
+                  // Top third of the row: above it; middle: inside it (as
+                  // its last subtask); bottom third: below it.
                   const box = event.currentTarget.getBoundingClientRect();
+                  const y = (event.clientY - box.top) / box.height;
                   const place =
-                    event.clientY < box.top + box.height / 2
-                      ? "before"
-                      : "after";
+                    y < 1 / 3 ? "before" : y > 2 / 3 ? "after" : "inside";
                   setDropOn((current) =>
                     current?.id === item.task.id && current.place === place
                       ? current
@@ -267,18 +267,22 @@ export function OutlineView({
                 setDropOn(null);
                 const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
                 if (dragged && dragged !== item.task.id) {
-                  // Drop on a task: sit right above or below it, at its
-                  // level, in its project.
-                  onMove({
-                    ids: [dragged],
-                    parent_id: item.task.parentId,
-                    ...(item.task.parentId
-                      ? {}
-                      : { project: item.task.projectId }),
-                    ...(place === "before"
-                      ? { before_id: item.task.id }
-                      : { after_id: item.task.id }),
-                  });
+                  // Inside: becomes its last subtask. Above or below: sits
+                  // next to it, at its level, in its project.
+                  onMove(
+                    place === "inside"
+                      ? { ids: [dragged], parent_id: item.task.id }
+                      : {
+                          ids: [dragged],
+                          parent_id: item.task.parentId,
+                          ...(item.task.parentId
+                            ? {}
+                            : { project: item.task.projectId }),
+                          ...(place === "before"
+                            ? { before_id: item.task.id }
+                            : { after_id: item.task.id }),
+                        },
+                  );
                 }
               },
             }}

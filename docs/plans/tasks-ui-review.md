@@ -117,7 +117,7 @@ The v0 is good enough to run as is. Items to review next:
     - Dropping on a project's header line moves the task to the end of that project.
 
     Gaps to fix:
-    - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
+    - ✅ **No "drop into" a task to make it a subtask.** Done 2026-12-06: the middle third of a row drops inside it (as its last subtask), framed while hovering. Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
     - ✅ **The project drop zone is only the header line.** Fixed 2026-12-06: the whole project block takes the drop and highlights. User hit it 2026-12-06: dropping near the "Add a task" bar did nothing, so drops had to be very precise. Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
     - ✅ **No placement indicator and no "before".** Done 2026-12-06: the top half of a row drops above it, the bottom half below, with a line marker. The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
 

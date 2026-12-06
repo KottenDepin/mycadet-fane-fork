@@ -32,8 +32,9 @@ export interface TaskRowProps {
   showMissing?: boolean;
   /** Outline drag and drop handlers, spread on the row. */
   dragProps?: HTMLAttributes<HTMLDivElement> & { draggable?: boolean };
-  /** Outline drop marker: a line above or below the row. */
-  dropTarget?: "before" | "after" | null;
+  /** Outline drop marker: a line above or below the row, or a frame for
+   * "inside" (it becomes a subtask). */
+  dropTarget?: "before" | "inside" | "after" | null;
 }
 
 /** Translation keys for missing fields (literal for the catalog check). */
@@ -115,6 +116,8 @@ export function TaskRow({
           "shadow-[inset_0_2px_0_var(--border-active)]",
         dropTarget === "after" &&
           "shadow-[inset_0_-2px_0_var(--border-active)]",
+        dropTarget === "inside" &&
+          "bg-[var(--surface-hover)] shadow-[inset_0_0_0_1px_var(--border-active)]",
         // Top-aligned so the tick box and the right-hand details line up
         // with the title's first line, whatever wraps underneath it. In a
         // narrow list the details wrap to their own line instead of
