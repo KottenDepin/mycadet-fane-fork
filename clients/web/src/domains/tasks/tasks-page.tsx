@@ -9,6 +9,7 @@ import { DetailDrawer, MobileDetailOverlay } from "@/components/detail-drawer";
 import { PageEmptyState } from "@/components/page-empty-state";
 import { BoardView } from "@/domains/tasks/components/board-view";
 import { CalendarDayView } from "@/domains/tasks/components/calendar-day-view";
+import { PriorityEditContext } from "@/domains/tasks/components/priority-label";
 import { ProjectsOutline } from "@/domains/tasks/components/projects-outline";
 import { TaskDetailPanel } from "@/domains/tasks/components/task-detail-panel";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
@@ -479,7 +480,6 @@ export function TasksPage() {
       detail={detail.data}
       isLoading={detail.isLoading}
       projects={projects.data ?? []}
-      priorities={priorities.data ?? []}
       mutations={mutations}
       onClose={() => selectTask(null)}
       onSelectTask={selectTask}
@@ -487,28 +487,40 @@ export function TasksPage() {
     />
   ) : null;
 
+  // Priority labels on rows, board cards and the card edit through this.
+  const priorityEdit = {
+    levels: priorities.data ?? [],
+    setPriority: (taskId: string, key: string | null) =>
+      mutations.update.mutate({ id: taskId, set: { priority: key } }),
+  };
   if (detailPanel && isMobile) {
-    return <MobileDetailOverlay>{detailPanel}</MobileDetailOverlay>;
+    return (
+      <PriorityEditContext.Provider value={priorityEdit}>
+        <MobileDetailOverlay>{detailPanel}</MobileDetailOverlay>
+      </PriorityEditContext.Provider>
+    );
   }
   return (
-    <div ref={pageRef} className="flex h-full min-h-0 min-w-0 flex-1">
-      {!detailPanel ? (
-        sectionPanel
-      ) : roomForSplit ? (
-        // Wide: the list stays on the left, the task card docks on the right.
-        <DetailDrawer
-          storageKey="tasksDetailDrawerWidth"
-          detailKey={selectedTaskId ?? undefined}
-          section={sectionPanel}
-          detail={<div className="h-full py-4 pr-4">{detailPanel}</div>}
-        />
-      ) : (
-        // Narrow (e.g. a half-screen window): the card alone, full width.
-        <div className="flex min-h-0 min-w-0 flex-1 p-4">
-          <div className="mx-auto h-full w-full max-w-2xl">{detailPanel}</div>
-        </div>
-      )}
-    </div>
+    <PriorityEditContext.Provider value={priorityEdit}>
+      <div ref={pageRef} className="flex h-full min-h-0 min-w-0 flex-1">
+        {!detailPanel ? (
+          sectionPanel
+        ) : roomForSplit ? (
+          // Wide: the list stays on the left, the task card docks on the right.
+          <DetailDrawer
+            storageKey="tasksDetailDrawerWidth"
+            detailKey={selectedTaskId ?? undefined}
+            section={sectionPanel}
+            detail={<div className="h-full py-4 pr-4">{detailPanel}</div>}
+          />
+        ) : (
+          // Narrow (e.g. a half-screen window): the card alone, full width.
+          <div className="flex min-h-0 min-w-0 flex-1 p-4">
+            <div className="mx-auto h-full w-full max-w-2xl">{detailPanel}</div>
+          </div>
+        )}
+      </div>
+    </PriorityEditContext.Provider>
   );
 }
 

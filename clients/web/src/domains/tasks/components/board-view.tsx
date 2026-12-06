@@ -1,6 +1,7 @@
 import { useState, type DragEvent } from "react";
 
 import { DateLabel } from "@/domains/tasks/components/task-row";
+import { PriorityLabel } from "@/domains/tasks/components/priority-label";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
@@ -134,19 +135,9 @@ export function BoardView({
           </span>
         ) : null}
         <div className="flex flex-wrap items-center gap-2 pl-6">
-          {item.priority && column.priorityKey === undefined ? (
-            <span
-              className={cn(
-                "text-body-small-default",
-                item.priority.inherited && "opacity-60",
-              )}
-              title={
-                item.priority.inherited ? t("row.priorityInherited") : undefined
-              }
-              style={{ color: item.priority.color ?? undefined }}
-            >
-              {item.priority.name}
-            </span>
+          {column.priorityKey === undefined ? (
+            // On a priority board the column already says it.
+            <PriorityLabel taskId={task.id} priority={item.priority} />
           ) : null}
           {task.dueOn ? (
             <DateLabel

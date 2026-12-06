@@ -24,10 +24,10 @@ import { Skeleton } from "@mycadet/design-library/components/skeleton";
 import { toast } from "@mycadet/design-library/components/toast";
 
 import { DateField } from "@/domains/tasks/components/date-field";
+import { PriorityLabel } from "@/domains/tasks/components/priority-label";
 import type { TaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import type {
   MissingField,
-  PriorityLevel,
   Project,
   TaskDetail,
   TaskLink,
@@ -78,7 +78,6 @@ export interface TaskDetailPanelProps {
   detail: TaskDetail | undefined;
   isLoading: boolean;
   projects: Project[];
-  priorities: PriorityLevel[];
   mutations: TaskMutations;
   onClose: () => void;
   onSelectTask: (taskId: string) => void;
@@ -206,7 +205,6 @@ export function TaskDetailPanel({
   detail,
   isLoading,
   projects,
-  priorities,
   mutations,
   onClose,
   onSelectTask,
@@ -405,28 +403,23 @@ export function TaskDetailPanel({
             </Field>
           </Checked>
           <Checked field="priority" missing={missing}>
-            <Select
-              label={t("detail.priority")}
-              value={detail.priority?.key ?? null}
-              placeholder={t("detail.noPriority")}
-              options={[
-                {
-                  value: null,
-                  // No own priority: say which one it takes from its parent.
-                  label: detail.inheritedPriority
-                    ? t("detail.priorityFromParent", {
-                        name: detail.inheritedPriority.name,
-                      })
-                    : t("detail.noPriority"),
-                },
-                ...priorities.map((level) => ({
-                  value: level.key,
-                  label: level.name,
-                })),
-              ]}
-              onChange={(value) => update({ priority: value })}
-              onSelectNone={() => update({ priority: null })}
-            />
+            <Field label={t("detail.priority")}>
+              {/* Own priority, else the parent's (greyed); click to change. */}
+              <div className="flex h-9 items-center">
+                <PriorityLabel
+                  taskId={task.id}
+                  showEmpty
+                  alwaysShowClear
+                  priority={
+                    detail.priority
+                      ? { ...detail.priority, inherited: false }
+                      : detail.inheritedPriority
+                        ? { ...detail.inheritedPriority, inherited: true }
+                        : null
+                  }
+                />
+              </div>
+            </Field>
           </Checked>
           <Checked field="project" missing={missing}>
             <Select

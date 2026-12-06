@@ -104,7 +104,7 @@ Possible fit:
 The v0 is good enough to run as is. Items to review next:
 
 11. **Task card: less like a form, more like a card.** Rework the card's look and feel. Today it reads as a list of fields stacked one under another. It should feel like a card: the title, key facts at a glance, and fewer visible form controls.
-12. **Priority as a clickable label on the card** (replacing the dropdown field):
+12. ✅ **Priority as a clickable label on the card** (replacing the dropdown field):
     - The card shows the priority as a label.
     - Clicking the label opens the list of priority levels to choose from.
     - A chosen priority shows the level's color on the label (ASAP red, NEXT amber, NORM grey).
@@ -118,7 +118,7 @@ The v0 is good enough to run as is. Items to review next:
 
     Gaps to fix:
     - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
-    - (in code, not yet tested) **The project drop zone is only the header line.** User hit it 2026-12-06: dropping near the "Add a task" bar did nothing, so drops had to be very precise. Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
+    - ✅ **The project drop zone is only the header line.** Fixed 2026-12-06: the whole project block takes the drop and highlights. User hit it 2026-12-06: dropping near the "Add a task" bar did nothing, so drops had to be very precise. Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
     - ✅ **No placement indicator and no "before".** Done 2026-12-06: the top half of a row drops above it, the bottom half below, with a line marker. The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
 
     Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
@@ -137,12 +137,12 @@ The v0 is good enough to run as is. Items to review next:
 16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
 17. ✅ **Duration: a bare number means minutes** ("30" → 00:30). Done 2026-12-06.
 18. ✅ **Task card: Enter should validate the field.** Typing 45 in Duration and pressing Enter showed nothing, so it wasn't clear it had been understood. Now Enter saves, leaves the field and shows the result (00:45). Escape undoes the edit. Done 2026-12-06.
-19. **Task card: show what is missing to leave the Inbox.** When opening a task card (from the Inbox or anywhere else), it's hard to see which fields are still empty, so the user keeps going back to the Inbox list to check (user, 2026-12-06). Ideas:
+19. ✅ **Task card: show what is missing to leave the Inbox.** Done 2026-12-06: a dashed bar listing what's missing (each item jumps to its field) and a dashed outline on each missing field. When opening a task card (from the Inbox or anywhere else), it's hard to see which fields are still empty, so the user keeps going back to the Inbox list to check (user, 2026-12-06). Ideas:
     - Highlight the missing fields in the card itself (project, duration, deadline, priority), e.g. an accent outline or a "Missing" marker on each one, cleared as soon as it's filled.
     - A short line at the top of the card: "To leave the Inbox: add a duration and a deadline", with each item clickable to jump to that field.
     - Use the same rule as the Inbox view, including inheritance: an inherited priority counts as filled, and summary tasks and Someday ideas only need a project.
     - Fits with item 11 (the card redesign).
-20. **Project colors.** Add a way to set a project's color, to bring more color into the views (user, 2026-12-06).
+20. ✅ **Project colors.** Done 2026-12-06: palette from the dot before each Outline project; Personnel yellow and Work red set in the sandbox. Add a way to set a project's color, to bring more color into the views (user, 2026-12-06).
     - Today: projects already store a `color` (the assistant's tools can set it), but the web has no way to choose it, and the outline doesn't use it.
     - Where to set it: a color dot next to the project name in the Outline. Clicking it opens a small palette, like SkedPal's color box on board columns.
     - Where to show it: the project dot in rows and board cards, the Outline header, and the board selector.

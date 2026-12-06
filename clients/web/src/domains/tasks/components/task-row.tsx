@@ -6,6 +6,7 @@ import {
   relativeDay,
   shortDate,
 } from "@/domains/tasks/utils/dates";
+import { PriorityLabel } from "@/domains/tasks/components/priority-label";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
@@ -211,23 +212,11 @@ export function TaskRow({
         ) : null}
       </div>
       <div className="ml-auto flex min-h-6 max-w-full flex-wrap items-center justify-end gap-2">
-        {item.priority ? (
-          <span
-            className={cn(
-              "rounded-full px-2 text-body-small-default",
-              item.priority.inherited && "opacity-60",
-            )}
-            title={
-              item.priority.inherited ? t("row.priorityInherited") : undefined
-            }
-            style={{
-              color: item.priority.color ?? "var(--content-secondary)",
-              background: "var(--tag-bg-neutral)",
-            }}
-          >
-            {item.priority.name}
-          </span>
-        ) : null}
+        <PriorityLabel
+          taskId={task.id}
+          priority={item.priority}
+          readOnly={preview}
+        />
         {preview && item.previewOn ? (
           <DateLabel date={item.previewOn} today={today} kind="do" />
         ) : null}

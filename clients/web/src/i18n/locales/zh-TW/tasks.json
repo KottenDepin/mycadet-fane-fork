@@ -194,5 +194,10 @@
     "violet": "紫色",
     "brown": "棕色",
     "grey": "灰色"
+  },
+  "priorityLabel": {
+    "change": "變更優先順序",
+    "changeNamed": "優先順序：{name}。變更",
+    "clear": "清除（繼承父任務）"
   }
 }

@@ -194,5 +194,10 @@
     "violet": "Violeta",
     "brown": "Marrón",
     "grey": "Gris"
+  },
+  "priorityLabel": {
+    "change": "Cambiar la prioridad",
+    "changeNamed": "Prioridad: {name}. Cambiarla",
+    "clear": "Quitar (heredar de la tarea principal)"
   }
 }
