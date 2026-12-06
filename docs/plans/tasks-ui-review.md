@@ -109,4 +109,5 @@ The v0 is good enough to run as is. Items to review next:
     - Clicking the label opens the list of priority levels to choose from.
     - A chosen priority shows the level's color on the label (ASAP red, NEXT amber, NORM grey).
     - An inherited priority shows the label greyed out. Picking a level overrides it.
-    - Open questions: how to clear an override so the task inherits again (e.g. an ✕ on the label, like SkedPal), and whether rows and board cards get the same clickable label.
+    - Clearing: an ✕ on the label removes the task's own priority, so it inherits again (SkedPal-style). Decided 2026-12-06.
+    - Rows and board cards get the same label, with the same look and the same click behaviour. Decided 2026-12-06.
