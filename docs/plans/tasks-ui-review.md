@@ -118,7 +118,7 @@ The v0 is good enough to run as is. Items to review next:
 
     Gaps to fix:
     - **No "drop into" a task to make it a subtask.** Today you can only drop beside a task, never under it. Proposal: dropping on the right part of a row, or holding it over the row, nests the task as its last subtask.
-    - **The project drop zone is only the header line.** Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
+    - (in code, not yet tested) **The project drop zone is only the header line.** User hit it 2026-12-06: dropping near the "Add a task" bar did nothing, so drops had to be very precise. Dropping on the rest of a project's area does nothing, which makes an empty or collapsed project hard to hit. The whole project block should accept the drop.
     - ✅ **No placement indicator and no "before".** Done 2026-12-06: the top half of a row drops above it, the bottom half below, with a line marker. The row only gets a ring and the task always lands after it. Show a line where the task will land (before, after, or inside).
 
     Note: the outline priority labels on rows are fine for now (user, 2026-12-06). Item 12 is mainly about the task card.
@@ -135,3 +135,4 @@ The v0 is good enough to run as is. Items to review next:
 15. ✅ **Date fields: edit the whole date at once.** The browser's date box made you set day, month and year one part at a time. Now you type the full date (in your locale's order, or ISO, or day/month without a year) or pick it on a calendar. An empty Do on / Due on shows a greyed "No date". Done 2026-12-06.
 16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
 17. ✅ **Duration: a bare number means minutes** ("30" → 00:30). Done 2026-12-06.
+18. ✅ **Task card: Enter should validate the field.** Typing 45 in Duration and pressing Enter showed nothing, so it wasn't clear it had been understood. Now Enter saves, leaves the field and shows the result (00:45). Escape undoes the edit. Done 2026-12-06.
