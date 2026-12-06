@@ -142,27 +142,27 @@ export function TaskRow({
         </span>
       ) : null}
       <span className="flex h-6 shrink-0 items-center">
-      {preview ? (
-        <Repeat
-          size={14}
-          aria-hidden
-          className="shrink-0 text-[var(--content-tertiary)]"
-        />
-      ) : item.hasChildren && !done ? (
-        /* A summary task has no tick box: it is closed from its details,
+        {preview ? (
+          <Repeat
+            size={14}
+            aria-hidden
+            className="shrink-0 text-[var(--content-tertiary)]"
+          />
+        ) : item.hasChildren && !done ? (
+          /* A summary task has no tick box: it is closed from its details,
            with a confirmation, once its subtasks are handled. */
-        <Layers
-          size={18}
-          aria-label={t("row.summary")}
-          className="shrink-0 text-[var(--content-tertiary)]"
-        />
-      ) : (
-        <Checkbox
-          checked={done}
-          aria-label={done ? t("row.markOpen") : t("row.markDone")}
-          onCheckedChange={(value) => onToggleDone?.(value === true)}
-        />
-      )}
+          <Layers
+            size={18}
+            aria-label={t("row.summary")}
+            className="shrink-0 text-[var(--content-tertiary)]"
+          />
+        ) : (
+          <Checkbox
+            checked={done}
+            aria-label={done ? t("row.markOpen") : t("row.markDone")}
+            onCheckedChange={(value) => onToggleDone?.(value === true)}
+          />
+        )}
       </span>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
         {titleSlot ?? (

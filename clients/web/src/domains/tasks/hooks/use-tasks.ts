@@ -34,6 +34,8 @@ import { captureError } from "@/lib/error-reporting/capture-error";
 import { toast } from "@mycadet/design-library/components/toast";
 
 import type {
+  BoardGroup,
+  BoardWindow,
   MoveRequest,
   NewTask,
   TaskPatch,
@@ -57,10 +59,15 @@ export function useTaskView(
   });
 }
 
-export function useBoard(assistantId: string, projectId: string | null) {
+export function useBoard(
+  assistantId: string,
+  projectId: string | null,
+  group: BoardGroup,
+  window: BoardWindow | null,
+) {
   return useQuery({
-    queryKey: [...tasksRootKey(assistantId), "board", projectId],
-    queryFn: () => fetchBoard(assistantId, projectId!),
+    queryKey: [...tasksRootKey(assistantId), "board", projectId, group, window],
+    queryFn: () => fetchBoard(assistantId, projectId!, group, window),
     enabled: !!projectId,
     staleTime: 5_000,
   });

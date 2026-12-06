@@ -63,7 +63,8 @@
     "projectToTask": "转为任务"
   },
   "board": {
-    "empty": "没有任务"
+    "empty": "没有任务",
+    "noPriority": "无优先级"
   },
   "status": {
     "todo": "待办",
@@ -130,7 +131,14 @@
   },
   "boards": {
     "all": "全部",
-    "tabs": "按项目的看板"
+    "select": "看板",
+    "groupBy": "分组方式",
+    "byPriority": "优先级",
+    "byStatus": "状态",
+    "filters": "快速筛选",
+    "next7": "未来 7 天",
+    "thisWeek": "本周",
+    "unplanned": "未计划"
   },
   "inbox": {
     "clearTitle": "收件箱已清空",

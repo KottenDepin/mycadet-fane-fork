@@ -63,7 +63,8 @@
     "projectToTask": "轉為任務"
   },
   "board": {
-    "empty": "沒有任務"
+    "empty": "沒有任務",
+    "noPriority": "無優先順序"
   },
   "status": {
     "todo": "待辦",
@@ -130,7 +131,14 @@
   },
   "boards": {
     "all": "全部",
-    "tabs": "依專案的看板"
+    "select": "看板",
+    "groupBy": "分組方式",
+    "byPriority": "優先順序",
+    "byStatus": "狀態",
+    "filters": "快速篩選",
+    "next7": "未來 7 天",
+    "thisWeek": "本週",
+    "unplanned": "未規劃"
   },
   "inbox": {
     "clearTitle": "收件匣已清空",

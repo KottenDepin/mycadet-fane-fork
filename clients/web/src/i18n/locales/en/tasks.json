@@ -63,7 +63,8 @@
     "projectToTask": "Turn into a task"
   },
   "board": {
-    "empty": "No tasks"
+    "empty": "No tasks",
+    "noPriority": "No priority"
   },
   "status": {
     "todo": "To do",
@@ -130,7 +131,14 @@
   },
   "boards": {
     "all": "All",
-    "tabs": "Boards by project"
+    "select": "Board",
+    "groupBy": "Group by",
+    "byPriority": "Priority",
+    "byStatus": "Status",
+    "filters": "Quick filters",
+    "next7": "Next 7 days",
+    "thisWeek": "This week",
+    "unplanned": "Unplanned"
   },
   "inbox": {
     "clearTitle": "Inbox is clear",

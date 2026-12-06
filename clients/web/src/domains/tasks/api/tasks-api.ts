@@ -29,7 +29,9 @@ import {
 } from "@/utils/api-errors";
 
 import type {
+  BoardGroup,
   BoardResult,
+  BoardWindow,
   CalendarDay,
   MoveRequest,
   NewTask,
@@ -98,10 +100,13 @@ export function fetchBoard(
   assistantId: string,
   /** A project id, or "all" for every project. */
   projectId: string,
+  group: BoardGroup,
+  window: BoardWindow | null,
 ): Promise<BoardResult> {
   return unwrap(
     todoProjectsByIdBoardGet({
       path: { ...path(assistantId), id: projectId },
+      query: { group, window: window ?? undefined },
       throwOnError: false,
     }),
     "Failed to load the board.",

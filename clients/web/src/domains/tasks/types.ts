@@ -107,8 +107,20 @@ export interface BoardColumn {
   key: string;
   name: string;
   status: TaskStatus;
+  /** Priority-grouped board: the level key, null for "No priority". */
+  priorityKey?: string | null;
+  /** Priority-grouped board: the level's color. */
+  color?: string | null;
   items: TaskSummary[];
 }
+
+/** How the board's columns are made. */
+export const BOARD_GROUPS = ["priority", "status"] as const;
+export type BoardGroup = (typeof BOARD_GROUPS)[number];
+
+/** Quick filters on the do-on date of the cards a board loads. */
+export const BOARD_WINDOWS = ["next7", "week", "unplanned"] as const;
+export type BoardWindow = (typeof BOARD_WINDOWS)[number];
 
 export interface Project {
   id: string;
@@ -216,6 +228,8 @@ export interface MoveRequest {
   parent_id?: string | null;
   project?: string;
   column?: string;
+  /** Priority-grouped board: the level key dropped on, null for none. */
+  priority?: string | null;
   before_id?: string;
   after_id?: string;
 }

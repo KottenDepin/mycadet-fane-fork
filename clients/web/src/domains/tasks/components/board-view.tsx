@@ -5,6 +5,7 @@ import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
 import type {
+  BoardColumn,
   BoardResult,
   MoveRequest,
   TaskSummary,
@@ -42,7 +43,7 @@ export function BoardView({
   const { t } = useTranslation("tasks");
   const [overColumn, setOverColumn] = useState<string | null>(null);
 
-  const dropOn = (event: DragEvent, column: string, beforeId?: string) => {
+  const dropOn = (event: DragEvent, column: BoardColumn, beforeId?: string) => {
     event.preventDefault();
     event.stopPropagation();
     setOverColumn(null);
@@ -50,13 +51,17 @@ export function BoardView({
     if (id && id !== beforeId) {
       onMove({
         ids: [id],
-        column,
+        // A priority column sets the priority (and rank); a status column
+        // moves the card's status.
+        ...(column.priorityKey !== undefined
+          ? { priority: column.priorityKey }
+          : { column: column.key }),
         ...(beforeId ? { before_id: beforeId } : {}),
       });
     }
   };
 
-  const card = (item: TaskSummary, columnKey: string) => {
+  const card = (item: TaskSummary, column: BoardColumn) => {
     const task = item.task;
     const done = task.status === "done";
     return (
@@ -68,7 +73,7 @@ export function BoardView({
           event.dataTransfer.effectAllowed = "move";
         }}
         onDragOver={(event) => event.preventDefault()}
-        onDrop={(event) => dropOn(event, columnKey, task.id)}
+        onDrop={(event) => dropOn(event, column, task.id)}
         className={cn(
           "flex cursor-grab flex-col gap-1 rounded-[var(--app-radius-md,8px)] border border-[var(--border-default)] bg-[var(--surface-base,var(--background))] p-2",
           selectedTaskId === task.id && "border-[var(--border-active)]",
@@ -84,7 +89,7 @@ export function BoardView({
             variant="link"
             onClick={() => onSelect(task.id)}
             className={cn(
-              "min-w-0 text-left text-body-medium-default text-[var(--content-default)] no-underline",
+              "h-auto min-w-0 text-left text-body-medium-default whitespace-normal break-words text-[var(--content-default)] no-underline",
               done && "text-[var(--content-tertiary)] line-through",
             )}
           >
@@ -99,7 +104,7 @@ export function BoardView({
           </span>
         ) : null}
         <div className="flex flex-wrap items-center gap-2 pl-6">
-          {item.priority ? (
+          {item.priority && column.priorityKey === undefined ? (
             <span
               className="text-body-small-default"
               style={{ color: item.priority.color ?? undefined }}
@@ -143,19 +148,28 @@ export function BoardView({
               current === column.key ? null : current,
             )
           }
-          onDrop={(event) => dropOn(event, column.key)}
+          onDrop={(event) => dropOn(event, column)}
           className={cn(
-            "flex w-64 shrink-0 flex-col gap-2 rounded-[var(--app-radius-md,8px)] bg-[var(--surface-hover)] p-2",
+            "flex max-w-80 min-w-52 flex-1 flex-col gap-2 rounded-[var(--app-radius-md,8px)] bg-[var(--surface-hover)] p-3",
             overColumn === column.key && "ring-1 ring-[var(--border-active)]",
           )}
         >
-          <h3 className="px-1 text-label-small-default text-[var(--content-secondary)]">
-            {column.name}
+          <h3 className="flex items-center gap-2 px-1 text-label-small-default text-[var(--content-secondary)]">
+            {column.priorityKey !== undefined ? (
+              <span
+                aria-hidden
+                className="inline-block size-2.5 rounded-full"
+                style={{
+                  background: column.color ?? "var(--content-tertiary)",
+                }}
+              />
+            ) : null}
+            {column.priorityKey === null ? t("board.noPriority") : column.name}
             <span className="ml-2 text-[var(--content-tertiary)]">
               {column.items.length}
             </span>
           </h3>
-          {column.items.map((item) => card(item, column.key))}
+          {column.items.map((item) => card(item, column))}
           {column.items.length === 0 ? (
             <p className="px-1 text-body-small-default text-[var(--content-tertiary)]">
               {t("board.empty")}

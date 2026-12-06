@@ -255,16 +255,16 @@ export function TaskDetailPanel({
           />
         ) : (
           <span className="flex h-9 shrink-0 items-center">
-          <Checkbox
-            checked={done}
-            aria-label={done ? t("row.markOpen") : t("row.markDone")}
-            onCheckedChange={(value) =>
-              mutations.complete.mutate({
-                ids: [id],
-                action: value === true ? "complete" : "reopen",
-              })
-            }
-          />
+            <Checkbox
+              checked={done}
+              aria-label={done ? t("row.markOpen") : t("row.markDone")}
+              onCheckedChange={(value) =>
+                mutations.complete.mutate({
+                  ids: [id],
+                  action: value === true ? "complete" : "reopen",
+                })
+              }
+            />
           </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">

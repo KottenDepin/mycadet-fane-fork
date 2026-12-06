@@ -29,14 +29,34 @@ import {
 } from "@/domains/tasks/hooks/use-tasks";
 import { useElementSize } from "@/hooks/use-element-size";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { isOneOf } from "@/domains/tasks/utils/is-one-of";
 import { useTranslation } from "@/i18n";
 import { routes } from "@/utils/routes";
-import { Input, Tabs } from "@mycadet/design-library";
+import {
+  FilterChip,
+  Input,
+  SegmentControl,
+  Select,
+} from "@mycadet/design-library";
 import { Notice } from "@mycadet/design-library/components/notice";
 import { Skeleton } from "@mycadet/design-library/components/skeleton";
 import { toast } from "@mycadet/design-library/components/toast";
 
-import type { TaskSummary, ViewName } from "@/domains/tasks/types";
+import {
+  BOARD_GROUPS,
+  BOARD_WINDOWS,
+  type BoardGroup,
+  type BoardWindow,
+  type TaskSummary,
+  type ViewName,
+} from "@/domains/tasks/types";
+
+/** Labels of the board quick filters. */
+const BOARD_WINDOW_KEYS = {
+  next7: "boards.next7",
+  week: "boards.thisWeek",
+  unplanned: "boards.unplanned",
+} as const;
 
 const SECTION_TITLE_KEYS = {
   today: "nav.today",
@@ -85,6 +105,15 @@ export function TasksPage() {
       : "today";
   const focusProjectId = search.get("focus") ?? legacyProject;
   const boardTab = search.get("board") ?? "all";
+  // Board view settings ride in the URL like the board itself.
+  const groupParam = search.get("group") ?? "";
+  const boardGroup: BoardGroup = isOneOf(BOARD_GROUPS, groupParam)
+    ? groupParam
+    : "priority";
+  const windowParam = search.get("window") ?? "";
+  const boardWindow: BoardWindow | null = isOneOf(BOARD_WINDOWS, windowParam)
+    ? windowParam
+    : null;
 
   const projects = useProjects(assistantId);
   const priorities = usePriorityLevels(assistantId);
@@ -104,7 +133,12 @@ export function TasksPage() {
     },
     viewName !== null,
   );
-  const board = useBoard(assistantId, viewName === null ? boardTab : null);
+  const board = useBoard(
+    assistantId,
+    viewName === null ? boardTab : null,
+    boardGroup,
+    boardWindow,
+  );
   const detail = useTaskDetail(assistantId, selectedTaskId);
   // Today shows the day's meetings beside the tasks (events, never tasks).
   const showCalendar = section === "today" && !query;
@@ -206,32 +240,21 @@ export function TasksPage() {
     </div>
   );
 
+  const boardOptions = [
+    { value: "all", label: t("boards.all") },
+    ...(projects.data ?? [])
+      .filter((p) => p.archivedAt === null)
+      .map((p) => ({
+        value: p.id,
+        label: p.isInbox ? t("nav.inbox") : p.name,
+      })),
+  ];
+  const boardName =
+    boardOptions.find((o) => o.value === boardTab)?.label ?? t("boards.all");
+
   const renderBoards = () => {
-    const tabs = [
-      { value: "all", label: t("boards.all") },
-      ...(projects.data ?? [])
-        .filter((p) => p.archivedAt === null)
-        .map((p) => ({
-          value: p.id,
-          label: p.isInbox ? t("nav.inbox") : p.name,
-        })),
-    ];
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-3">
-        <Tabs.Root
-          value={boardTab}
-          onValueChange={(value) =>
-            setParam("board", value === "all" ? null : value)
-          }
-        >
-          <Tabs.List aria-label={t("boards.tabs")}>
-            {tabs.map((tab) => (
-              <Tabs.Trigger key={tab.value} value={tab.value}>
-                {tab.label}
-              </Tabs.Trigger>
-            ))}
-          </Tabs.List>
-        </Tabs.Root>
         {board.isLoading ? (
           loading
         ) : board.isError || !board.data ? (
@@ -323,12 +346,28 @@ export function TasksPage() {
     );
   };
 
+  const searchBox = (
+    <Input
+      fullWidth
+      type="search"
+      value={searchDraft}
+      placeholder={t("search.placeholder")}
+      aria-label={t("search.placeholder")}
+      onChange={(event) => setSearchDraft(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          setParam("q", searchDraft.trim() || null);
+        }
+      }}
+    />
+  );
+
   const showQuickAdd =
     !query &&
     (section === "today" || section === "next7" || section === "inbox");
 
   const sectionPanel = (
-    <div className="flex h-full min-h-0 gap-6 p-4">
+    <div className="flex h-full min-h-0 w-full min-w-0 gap-6 p-4">
       {!isMobile ? (
         <aside className="w-48 shrink-0 overflow-y-auto">
           <TasksSidebar
@@ -342,26 +381,65 @@ export function TasksPage() {
       {/* A size container: the Today calendar column follows this pane's own
           width, which the detail drawer narrows, not the window's. */}
       <main className="@container flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
-        <header className="flex flex-wrap items-center gap-3">
-          <h1 className="text-title-small text-[var(--content-default)]">
-            {title}
-          </h1>
-          <div className="ml-auto w-56">
-            <Input
-              fullWidth
-              type="search"
-              value={searchDraft}
-              placeholder={t("search.placeholder")}
-              aria-label={t("search.placeholder")}
-              onChange={(event) => setSearchDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  setParam("q", searchDraft.trim() || null);
+        {viewName === null ? (
+          // Boards: which board on top, then its title, then the view
+          // settings (grouping and quick filters), Notion-style.
+          <header className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <Select
+                aria-label={t("boards.select")}
+                options={boardOptions}
+                value={boardTab}
+                onChange={(value) =>
+                  setParam("board", value === "all" ? null : value)
                 }
-              }}
-            />
-          </div>
-        </header>
+                className="w-56"
+              />
+              <div className="ml-auto w-56">{searchBox}</div>
+            </div>
+            <h1 className="text-title-small text-[var(--content-default)]">
+              {boardName}
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <SegmentControl
+                className="w-56"
+                ariaLabel={t("boards.groupBy")}
+                items={[
+                  { value: "priority", label: t("boards.byPriority") },
+                  { value: "status", label: t("boards.byStatus") },
+                ]}
+                value={boardGroup}
+                onChange={(next) =>
+                  setParam("group", next === "priority" ? null : next)
+                }
+              />
+              <div
+                role="group"
+                aria-label={t("boards.filters")}
+                className="flex flex-wrap items-center gap-2"
+              >
+                {BOARD_WINDOWS.map((w) => (
+                  <FilterChip
+                    key={w}
+                    selected={boardWindow === w}
+                    onClick={() =>
+                      setParam("window", boardWindow === w ? null : w)
+                    }
+                  >
+                    {t(BOARD_WINDOW_KEYS[w])}
+                  </FilterChip>
+                ))}
+              </div>
+            </div>
+          </header>
+        ) : (
+          <header className="flex flex-wrap items-center gap-3">
+            <h1 className="text-title-small text-[var(--content-default)]">
+              {title}
+            </h1>
+            <div className="ml-auto w-56">{searchBox}</div>
+          </header>
+        )}
         {showQuickAdd ? (
           <QuickAdd onAdd={quickAdd} placeholder={t("quickAdd.placeholder")} />
         ) : null}

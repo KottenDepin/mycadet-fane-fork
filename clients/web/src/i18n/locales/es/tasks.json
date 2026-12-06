@@ -63,7 +63,8 @@
     "projectToTask": "Convertir en tarea"
   },
   "board": {
-    "empty": "Sin tareas"
+    "empty": "Sin tareas",
+    "noPriority": "Sin prioridad"
   },
   "status": {
     "todo": "Por hacer",
@@ -130,7 +131,14 @@
   },
   "boards": {
     "all": "Todos",
-    "tabs": "Tableros por proyecto"
+    "select": "Tablero",
+    "groupBy": "Agrupar por",
+    "byPriority": "Prioridad",
+    "byStatus": "Estado",
+    "filters": "Filtros rápidos",
+    "next7": "Próximos 7 días",
+    "thisWeek": "Esta semana",
+    "unplanned": "Sin planificar"
   },
   "inbox": {
     "clearTitle": "La bandeja está vacía",
