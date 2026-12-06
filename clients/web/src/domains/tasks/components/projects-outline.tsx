@@ -126,35 +126,48 @@ export function ProjectsOutline({
           <section
             key={group.key}
             aria-label={group.title}
-            className="flex flex-col"
-          >
-            <div
-              className={cn(
-                "flex items-center gap-2 rounded-[var(--app-radius-sm,6px)] py-1",
-                dropProject === group.key &&
-                  "ring-1 ring-[var(--border-active)]",
-              )}
-              onDragOver={(event) => {
-                if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
-                  event.preventDefault();
-                  setDropProject(group.key);
-                }
-              }}
-              onDragLeave={() => setDropProject(null)}
-              onDrop={(event) => {
+            // The whole project block takes a dropped task; a drop on a task
+            // row is handled (and stopped) by the row.
+            className={cn(
+              "flex flex-col rounded-[var(--app-radius-md,8px)] pb-2",
+              dropProject === group.key &&
+                "bg-[var(--surface-hover)] ring-1 ring-[var(--border-active)]",
+            )}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
                 event.preventDefault();
+                setDropProject(group.key);
+              }
+            }}
+            onDragLeave={(event) => {
+              // Only when the pointer leaves the whole project block, not
+              // when it moves from one of its rows to another.
+              if (!(
+                event.relatedTarget instanceof Node &&
+                event.currentTarget.contains(event.relatedTarget)
+              )) {
                 setDropProject(null);
-                const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
-                if (dragged) {
-                  // Drop on a project: move to the end of its top level.
-                  onMove({
-                    ids: [dragged],
-                    parent_id: null,
-                    project: group.key,
-                  });
-                }
-              }}
-            >
+              }
+            }}
+            // A row's drop stops before reaching here: clear the highlight
+            // on the way down instead.
+            onDropCapture={() => setDropProject(null)}
+            onDrop={(event) => {
+              event.preventDefault();
+              const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
+              if (dragged) {
+                // Dropped anywhere in a project but on a task row (its title,
+                // empty space, the Add a task bar): move to the end of its
+                // top level.
+                onMove({
+                  ids: [dragged],
+                  parent_id: null,
+                  project: group.key,
+                });
+              }
+            }}
+          >
+            <div className="flex items-center gap-2 rounded-[var(--app-radius-sm,6px)] py-1">
               {focusProjectId ? null : (
                 <Button
                   variant="ghost"

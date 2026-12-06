@@ -260,6 +260,8 @@ export function OutlineView({
                 ),
               onDrop: (event) => {
                 event.preventDefault();
+                // The project block around the row would move it to the end.
+                event.stopPropagation();
                 const place =
                   dropOn?.id === item.task.id ? dropOn.place : "after";
                 setDropOn(null);
