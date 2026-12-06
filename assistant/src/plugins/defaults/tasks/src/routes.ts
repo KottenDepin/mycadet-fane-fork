@@ -101,6 +101,20 @@ function actorFor(source: "ui" | "widget" | undefined): TodoActor {
   return { kind: "guardian", source: source ?? "ui" };
 }
 
+/** Store errors as HTTP errors; anything else unchanged. */
+function toHttpError(err: unknown): unknown {
+  if (err instanceof TodoNotFoundError) {
+    return new NotFoundError(err.message);
+  }
+  if (err instanceof TodoInputError) {
+    return new BadRequestError(err.message);
+  }
+  if (err instanceof TasksSchemaTooNewError) {
+    return new ServiceUnavailableError(err.message);
+  }
+  return err;
+}
+
 /** Run a handler with the plugin gate and store errors mapped to HTTP. */
 function guarded<T>(
   fn: (args: RouteHandlerArgs) => T,
@@ -114,16 +128,21 @@ function guarded<T>(
     try {
       return fn(args);
     } catch (err) {
-      if (err instanceof TodoNotFoundError) {
-        throw new NotFoundError(err.message);
-      }
-      if (err instanceof TodoInputError) {
-        throw new BadRequestError(err.message);
-      }
-      if (err instanceof TasksSchemaTooNewError) {
-        throw new ServiceUnavailableError(err.message);
-      }
-      throw err;
+      throw toHttpError(err);
+    }
+  };
+}
+
+/** `guarded` for async handlers: a rejected promise is mapped too. */
+function guardedAsync<T>(
+  fn: (args: RouteHandlerArgs) => Promise<T>,
+): (args: RouteHandlerArgs) => Promise<T> {
+  const run = guarded(fn);
+  return async (args) => {
+    try {
+      return await run(args);
+    } catch (err) {
+      throw toHttpError(err);
     }
   };
 }
@@ -913,7 +932,7 @@ export const ROUTES: RouteDefinition[] = [
       "Calendars & hours settings: every calendar of each connected account (live) with the guardian's choice, the hours (time maps), and each project's calendar and hours",
     tags: ["tasks"],
     responseBody: Loose,
-    handler: guarded(async () => {
+    handler: guardedAsync(async () => {
       const live = await discoverCalendars();
       const linked = listLinkedCalendars();
       const configured = calendarsConfigured();

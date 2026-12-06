@@ -175,8 +175,9 @@ unused blocks are removed from the calendar.
   no calendar connected, the panel says how to connect one.
 - The web app caches it apart from the task queries (task edits do not
   re-read the calendars) and refreshes it every 5 minutes.
-- Until the calendar settings (T4a) exist, every connected account's primary
-  calendar is shown; T4a will let the guardian choose which calendars.
+- Until the guardian saves a choice in Tasks › Calendars & hours (T4a, built
+  2026-12-06), every connected account's primary calendar is shown; after
+  that, only the calendars marked "Show in Today".
 - This hour grid is the read-only base for the timebox column of Plan my day
   (§5b).
 
@@ -199,7 +200,7 @@ not invite anyone.
 | T5   | Abandoned status in the UI; abandoned mail-linked tasks move their mail to "To delete" (§3b) | A1 |
 | A2   | Inbox suggestions and "Plan this"                                        | A1         |
 | A3   | Capture from chat and email (T3)                                         | A1         |
-| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7         | T2m        |
+| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06 on the sandbox: store v2, settings page, `todo_timebox_settings`; Next 7 calendar still to do) | T2m        |
 | T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync | T4a        |
 | A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
 
