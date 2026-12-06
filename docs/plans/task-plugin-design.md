@@ -1223,11 +1223,23 @@ merged into `Fane-Work-tasks`. What keeps that safe:
   Type errors only fail the check in files this branch adds or changes, so
   breakage already on `main` does not hide ours. The GitHub workflow
   `tasks-plugin.yaml` runs it on every push to `Fane-Work-tasks`.
-- **Upgrade routine:** merge the Cadet release into the branch (small,
-  frequent merges), fix the few shared-file conflicts, run the check, push.
+- **No lint debt (added 2026-12-06):** upstream pins its lint warning count
+  and lowers it each release, and its warnings tend to become errors (0.14.1
+  turned two of ours into failures). The check allows 0 warnings in the
+  assistant Tasks files and 1 in the web ones (`data as T` in
+  `tasks-api.ts`, until the routes declare typed reply schemas instead of
+  `Loose`). Lower these numbers, never raise them.
+- **Upgrade routine:** follow Cadet **release tags** (`vX.Y.Z`), not upstream
+  `main`, so the branch matches the installed `cadet`. Merge the tag, fix the
+  few shared-file conflicts, run `BASE_REF=vX.Y.Z scripts/check-tasks-plugin.sh`,
+  push, then upgrade `cadet` to the same version (steps in `try-tasks.md`).
+- **Early warning:** the `Tasks vs new Cadet release` workflow on the fork's
+  `main` (scheduled workflows only run from the default branch) trial-merges
+  the newest release into a throwaway copy of this branch every day and runs
+  the check. It never pushes; a failed run is emailed by GitHub.
 - **Data safety:**
   - Schema steps run in the plugin's own database (`PRAGMA user_version`);
-    `__tests__/fixtures/tasks-v1.sql` is a frozen real v1 store that every
+    `src/fixtures/tasks-v1.sql` is a frozen real v1 store that every
     later step must open without losing data (`upgrade.test.ts`). Never edit
     it; add a new fixture per released schema version.
   - Before applying schema steps to an existing store, a copy is kept as
@@ -1244,6 +1256,16 @@ merged into `Fane-Work-tasks`. What keeps that safe:
   stream lists, the web route spread (`...tasksRoutes`), the sidebar
   shortcut, and the i18n namespace registry. All Tasks copy lives in the
   plugin's own `tasks.json` catalogs.
+- **Touch points in Cadet** (the only files a release can conflict with):
+  `assistant/src/api/index.ts`, `assistant/src/plugins/defaults/index.ts`,
+  `assistant/src/runtime/routes/index.ts`,
+  `clients/web/src/domains/chat/components/assistant-side-menu.tsx`,
+  `clients/web/src/domains/chat/hooks/use-stream-event-handler.ts`,
+  `clients/web/src/domains/chat/utils/chat.ts`,
+  `clients/web/src/i18n/{catalogs.ts,i18next.d.ts,namespaces.ts}`,
+  `clients/web/src/routes.tsx`, `clients/web/src/utils/routes.ts`.
+  Everything else is new files. Check this list with
+  `git diff --stat vX.Y.Z...HEAD` after each merge and keep it current.
 - **Still a risk:** the plugin imports about 15 internal Cadet modules
   (routes, auth policy, OAuth, config, event hub, time zone). A refactor
   there breaks the build (caught by the check), not the data. Upstreaming

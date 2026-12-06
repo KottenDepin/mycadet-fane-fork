@@ -51,12 +51,26 @@ Tasks view (shortcut above Pinned):
 
 Note anything that feels wrong in how it flows.
 
-## 4. After merging a Cadet release
+## 4. Keeping up with Cadet releases
+
+Tasks follows Cadet **releases** (`vX.Y.Z` tags), not upstream `main`, so the
+branch matches the `cadet` version you run. Every day the
+`Tasks vs new Cadet release` workflow (on the fork's `main`) trial-merges the
+newest release into a throwaway copy of this branch and runs the check below;
+a red run means the next upgrade needs Tasks work first.
+
+To take a release (on Fane-Work-tasks):
 
 ```bash
-git fetch origin main && git merge origin/main   # on Fane-Work-tasks
-scripts/check-tasks-plugin.sh                    # must end with "OK"
+git remote add upstream https://github.com/vargasjr-dev/mycadet-temp.git  # once
+git fetch --no-tags upstream 'refs/tags/v*:refs/tags/v*'
+git merge vX.Y.Z
+BASE_REF=vX.Y.Z scripts/check-tasks-plugin.sh   # must end with "OK"
 ```
+
+Then upgrade the installed `cadet` to the same version. The Cadet files
+Tasks changes are listed in `task-plugin-design.md` ("Touch points in Cadet");
+they are the only places a release can conflict.
 
 Your tasks are backed up daily (`plugins-data/default-tasks/backups/`), and
 **Export tasks** at the bottom of the Tasks sidebar saves them all as JSON.
