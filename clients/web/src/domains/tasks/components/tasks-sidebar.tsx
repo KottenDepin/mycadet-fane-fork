@@ -22,7 +22,7 @@ export const TASK_SECTIONS = [
 export type TaskSection = (typeof TASK_SECTIONS)[number];
 
 export function isTaskSection(value: string | undefined): value is TaskSection {
-  return (TASK_SECTIONS as readonly string[]).includes(value ?? "");
+  return TASK_SECTIONS.some((section) => section === value);
 }
 
 export interface TasksSidebarProps {

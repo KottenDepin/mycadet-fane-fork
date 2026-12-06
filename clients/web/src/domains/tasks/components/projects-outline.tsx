@@ -19,8 +19,11 @@ const COLLAPSED_KEY = "cadet:tasksOutlineCollapsedProjects";
 
 function readCollapsed(): Set<string> {
   try {
+    const saved: unknown = JSON.parse(getLocalSetting(COLLAPSED_KEY, "[]"));
     return new Set(
-      JSON.parse(getLocalSetting(COLLAPSED_KEY, "[]")) as string[],
+      Array.isArray(saved)
+        ? saved.filter((id): id is string => typeof id === "string")
+        : [],
     );
   } catch {
     return new Set();

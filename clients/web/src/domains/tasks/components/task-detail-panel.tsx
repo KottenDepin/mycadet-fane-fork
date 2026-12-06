@@ -41,13 +41,25 @@ export const REPEAT_PRESETS = {
 } as const;
 type RepeatPreset = keyof typeof REPEAT_PRESETS | "none" | "custom";
 
+function isPresetKey(key: string): key is keyof typeof REPEAT_PRESETS {
+  return Object.hasOwn(REPEAT_PRESETS, key);
+}
+
+const EDITABLE_STATUSES = ["todo", "in_progress", "waiting"] as const;
+
+function isEditableStatus(
+  value: string,
+): value is (typeof EDITABLE_STATUSES)[number] {
+  return EDITABLE_STATUSES.some((status) => status === value);
+}
+
 export function presetOf(rule: string | null | undefined): RepeatPreset {
   if (!rule) {
     return "none";
   }
-  const found = (
-    Object.keys(REPEAT_PRESETS) as (keyof typeof REPEAT_PRESETS)[]
-  ).find((key) => REPEAT_PRESETS[key] === rule);
+  const found = Object.keys(REPEAT_PRESETS)
+    .filter(isPresetKey)
+    .find((key) => REPEAT_PRESETS[key] === rule);
   return found ?? "custom";
 }
 
@@ -332,9 +344,11 @@ export function TaskDetailPanel({
               { value: "in_progress", label: t("status.inProgress") },
               { value: "waiting", label: t("status.waiting") },
             ]}
-            onChange={(value) =>
-              update({ status: value as "todo" | "in_progress" | "waiting" })
-            }
+            onChange={(value) => {
+              if (isEditableStatus(value)) {
+                update({ status: value });
+              }
+            }}
           />
           <Field label={t("detail.estimate")}>
             <Input

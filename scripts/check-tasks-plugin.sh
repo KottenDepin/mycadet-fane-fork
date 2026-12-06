@@ -45,11 +45,19 @@ gate_type_errors() {
 TASKS_ASSISTANT="src/plugins/defaults/tasks src/config/bundled-skills/tasks"
 TASKS_WEB="src/domains/tasks"
 
+# Lint warnings allowed in Tasks files. Upstream Cadet pins its own warning
+# count and lowers it release by release, and its warnings tend to become
+# errors, so Tasks adds none. Lower these numbers, never raise them.
+# Web: the one left is `data as T` in api/tasks-api.ts, which goes away once
+# the Tasks routes declare typed reply schemas instead of `Loose`.
+MAX_WARNINGS_ASSISTANT=0
+MAX_WARNINGS_WEB=1
+
 step "assistant: type check"
 (cd assistant && bunx tsc --noEmit 2>&1) | gate_type_errors assistant
 
 step "assistant: lint and format (Tasks files)"
-(cd assistant && bunx eslint $TASKS_ASSISTANT) || fail "assistant lint"
+(cd assistant && bunx eslint --max-warnings "$MAX_WARNINGS_ASSISTANT" $TASKS_ASSISTANT) || fail "assistant lint"
 (cd assistant && bunx prettier --check $TASKS_ASSISTANT | grep -v "^Checking") || fail "assistant format"
 
 step "assistant: Tasks tests, boundary guard, tool schema drift"
@@ -63,7 +71,7 @@ step "web: type check"
 (cd clients/web && bunx tsc --noEmit -p . 2>&1) | gate_type_errors clients/web
 
 step "web: lint and dead code (Tasks files; the web app has no format check)"
-(cd clients/web && bunx eslint $TASKS_WEB) || fail "web lint"
+(cd clients/web && bunx eslint --max-warnings "$MAX_WARNINGS_WEB" $TASKS_WEB) || fail "web lint"
 (cd clients/web && bun run knip) || fail "knip"
 
 step "web: Tasks tests"

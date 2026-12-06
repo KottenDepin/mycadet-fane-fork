@@ -110,8 +110,7 @@ export function usePriorityLevels(assistantId: string) {
 export function useTasksSync(assistantId: string): void {
   const queryClient = useQueryClient();
   useBusSubscription("sse.event", (envelope) => {
-    const type = (envelope.message as { type?: string }).type;
-    if (type === "tasks_changed") {
+    if (envelope.message.type === "tasks_changed") {
       void queryClient.invalidateQueries({
         queryKey: tasksRootKey(assistantId),
       });
