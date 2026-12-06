@@ -115,8 +115,10 @@ export function TaskRow({
         dropTarget === "after" &&
           "shadow-[inset_0_-2px_0_var(--border-active)]",
         // Top-aligned so the tick box and the right-hand details line up
-        // with the title's first line, whatever wraps underneath it.
-        "group flex min-h-9 items-start gap-3 rounded-[var(--app-radius-sm,6px)] px-2 py-1.5 outline-none",
+        // with the title's first line, whatever wraps underneath it. In a
+        // narrow list the details wrap to their own line instead of
+        // squeezing the title out.
+        "group flex min-h-9 flex-wrap items-start gap-x-3 gap-y-0.5 rounded-[var(--app-radius-sm,6px)] px-2 py-1.5 outline-none",
         selected && "bg-[var(--surface-selected,var(--surface-hover))]",
         focused && "ring-1 ring-[var(--border-active)]",
         !selected && "hover:bg-[var(--surface-hover)]",
@@ -167,7 +169,7 @@ export function TaskRow({
           />
         )}
       </span>
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+      <div className="flex min-w-40 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
         {titleSlot ?? (
           <Button
             variant="link"
@@ -208,7 +210,7 @@ export function TaskRow({
           </span>
         ) : null}
       </div>
-      <div className="flex min-h-6 shrink-0 flex-wrap items-center justify-end gap-2">
+      <div className="ml-auto flex min-h-6 max-w-full flex-wrap items-center justify-end gap-2">
         {item.priority ? (
           <span
             className={cn(

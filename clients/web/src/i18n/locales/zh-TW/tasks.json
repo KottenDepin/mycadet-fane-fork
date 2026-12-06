@@ -137,7 +137,8 @@
     "previousMonth": "上個月",
     "nextMonth": "下個月",
     "today": "今天",
-    "clearDate": "清除"
+    "clearDate": "清除",
+    "toLeaveInbox": "要離開收件匣，請補充："
   },
   "boards": {
     "all": "全部",

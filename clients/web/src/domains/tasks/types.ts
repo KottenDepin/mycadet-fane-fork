@@ -193,6 +193,8 @@ export interface TaskDetail {
   } | null;
   previousSessions: { task: TaskRow; links: TaskLink[] }[];
   history: TaskEvent[];
+  /** What the task still lacks to leave the Inbox (empty when nothing). */
+  missing?: MissingField[];
 }
 
 /** Body of `PATCH /todo/tasks/:id` `set` (snake_case, as the tools take it). */

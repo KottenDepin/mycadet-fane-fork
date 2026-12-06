@@ -19,7 +19,7 @@ import {
   upsertProject,
 } from "./store.js";
 import type { TodoActor, TodoStoreOptions } from "./types.js";
-import { listView, projectBoard } from "./views.js";
+import { listView, projectBoard, taskMissingFields } from "./views.js";
 
 const assistant: TodoActor = {
   kind: "assistant",
@@ -833,5 +833,37 @@ describe("priority inheritance", () => {
     expect(
       inbox.find((i) => i.task.id === copy.task.id)?.missing ?? [],
     ).not.toContain("priority");
+  });
+});
+
+describe("task card: what is missing to leave the Inbox", () => {
+  test("lists the empty required fields, counting an inherited priority", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Launch",
+            priority: "asap",
+            subtasks: [{ title: "Write copy", estimateMinutes: 30 }],
+          },
+        ],
+        project: "Work",
+        createProject: true,
+      },
+      assistant,
+      opts,
+    );
+    const copy = getTaskDetail(created[0]!.id, opts).subtree.find(
+      (d) => d.task.title === "Write copy",
+    )!.task;
+    expect(taskMissingFields(copy.id, opts)).toEqual(["deadline"]);
+    const loose = createTasks({ tasks: [{ title: "Loose" }] }, assistant, opts);
+    expect(taskMissingFields(loose.created[0]!.id, opts)).toEqual([
+      "project",
+      "duration",
+      "deadline",
+      "priority",
+    ]);
   });
 });

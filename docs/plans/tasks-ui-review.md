@@ -147,3 +147,24 @@ The v0 is good enough to run as is. Items to review next:
     - Where to set it: a color dot next to the project name in the Outline. Clicking it opens a small palette, like SkedPal's color box on board columns.
     - Where to show it: the project dot in rows and board cards, the Outline header, and the board selector.
     - The user's colors, taken from their calendars: **Appartement & Famille = pink**, **Personnel = yellow**, **Work = red**. Set these on their projects when we build it. Later, suggesting a color from the matching calendar could be nice.
+
+## Reference: SkedPal scheduling status (https://docs.skedpal.com/planning/scheduling-status)
+
+Inspiration for making the settings (priority, status, dates, Inbox state) readable at a glance through small labels and icons. Sent by the user 2026-12-06. Summary:
+
+- **One status icon next to the title**, on every planned line: Outline, task detail, Today and other lists. The same icon changes shape and color with the state.
+- **Color tells the urgency of a dated task:** green when there's plenty of slack before the deadline, yellow when slack is limited, red when there's very little or none.
+- **Other states each have their own icon:**
+  - gray calendar: new or edited, not scheduled yet;
+  - flexible: no hard date;
+  - recurring: on the parent task;
+  - unscheduled or partly scheduled: click it to see why;
+  - missed: the end date has passed and the task isn't done;
+  - "will schedule later": out of the scheduling window.
+- **Inherited state is shown on subtasks** that have no plan of their own, the same way we now show an inherited priority.
+- **Clicking the icon explains it.** For example, an unscheduled task shows the reason, and a short list of reasons links to the fix.
+
+Possible fit for us, kept simpler:
+- A single compact label set on rows and cards: priority label (item 12), a date chip colored by how close the deadline is (green, amber, red, and red when overdue), and an Inbox marker when something is missing (item 19).
+- Clicking a label edits that property in place.
+- Later, with "build your day": a small "scheduled / not scheduled (why)" marker.

@@ -137,7 +137,8 @@
     "previousMonth": "Previous month",
     "nextMonth": "Next month",
     "today": "Today",
-    "clearDate": "Clear"
+    "clearDate": "Clear",
+    "toLeaveInbox": "To leave the Inbox, add:"
   },
   "boards": {
     "all": "All",

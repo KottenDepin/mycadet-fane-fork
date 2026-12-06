@@ -137,7 +137,8 @@
     "previousMonth": "Mes anterior",
     "nextMonth": "Mes siguiente",
     "today": "Hoy",
-    "clearDate": "Borrar"
+    "clearDate": "Borrar",
+    "toLeaveInbox": "Para salir de la bandeja de entrada, añade:"
   },
   "boards": {
     "all": "Todos",

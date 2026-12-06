@@ -275,6 +275,19 @@ function openDescendants(s: Snapshot, id: string): number {
   return n;
 }
 
+/**
+ * What a task still lacks to leave the Inbox (the Inbox view's rule), for
+ * the task card. Done, cancelled and unknown tasks lack nothing.
+ */
+export function taskMissingFields(
+  id: string,
+  opts: TodoStoreOptions = {},
+): MissingField[] {
+  const s = snapshot(opts);
+  const t = s.byId.get(id);
+  return t && isOpenStatus(t.status) ? missingFields(s, t) : [];
+}
+
 function missingFields(s: Snapshot, t: TaskRow): MissingField[] {
   const out: MissingField[] = [];
   if (!t.title.trim()) {

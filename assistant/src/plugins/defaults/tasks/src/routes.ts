@@ -69,6 +69,7 @@ import {
   BOARD_WINDOWS,
   listView,
   projectBoard,
+  taskMissingFields,
   VIEW_NAMES,
 } from "./views.js";
 import { buildTasksWidgetSnapshot } from "./widget-snapshot.js";
@@ -353,7 +354,11 @@ export const ROUTES: RouteDefinition[] = [
     responseBody: Loose,
     handler: guarded((args) => {
       const id = pathParam(args, "id");
-      return { ...getTaskDetail(id), history: listTaskEvents(id, 20) };
+      return {
+        ...getTaskDetail(id),
+        history: listTaskEvents(id, 20),
+        missing: taskMissingFields(id),
+      };
     }),
   },
   {

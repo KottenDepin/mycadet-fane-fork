@@ -7,7 +7,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type KeyboardEvent, useEffect, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { useTranslation } from "@/i18n";
 import {
@@ -26,11 +26,20 @@ import { toast } from "@mycadet/design-library/components/toast";
 import { DateField } from "@/domains/tasks/components/date-field";
 import type { TaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import type {
+  MissingField,
   PriorityLevel,
   Project,
   TaskDetail,
   TaskLink,
 } from "@/domains/tasks/types";
+
+const MISSING_LABEL_KEYS = {
+  title: "missing.title",
+  project: "missing.project",
+  duration: "missing.duration",
+  deadline: "missing.deadline",
+  priority: "missing.priority",
+} as const;
 import { formatDuration, parseDuration } from "@/domains/tasks/utils/duration";
 
 /** Repeat presets offered in the picker; anything else shows as "Custom". */
@@ -152,6 +161,30 @@ function LinkLine({
   );
 }
 
+/** Outline on a field the task still lacks to leave the Inbox. */
+const MISSING_FIELD_CLASS =
+  "rounded-[var(--app-radius-sm,6px)] outline-dashed outline-1 outline-offset-4 outline-[#F5A524]";
+
+/** Wraps a field the Inbox checks, so it can be marked and focused. */
+function Checked({
+  field,
+  missing,
+  children,
+}: {
+  field: MissingField;
+  missing: ReadonlySet<MissingField>;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      data-field={field}
+      className={cn(missing.has(field) && MISSING_FIELD_CLASS)}
+    >
+      {children}
+    </div>
+  );
+}
+
 function Field({
   label,
   children,
@@ -184,6 +217,8 @@ export function TaskDetailPanel({
   const [customRule, setCustomRule] = useState<string | null>(null);
   const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const task = detail?.task;
+  const rootRef = useRef<HTMLDivElement>(null);
+  const missing: ReadonlySet<MissingField> = new Set(detail?.missing ?? []);
   const id = task?.id ?? "";
   const update = (
     set: Parameters<TaskMutations["update"]["mutate"]>[0]["set"],
@@ -254,6 +289,7 @@ export function TaskDetailPanel({
 
   return (
     <div
+      ref={rootRef}
       role="dialog"
       aria-label={task.title}
       className="flex h-full flex-col overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-lift)] shadow-sm"
@@ -328,6 +364,28 @@ export function TaskDetailPanel({
         />
       </div>
 
+      {missing.size > 0 ? (
+        <div className="mx-4 mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--app-radius-sm,6px)] border border-dashed border-[#F5A524] px-3 py-2 text-body-small-default text-[var(--content-secondary)]">
+          <span>{t("detail.toLeaveInbox")}</span>
+          {[...missing].map((field) => (
+            <Button
+              key={field}
+              variant="link"
+              className="h-auto px-0 text-body-small-default"
+              onClick={() =>
+                rootRef.current
+                  ?.querySelector<HTMLElement>(
+                    `[data-field="${field}"] input, [data-field="${field}"] button`,
+                  )
+                  ?.focus()
+              }
+            >
+              {t(MISSING_LABEL_KEYS[field])}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+
       <div className="flex flex-col gap-4 p-4">
         <div className="grid grid-cols-2 gap-3">
           <Field label={t("detail.doOn")}>
@@ -337,44 +395,50 @@ export function TaskDetailPanel({
               onChange={(value) => update({ do_on: value })}
             />
           </Field>
-          <Field label={t("detail.dueOn")}>
-            <DateField
-              label={t("detail.dueOn")}
-              value={task.dueOn}
-              onChange={(value) => update({ due_on: value })}
+          <Checked field="deadline" missing={missing}>
+            <Field label={t("detail.dueOn")}>
+              <DateField
+                label={t("detail.dueOn")}
+                value={task.dueOn}
+                onChange={(value) => update({ due_on: value })}
+              />
+            </Field>
+          </Checked>
+          <Checked field="priority" missing={missing}>
+            <Select
+              label={t("detail.priority")}
+              value={detail.priority?.key ?? null}
+              placeholder={t("detail.noPriority")}
+              options={[
+                {
+                  value: null,
+                  // No own priority: say which one it takes from its parent.
+                  label: detail.inheritedPriority
+                    ? t("detail.priorityFromParent", {
+                        name: detail.inheritedPriority.name,
+                      })
+                    : t("detail.noPriority"),
+                },
+                ...priorities.map((level) => ({
+                  value: level.key,
+                  label: level.name,
+                })),
+              ]}
+              onChange={(value) => update({ priority: value })}
+              onSelectNone={() => update({ priority: null })}
             />
-          </Field>
-          <Select
-            label={t("detail.priority")}
-            value={detail.priority?.key ?? null}
-            placeholder={t("detail.noPriority")}
-            options={[
-              {
-                value: null,
-                // No own priority: say which one it takes from its parent.
-                label: detail.inheritedPriority
-                  ? t("detail.priorityFromParent", {
-                      name: detail.inheritedPriority.name,
-                    })
-                  : t("detail.noPriority"),
-              },
-              ...priorities.map((level) => ({
-                value: level.key,
-                label: level.name,
-              })),
-            ]}
-            onChange={(value) => update({ priority: value })}
-            onSelectNone={() => update({ priority: null })}
-          />
-          <Select
-            label={t("detail.project")}
-            value={task.projectId}
-            options={projects.map((p) => ({
-              value: p.id,
-              label: p.isInbox ? t("nav.inbox") : p.name,
-            }))}
-            onChange={(value) => update({ project: value })}
-          />
+          </Checked>
+          <Checked field="project" missing={missing}>
+            <Select
+              label={t("detail.project")}
+              value={task.projectId}
+              options={projects.map((p) => ({
+                value: p.id,
+                label: p.isInbox ? t("nav.inbox") : p.name,
+              }))}
+              onChange={(value) => update({ project: value })}
+            />
+          </Checked>
           <Select
             label={t("detail.status")}
             value={done ? "" : task.status}
@@ -390,17 +454,19 @@ export function TaskDetailPanel({
               }
             }}
           />
-          <Field label={t("detail.estimate")}>
-            <Input
-              fullWidth
-              aria-label={t("detail.estimate")}
-              placeholder={t("detail.durationPlaceholder")}
-              errorText={
-                estimateInvalid ? t("detail.durationInvalid") : undefined
-              }
-              {...estimate}
-            />
-          </Field>
+          <Checked field="duration" missing={missing}>
+            <Field label={t("detail.estimate")}>
+              <Input
+                fullWidth
+                aria-label={t("detail.estimate")}
+                placeholder={t("detail.durationPlaceholder")}
+                errorText={
+                  estimateInvalid ? t("detail.durationInvalid") : undefined
+                }
+                {...estimate}
+              />
+            </Field>
+          </Checked>
         </div>
 
         <Toggle
