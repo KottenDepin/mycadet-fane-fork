@@ -142,3 +142,8 @@ The v0 is good enough to run as is. Items to review next:
     - A short line at the top of the card: "To leave the Inbox: add a duration and a deadline", with each item clickable to jump to that field.
     - Use the same rule as the Inbox view, including inheritance: an inherited priority counts as filled, and summary tasks and Someday ideas only need a project.
     - Fits with item 11 (the card redesign).
+20. **Project colors.** Add a way to set a project's color, to bring more color into the views (user, 2026-12-06).
+    - Today: projects already store a `color` (the assistant's tools can set it), but the web has no way to choose it, and the outline doesn't use it.
+    - Where to set it: a color dot next to the project name in the Outline. Clicking it opens a small palette, like SkedPal's color box on board columns.
+    - Where to show it: the project dot in rows and board cards, the Outline header, and the board selector.
+    - The user's colors, taken from their calendars: **Appartement & Famille = pink**, **Personnel = yellow**, **Work = red**. Set these on their projects when we build it. Later, suggesting a color from the matching calendar could be nice.
