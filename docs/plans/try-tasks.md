@@ -84,3 +84,42 @@ cli app stop              # stop the web UI server
 cli retire tasks-test     # delete the test assistant and its data
 cadet use <your usual>    # if your installed CLI now points at tasks-test
 ```
+
+## 6. Fane in production on the fork (since 2026-12-06)
+
+Fane-Cadet runs Tasks from a **pinned checkout**, not from this working
+copy, so edits here never reach Fane by accident:
+
+- Code: `~/Developer/VSCode/cadet-fane-prod`, a git worktree of this repo
+  checked out (detached) at a pushed commit.
+- Fane's `runtime/0.14.1-tasks-fork` is a link to
+  `~/.local/share/cadet/fork-runtime`, whose `node_modules/@mycadet/{assistant,gateway,credential-executor}`
+  link into that checkout. Cadet runs the **newest** entry in `runtime/`.
+- The browser UI on 7840 is served by that checkout's CLI with
+  `CADET_ENVIRONMENT=local`.
+- Backup taken before the switch (Fane stopped):
+  `~/.local/share/cadet/backups/Fane-Cadet-pre-tasks-fork-2026-12-06.tar.gz`.
+
+Update Fane to a newer pushed commit:
+
+```bash
+cd ~/Developer/VSCode/cadet-fane-prod
+git fetch && git checkout --detach <commit> && bun install
+cadet sleep && cadet wake          # from your own shell, never through Fane
+CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart
+```
+
+Watch out:
+
+- `cadet upgrade` (or anything installing a newer runtime) puts a newer entry
+  in `runtime/` and **silently moves Fane back to stock Cadet**: the Tasks data
+  stays, the plugin and screen disappear. Take Cadet releases through this
+  branch instead (section 4), then update the checkout.
+- `cadet app start/restart` from the installed CLI serves the stock UI again
+  (no Tasks screen). Use the checkout's CLI as above.
+- `cadet upgrade` 0.14.1 itself fails ("Invalid runtime version 'vv0.14.1'")
+  and its pre-upgrade backup failed (ENOTEMPTY in the temp folder).
+
+Go back to stock: remove the `runtime/0.14.1-tasks-fork` link, `cadet sleep &&
+cadet wake`, `cadet app restart`. The Tasks tables stay in the database,
+unused; restoring the backup above returns everything to its 06/12 state.
