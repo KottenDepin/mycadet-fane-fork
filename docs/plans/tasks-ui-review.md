@@ -136,3 +136,8 @@ The v0 is good enough to run as is. Items to review next:
 16. ✅ **Board: a click anywhere on a card opens it.** Only the title used to open it. Done 2026-12-06.
 17. ✅ **Duration: a bare number means minutes** ("30" → 00:30). Done 2026-12-06.
 18. ✅ **Task card: Enter should validate the field.** Typing 45 in Duration and pressing Enter showed nothing, so it wasn't clear it had been understood. Now Enter saves, leaves the field and shows the result (00:45). Escape undoes the edit. Done 2026-12-06.
+19. **Task card: show what is missing to leave the Inbox.** When opening a task card (from the Inbox or anywhere else), it's hard to see which fields are still empty, so the user keeps going back to the Inbox list to check (user, 2026-12-06). Ideas:
+    - Highlight the missing fields in the card itself (project, duration, deadline, priority), e.g. an accent outline or a "Missing" marker on each one, cleared as soon as it's filled.
+    - A short line at the top of the card: "To leave the Inbox: add a duration and a deadline", with each item clickable to jump to that field.
+    - Use the same rule as the Inbox view, including inheritance: an inherited priority counts as filled, and summary tasks and Someday ideas only need a project.
+    - Fits with item 11 (the card redesign).
