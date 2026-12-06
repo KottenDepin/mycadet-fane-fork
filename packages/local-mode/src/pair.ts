@@ -529,6 +529,16 @@ function expiredCode(): PairingFailure {
   };
 }
 
+function routeMissing(): PairingFailure {
+  return {
+    ok: false,
+    reason: "route-missing",
+    status: 404,
+    error:
+      "That address does not serve the pairing endpoint. If a proxy fronts the assistant, forward /v1/remote-web/ to it; pairing needs an assistant of 0.10.0 or newer.",
+  };
+}
+
 function unreachableAssistant(): PairingFailure {
   return {
     ok: false,
@@ -880,6 +890,11 @@ export async function pairingStart(
   }
   // A refused mint leaves nothing spent, so the same address is worth another
   // attempt; a 200 that is not a challenge is a reply this device cannot use.
+  // The gateway never answers the mint with 404, so one means the route is
+  // missing at that address rather than a reply worth retrying.
+  if (posted.status === 404) {
+    return routeMissing();
+  }
   if (posted.status !== 200) {
     return retryableGatewayReply(posted.status);
   }
@@ -1018,9 +1033,16 @@ export async function pairingPoll({
     };
   }
 
-  // The gateway answers an unknown, expired, denied, or already-spent device
-  // code alike: the attempt is over and needs a fresh code.
-  if (posted.status === 401 || posted.status === 404 || posted.status === 410) {
+  if (posted.status === 404) {
+    // The token route never answers 404, so the exchange request never
+    // reached the gateway: the route is what failed, not the code.
+    pendingPairings.delete(key);
+    session.abort.abort();
+    return routeMissing();
+  }
+  // The gateway's verdict on an unknown, expired, denied, or already-spent
+  // code: the attempt is over and needs a fresh one.
+  if (posted.status === 401 || posted.status === 410) {
     pendingPairings.delete(key);
     session.abort.abort();
     return expiredCode();

@@ -857,6 +857,37 @@ describe("pairingStart", () => {
     expect(started.error).toContain("429");
   });
 
+  test("a 404 at the challenge means the route is missing, not retryable", async () => {
+    respond = () =>
+      new Response("<html>404 Not Found</html>", {
+        status: 404,
+        headers: { "Content-Type": "text/html" },
+      });
+
+    const started = await pairingStart("https://gw.example.com");
+
+    expect(started.ok).toBe(false);
+    if (started.ok) {
+      return;
+    }
+    expect(started.reason).toBe("route-missing");
+    expect(started.status).toBe(404);
+    expect(started.error).toContain("/v1/remote-web/");
+  });
+
+  test("a 401 at the challenge stays retryable", async () => {
+    respond = () => json(401, { message: "Unauthorized" });
+
+    const started = await pairingStart("https://gw.example.com");
+
+    expect(started.ok).toBe(false);
+    if (started.ok) {
+      return;
+    }
+    expect(started.reason).toBe("gateway-retryable");
+    expect(started.error).toContain("401");
+  });
+
   test("an unreachable assistant is reported as a transport failure", async () => {
     respond = () => {
       throw new TypeError("connection refused");
@@ -1312,6 +1343,45 @@ describe("pairingPoll", () => {
     }
     expect(again.reason).toBe("unknown-session");
     expect(fetchCalls).toHaveLength(1);
+  });
+
+  test("a 404 on the exchange names the missing route", async () => {
+    respond = () =>
+      new Response("<html>404 Not Found</html>", {
+        status: 404,
+        headers: { "Content-Type": "text/html" },
+      });
+    const handle = await startFromLink();
+
+    const failed = await pairingPoll({ handle });
+    expect(failed.ok).toBe(false);
+    if (failed.ok) {
+      return;
+    }
+    expect(failed.reason).toBe("route-missing");
+    expect(failed.status).toBe(404);
+    expect(failed.error).toContain("/v1/remote-web/");
+
+    const again = await pairingPoll({ handle });
+    expect(again.ok).toBe(false);
+    if (again.ok) {
+      return;
+    }
+    expect(again.reason).toBe("unknown-session");
+    expect(fetchCalls).toHaveLength(1);
+  });
+
+  test("a 401 reads as an expired code whatever body carries it", async () => {
+    respond = () => json(401, { message: "Unauthorized" });
+    const handle = await startFromLink();
+
+    const failed = await pairingPoll({ handle });
+
+    expect(failed.ok).toBe(false);
+    if (failed.ok) {
+      return;
+    }
+    expect(failed.reason).toBe("expired");
   });
 
   test("a transport failure leaves the session pollable", async () => {
