@@ -169,3 +169,4 @@ Possible fit for us, kept simpler:
 - A single compact label set on rows and cards: priority label (item 12), a date chip colored by how close the deadline is (green, amber, red, and red when overdue), and an Inbox marker when something is missing (item 19).
 - Clicking a label edits that property in place.
 - Later, with "build your day": a small "scheduled / not scheduled (why)" marker.
+21. **Task card: rework where the labels go.** All the property labels at once, on two rows, feel clunky (user, 2026-12-06, after trying the v1 card). Later: group them (e.g. planning: do / due / duration; organising: project / priority / status; less used: repeat / Someday behind a "more" control), or show only the ones that are set or missing.
