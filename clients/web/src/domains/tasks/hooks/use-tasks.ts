@@ -138,7 +138,7 @@ export function useTaskMutations(assistantId: string) {
   );
   const options = (context: string) => ({
     onError: (error: unknown) => reportFailure(error, context),
-    onSettled: () => invalidate(),
+    onSettled: invalidate,
   });
 
   const create = useMutation({

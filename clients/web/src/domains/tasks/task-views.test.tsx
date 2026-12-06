@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
 import { addDays, relativeDay } from "@/domains/tasks/utils/dates";
 
-import { makeSummary } from "./fixtures";
+import { makeSummary } from "./tasks-test-fixtures";
 
 afterEach(cleanup);
 

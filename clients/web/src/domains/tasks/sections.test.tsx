@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router";
 import { ProjectsOutline } from "@/domains/tasks/components/projects-outline";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
 
-import { makeSummary } from "./fixtures";
+import { makeSummary } from "./tasks-test-fixtures";
 
 afterEach(cleanup);
 
