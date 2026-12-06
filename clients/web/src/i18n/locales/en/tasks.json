@@ -130,7 +130,14 @@
     "completeAllBody": "{count, plural, one {Its # open subtask will be closed too.} other {Its # open subtasks will be closed too.}}",
     "completeAllConfirm": "Complete all",
     "toProject": "Turn into a project",
-    "priorityFromParent": "From parent: {name}"
+    "priorityFromParent": "From parent: {name}",
+    "noDate": "No date",
+    "dateInvalid": "Type a full date, e.g. 09/12/2026",
+    "pickDate": "Pick {label} on the calendar",
+    "previousMonth": "Previous month",
+    "nextMonth": "Next month",
+    "today": "Today",
+    "clearDate": "Clear"
   },
   "boards": {
     "all": "All",

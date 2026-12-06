@@ -130,7 +130,14 @@
     "completeAllBody": "{count, plural, one {También se cerrará # subtarea abierta.} other {También se cerrarán # subtareas abiertas.}}",
     "completeAllConfirm": "Completar todo",
     "toProject": "Convertir en proyecto",
-    "priorityFromParent": "De la tarea principal: {name}"
+    "priorityFromParent": "De la tarea principal: {name}",
+    "noDate": "Sin fecha",
+    "dateInvalid": "Escribe una fecha completa, p. ej. 09/12/2026",
+    "pickDate": "Elegir {label} en el calendario",
+    "previousMonth": "Mes anterior",
+    "nextMonth": "Mes siguiente",
+    "today": "Hoy",
+    "clearDate": "Borrar"
   },
   "boards": {
     "all": "Todos",

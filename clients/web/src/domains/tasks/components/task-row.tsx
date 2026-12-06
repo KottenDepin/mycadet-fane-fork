@@ -31,8 +31,8 @@ export interface TaskRowProps {
   showMissing?: boolean;
   /** Outline drag and drop handlers, spread on the row. */
   dragProps?: HTMLAttributes<HTMLDivElement> & { draggable?: boolean };
-  /** Highlight the row as a drop target. */
-  dropTarget?: boolean;
+  /** Outline drop marker: a line above or below the row. */
+  dropTarget?: "before" | "after" | null;
 }
 
 /** Translation keys for missing fields (literal for the catalog check). */
@@ -110,7 +110,10 @@ export function TaskRow({
       onKeyDown={onKeyDown}
       {...dragProps}
       className={cn(
-        dropTarget && "border-b-2 border-[var(--border-active)]",
+        dropTarget === "before" &&
+          "shadow-[inset_0_2px_0_var(--border-active)]",
+        dropTarget === "after" &&
+          "shadow-[inset_0_-2px_0_var(--border-active)]",
         // Top-aligned so the tick box and the right-hand details line up
         // with the title's first line, whatever wraps underneath it.
         "group flex min-h-9 items-start gap-3 rounded-[var(--app-radius-sm,6px)] px-2 py-1.5 outline-none",

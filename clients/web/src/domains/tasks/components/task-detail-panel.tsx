@@ -23,6 +23,7 @@ import {
 import { Skeleton } from "@mycadet/design-library/components/skeleton";
 import { toast } from "@mycadet/design-library/components/toast";
 
+import { DateField } from "@/domains/tasks/components/date-field";
 import type { TaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import type {
   PriorityLevel,
@@ -312,25 +313,17 @@ export function TaskDetailPanel({
       <div className="flex flex-col gap-4 p-4">
         <div className="grid grid-cols-2 gap-3">
           <Field label={t("detail.doOn")}>
-            <Input
-              fullWidth
-              type="date"
-              aria-label={t("detail.doOn")}
-              value={task.doOn ?? ""}
-              onChange={(event) =>
-                update({ do_on: event.target.value || null })
-              }
+            <DateField
+              label={t("detail.doOn")}
+              value={task.doOn}
+              onChange={(value) => update({ do_on: value })}
             />
           </Field>
           <Field label={t("detail.dueOn")}>
-            <Input
-              fullWidth
-              type="date"
-              aria-label={t("detail.dueOn")}
-              value={task.dueOn ?? ""}
-              onChange={(event) =>
-                update({ due_on: event.target.value || null })
-              }
+            <DateField
+              label={t("detail.dueOn")}
+              value={task.dueOn}
+              onChange={(value) => update({ due_on: value })}
             />
           </Field>
           <Select

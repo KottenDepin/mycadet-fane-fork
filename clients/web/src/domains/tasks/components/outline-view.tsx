@@ -65,7 +65,11 @@ export function OutlineView({
     undefined,
   );
   const [draft, setDraft] = useState("");
-  const [dropOn, setDropOn] = useState<string | null>(null);
+  // Where a dragged task would land: above or below the row under it.
+  const [dropOn, setDropOn] = useState<{
+    id: string;
+    place: "before" | "after";
+  } | null>(null);
   const containerId = useId();
 
   // Keep keyboard focus on the focused row across refetches.
@@ -227,7 +231,7 @@ export function OutlineView({
               onToggleCollapse(item.task.id, !item.task.collapsed)
             }
             onKeyDown={(event) => handleKeyDown(event, index)}
-            dropTarget={dropOn === item.task.id}
+            dropTarget={dropOn?.id === item.task.id ? dropOn.place : null}
             dragProps={{
               draggable: editingId !== item.task.id,
               onDragStart: (event) => {
@@ -237,26 +241,41 @@ export function OutlineView({
               onDragOver: (event) => {
                 if (event.dataTransfer.types.includes(OUTLINE_DRAG_TYPE)) {
                   event.preventDefault();
-                  setDropOn(item.task.id);
+                  // Top half of the row: above it; bottom half: below it.
+                  const box = event.currentTarget.getBoundingClientRect();
+                  const place =
+                    event.clientY < box.top + box.height / 2
+                      ? "before"
+                      : "after";
+                  setDropOn((current) =>
+                    current?.id === item.task.id && current.place === place
+                      ? current
+                      : { id: item.task.id, place },
+                  );
                 }
               },
               onDragLeave: () =>
                 setDropOn((current) =>
-                  current === item.task.id ? null : current,
+                  current?.id === item.task.id ? null : current,
                 ),
               onDrop: (event) => {
                 event.preventDefault();
+                const place =
+                  dropOn?.id === item.task.id ? dropOn.place : "after";
                 setDropOn(null);
                 const dragged = event.dataTransfer.getData(OUTLINE_DRAG_TYPE);
                 if (dragged && dragged !== item.task.id) {
-                  // Drop on a task: sit right after it, at its level, in its project.
+                  // Drop on a task: sit right above or below it, at its
+                  // level, in its project.
                   onMove({
                     ids: [dragged],
                     parent_id: item.task.parentId,
                     ...(item.task.parentId
                       ? {}
                       : { project: item.task.projectId }),
-                    after_id: item.task.id,
+                    ...(place === "before"
+                      ? { before_id: item.task.id }
+                      : { after_id: item.task.id }),
                   });
                 }
               },

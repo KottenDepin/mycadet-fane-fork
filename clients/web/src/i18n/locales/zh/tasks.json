@@ -130,7 +130,14 @@
     "completeAllBody": "{count, plural, other {它的 # 个未完成子任务也会被关闭。}}",
     "completeAllConfirm": "全部完成",
     "toProject": "转为项目",
-    "priorityFromParent": "来自父任务：{name}"
+    "priorityFromParent": "来自父任务：{name}",
+    "noDate": "无日期",
+    "dateInvalid": "请输入完整日期，例如 2026-12-09",
+    "pickDate": "在日历中选择{label}",
+    "previousMonth": "上个月",
+    "nextMonth": "下个月",
+    "today": "今天",
+    "clearDate": "清除"
   },
   "boards": {
     "all": "全部",
