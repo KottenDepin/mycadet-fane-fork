@@ -198,9 +198,10 @@ not invite anyone.
 | ---- | ------------------------------------------------------------------------ | ---------- |
 | A1 ✅ | Awareness injector + briefing Tasks section (store only), built 12-06   | T2 done    |
 | T5   | Abandoned status in the UI; abandoned mail-linked tasks move their mail to "To delete" (§3b) | A1 |
+| A1b  | Tasks tools reachable without guesswork: when the model calls a `todo_*` tool before loading the `tasks` skill, the "Unknown tool" error says to run `skill_load tasks` (or the skill loads itself). Seen on Fane 2026-12-07: a Discord chat called `todo_create` directly, got "Unknown tool", and the task went nowhere | A1 |
 | A2   | Inbox suggestions and "Plan this"                                        | A1         |
 | A3   | Capture from chat and email (T3)                                         | A1         |
-| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06 on the sandbox: store v2, settings page, `todo_timebox_settings`; Next 7 calendar still to do) | T2m        |
+| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06/07 on the sandbox: store v2, settings page, `todo_timebox_settings`, Next 7 Days/Week/Projects) | T2m        |
 | T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync | T4a        |
 | A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
 
