@@ -18,6 +18,11 @@ on:
         description: "Release version string (e.g. 0.6.0, 0.6.1-staging.1)"
         required: true
         type: string
+      batch_signing:
+        description: "Use Microsoft Artifact Signing batches for the dev Windows payload"
+        required: false
+        type: boolean
+        default: false
       tolerate_failure:
         description: "Continue (green) when the build fails (release-channel canary)"
         required: false
@@ -233,9 +238,14 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           allow-no-subscriptions: true
 
+      - name: Install Microsoft Artifact Signing module
+        if: ${{ inputs.environment == 'dev' && inputs.batch_signing }}
+        shell: pwsh
+        run: Install-Module ArtifactSigning -RequiredVersion 0.1.22 -Scope CurrentUser -Repository PSGallery -Force
+
       - name: Package and sign NSIS installer
         env:
-          WINDOWS_SIGNING_PROVIDER: azure-trusted-signing
+          WINDOWS_SIGNING_PROVIDER: ${{ inputs.environment == 'dev' && inputs.batch_signing && 'azure-batch' || 'azure-trusted-signing' }}
           WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
           AZURE_TRUSTED_SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
           AZURE_TRUSTED_SIGNING_ACCOUNT: mycadet
