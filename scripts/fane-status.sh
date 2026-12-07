@@ -75,7 +75,20 @@ for f in keys.enc store.key; do
   fi
 done
 
-# 6. Is Fane awake?
+# 6. The web app on 7840 must be served from the pinned checkout. `cadet app
+# start` or `restart` from the installed CLI (Fane itself has done it) serves
+# the stock UI instead: no Tasks screen.
+APP_PORT="${APP_PORT:-7840}"
+app_pid="$(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null | head -1)"
+if [ -z "$app_pid" ]; then
+  echo "Web app:         not running (start it from the checkout: CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart)"
+elif ps -o command= -p "$app_pid" | grep -qF "$PROD_DIR/cli/"; then
+  echo "Web app:         served from the checkout (Tasks screen available)"
+else
+  problem "the web app on $APP_PORT is the stock one, without the Tasks screen. Fix: cd $PROD_DIR && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart"
+fi
+
+# 7. Is Fane awake?
 if [ -f "$FANE_DIR/gateway.pid" ] && kill -0 "$(cat "$FANE_DIR/gateway.pid")" 2>/dev/null; then
   echo "Fane:            awake"
 else
