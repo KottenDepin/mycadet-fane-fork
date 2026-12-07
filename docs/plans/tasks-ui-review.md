@@ -177,4 +177,4 @@ Possible fit for us, kept simpler:
     - Tasks linked to an email: abandoning takes the email out of the actions. See task-ai-integration.md §3b.
     - Built 2026-12-06 (sandbox): Cancel from the row "…" menu and the card, Cancelled group in Completed, not counted in "Done yesterday". The mail move is still to do (Fane side).
 23. **Someday shows instead of the priority** on rows and board cards (user, 2026-12-06): Someday is out of priority management. The priority stays saved and shows again when the task leaves Someday. Built 2026-12-06.
-24. **In the Outline, the unfiled tasks are titled Inbox** (user, 2026-12-06), not "No project". Rows and the card still say "No project"; the assistant's outline (`views.ts`) still says "No project" too.
+24. **In the Outline, the unfiled tasks are titled Inbox** (user, 2026-12-06), not "No project". Rows and the card still say "No project"; the assistant's outline (`views.ts`) still says "No project" too. Decided 2026-12-07: leave the assistant's lists and brief as they are. Tasks without a duration count as 0 in Next 7 days and show as "+N without duration" (user, 2026-12-07).
