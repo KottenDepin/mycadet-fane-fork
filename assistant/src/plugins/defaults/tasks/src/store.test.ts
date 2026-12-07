@@ -885,4 +885,80 @@ describe("no project", () => {
       expect(getTaskDetail(created[0]!.id, opts).project.isInbox).toBe(1);
     }
   });
+  test("cancelling a repeating task with its subtasks keeps them on the next occurrence", () => {
+    const opts = setup();
+    const { created, allIds } = createTasks(
+      {
+        tasks: [
+          {
+            title: "Weekly",
+            doOn: "2026-12-01",
+            recurrence: "FREQ=WEEKLY",
+            subtasks: [{ title: "s1" }, { title: "s2" }, { title: "dropped" }],
+          },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const dropped = allIds.find(
+      (id) => getTaskDetail(id, opts).task.title === "dropped",
+    )!;
+    // Dropped by hand before the close: it does not come back.
+    completeTasks({ ids: [dropped], action: "cancel" }, assistant, opts);
+    const result = completeTasks(
+      { ids: [created[0]!.id], action: "cancel", cascade: true },
+      assistant,
+      opts,
+    );
+    const next = result.createdInstances[0]!;
+    expect(next.doOn).toBe("2026-12-08");
+    const detail = getTaskDetail(next.id, opts);
+    expect(
+      detail.subtree.map((d) => `${d.task.title}:${d.task.status}`),
+    ).toEqual(["s1:todo", "s2:todo"]);
+  });
+
+  test("a restored subtask whose parent is still deleted comes back at the top level", () => {
+    const opts = setup();
+    const { created, allIds } = createTasks(
+      { tasks: [{ title: "Parent", subtasks: [{ title: "Kid" }] }] },
+      assistant,
+      opts,
+    );
+    const kid = allIds.find((id) => id !== created[0]!.id)!;
+    deleteTasks({ ids: [kid] }, assistant, opts);
+    opts.clock = { ...opts.clock, now: opts.clock!.now! + 1000 };
+    deleteTasks({ ids: [created[0]!.id] }, assistant, opts);
+    restoreTask(kid, assistant, opts);
+    expect(getTaskDetail(kid, opts).task.parentId).toBeNull();
+    const outline = listView({ view: "outline" }, opts);
+    expect(
+      outline.groups.flatMap((g) => g.items).map((i) => i.task.title),
+    ).toContain("Kid");
+  });
+
+  test("a restored task never shares a sort key with a sibling", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "one" }, { title: "two" }] },
+      assistant,
+      opts,
+    );
+    deleteTasks({ ids: [created[1]!.id] }, assistant, opts);
+    const { created: later } = createTasks(
+      { tasks: [{ title: "three" }, { title: "four" }] },
+      assistant,
+      opts,
+    );
+    // "three" took the key the deleted "two" still holds.
+    expect(later[0]!.sortKey).toBe(created[1]!.sortKey);
+    restoreTask(created[1]!.id, assistant, opts);
+    const keys = [created[0]!, later[0]!, created[1]!, later[1]!].map(
+      (t) => getTaskDetail(t.id, opts).task.sortKey,
+    );
+    expect(new Set(keys).size).toBe(4);
+    // It sits right after the sibling that took its place.
+    expect(keys[2]! > keys[1]! && keys[2]! < keys[3]!).toBe(true);
+  });
 });

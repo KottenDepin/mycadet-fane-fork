@@ -87,6 +87,7 @@ import taskProgressNudgePostToolUse, {
 import taskProgressNudgePkg from "./task-progress-nudge/package.json" with { type: "json" };
 import tasksConversationDeleted from "./tasks/hooks/conversation-deleted.js";
 import tasksInit from "./tasks/hooks/init.js";
+import tasksPostToolUse from "./tasks/hooks/post-tool-use.js";
 import tasksShutdown from "./tasks/hooks/shutdown.js";
 import tasksUserPromptSubmit from "./tasks/hooks/user-prompt-submit.js";
 import tasksPkg from "./tasks/package.json" with { type: "json" };
@@ -456,7 +457,8 @@ export const defaultToolResultTruncatePlugin: Plugin = {
  * `runtime/routes/index.ts`. Data lives in the plugin-owned `tasks.sqlite`.
  * Hooks: `init` opens it and purges tasks deleted more than 30 days ago;
  * `shutdown` closes it; `conversation-deleted` clears tasks' link to the
- * deleted conversation.
+ * deleted conversation; `post-tool-use` tells the model to load the `tasks`
+ * skill when it calls a `todo_*` tool too early.
  */
 const defaultTasksPlugin: Plugin = {
   manifest: {
@@ -468,6 +470,7 @@ const defaultTasksPlugin: Plugin = {
     shutdown: tasksShutdown,
     "conversation-deleted": tasksConversationDeleted,
     "user-prompt-submit": tasksUserPromptSubmit,
+    "post-tool-use": tasksPostToolUse,
   },
 };
 

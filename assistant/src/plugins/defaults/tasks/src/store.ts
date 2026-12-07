@@ -1511,7 +1511,17 @@ function nextOccurrenceFor(
   return null;
 }
 
-function rollSeries(ctx: Ctx, task: TaskRow, actor: TodoActor): TaskRow | null {
+function rollSeries(
+  ctx: Ctx,
+  task: TaskRow,
+  actor: TodoActor,
+  /**
+   * Subtasks the guardian had dropped before this close (cancelled earlier):
+   * the next occurrence does not get them back. Subtasks cancelled by the
+   * close itself (a cascade) are not in it, so they come back.
+   */
+  droppedSubtaskIds: ReadonlySet<string> = new Set(),
+): TaskRow | null {
   const series = seriesRow(ctx, task.seriesId);
   if (!isSeriesActive(series)) {
     return null;
@@ -1566,7 +1576,7 @@ function rollSeries(ctx: Ctx, task: TaskRow, actor: TodoActor): TaskRow | null {
   const copyChildren = (fromParent: string, toParent: string) => {
     let prev: string | null = null;
     for (const child of childrenOf(ctx, fromParent)) {
-      if (child.status === "cancelled") {
+      if (droppedSubtaskIds.has(child.id)) {
         continue;
       }
       prev = keyBetween(prev, null);
@@ -1695,9 +1705,14 @@ export function completeTasks(
         result.changed.push(task);
         continue;
       }
-      const openBelow = subtreeOf(ctx, task.id).filter((d) =>
-        isOpenStatus(d.task.status),
-      ).length;
+      const below = subtreeOf(ctx, task.id);
+      const openBelow = below.filter((d) => isOpenStatus(d.task.status)).length;
+      // Read before the cascade below marks more of them cancelled.
+      const droppedBefore = new Set(
+        below
+          .filter((d) => d.task.status === "cancelled")
+          .map((d) => d.task.id),
+      );
       if (openBelow > 0 && !cascade) {
         throw new TodoInputError(
           `"${task.title}" has ${openBelow} open subtask(s). Close them first, or confirm with the guardian and call again with cascade: true to close them all.`,
@@ -1737,7 +1752,7 @@ export function completeTasks(
       }
       const done = taskRow(ctx, task.id);
       result.changed.push(done);
-      const instance = rollSeries(ctx, done, actor);
+      const instance = rollSeries(ctx, done, actor, droppedBefore);
       if (instance) {
         result.createdInstances.push(instance);
       }
@@ -2166,6 +2181,66 @@ export function restoreTask(
       .set({ deletedAt: null, updatedAt: ctx.clock.now })
       .where(inArray(todoTasks.id, ids))
       .run();
+    // A task whose parent is still deleted (or was purged) would be live but
+    // unreachable in the outline: it comes back at the top of its project.
+    if (task.parentId) {
+      const parent = ctx.db
+        .select({ deletedAt: todoTasks.deletedAt })
+        .from(todoTasks)
+        .where(eq(todoTasks.id, task.parentId))
+        .get();
+      if (!parent || parent.deletedAt !== null) {
+        ctx.db
+          .update(todoTasks)
+          .set({
+            parentId: null,
+            sortKey: keyBetween(
+              lastSiblingKey(ctx, task.projectId, null),
+              null,
+            ),
+          })
+          .where(eq(todoTasks.id, task.id))
+          .run();
+      }
+    }
+    // New keys ignore deleted tasks, so a sibling created meanwhile can hold
+    // a restored task's key: move the restored one just after it.
+    for (const restoredId of ids) {
+      const row = taskRow(ctx, restoredId);
+      const twin = ctx.db
+        .select({ id: todoTasks.id })
+        .from(todoTasks)
+        .where(
+          and(
+            eq(todoTasks.projectId, row.projectId),
+            row.parentId === null
+              ? isNull(todoTasks.parentId)
+              : eq(todoTasks.parentId, row.parentId),
+            isNull(todoTasks.deletedAt),
+            eq(todoTasks.sortKey, row.sortKey),
+            sql`${todoTasks.id} != ${row.id}`,
+          ),
+        )
+        .get();
+      if (twin) {
+        ctx.db
+          .update(todoTasks)
+          .set({
+            sortKey: keyBetween(
+              row.sortKey,
+              nextKeyAfter(
+                ctx,
+                row.projectId,
+                row.parentId,
+                row.sortKey,
+                row.id,
+              ),
+            ),
+          })
+          .where(eq(todoTasks.id, row.id))
+          .run();
+      }
+    }
     recordEvent(ctx, actor, "restored", {
       taskId: task.id,
       seriesId: task.seriesId,
