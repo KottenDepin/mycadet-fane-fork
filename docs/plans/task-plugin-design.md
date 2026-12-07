@@ -1450,3 +1450,129 @@ Loose`, so the web view hand-writes its types (`types.ts`, 341 lines) and
 2. "Recently deleted" list and assistant restore; link search.
 3. Import, and the second backup folder.
 4. Typed replies and route tests, before the next Cadet release merge.
+
+---
+
+## 12. Fork merge audit and easier Cadet updates (2026-12-07)
+
+Audit of how `Fane-Work-tasks` sits on Cadet, with a trial merge of the
+newest upstream code. Complements §8c; nothing here changes its rules.
+
+### 12.1 State of the merge
+
+- **The v0.14.1 merge is clean.** Against the `v0.14.1` tag the branch adds
+  116 files and changes 13 existing ones. Eleven are the touch points
+  listed in §8c: 78 lines added, 1 removed, almost all pure additions. The
+  list in §8c is accurate.
+- **One cherry-pick outside Tasks.** `855fa00c83` (upstream #1318, the
+  Google token fix) changes two `credential-executor` files and adds a
+  test. It is already on upstream `main`, so it disappears into the next
+  release merge.
+- **What CI sees is 9 commits old.** The push workflow and the daily
+  release watch both read `origin/Fane-Work-tasks`, which is still at
+  `855fa00c83`. The store v2 work is not covered until the branch is pushed.
+
+### 12.2 Preview: trial merge of upstream `main` (`6d85bf9318`)
+
+Done in a throwaway worktree, then removed. Upstream has changed 1,924
+files since v0.14.1.
+
+| Step         | Result                                                                                                                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Merge        | 1 conflict, not in a Tasks file: `assistant/src/app-store-dir-names.test.ts`, deleted on `main` and changed on the release branch. Resolved by taking the deletion.                        |
+| Touch points | Upstream changed 2 of the 11 (`api/index.ts`, `runtime/routes/index.ts`); both merged automatically.                                                                                       |
+| Type checks  | Pass (assistant and web).                                                                                                                                                                  |
+| Tests        | Pass (58 assistant, 33 web).                                                                                                                                                               |
+| Lint         | **Fails.** The `co-located-tests` rule now flags 9 Tasks test files: `tools`, `upgrade` and `utils` in the plugin; six in `domains/tasks` whose subject sits in `components/` or `utils/`. |
+
+So far the next release needs only small Tasks work: moving or renaming
+these test files. It can be done now, on v0.14.1.
+
+### 12.3 What would make updates easier
+
+1. **Fix the 9 test locations now** (12.2), so the next release merge is
+   clean on day one.
+2. **Preview upstream before the release, not on release day.** The watch
+   workflow only tries `vX.Y.Z` tags. Add a weekly, non-blocking run against
+   the newest `-dev` tag (upstream publishes them daily), so lint-rule
+   changes like the one above are seen a week or more ahead.
+3. **Funnel Cadet internals through one file.** The plugin imports 16
+   internal Cadet modules from 9 files (routes, auth policy, OAuth, config,
+   event hub, logger, layout). Re-export them from one
+   `src/cadet.ts` so an upstream refactor is fixed in one place. Only one
+   of the 16 changed between v0.14.1 and today's `main`, so this is
+   insurance, not an urgent fix. The web view is in better shape: 13 shared modules, mostly hooks and components.
+4. **Script the Fane update.** §6 of `try-tasks.md` is five manual steps
+   with three known traps. A `scripts/fane-deploy.sh <commit>` should:
+   refuse an unpushed commit; copy `tasks.sqlite` aside; move the pinned
+   checkout; `bun install`; sleep and wake; restart the app from the
+   checkout; then verify that `GET todo/settings` answers and the Discord
+   key links are intact. On a release change it also creates the new
+   `runtime/<version>-tasks-fork` entry.
+5. **Guard against the silent revert.** Cadet runs the newest entry in
+   `runtime/` by modification time, so `cadet upgrade` quietly drops Tasks.
+   Add a `scripts/fane-status.sh` that says which runtime Fane is on and
+   whether it is the fork, and run it at the end of the deploy script and
+   in Fane's morning brief.
+6. **Add a v2 store fixture when v2 ships.** §8c asks for one frozen
+   fixture per released schema version; only `tasks-v1.sql` exists. Capture
+   `tasks-v2.sql` the day v2 reaches Fane.
+7. **Turn on `git rerere`** in the clone, so a conflict resolved once in a
+   trial merge is replayed in the real one.
+8. **Longer term: shrink the seam upstream.** Seven of the 11 touch points
+   exist because a default plugin cannot declare its own routes, event
+   type, web route, menu entry and i18n namespace. A small upstream change
+   letting default plugins register those would cut the seam to one or two
+   files. Worth proposing once Tasks is stable; until then the seam costs
+   little (2 of 11 files touched by upstream in this window, no conflict).
+
+---
+
+## 13. Backlog from the 2026-12-07 audits (to do later, with Opus)
+
+Logged by the owner's request. Each item points at the section that
+explains it. Work on `Fane-Work-tasks`; run `scripts/check-tasks-plugin.sh`
+(must end "OK") after each group; do not deploy to Fane or push without the
+owner's go.
+
+**Group 1: Tasks fixes (§11)**
+
+- [ ] A1b: a `todo_*` call before `skill_load tasks` explains what to do,
+      or loads the skill (§11.3).
+- [ ] B1: cancelling a repeating task keeps its subtasks on the next
+      occurrence; decide whether cancel rolls the series (§11.1).
+- [ ] B2: a restored subtask whose parent is deleted moves to the top level
+      (§11.1).
+- [ ] B3: a restored task gets a fresh sort key when its old one is taken
+      (§11.1).
+- [ ] One regression test per bug above.
+
+**Group 2: Tasks data safety and search (§11.2, §11.3)**
+
+- [ ] "Recently deleted" list in the Tasks view, and a restore action for
+      the assistant.
+- [ ] Search matches link `external_id`, `thread_id` and `url`; then drop
+      the `Source: gmail:<id>` notes workaround from Fane's skills.
+- [ ] Import of the JSON export.
+- [ ] Optional second backup folder.
+- [ ] Purge and event trimming run from the backup timer.
+- [ ] Cascaded closes record a history event.
+
+**Group 3: easier Cadet updates (§12.3)**
+
+- [ ] Move the 9 test files next to their subjects (§12.2).
+- [ ] Weekly, non-blocking watch run against the newest `-dev` tag.
+- [ ] `scripts/fane-deploy.sh <commit>` and `scripts/fane-status.sh`.
+- [ ] Re-export Cadet internals from one `src/cadet.ts`.
+- [ ] `tasks-v2.sql` fixture the day store v2 reaches Fane.
+- [ ] `git rerere` on in the clone.
+
+**Group 4: before the next release merge (§11.4)**
+
+- [ ] Typed reply schemas for the views and task detail routes, then the
+      rest; remove the last web lint warning.
+- [ ] Route tests for the write endpoints and the disabled-plugin answer.
+
+**Not scheduled:** sort-key re-spacing, SQL filtering of old done tasks,
+optimistic updates in the web view (§11.5); proposing a smaller seam
+upstream (§12.3, item 8).
