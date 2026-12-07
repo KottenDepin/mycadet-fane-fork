@@ -1364,3 +1364,89 @@ merged into `Fane-Work-tasks`. What keeps that safe:
     rest of T4b, will be discussed once the task-management MVP is running.
 15. **Q15 — Hours below project level. Decided:** hours per project for now;
     per-label or per-task hours can come later.
+
+---
+
+## 11. Audit and improvements (2026-12-07)
+
+Audit of `Fane-Work-tasks` at `9ced4f3162`: the plugin
+(`assistant/src/plugins/defaults/tasks`), its routes and the web view
+(`clients/web/src/domains/tasks`). `scripts/check-tasks-plugin.sh` ends
+"OK" (58 assistant tests, 33 web tests, 1 allowed web lint warning). The
+three bugs below were reproduced with a throwaway test against an in-memory
+store; no code was changed.
+
+### 11.1 Bugs found
+
+| #   | Problem                                                                                                                                                                                                                                                           | Where                           | Suggested fix                                                                                                         |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| B1  | **Cancelling one occurrence of a repeating task loses its subtasks for good.** The cascade marks the subtasks cancelled, then the next occurrence copies every subtask except the cancelled ones, so it is created empty. Completing works (subtasks are copied). | `completeTasks`, `rollSeries`   | Decide which subtasks to copy before the cascade runs. Also decide whether cancel should roll the series at all (T5). |
+| B2  | **A restored subtask can be orphaned.** Delete a subtask, then its parent, then undo the first delete: the subtask is live under a deleted parent. It shows in Inbox and search but not in the Outline.                                                           | `restoreTask`                   | On restore, move the task to the top level of its project when its parent is deleted or gone.                         |
+| B3  | **Two siblings can share a sort key.** New keys ignore deleted tasks, so a task added after a delete can take the deleted task's key; restoring then gives two siblings the same key. Their order is undefined and nothing can be placed between them.            | `lastSiblingKey`, `restoreTask` | Give a restored task a fresh key when its old one is taken.                                                           |
+
+### 11.2 Data safety
+
+- **No way back in after export.** `GET todo/export` writes the whole store
+  as JSON "so a later import can read it", but there is no import. Add one,
+  or document restore as "copy a `backups/tasks-YYYY-MM-DD.sqlite` file
+  back with the assistant asleep".
+- **Backups sit next to the store.** The seven daily copies and the
+  `.before-vN.bak` file live in the same folder as `tasks.sqlite`, so they
+  do not cover a lost disk or a deleted workspace. Add an optional second
+  backup folder setting.
+- **Deleted tasks are not reachable for 30 days as promised.** The Tasks
+  view only offers Undo in the toast shown right after a delete, and
+  `todo_delete` tells the assistant "restorable from the Tasks view for 30
+  days". Add a "Recently deleted" list (a `deleted` view plus the existing
+  restore route) and a restore action for the assistant.
+- **History grows without limit.** `todo_events` is never trimmed, and the
+  30-day purge of deleted tasks runs only at assistant start. Run the purge
+  from the 6-hour backup timer and trim events of purged tasks there.
+
+### 11.3 Assistant integration
+
+- **A1b is still not built.** Calling a `todo_*` tool before
+  `skill_load tasks` still answers "Unknown tool" (the cause of the lost
+  Discord task on 2026-12-07). This is the highest-value fix for Fane.
+- **Search does not look at links.** `todo_list view=search` matches titles
+  and notes only, which is why mail-born tasks carry `Source: gmail:<id>`
+  in their notes. Search link `external_id`, `thread_id` and `url` too,
+  then drop the notes workaround from Fane's skills.
+- **Cascaded closes leave no history.** Subtasks closed by `cascade: true`
+  get no event, so a task's history cannot say who closed it.
+
+### 11.4 Staying in step with Cadet
+
+- **Replies are untyped.** Almost every route declares `responseBody:
+Loose`, so the web view hand-writes its types (`types.ts`, 341 lines) and
+  a store change cannot fail the web build. This is the remaining web lint
+  warning, and it is the gap decision Q2 was meant to close. Declare reply
+  schemas route by route, starting with the views and task detail.
+- **Thin tests on the widest surfaces.** `routes.ts` (1,120 lines) has 175
+  lines of tests, and the two largest web files (`task-detail-panel.tsx`,
+  `tasks-page.tsx`) have none of their own. Add route tests for the write
+  endpoints and the disabled-plugin answer first, since those are what a
+  Cadet release is most likely to break.
+- **CI runs only on push.** The check script is the real gate; run it in
+  the fork's daily release-watch workflow against the newest Cadet tag so a
+  breaking release is seen before the merge.
+
+### 11.5 Scale (not urgent)
+
+- **Sort keys grow by one character every five appends** (measured: 100
+  characters after 500 tasks added at the end of one list, 400 after
+  2,000). Inbox and long-lived projects are append-mostly. Re-space a
+  list's keys when one passes about 30 characters.
+- **Every view loads every live task**, done ones included, and the glance
+  runs four views per cued turn. Fine for years of personal use; when it
+  shows, filter done tasks older than the view needs in SQL.
+- **The web view has no optimistic updates.** Each edit waits for the
+  reply and a refetch. Not noticeable locally; it will be on the iPhone
+  view (T2m) over a slow link.
+
+### 11.6 Suggested order
+
+1. A1b (skill-load hint), then B1 to B3 with a regression test each.
+2. "Recently deleted" list and assistant restore; link search.
+3. Import, and the second backup folder.
+4. Typed replies and route tests, before the next Cadet release merge.
