@@ -7,7 +7,7 @@ import {
   reorderMove,
 } from "@/domains/tasks/utils/outline-ops";
 
-import { makeSummary } from "./tasks-test-fixtures";
+import { makeSummary } from "@/domains/tasks/tasks-test-fixtures";
 
 // A
 //   A1

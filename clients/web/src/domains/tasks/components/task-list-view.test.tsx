@@ -5,7 +5,7 @@ import { TaskActionsProvider } from "@/domains/tasks/components/task-actions";
 import { TaskListView } from "@/domains/tasks/components/task-list-view";
 import { addDays, relativeDay } from "@/domains/tasks/utils/dates";
 
-import { makeSummary } from "./tasks-test-fixtures";
+import { makeSummary } from "@/domains/tasks/tasks-test-fixtures";
 
 afterEach(cleanup);
 
