@@ -57,7 +57,9 @@ Tasks follows Cadet **releases** (`vX.Y.Z` tags), not upstream `main`, so the
 branch matches the `cadet` version you run. Every day the
 `Tasks vs new Cadet release` workflow (on the fork's `main`) trial-merges the
 newest release into a throwaway copy of this branch and runs the check below;
-a red run means the next upgrade needs Tasks work first.
+a red run means the next upgrade needs Tasks work first. On Mondays the same
+workflow previews the next release by trying the newest pre-release (`-dev`)
+tag, so that work can be done before release day.
 
 To take a release (on Fane-Work-tasks):
 
@@ -100,7 +102,17 @@ copy, so edits here never reach Fane by accident:
 - Backup taken before the switch (Fane stopped):
   `~/.local/share/cadet/backups/Fane-Cadet-pre-tasks-fork-2026-12-06.tar.gz`.
 
-Update Fane to a newer pushed commit:
+Update Fane to a newer pushed commit, from your own terminal:
+
+```bash
+scripts/fane-deploy.sh <commit>        # shows the plan, changes nothing
+scripts/fane-deploy.sh <commit> --go   # backs up tasks.sqlite, moves the checkout, restarts, checks
+scripts/fane-status.sh                 # any time: is Fane still on the fork?
+```
+
+The script refuses a commit that is not on GitHub, and asks for
+`--allow-schema-upgrade` when the commit upgrades the Tasks store. The same
+steps by hand:
 
 ```bash
 cd ~/Developer/VSCode/cadet-fane-prod

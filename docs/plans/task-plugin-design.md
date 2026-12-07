@@ -1537,15 +1537,15 @@ owner's go.
 
 **Group 1: Tasks fixes (§11)**
 
-- [ ] A1b: a `todo_*` call before `skill_load tasks` explains what to do,
+- [x] A1b: a `todo_*` call before `skill_load tasks` explains what to do,
       or loads the skill (§11.3).
-- [ ] B1: cancelling a repeating task keeps its subtasks on the next
+- [x] B1: cancelling a repeating task keeps its subtasks on the next
       occurrence; decide whether cancel rolls the series (§11.1).
-- [ ] B2: a restored subtask whose parent is deleted moves to the top level
+- [x] B2: a restored subtask whose parent is deleted moves to the top level
       (§11.1).
-- [ ] B3: a restored task gets a fresh sort key when its old one is taken
+- [x] B3: a restored task gets a fresh sort key when its old one is taken
       (§11.1).
-- [ ] One regression test per bug above.
+- [x] One regression test per bug above.
 
 **Group 2: Tasks data safety and search (§11.2, §11.3)**
 
@@ -1560,18 +1560,33 @@ owner's go.
 
 **Group 3: easier Cadet updates (§12.3)**
 
-- [ ] Move the 9 test files next to their subjects (§12.2).
-- [ ] Weekly, non-blocking watch run against the newest `-dev` tag.
-- [ ] `scripts/fane-deploy.sh <commit>` and `scripts/fane-status.sh`.
-- [ ] Re-export Cadet internals from one `src/cadet.ts`.
+- [x] Move the 9 test files next to their subjects (§12.2).
+- [x] Weekly, non-blocking watch run against the newest `-dev` tag.
+- [x] `scripts/fane-deploy.sh <commit>` and `scripts/fane-status.sh`.
+- [ ] ~~Re-export Cadet internals from one `src/cadet.ts`.~~ Dropped:
+      Cadet's own `no-re-exports` lint rule forbids such a file.
 - [ ] `tasks-v2.sql` fixture the day store v2 reaches Fane.
-- [ ] `git rerere` on in the clone.
+- [x] `git rerere` on in the clone.
 
 **Group 4: before the next release merge (§11.4)**
 
 - [ ] Typed reply schemas for the views and task detail routes, then the
       rest; remove the last web lint warning.
 - [ ] Route tests for the write endpoints and the disabled-plugin answer.
+
+**Done 2026-12-07** (commits `d4fc32af83`, `8e904bc1a0` and the one after;
+`main` `4045bbeafc` for the watch workflow; none pushed):
+
+- A1b is a `post-tool-use` hook of the plugin (`hooks/post-tool-use.ts`): it
+  adds "load the tasks skill, then retry" to the Unknown tool error. One
+  more line in `plugins/defaults/index.ts`; no other Cadet file changed.
+- B1: cancel still moves a repeating task to its next occurrence (owner to
+  confirm that is wanted); the next occurrence now keeps its subtasks.
+- With these changes, merging the newest Cadet pre-release
+  (`v0.14.1-dev.202612071128`) into the branch passes
+  `scripts/check-tasks-plugin.sh` ("OK").
+- `scripts/fane-deploy.sh` has only been run in plan mode. Its first real
+  run is the next Fane update.
 
 **Not scheduled:** sort-key re-spacing, SQL filtering of old done tasks,
 optimistic updates in the web view (§11.5); proposing a smaller seam
