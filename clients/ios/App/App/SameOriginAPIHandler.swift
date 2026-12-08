@@ -43,11 +43,18 @@ final class SameOriginAPIHandler: NSObject, WKURLSchemeHandler {
     /// open with nothing delivered until the connection closes. The shared
     /// session can't take a delegate after creation, so the handler owns
     /// one built on the injected session's configuration; a `nil` queue
-    /// serializes the delegate callbacks.
-    init(wrapping: WKURLSchemeHandler, base: URL?, session: URLSession = .shared) {
+    /// serializes the delegate callbacks. The caller supplies the configured
+    /// self-hosted origin (the app target reads it — this file compiles
+    /// host-less in the test bundle without it).
+    init(
+        wrapping: WKURLSchemeHandler,
+        base: URL?,
+        configuredURL: URL? = nil,
+        session: URLSession = .shared
+    ) {
         self.wrapped = wrapping
         self.base = base
-        self.forwardDelegate = ForwardDelegate()
+        self.forwardDelegate = ForwardDelegate(configuredURL: configuredURL)
         self.session = URLSession(
             configuration: session.configuration,
             delegate: forwardDelegate,
@@ -104,6 +111,32 @@ final class SameOriginAPIHandler: NSObject, WKURLSchemeHandler {
         path.hasPrefix("/v1")
             || path.hasPrefix("/web/")
             || path.hasPrefix("/assistant/assets/")
+    }
+
+    /// The resolution probe's locally composed answer, or `nil` when the
+    /// forward should stand. The baked cloud base serves the local-bundle
+    /// boot, and the cloud's auth verdict is not the shell's truth: the
+    /// cloud URL is not the user's selected origin until they log in, so a
+    /// fresh device (no configured self-hosted origin) has a null choice —
+    /// the resolution union's `empty` arm, not a pairing problem. A logged
+    /// -in cloud session's resolution (ready/selection) never 401s and
+    /// passes through; a configured origin's boot doesn't route here at
+    /// all (the webview loads that origin as a network URL). The caller
+    /// supplies the configured origin so this stays Foundation-only (the
+    /// host-less test bundle compiles this file without the app target).
+    static func composedResolutionAnswer(
+        requestURL: URL?,
+        statusCode: Int,
+        configuredURL: URL?
+    ) -> Data? {
+        guard statusCode == 401,
+            configuredURL == nil,
+            let url = requestURL,
+            url.path == "/v1/assistant"
+        else {
+            return nil
+        }
+        return Data("{\"status\":\"empty\"}".utf8)
     }
 
     /// Persist the response's cookies against the TARGET origin — the jar
@@ -242,6 +275,11 @@ private final class ForwardDelegate: NSObject, URLSessionDataDelegate {
     }
 
     private var forwards: [ObjectIdentifier: Forward] = [:]
+    private let configuredURL: URL?
+
+    init(configuredURL: URL?) {
+        self.configuredURL = configuredURL
+    }
 
     func start(_ dataTask: URLSessionDataTask, schemeTask: WKURLSchemeTask, target: URL) {
         forwards[ObjectIdentifier(dataTask)] = Forward(
@@ -278,6 +316,24 @@ private final class ForwardDelegate: NSObject, URLSessionDataDelegate {
             }
             if let http = response as? HTTPURLResponse {
                 SameOriginAPIHandler.storeCookies(from: http, for: forward.target)
+                if let body = SameOriginAPIHandler.composedResolutionAnswer(
+                    requestURL: original,
+                    statusCode: http.statusCode,
+                    configuredURL: self.configuredURL
+                ) {
+                    let answer = HTTPURLResponse(
+                        url: original,
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: ["Content-Type": "application/json"]
+                    )
+                    forward.schemeTask.didReceive(answer ?? response)
+                    forward.schemeTask.didReceive(body)
+                    forward.schemeTask.didFinish()
+                    self.forwards.removeValue(forKey: ObjectIdentifier(dataTask))
+                    completionHandler(.cancel)
+                    return
+                }
             }
             // Report against the URL the page asked for, not the forwarded
             // one — the web layer validates same-origin responses.

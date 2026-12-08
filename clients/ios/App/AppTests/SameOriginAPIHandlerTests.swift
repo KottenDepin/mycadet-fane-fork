@@ -102,6 +102,53 @@ final class SameOriginAPIHandlerTests: XCTestCase {
         )
     }
 
+    // ── composedResolutionAnswer — the fresh-device composition ────────────
+
+    func testComposesEmptyForAnUnconfiguredFreshDevice() throws {
+        let probe = URL(string: "http://cloud.example/v1/assistant")!
+        let answer = try XCTUnwrap(
+            SameOriginAPIHandler.composedResolutionAnswer(
+                requestURL: probe,
+                statusCode: 401,
+                configuredURL: nil
+            )
+        )
+        XCTAssertEqual(String(data: answer, encoding: .utf8), "{\"status\":\"empty\"}")
+    }
+
+    func testForwardsStandingWhenTheCloudSessionOwnsTheVerdict() throws {
+        let probe = URL(string: "http://cloud.example/v1/assistant")!
+        let configured = URL(string: "https://mac.local:7840")!
+        XCTAssertNil(
+            SameOriginAPIHandler.composedResolutionAnswer(
+                requestURL: probe,
+                statusCode: 200,
+                configuredURL: nil
+            )
+        )
+        XCTAssertNil(
+            SameOriginAPIHandler.composedResolutionAnswer(
+                requestURL: probe,
+                statusCode: 401,
+                configuredURL: configured
+            )
+        )
+        XCTAssertNil(
+            SameOriginAPIHandler.composedResolutionAnswer(
+                requestURL: URL(string: "http://cloud.example/v1/assistants/")!,
+                statusCode: 401,
+                configuredURL: nil
+            )
+        )
+        XCTAssertNil(
+            SameOriginAPIHandler.composedResolutionAnswer(
+                requestURL: URL(string: "http://cloud.example/v1/assistant/abc/")!,
+                statusCode: 401,
+                configuredURL: nil
+            )
+        )
+    }
+
     // ── storeCookies — the Set-Cookie persistence arm ──────────────────────
 
     func testStoresResponseCookiesAgainstTheTargetOrigin() throws {
