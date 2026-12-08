@@ -12,7 +12,6 @@
  * doctor panel is the precedent).
  */
 
-import { isDevVersion } from "@mycadet/shared";
 import { z } from "zod";
 
 import { toErrorObject } from "@app/utils/api-errors";
@@ -246,35 +245,21 @@ export async function fetchRuntimeVersion(
   return detail.assistant?.version ?? detail.current_release_version ?? null;
 }
 
-export async function fetchReleases(dev: boolean): Promise<ReleaseListItem[]> {
-  const query = dev ? "?channel=preview&limit=100" : "?channel=stable";
-  const result = await dial(
-    `/v1/releases/${query}`,
-    "Failed to load releases.",
-  );
+export async function fetchReleases(): Promise<ReleaseListItem[]> {
+  const result = await dial("/v1/releases/", "Failed to load releases.");
   if (!result.ok) {
     throw new Error(`The releases read failed (${result.status})`);
   }
   return z.array(ReleaseSchema).parse(result.data);
 }
 
-export function latestReleaseForRuntime(
+export function latestRelease(
   releases: ReleaseListItem[],
-  runtimeVersion: string,
 ): ReleaseListItem | undefined {
-  const dev = isDevVersion(runtimeVersion);
   let latest: { release: ReleaseListItem; version: ParsedSemver } | undefined;
   for (const release of releases) {
     const version = parseSemver(release.version);
-    if (
-      !version ||
-      (dev
-        ? !isDevVersion(release.version)
-        : version.pre !== null || release.is_stable === false)
-    ) {
-      continue;
-    }
-    if (!latest || compareParsed(version, latest.version) > 0) {
+    if (version && (!latest || compareParsed(version, latest.version) > 0)) {
       latest = { release, version };
     }
   }

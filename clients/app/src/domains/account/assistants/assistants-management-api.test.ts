@@ -4,7 +4,7 @@ import {
   createUpgrade,
   fetchReleases,
   fetchRuntimeVersion,
-  latestReleaseForRuntime,
+  latestRelease,
   restartAssistant,
 } from "./assistants-management-api";
 
@@ -27,10 +27,8 @@ test("reads the runtime version from self-hosted resolution and cloud detail", a
   }
 });
 
-test("selects the newest dev release and submits the exact version shown", async () => {
+test("selects the newest release returned by the backend and submits the exact version shown", async () => {
   const releases = [
-    { version: "0.15.0", is_stable: true },
-    { version: "0.15.1-staging.1", is_stable: false },
     { version: "0.14.2-dev.2", is_stable: false },
     { version: "0.14.2-dev.10", is_stable: false },
   ];
@@ -38,13 +36,10 @@ test("selects the newest dev release and submits the exact version shown", async
     .mockResolvedValueOnce(Response.json(releases))
     .mockResolvedValueOnce(Response.json({ ok: true }));
   try {
-    const rows = await fetchReleases(true);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/v1/releases/?channel=preview&limit=100",
-    );
-    const target = latestReleaseForRuntime(rows, "v0.14.2-dev.1")?.version;
+    const rows = await fetchReleases();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/v1/releases/");
+    const target = latestRelease(rows)?.version;
     expect(target).toBe("0.14.2-dev.10");
-    expect(latestReleaseForRuntime(rows, "0.14.1")?.version).toBe("0.15.0");
     if (!target) throw new Error("Missing dev release");
     await createUpgrade("a", target);
     expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(

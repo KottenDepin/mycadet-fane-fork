@@ -41,10 +41,7 @@ test("manages and returns to the assistant named in the URL", async () => {
       case "/v1/assistants/a-2/backups/":
         return Response.json({ backups: [] });
       case "/v1/releases/":
-        return Response.json([
-          { version: "0.14.2-dev.2" },
-          { version: "0.15.0" },
-        ]);
+        return Response.json([{ version: "0.14.2-dev.2" }]);
       default:
         return new Response(null, { status: 404 });
     }

@@ -1,4 +1,3 @@
-import { isDevVersion } from "@mycadet/shared";
 import { Loader2, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -8,7 +7,7 @@ import {
   type ReleaseListItem,
   fetchReleases,
   fetchRuntimeVersion,
-  latestReleaseForRuntime,
+  latestRelease,
   parseSemver,
 } from "@app/domains/account/assistants/assistants-management-api";
 import { useTranslation } from "@app/i18n";
@@ -75,13 +74,11 @@ export function AssistantUpgradesPanel({
     };
   }, [assistantId]);
 
-  const dev = runtimeVersion ? isDevVersion(runtimeVersion) : undefined;
   useEffect(() => {
-    if (dev === undefined) return;
     let cancelled = false;
     setReleases(null);
     setReleasesLoading(true);
-    void fetchReleases(dev)
+    void fetchReleases()
       .then((rows) => {
         if (!cancelled) setReleases(rows);
       })
@@ -94,7 +91,7 @@ export function AssistantUpgradesPanel({
     return () => {
       cancelled = true;
     };
-  }, [dev]);
+  }, []);
 
   // While an upgrade runs, poll the assistant's record until its release
   // version reaches the target, then report completion.
@@ -131,11 +128,8 @@ export function AssistantUpgradesPanel({
     return () => clearInterval(timer);
   }, [assistantId, isPollingUpgrade, t]);
 
-  const latestRelease =
-    releases && runtimeVersion
-      ? latestReleaseForRuntime(releases, runtimeVersion)
-      : undefined;
-  const latestVersion = latestRelease?.version ?? null;
+  const release = latestRelease(releases ?? []);
+  const latestVersion = release?.version ?? null;
 
   const target = latestVersion ? parseSemver(latestVersion) : null;
   const current = runtimeVersion ? parseSemver(runtimeVersion) : null;
@@ -215,9 +209,9 @@ export function AssistantUpgradesPanel({
                   <Loader2 className="h-3 w-3 animate-spin" />
                   {t("assistantUpgrades.loading")}
                 </span>
-              ) : latestRelease ? (
+              ) : release ? (
                 <span className="block min-w-0 break-all text-body-medium-lighter text-[var(--content-default)]">
-                  {releaseLabel(latestRelease, runtimeVersion)}
+                  {releaseLabel(release, runtimeVersion)}
                 </span>
               ) : (
                 t("assistantUpgrades.noReleases")
