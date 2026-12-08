@@ -181,6 +181,41 @@ describe("image-service dispatcher", () => {
     expect(openrouterErrorCalls).toEqual([err]);
     expect(mapped).toBe("openrouter-mapped");
   });
+
+  test("generateImage('local', ...) routes to the real local backend", async () => {
+    // The local backend has no module mock: the dispatch is proven by the
+    // REAL service answering through a swapped fetch.
+    const calls: Array<{ url: string; body: string }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: typeof input === "string" ? input : input.toString(),
+          body: String(init?.body ?? ""),
+        });
+        return Response.json({
+          images: [Buffer.from("png").toString("base64")],
+        });
+      },
+      { preconnect: () => {} },
+    );
+    try {
+      const localCreds: ImageGenCredentials = {
+        type: "local",
+        baseUrl: "http://127.0.0.1:7860",
+      };
+      const result = await generateImage("local", localCreds, request);
+
+      expect(geminiCalls).toHaveLength(0);
+      expect(openaiCalls).toHaveLength(0);
+      expect(openrouterCalls).toHaveLength(0);
+      expect(calls[0]!.url).toBe("http://127.0.0.1:7860/sdapi/v1/txt2img");
+      expect(result.images[0]!.dataBase64).toBeTruthy();
+      expect(mapImageGenError("local", new Error("boom"))).toContain("boom");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("providerForModel", () => {

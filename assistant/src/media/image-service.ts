@@ -2,6 +2,10 @@ import {
   generateImage as generateImageGemini,
   mapGeminiError,
 } from "./gemini-image-service.js";
+import {
+  generateImageLocal,
+  mapLocalImageGenError,
+} from "./local-image-service.js";
 import { generateImageOpenAI, mapOpenAIError } from "./openai-image-service.js";
 import {
   generateImageOpenRouter,
@@ -29,6 +33,8 @@ export function generateImage(
       return generateImageGemini(credentials, request);
     case "openrouter":
       return generateImageOpenRouter(credentials, request);
+    case "local":
+      return generateImageLocal(credentials, request);
     default: {
       const _exhaustive: never = provider;
       throw new Error(`Unknown image generation provider: ${_exhaustive}`);
@@ -50,6 +56,8 @@ export function mapImageGenError(
       return mapGeminiError(error);
     case "openrouter":
       return mapOpenRouterError(error);
+    case "local":
+      return mapLocalImageGenError(error);
     default: {
       const _exhaustive: never = provider;
       throw new Error(`Unknown image generation provider: ${_exhaustive}`);
