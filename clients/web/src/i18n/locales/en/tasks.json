@@ -63,7 +63,13 @@
     "addTask": "Add a task",
     "shortcuts": "Enter: new task · F2: rename · Space: done · Tab / Shift-Tab: indent · ⌘↑ ⌘↓: move · ⌘.: collapse · ⌘Enter: details",
     "allProjects": "All projects",
-    "projectToTask": "Turn into a task"
+    "projectToTask": "Turn into a task",
+    "indent": "Indent",
+    "outdent": "Outdent",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "renameAction": "Rename",
+    "addBelow": "Add a task below"
   },
   "board": {
     "empty": "No tasks",

@@ -1,4 +1,4 @@
-import { Ban, MoreHorizontal, Trash2 } from "lucide-react";
+import { Ban, type LucideIcon, MoreHorizontal, Trash2 } from "lucide-react";
 import { createContext, type ReactNode, useContext } from "react";
 
 import { useTranslation } from "@/i18n";
@@ -30,11 +30,27 @@ export function TaskActionsProvider({
   );
 }
 
+/** A view-specific entry placed above Cancel and Delete in a row's menu. */
+export interface TaskRowMenuExtra {
+  key: string;
+  label: string;
+  icon: LucideIcon;
+  onSelect: () => void;
+}
+
 /**
  * The "…" menu at the end of a task row: Cancel (open tasks only) and
- * Delete. Shown on hover or focus; nothing when no actions are provided.
+ * Delete. Shown on hover or focus (always on a touch screen); nothing when
+ * no actions are provided.
  */
-export function TaskRowMenu({ item }: { item: TaskSummary }) {
+export function TaskRowMenu({
+  item,
+  extra = [],
+}: {
+  item: TaskSummary;
+  /** Entries a view adds, such as the outline's moves on a touch screen. */
+  extra?: TaskRowMenuExtra[];
+}) {
   const { t } = useTranslation("tasks");
   const actions = useContext(TaskActionsContext);
   if (!actions || item.isPreview) {
@@ -50,7 +66,8 @@ export function TaskRowMenu({ item }: { item: TaskSummary }) {
           size="compact"
           iconOnly={<MoreHorizontal />}
           aria-label={t("row.actions", { title: task.title })}
-          className="opacity-0 focus-visible:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100"
+          // No hover on a touch screen: there the menu is always visible.
+          className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
         />
       </ActionMenu.Trigger>
       <ActionMenu.Content
@@ -58,6 +75,14 @@ export function TaskRowMenu({ item }: { item: TaskSummary }) {
         closeLabel={t("detail.close")}
         align="end"
       >
+        {extra.map((entry) => (
+          <ActionMenu.Item
+            key={entry.key}
+            icon={entry.icon}
+            label={entry.label}
+            onSelect={entry.onSelect}
+          />
+        ))}
         {open ? (
           <ActionMenu.Item
             icon={Ban}

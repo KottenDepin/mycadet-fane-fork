@@ -63,7 +63,13 @@
     "addTask": "Añadir una tarea",
     "shortcuts": "Intro: nueva tarea · F2: renombrar · Espacio: hecha · Tab / Mayús-Tab: sangría · ⌘↑ ⌘↓: mover · ⌘.: contraer · ⌘Intro: detalles",
     "allProjects": "Todos los proyectos",
-    "projectToTask": "Convertir en tarea"
+    "projectToTask": "Convertir en tarea",
+    "indent": "Aumentar sangría",
+    "outdent": "Reducir sangría",
+    "moveUp": "Subir",
+    "moveDown": "Bajar",
+    "renameAction": "Renombrar",
+    "addBelow": "Añadir una tarea debajo"
   },
   "board": {
     "empty": "Sin tareas",

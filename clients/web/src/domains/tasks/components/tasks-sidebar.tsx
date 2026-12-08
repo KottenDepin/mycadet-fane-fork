@@ -9,8 +9,10 @@ import {
   Sun,
 } from "lucide-react";
 
+import { useEffect, useRef } from "react";
+
 import { useTranslation } from "@/i18n";
-import { Button, PanelItem } from "@mycadet/design-library";
+import { Button, cn, PanelItem } from "@mycadet/design-library";
 
 export const TASK_SECTIONS = [
   "today",
@@ -42,12 +44,7 @@ export interface TasksSidebarProps {
  * every project as a tree; Boards show the lowest-level tasks by status;
  * Someday holds parked long-term ideas.
  */
-export function TasksSidebar({
-  section,
-  onNavigate,
-  onExport,
-  exporting = false,
-}: TasksSidebarProps) {
+function useSectionEntries() {
   const { t } = useTranslation("tasks");
   const entries = [
     { key: "today", label: t("nav.today"), icon: Sun },
@@ -62,6 +59,17 @@ export function TasksSidebar({
     label: t("nav.calendars"),
     icon: CalendarClock,
   } as const;
+  return { entries, settingsEntry };
+}
+
+export function TasksSidebar({
+  section,
+  onNavigate,
+  onExport,
+  exporting = false,
+}: TasksSidebarProps) {
+  const { t } = useTranslation("tasks");
+  const { entries, settingsEntry } = useSectionEntries();
 
   return (
     <nav aria-label={t("nav.label")} className="flex flex-col gap-1">
@@ -97,6 +105,64 @@ export function TasksSidebar({
           </Button>
         </div>
       ) : null}
+    </nav>
+  );
+}
+
+/**
+ * The same sections on a phone, where the rail does not fit: one row of
+ * pills that scrolls sideways, the current one scrolled into view. Calendars
+ * & hours sits at the end, as it does below the rail. Export stays on the
+ * desktop rail: a JSON download is not something to do from a phone.
+ */
+export function TasksMobileNav({
+  section,
+  onNavigate,
+}: Pick<TasksSidebarProps, "section" | "onNavigate">) {
+  const { t } = useTranslation("tasks");
+  const { entries, settingsEntry } = useSectionEntries();
+  const navRef = useRef<HTMLElement | null>(null);
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+  // Centre the current pill by scrolling the row itself: scrollIntoView
+  // would also scroll the page's own containers sideways.
+  useEffect(() => {
+    const nav = navRef.current;
+    const active = activeRef.current;
+    if (nav && active) {
+      const row = nav.getBoundingClientRect();
+      const pill = active.getBoundingClientRect();
+      nav.scrollLeft += pill.left - row.left - (row.width - pill.width) / 2;
+    }
+  }, [section]);
+
+  return (
+    <nav
+      ref={navRef}
+      aria-label={t("nav.label")}
+      className="flex shrink-0 gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none]"
+    >
+      {[...entries, settingsEntry].map((entry) => {
+        const active = section === entry.key;
+        const Icon = entry.icon;
+        return (
+          <button
+            key={entry.key}
+            ref={active ? activeRef : undefined}
+            type="button"
+            aria-current={active ? "page" : undefined}
+            onClick={() => onNavigate(entry.key)}
+            className={cn(
+              "flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-body-small-default whitespace-nowrap",
+              active
+                ? "border-[var(--border-active)] bg-[var(--surface-hover)] text-[var(--content-default)]"
+                : "border-[var(--border-default)] text-[var(--content-secondary)]",
+            )}
+          >
+            <Icon size={15} aria-hidden />
+            {entry.label}
+          </button>
+        );
+      })}
     </nav>
   );
 }

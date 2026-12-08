@@ -1,4 +1,12 @@
 import {
+  ArrowDown,
+  ArrowUp,
+  IndentDecrease,
+  IndentIncrease,
+  ListPlus,
+  Pencil,
+} from "lucide-react";
+import {
   useCallback,
   useEffect,
   useId,
@@ -7,6 +15,7 @@ import {
   type KeyboardEvent,
 } from "react";
 
+import type { TaskRowMenuExtra } from "@/domains/tasks/components/task-actions";
 import { TaskRow } from "@/domains/tasks/components/task-row";
 import {
   hasChildren,
@@ -15,6 +24,7 @@ import {
   outdentMove,
   reorderMove,
 } from "@/domains/tasks/utils/outline-ops";
+import { useTouchMobile } from "@/hooks/use-touch-mobile";
 import { useTranslation } from "@/i18n";
 import { Input } from "@mycadet/design-library";
 
@@ -71,6 +81,7 @@ export function OutlineView({
     place: "before" | "inside" | "after";
   } | null>(null);
   const containerId = useId();
+  const touch = useTouchMobile();
 
   // Keep keyboard focus on the focused row across refetches.
   useEffect(() => {
@@ -170,6 +181,73 @@ export function OutlineView({
     }
   };
 
+  /**
+   * A touch screen has no Tab or ⌘↑: the row's "…" menu carries the same
+   * moves instead. Rename and Add below open an input, so they wait for the
+   * menu's sheet to finish closing, which hands focus back to its trigger
+   * and would otherwise blur (and cancel) the new input at once.
+   */
+  const touchMenu = (item: TaskSummary): TaskRowMenuExtra[] | undefined => {
+    if (!touch || item.isPreview) {
+      return undefined;
+    }
+    const fullIndex = items.findIndex((i) => i.task.id === item.task.id);
+    const moves: [string, string, typeof ArrowUp, MoveRequest | null][] = [
+      [
+        "moveUp",
+        t("outline.moveUp"),
+        ArrowUp,
+        reorderMove(items, fullIndex, "up"),
+      ],
+      [
+        "moveDown",
+        t("outline.moveDown"),
+        ArrowDown,
+        reorderMove(items, fullIndex, "down"),
+      ],
+      [
+        "indent",
+        t("outline.indent"),
+        IndentIncrease,
+        indentMove(items, fullIndex),
+      ],
+      [
+        "outdent",
+        t("outline.outdent"),
+        IndentDecrease,
+        outdentMove(items, fullIndex),
+      ],
+    ];
+    const afterMenuCloses = (run: () => void) => {
+      window.setTimeout(run, MENU_CLOSE_MS);
+    };
+    return [
+      ...moves.flatMap(([key, label, icon, move]) =>
+        move ? [{ key, label, icon, onSelect: () => onMove(move) }] : [],
+      ),
+      {
+        key: "rename",
+        label: t("outline.renameAction"),
+        icon: Pencil,
+        onSelect: () =>
+          afterMenuCloses(() => {
+            setDraft(item.task.title);
+            setEditingId(item.task.id);
+          }),
+      },
+      {
+        key: "addBelow",
+        label: t("outline.addBelow"),
+        icon: ListPlus,
+        onSelect: () =>
+          afterMenuCloses(() => {
+            setDraft("");
+            setDraftAfter(item);
+          }),
+      },
+    ];
+  };
+
   const draftInput = (
     placeholder: string,
     onSubmit: (title: string) => void,
@@ -231,6 +309,7 @@ export function OutlineView({
               onToggleCollapse(item.task.id, !item.task.collapsed)
             }
             onKeyDown={(event) => handleKeyDown(event, index)}
+            menuExtra={touchMenu(item)}
             dropTarget={dropOn?.id === item.task.id ? dropOn.place : null}
             dragProps={{
               draggable: editingId !== item.task.id,
@@ -302,7 +381,9 @@ export function OutlineView({
           />
           {draftAfter?.task.id === item.task.id ? (
             <div
-              style={{ paddingLeft: `${36 + item.depth * 20}px` }}
+              style={{
+                paddingLeft: `calc(36px + ${item.depth} * var(--tasks-indent, 20px))`,
+              }}
               className="py-1 pr-2"
             >
               {draftInput(
@@ -344,3 +425,6 @@ export function OutlineView({
     </div>
   );
 }
+
+/** Long enough for the action sheet's close animation to hand focus back. */
+const MENU_CLOSE_MS = 350;

@@ -16,7 +16,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { useTranslation } from "@/i18n";
 import {
@@ -246,6 +253,18 @@ export function TaskDetailPanel({
     task?.title ?? "",
     (next) => next.trim() && update({ title: next.trim() }),
   );
+  // The title field grows with its text (rows follow the wrapped length).
+  const titleRef = useRef<HTMLTextAreaElement | null>(null);
+  const growTitle = useCallback((el: HTMLTextAreaElement | null) => {
+    titleRef.current = el;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+    }
+  }, []);
+  useLayoutEffect(() => {
+    growTitle(titleRef.current);
+  }, [title.value, growTitle]);
   const notes = useDraft(task?.notes ?? "", (next) =>
     update({ notes: next.trim() || null }),
   );
@@ -420,14 +439,32 @@ export function TaskDetailPanel({
               ))}
             </div>
           ) : null}
-          <Input
+          <Textarea
             fullWidth
+            rows={1}
+            ref={growTitle}
             aria-label={t("detail.title")}
             {...title}
+            // One line of text, wrapped to as many rows as it needs so a
+            // long title shows whole on a phone: Enter saves instead of
+            // breaking the line, and a pasted line break becomes a space.
+            onChange={(event) =>
+              title.onChange({
+                target: { value: event.target.value.replace(/\s*\n\s*/g, " ") },
+              })
+            }
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+                return;
+              }
+              title.onKeyDown(event);
+            }}
             // Reads as the card's heading; the field outline shows on
             // hover and focus only.
             className={cn(
-              "h-9 border-transparent bg-transparent px-1 text-title-small text-[var(--content-default)] shadow-none hover:border-[var(--border-subtle)] focus:border-[var(--border-active)]",
+              "min-h-9 resize-none overflow-hidden border-transparent bg-transparent px-1 py-1 text-title-small text-[var(--content-default)] shadow-none hover:border-[var(--border-subtle)] focus:border-[var(--border-active)]",
               done && "text-[var(--content-tertiary)] line-through",
             )}
           />

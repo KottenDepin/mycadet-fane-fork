@@ -247,7 +247,9 @@ export function ProjectsOutline({
           />
         </div>
       )}
-      <p className="px-2 pt-2 text-body-small-default text-[var(--content-tertiary)]">
+      {/* Keyboard shortcuts mean nothing on a touch screen, where the
+          row's "…" menu carries the moves. */}
+      <p className="px-2 pt-2 text-body-small-default text-[var(--content-tertiary)] [@media(hover:none)]:hidden">
         {t("outline.shortcuts")}
       </p>
     </div>

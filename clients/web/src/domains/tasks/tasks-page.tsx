@@ -22,6 +22,7 @@ import { TaskListView } from "@/domains/tasks/components/task-list-view";
 import {
   isTaskSection,
   type TaskSection,
+  TasksMobileNav,
   TasksSidebar,
 } from "@/domains/tasks/components/tasks-sidebar";
 import {
@@ -595,7 +596,7 @@ export function TasksPage() {
     (section === "today" || section === "next7" || section === "inbox");
 
   const sectionPanel = (
-    <div className="flex h-full min-h-0 w-full min-w-0 gap-6 p-4">
+    <div className="flex h-full min-h-0 w-full min-w-0 gap-6 p-3 md:p-4">
       {!isMobile ? (
         <aside className="w-48 shrink-0 overflow-y-auto">
           <TasksSidebar
@@ -608,7 +609,13 @@ export function TasksPage() {
       ) : null}
       {/* A size container: the Today calendar column follows this pane's own
           width, which the detail drawer narrows, not the window's. */}
-      <main className="@container flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
+      <main className="@container flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto max-md:[--tasks-indent:14px]">
+        {isMobile ? (
+          <TasksMobileNav
+            section={query ? null : section}
+            onNavigate={(next) => void navigate(routes.tasks.view(next))}
+          />
+        ) : null}
         {viewName === null && section === "boards" ? (
           // Boards: which board on top, then its title, then the view
           // settings (grouping and quick filters), Notion-style.
@@ -621,16 +628,16 @@ export function TasksPage() {
                 onChange={(value) =>
                   setParam("board", value === "all" ? null : value)
                 }
-                className="w-56"
+                className="w-full md:w-56"
               />
-              <div className="ml-auto w-56">{searchBox}</div>
+              <div className="w-full md:ml-auto md:w-56">{searchBox}</div>
             </div>
             <h1 className="text-title-small text-[var(--content-default)]">
               {boardName}
             </h1>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <SegmentControl
-                className="w-56"
+                className="w-full md:w-56"
                 ariaLabel={t("boards.groupBy")}
                 items={[
                   { value: "priority", label: t("boards.byPriority") },
@@ -667,7 +674,7 @@ export function TasksPage() {
             </h1>
             {section === "next7" && !query ? (
               <SegmentControl
-                className="w-64"
+                className="w-full md:w-64"
                 ariaLabel={t("week.layout")}
                 items={[
                   { value: "days", label: t("week.days") },
@@ -680,7 +687,7 @@ export function TasksPage() {
                 }
               />
             ) : null}
-            <div className="ml-auto w-56">{searchBox}</div>
+            <div className="w-full md:ml-auto md:w-56">{searchBox}</div>
           </header>
         )}
         {showQuickAdd ? (
@@ -722,10 +729,37 @@ export function TasksPage() {
     setPriority: (taskId: string, key: string | null) =>
       mutations.update.mutate({ id: taskId, set: { priority: key } }),
   };
+  const cancelConfirm = (
+    <ConfirmDialog
+      open={cancelWithSubtasks !== null}
+      title={t("actions.cancelAllTitle", {
+        title: cancelWithSubtasks?.task.title ?? "",
+      })}
+      message={t("actions.cancelAllBody", {
+        count: cancelWithSubtasks?.progress
+          ? cancelWithSubtasks.progress.total - cancelWithSubtasks.progress.done
+          : 0,
+      })}
+      confirmLabel={t("actions.cancelAllConfirm")}
+      destructive
+      onCancel={() => setCancelWithSubtasks(null)}
+      onConfirm={() => {
+        if (cancelWithSubtasks) {
+          cancelTask(cancelWithSubtasks, true);
+        }
+        setCancelWithSubtasks(null);
+      }}
+    />
+  );
   if (detailPanel && isMobile) {
+    // The card covers the whole screen; its subtask rows keep their "…"
+    // menu, so the actions and the cancel confirmation come along.
     return (
       <PriorityEditContext.Provider value={priorityEdit}>
-        <MobileDetailOverlay>{detailPanel}</MobileDetailOverlay>
+        <TaskActionsProvider actions={rowActions}>
+          <MobileDetailOverlay>{detailPanel}</MobileDetailOverlay>
+          {cancelConfirm}
+        </TaskActionsProvider>
       </PriorityEditContext.Provider>
     );
   }
@@ -752,27 +786,7 @@ export function TasksPage() {
             </div>
           )}
         </div>
-        <ConfirmDialog
-          open={cancelWithSubtasks !== null}
-          title={t("actions.cancelAllTitle", {
-            title: cancelWithSubtasks?.task.title ?? "",
-          })}
-          message={t("actions.cancelAllBody", {
-            count: cancelWithSubtasks?.progress
-              ? cancelWithSubtasks.progress.total -
-                cancelWithSubtasks.progress.done
-              : 0,
-          })}
-          confirmLabel={t("actions.cancelAllConfirm")}
-          destructive
-          onCancel={() => setCancelWithSubtasks(null)}
-          onConfirm={() => {
-            if (cancelWithSubtasks) {
-              cancelTask(cancelWithSubtasks, true);
-            }
-            setCancelWithSubtasks(null);
-          }}
-        />
+        {cancelConfirm}
       </TaskActionsProvider>
     </PriorityEditContext.Provider>
   );

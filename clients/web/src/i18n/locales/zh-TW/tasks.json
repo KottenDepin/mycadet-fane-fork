@@ -63,7 +63,13 @@
     "addTask": "新增任務",
     "shortcuts": "Enter：新任務 · F2：重新命名 · 空白鍵：完成 · Tab / Shift-Tab：縮排 · ⌘↑ ⌘↓：移動 · ⌘.：摺疊 · ⌘Enter：詳情",
     "allProjects": "所有專案",
-    "projectToTask": "轉為任務"
+    "projectToTask": "轉為任務",
+    "indent": "增加縮排",
+    "outdent": "減少縮排",
+    "moveUp": "上移",
+    "moveDown": "下移",
+    "renameAction": "重新命名",
+    "addBelow": "在下方新增任務"
   },
   "board": {
     "empty": "沒有任務",

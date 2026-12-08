@@ -431,7 +431,8 @@ function TimeMapEditor({
           </>
         )}
       </div>
-      <div className="grid w-fit grid-cols-[8rem_auto_auto] items-center gap-x-3 gap-y-1">
+      {/* On a phone the day column narrows and the two times share the rest. */}
+      <div className="grid w-fit grid-cols-[8rem_auto_auto] items-center gap-x-3 gap-y-1 max-md:w-full max-md:grid-cols-[6.75rem_minmax(0,1fr)_minmax(0,1fr)] max-md:gap-x-2">
         {days.map((d, i) => (
           <div key={DAYS[i]} className="contents">
             <Checkbox
@@ -446,7 +447,7 @@ function TimeMapEditor({
               disabled={!d.on}
               onChange={(e) => setDay(i, { start: e.target.value })}
               fullWidth={false}
-              wrapperClassName="w-32"
+              wrapperClassName="w-32 max-md:w-full"
             />
             <Input
               type="time"
@@ -455,7 +456,7 @@ function TimeMapEditor({
               disabled={!d.on}
               onChange={(e) => setDay(i, { end: e.target.value })}
               fullWidth={false}
-              wrapperClassName="w-32"
+              wrapperClassName="w-32 max-md:w-full"
             />
           </div>
         ))}

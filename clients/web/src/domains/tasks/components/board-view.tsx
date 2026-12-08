@@ -171,7 +171,9 @@ export function BoardView({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto pb-2">
+    // On a phone each column takes most of the screen and the board snaps
+    // column by column; cards move between columns from the task card.
+    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto pb-2 max-md:snap-x max-md:snap-mandatory">
       {board.columns.map((column) => (
         <section
           key={column.key}
@@ -187,7 +189,7 @@ export function BoardView({
           }
           onDrop={(event) => dropOn(event, column)}
           className={cn(
-            "flex max-w-80 min-w-52 flex-1 flex-col gap-2 rounded-[var(--app-radius-md,8px)] bg-[var(--surface-hover)] p-3",
+            "flex max-w-80 min-w-52 flex-1 flex-col gap-2 rounded-[var(--app-radius-md,8px)] bg-[var(--surface-hover)] p-3 max-md:max-w-none max-md:min-w-[85%] max-md:snap-start",
             overColumn === column.key && "ring-1 ring-[var(--border-active)]",
           )}
         >

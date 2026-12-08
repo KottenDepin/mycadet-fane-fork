@@ -10,7 +10,10 @@ import {
   PriorityLabel,
   SomedayLabel,
 } from "@/domains/tasks/components/priority-label";
-import { TaskRowMenu } from "@/domains/tasks/components/task-actions";
+import {
+  TaskRowMenu,
+  type TaskRowMenuExtra,
+} from "@/domains/tasks/components/task-actions";
 import { useTranslation } from "@/i18n";
 import { Button, Checkbox, cn } from "@mycadet/design-library";
 
@@ -32,6 +35,8 @@ export interface TaskRowProps {
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   /** Replaces the title (inline title editing). */
   titleSlot?: ReactNode;
+  /** Extra entries for the row's "…" menu. */
+  menuExtra?: TaskRowMenuExtra[];
   /** Inbox: show which required fields are still empty. */
   showMissing?: boolean;
   /** Outline drag and drop handlers, spread on the row. */
@@ -99,6 +104,7 @@ export function TaskRow({
   onToggleCollapse,
   onKeyDown,
   titleSlot,
+  menuExtra,
   showMissing,
   dragProps,
   dropTarget,
@@ -132,7 +138,14 @@ export function TaskRow({
         !selected && "hover:bg-[var(--surface-hover)]",
         preview && "opacity-50",
       )}
-      style={outline ? { paddingLeft: `${8 + item.depth * 20}px` } : undefined}
+      // The step per level is --tasks-indent: 20px, narrower on a phone.
+      style={
+        outline
+          ? {
+              paddingLeft: `calc(8px + ${item.depth} * var(--tasks-indent, 20px))`,
+            }
+          : undefined
+      }
     >
       {outline ? (
         <span className="flex h-6 w-4 shrink-0 items-center justify-center">
@@ -293,7 +306,7 @@ export function TaskRow({
             {t("row.label", { label })}
           </span>
         ))}
-        <TaskRowMenu item={item} />
+        <TaskRowMenu item={item} extra={menuExtra} />
       </div>
     </div>
   );
