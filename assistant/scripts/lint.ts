@@ -61,7 +61,7 @@ const steps: Step[] = [
   ...pluginSkillSteps,
   {
     name: "eslint",
-    command: ["bunx", "eslint", ".", "--max-warnings", "3587"],
+    command: ["bunx", "eslint", ".", "--max-warnings", "3582"],
   },
   {
     name: "knip",
