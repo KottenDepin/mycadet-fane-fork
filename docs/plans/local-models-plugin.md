@@ -63,6 +63,14 @@ link already exists: a task made from mail holds `Source: gmail:<id>` (or
 | **Cancelled** the task ("not doing it") | Goes back to the Inbox: label 01 - En Attente removed, Inbox added. The inbox-cleaning routine picks it up later, and you still see it. |
 | Marked the task **done** | Released and filed by the archiving rules shared with the Thunderbird plugin (and Fane). The watch applies those rules; it does not keep a second copy of them. |
 
+The archiving rules are `mail-rules.json` in the Drive folder "Mails
+Macros", the same file the Thunderbird "Shared Mail Rules" extension reads.
+`mail-watch.py` already downloads it (read-only, cached 1 h) and compiles it
+(`load_rules`, `compile_rules`): `archive.sender` and `archive.recipient`
+give the folder, `special.factures` and `special.calendar` the two special
+cases. The follow-up watch reuses that code. The extension's own source is
+not on this Mac and is not needed: the JSON file is the contract.
+
 - **Each run (code, no model):** list tasks closed since the last run that
   have a `Source:` id; keep those whose mail is still in 01 - En Attente;
   apply the row above; log one line per mail.
@@ -239,6 +247,4 @@ Still needed from you:
 
 1. Button position: side edge or bottom.
 2. Go to order the parts (panel, driver board, 1,000 mAh battery, magnets).
-3. Where the Thunderbird archiving rules live in a form the plugin can
-   read (one shared file is the suggestion), so done tasks can follow them.
-4. How often the follow-up watch runs: every 15 minutes is the suggestion.
+3. How often the follow-up watch runs: every 15 minutes is the suggestion.
