@@ -150,10 +150,12 @@ class HttpError extends Error {
     this.body = body;
   }
 }
+/** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
+const APP_VERSION = "13";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
-    headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers ?? {}) },
+    headers: { "X-App-Version": APP_VERSION, ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers ?? {}) },
   });
   const text = await res.text();
   const body = text ? JSON.parse(text) : null;

@@ -262,6 +262,8 @@ export function createServer(deps: ServerDeps) {
     });
   }
 
+  const lastSeen = new Map<string, { what: string; at: number }>();
+
   return async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === "/healthz") {
@@ -283,12 +285,22 @@ export function createServer(deps: ServerDeps) {
         return json({ error: "json_only" }, 415);
       }
     }
+    // Which copy of the app each device runs: the phone keeps its own copy,
+    // so a new version only shows once the phone has fetched it.
+    const ua = req.headers.get("user-agent") ?? "";
+    const device = /iPhone|iPad/.test(ua) ? "iPhone" : /Macintosh/.test(ua) ? "Mac" : "other";
     if (url.pathname.startsWith("/api/")) {
+      const seen = `${device} runs app ${req.headers.get("x-app-version") ?? "before v13"}`;
+      if (lastSeen.get(device)?.what !== seen || Date.now() - lastSeen.get(device)!.at > 600_000) {
+        lastSeen.set(device, { what: seen, at: Date.now() });
+        log(seen);
+      }
       return api(req, url);
     }
     if (req.method !== "GET") {
       return json({ error: "not_allowed" }, 405);
     }
+    log(`${device} fetched ${url.pathname}`);
     return file(url);
   };
 }
