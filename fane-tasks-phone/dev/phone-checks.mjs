@@ -1,0 +1,249 @@
+/**
+ * Phone-size browser checks (390x844, touch) against dev/preview.ts, which
+ * must be running on 7898. Writes screenshots to the folder given.
+ *
+ *   bun fane-tasks-phone/dev/preview.ts &
+ *   PW=<repo>/node_modules/.bun/playwright@1.65.0/node_modules/playwright/index.js \
+ *     bun fane-tasks-phone/dev/phone-checks.mjs /tmp/shots
+ */
+const { chromium, devices } = await import(process.env.PW);
+const out = process.argv[2];
+const base = "http://127.0.0.1:7898";
+const b = await chromium.launch();
+const ctx = await b.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+const p = await ctx.newPage();
+const errors = [];
+p.on("pageerror", (e) => errors.push(String(e)));
+p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+const results = [];
+const check = (name, ok) => results.push(`${ok ? "PASS" : "FAIL"} ${name}`);
+const overflow = () => p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+const tasks = () => p.evaluate(() => fetch("/__tasks").then((r) => r.json()));
+const settle = (ms = 2600) => p.waitForTimeout(ms);
+
+await p.request.get(base + "/__reset");
+await p.goto(base + "/");
+await p.waitForSelector(".task");
+check("every row has a tick circle", await p.evaluate(() => [...document.querySelectorAll(".check .ring")].every((r) => getComputedStyle(r).borderTopColor !== "rgba(0, 0, 0, 0)" && parseFloat(getComputedStyle(r).borderTopWidth) > 0)));
+await settle(600);
+await p.screenshot({ path: `${out}/1-today.png` });
+check("today shows overdue and today cards", (await p.locator(".card").count()) === 2);
+check("no sideways scroll (today)", (await overflow()) <= 0);
+
+for (const [i, v] of ["upcoming", "inbox", "someday"].entries()) {
+  await p.tap(`[data-view=${v}]`);
+  await settle(300);
+  await p.screenshot({ path: `${out}/${i + 2}-${v}.png`, fullPage: v === "upcoming" });
+  check(`no sideways scroll (${v})`, (await overflow()) <= 0);
+}
+check("inbox nav count 2", (await p.locator("[data-view=inbox] .n").textContent()) === "2");
+
+// Tick on Today, then let it sync.
+await p.tap("[data-view=today]");
+await settle(300);
+await p.tap('.check[data-id="t_shoes"]');
+await settle(200);
+check("ticked row shows done", await p.locator('.task[data-id="t_shoes"].done').count() === 1);
+await p.screenshot({ path: `${out}/5-ticked.png` });
+await settle(5500);
+check("tick reached Fane", (await tasks()).find((t) => t.id === "t_shoes").status === "done");
+check("ticked row gone after sync", (await p.locator('.task[data-id="t_shoes"]').count()) === 0);
+
+// Undo before the tick is sent: nothing reaches Fane.
+await p.tap('.check[data-id="t_late"]');
+await settle(1000);
+await p.tap("#toast [data-action=undo]");
+await settle(5500);
+check("undo before sending: Fane never saw the tick", (await tasks()).find((t) => t.id === "t_late").status === "todo");
+
+// Undo after a manual sync already sent it: the task is reopened in Fane.
+await p.tap('.check[data-id="t_deck"]');
+await p.tap(".sync");
+await settle(1500);
+check("manual sync sent the tick", (await tasks()).find((t) => t.id === "t_deck").status === "done");
+await p.tap("#toast [data-action=undo]");
+await settle(1500);
+check("undo after sending reopens in Fane", (await tasks()).find((t) => t.id === "t_deck").status === "todo");
+check("reopened task back in the list", (await p.locator('.task[data-id="t_deck"]:not(.done)').count()) === 1);
+
+// Quick add.
+await p.tap("#fab");
+await p.fill("#qa-title", "Appeler le plombier");
+await p.tap('[data-prio="next"]');
+await p.screenshot({ path: `${out}/6-quick-add.png` });
+await p.tap("#qa button[type=submit]");
+await settle(1500);
+check("quick add reached Fane", (await tasks()).some((t) => t.title === "Appeler le plombier" && t.priorityLevelId === "pl_next"));
+check("quick add shows on Today", (await p.getByText("Appeler le plombier").count()) === 1);
+
+// Task card edit.
+await p.tap('.task-body[data-id="t_deck"]');
+await p.waitForSelector("#t-title");
+await settle(500);
+await p.screenshot({ path: `${out}/7-card.png` });
+check("card shows subtasks", (await p.locator(".subtasks .task").count()) === 2);
+await p.fill("#t-notes", "Chiffres T4 dans le dossier partagé");
+await p.tap(".actions [data-action=close-sheet]");
+await settle(1500);
+check("card edit reached Fane", (await tasks()).find((t) => t.id === "t_deck").notes === "Chiffres T4 dans le dossier partagé");
+
+// Boards: all projects, then one project, a column move and a duration.
+await p.tap("[data-view=boards]");
+await p.waitForSelector(".board-col");
+await settle(400);
+await p.screenshot({ path: `${out}/10-boards.png` });
+check("board shows 4 columns", (await p.locator(".board-col").count()) === 4);
+check("no sideways page scroll (boards)", (await overflow()) <= 0);
+check("board header shows position", (await p.locator(".board-head .eyebrow").textContent()).includes("of 4"));
+await p.tap('[data-action=board-step][data-step="1"]');
+await settle(800);
+check("next arrow cycles to the first project", (await p.locator(".page-title").textContent()) === "Maison");
+await p.tap('[data-action=board-step][data-step="-1"]');
+await settle(600);
+check("previous arrow comes back", (await p.locator(".page-title").textContent()) === "All projects");
+await p.tap(".board-title");
+await p.waitForSelector(".board-menu");
+await p.screenshot({ path: `${out}/10b-board-menu.png` });
+await p.tap('.board-menu [data-project="prj_work"]');
+await settle(800);
+check("menu closes after choosing", await p.locator("#sheet").isHidden());
+check("project board shows its tasks", (await p.locator(".page-title").textContent()) === "Dossier client" && (await p.getByText("Rappeler le fournisseur").count()) === 1);
+await p.tap('.task-body[data-id="t_call"]');
+await p.waitForSelector("#t-col");
+await p.tap('#t-col [data-col="in_progress"]');
+await p.tap('#t-dur [data-min="60"]');
+await p.screenshot({ path: `${out}/11-card-board.png` });
+await p.tap(".actions [data-action=close-sheet]");
+await settle(300);
+check("moved card shows in Doing at once", (await p.locator('.board-col[aria-label="Doing"] .task[data-id="t_call"]').count()) === 1);
+await settle(1500);
+const call = (await tasks()).find((t) => t.id === "t_call");
+check("column move and duration reached Fane", call.status === "in_progress" && call.estimateMinutes === 60);
+await p.tap('.task-body[data-id="t_call"]');
+await p.waitForSelector("#t-dur");
+await p.fill("#t-dur input", "45");
+await p.tap(".actions [data-action=close-sheet]");
+await settle(1500);
+check("custom duration reached Fane", (await tasks()).find((t) => t.id === "t_call").estimateMinutes === 45);
+await p.tap("#fab");
+await p.fill("#qa-title", "Relire le contrat");
+await p.tap('#qa-dur [data-min="30"]');
+check("quick add on a board picks its project", (await p.inputValue("#qa-project")) === "prj_work");
+await p.tap("#qa button[type=submit]");
+await settle(1500);
+check("quick add with duration reached Fane", (await tasks()).some((t) => t.title === "Relire le contrat" && t.estimateMinutes === 30 && t.projectId === "prj_work"));
+check("new task appears on the board", (await p.getByText("Relire le contrat").count()) === 1);
+await p.tap('[data-action=board-window][data-window="unplanned"]');
+await settle(800);
+check("No date filter hides dated tasks", (await p.getByText("Rappeler le fournisseur").count()) === 0);
+await p.tap('[data-action=board-window][data-window=""]');
+await p.tap("[data-view=today]");
+await settle(300);
+
+// Drag and drop on a board, with real touch events.
+await p.request.get(base + "/__reset");
+await p.tap("[data-view=boards]");
+await p.tap(".sync");
+await settle(800);
+await p.tap(".board-title");
+await p.waitForSelector(".board-menu");
+await p.tap('.board-menu [data-project="prj_home"]');
+await settle(900);
+const cdp = await ctx.newCDPSession(p);
+const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+const centre = async (sel) => { const b = await p.locator(sel).boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, top: b.y, h: b.height }; };
+async function drag(from, path, { hold = 450, shotAt = null } = {}) {
+  await touch("touchStart", from.x, from.y);
+  await p.waitForTimeout(hold);
+  let last = from;
+  for (let pt of path) {
+    if (typeof pt === "function") pt = await pt();
+    for (let i = 1; i <= 8; i++) {
+      await touch("touchMove", last.x + ((pt.x - last.x) * i) / 8, last.y + ((pt.y - last.y) * i) / 8);
+      await p.waitForTimeout(16);
+    }
+    if (pt.wait) await p.waitForTimeout(pt.wait);
+    last = pt;
+  }
+  if (shotAt) await p.screenshot({ path: shotAt });
+  await touch("touchEnd");
+  await settle(1300);
+}
+const todoOrder = () => p.$$eval('.board-col[data-col="todo"] ul.tasks .task', (els) => els.map((e) => e.dataset.id));
+const fane = async () => (await (await p.request.get(base + "/api/projects/prj_home/board")).json()).columns;
+const faneOrder = async (col) => (await fane()).find((c) => c.key === col).items.map((i) => `${i.task.id}:${i.priority?.key ?? "-"}`);
+check("bands put ASAP first, then NEXT, then no priority", JSON.stringify(await todoOrder()) === JSON.stringify(["t_late", "t_renew", "t_shoes", "t_run", "t_invoice"]));
+await p.screenshot({ path: `${out}/12-bands.png` });
+
+let a = await centre('.task[data-id="t_invoice"] .task-body');
+await drag(a, [async () => ({ x: a.x, y: (await centre('.task[data-id="t_late"] .task-body')).top + 8 })], { shotAt: `${out}/13-dragging.png` });
+check("drop on ASAP sets the priority and the place", JSON.stringify(await todoOrder()) === JSON.stringify(["t_invoice", "t_late", "t_renew", "t_shoes", "t_run"]));
+check("Fane has it: ASAP, first", (await faneOrder("todo"))[0] === "t_invoice:asap");
+
+a = await centre('.task[data-id="t_renew"] .task-body');
+await drag(a, [async () => ({ x: a.x, y: (await centre('.task[data-id="t_invoice"] .task-body')).top + 6 })]);
+check("reorder inside a band", JSON.stringify((await todoOrder()).slice(0, 3)) === JSON.stringify(["t_renew", "t_invoice", "t_late"]));
+const order = await faneOrder("todo");
+check("Fane has the new order, priorities kept", order.indexOf("t_renew:asap") < order.indexOf("t_invoice:asap") && order.includes("t_late:asap"));
+
+a = await centre('.task[data-id="t_shoes"] .task-body');
+await drag(a, [
+  { x: 384, y: a.y },
+  async () => {
+    for (let i = 0; i < 100; i++) {
+      if ((await p.locator('.board-col[data-col="in_progress"]').boundingBox()).x < 140) break;
+      await p.waitForTimeout(20);
+    }
+    return { x: 200, y: a.y - 40, wait: 200 };
+  },
+]);
+const shoes = (await fane()).find((c) => c.key === "in_progress").items.find((i) => i.task.id === "t_shoes");
+check("drag to the edge moves to the next column, priority kept", !!shoes && shoes.priority?.key === "next");
+
+await p.locator(".board").evaluate((el) => (el.scrollLeft = 0));
+a = await centre('.task[data-id="t_run"] .task-body');
+await touch("touchStart", a.x, a.y);
+for (let i = 1; i <= 6; i++) { await touch("touchMove", a.x - i * 15, a.y); await p.waitForTimeout(16); }
+await touch("touchEnd");
+await settle(600);
+check("a quick swipe does not lift a card", (await p.locator(".ghost").count()) === 0 && (await p.locator(".sync").textContent()).includes("Up to date"));
+await p.locator(".board").evaluate((el) => (el.scrollLeft = 0));
+await settle(300);
+await p.tap('.task-body[data-id="t_run"]');
+check("a tap still opens the card", await p.waitForSelector("#t-title", { timeout: 3000 }).then(() => true, () => false));
+await p.tap(".actions [data-action=close-sheet]");
+await settle(300);
+await p.tap("[data-view=today]");
+await settle(300);
+
+// Offline: Fane down, then the phone itself offline with a reload.
+console.log(results.join("\n")); results.length = 0;
+await p.request.get(base + "/__down");
+await p.tap(".sync");
+await p.waitForSelector(".task");
+await settle(1200);
+check("banner when Fane is down", await p.waitForSelector("#banner:not([hidden])", { timeout: 6000 }).then(() => true, () => false));
+await p.tap('.check[data-id="t_renew"]');
+await p.tap("#fab");
+await p.fill("#qa-title", "Acheter des ampoules");
+await p.tap("#qa button[type=submit]");
+await settle(2500);
+await p.screenshot({ path: `${out}/8-offline.png` });
+check("2 changes waiting", (await p.locator(".sync").textContent()).includes("2 waiting"));
+await ctx.setOffline(true);
+await p.reload();
+await p.waitForSelector(".task", { timeout: 8000 }).catch(() => {});
+await settle(800);
+check("opens offline from saved copy", (await p.locator(".task").count()) > 2);
+check("waiting add still shown offline", (await p.getByText("Acheter des ampoules").count()) === 1);
+await p.screenshot({ path: `${out}/9-offline-reload.png` });
+await ctx.setOffline(false);
+await p.request.get(base + "/__up");
+await p.tap(".sync");
+await settle(3500);
+const t = await tasks();
+check("waiting changes sent once back", t.find((x) => x.id === "t_renew").status === "done" && t.filter((x) => x.title === "Acheter des ampoules").length === 1);
+check("nothing waiting after", (await p.locator(".sync").textContent()).includes("Up to date"));
+console.log(results.join("\n"));
+console.log("errors:", errors.length ? errors : "none");
+await b.close();
