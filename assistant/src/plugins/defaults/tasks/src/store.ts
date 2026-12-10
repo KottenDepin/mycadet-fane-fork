@@ -43,7 +43,7 @@ import {
   todoTimeBlocks,
 } from "./schema.js";
 import { readSetting, writeSetting } from "./settings.js";
-import { keyBetween } from "./sort-key.js";
+import { keyBetween, keysAfter } from "./sort-key.js";
 import {
   isOneOf,
   isOpenStatus,
@@ -1910,6 +1910,9 @@ export function moveTasks(
               ? null
               : resolvePriority(ctx, input.priority).id;
         }
+        if (input.beforeId || input.afterId) {
+          ensureBoardKeys(ctx, projectId);
+        }
         const boardKeys = ctx.db
           .select({ k: todoTasks.boardSortKey })
           .from(todoTasks)
@@ -1991,6 +1994,37 @@ export function moveTasks(
     toComplete = [];
   }
   return { moved: input.ids.map((id) => taskRow(ctx, id)), completed };
+}
+
+/**
+ * Gives every card of a project a board key, in the order the board shows
+ * them (board key, else outline key). Cards never dropped on a board have
+ * none, and a drop placed before or after one of them could not find its
+ * neighbour: the card landed at the wrong place.
+ */
+function ensureBoardKeys(ctx: Ctx, projectId: string): void {
+  const rows = ctx.db
+    .select({
+      id: todoTasks.id,
+      board: todoTasks.boardSortKey,
+      outline: todoTasks.sortKey,
+    })
+    .from(todoTasks)
+    .where(and(eq(todoTasks.projectId, projectId), isNull(todoTasks.deletedAt)))
+    .all();
+  if (rows.every((r) => r.board)) {
+    return;
+  }
+  const shown = (r: (typeof rows)[number]) => r.board ?? r.outline;
+  rows.sort((a, b) => (shown(a) < shown(b) ? -1 : shown(a) > shown(b) ? 1 : 0));
+  const keys = keysAfter(null, rows.length);
+  rows.forEach((r, i) => {
+    ctx.db
+      .update(todoTasks)
+      .set({ boardSortKey: keys[i] })
+      .where(eq(todoTasks.id, r.id))
+      .run();
+  });
 }
 
 function prevKeyBefore(

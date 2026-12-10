@@ -88,6 +88,17 @@ else
   problem "the web app on $APP_PORT is the stock one, without the Tasks screen. Fix: cd $PROD_DIR && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart"
 fi
 
+# 8. Fane Tasks phone (fane-tasks-phone/): its server on 7850, published on
+# the tailnet at :8443. Optional: only reported, never a problem when absent.
+PHONE_PORT="${PHONE_PORT:-7850}"
+if curl -s -m 3 "http://127.0.0.1:$PHONE_PORT/healthz" 2>/dev/null | grep -q '"ok":true'; then
+  phone_pid="$(lsof -nP -tiTCP:"$PHONE_PORT" -sTCP:LISTEN 2>/dev/null | head -1)"
+  phone_from="$(ps -o command= -p "$phone_pid" 2>/dev/null | awk '{print $2}' | xargs dirname 2>/dev/null)"
+  echo "Tasks phone app: running from ${phone_from:-?} (tailnet port 8443)"
+else
+  echo "Tasks phone app: not running (fane-tasks-phone/install.sh starts it)"
+fi
+
 # 7. Is Fane awake?
 if [ -f "$FANE_DIR/gateway.pid" ] && kill -0 "$(cat "$FANE_DIR/gateway.pid")" 2>/dev/null; then
   echo "Fane:            awake"

@@ -961,4 +961,40 @@ describe("no project", () => {
     // It sits right after the sibling that took its place.
     expect(keys[2]! > keys[1]! && keys[2]! < keys[3]!).toBe(true);
   });
+  test("a board drop before or after a never-moved card lands next to it", () => {
+    const opts = setup();
+    createTasks(
+      {
+        tasks: ["A", "B", "C", "D", "E"].map((title) => ({ title })),
+        project: "Desk",
+        createProject: true,
+      },
+      assistant,
+      opts,
+    );
+    const items = () => projectBoard("Desk", opts).columns[0]!.items;
+    const order = () =>
+      items()
+        .map((i) => i.task.title)
+        .join("");
+    const id = (t: string) => items().find((i) => i.task.title === t)!.task.id;
+    moveTasks(
+      { ids: [id("E")], column: "todo", priority: "asap", beforeId: id("B") },
+      assistant,
+      opts,
+    );
+    expect(order()).toBe("AEBCD");
+    moveTasks(
+      { ids: [id("A")], column: "todo", priority: "asap", afterId: id("D") },
+      assistant,
+      opts,
+    );
+    expect(order()).toBe("EBCDA");
+    moveTasks(
+      { ids: [id("C")], column: "todo", afterId: id("E") },
+      assistant,
+      opts,
+    );
+    expect(order()).toBe("ECBDA");
+  });
 });
