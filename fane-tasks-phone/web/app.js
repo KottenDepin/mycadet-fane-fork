@@ -1003,8 +1003,8 @@ async function openTask(taskId) {
     <label class="field"><span class="label">Notes</span><textarea class="notes" id="t-notes" rows="4">${esc(draft.notes)}</textarea></label>
     <div id="t-subtasks"></div>
     <div class="actions">
-      <button class="btn secondary" type="button" data-action="close-sheet">Close</button>
       <button class="btn" type="button" id="t-done">${icon("check")}${isDone(taskId) ? "Mark not done" : "Mark done"}</button>
+      <button class="btn secondary" type="button" data-action="close-sheet">Close</button>
     </div>
     ${isDone(taskId) ? "" : `<button class="btn quiet" type="button" id="t-cancel">Cancel task (not doing it)</button>`}`,
     async () => {
