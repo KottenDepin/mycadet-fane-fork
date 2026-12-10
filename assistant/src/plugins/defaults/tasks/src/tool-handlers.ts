@@ -19,16 +19,19 @@ import type {
   ToolExecutionResult,
 } from "../../../../tools/types.js";
 import { isPluginDisabled } from "../../../disabled-state.js";
+import type { CalendarDeps } from "./calendar-day.js";
 import {
   listLinkedCalendars,
   listTimeMaps,
   resolveTimebox,
   type TimeWindow,
 } from "./calendars.js";
+import { localTimeAt } from "./dates.js";
 import { TasksSchemaTooNewError } from "./db.js";
 import { formatDetail, formatSummaryLine, formatView } from "./format.js";
 import { formatBrief, tasksGlance } from "./glance.js";
 import { notifyTasksChanged } from "./notify.js";
+import { type DayPlanResult, planDay } from "./plan-day.js";
 import {
   completeTasks,
   createTasks,
@@ -275,6 +278,8 @@ export const todoTimeboxSettingsInputSchema = z.object({
   task_id: optString.describe("A task: the settings of its project."),
 });
 
+export const todoPlanDayInputSchema = z.object({});
+
 export const todoProjectUpsertInputSchema = z.object({
   id: optString.describe("Project id to change."),
   name: optString.describe(
@@ -340,7 +345,7 @@ async function run<S extends z.ZodType>(
   name: string,
   schema: S,
   input: Record<string, unknown>,
-  body: (parsed: z.infer<S>) => string,
+  body: (parsed: z.infer<S>) => string | Promise<string>,
 ): Promise<ToolExecutionResult> {
   if (isPluginDisabled(TASKS_PLUGIN_NAME)) {
     return {
@@ -354,7 +359,7 @@ async function run<S extends z.ZodType>(
     return invalidToolInputResult(name, parsed.error);
   }
   try {
-    return { content: body(parsed.data), isError: false };
+    return { content: await body(parsed.data), isError: false };
   } catch (err) {
     if (
       err instanceof TodoInputError ||
@@ -801,5 +806,66 @@ export function executeTodoTimeboxSettings(
       ];
       return lines.join("\n");
     },
+  );
+}
+
+const UNPLACED_REASON = {
+  no_duration: "no duration yet (set estimate_minutes)",
+  waiting: "waiting on someone",
+  no_room: "does not fit in the free time left in its project's hours",
+} as const;
+
+/** The proposed day as the assistant reads it: blocks in local time. */
+export function formatDayPlan(plan: DayPlanResult): string {
+  const at = (ms: number) => localTimeAt(ms, plan.timeZone);
+  const lines = [
+    `Proposed plan for ${plan.date} (${plan.timeZone}), from ${at(plan.from)}. Nothing is written to a calendar: this is a proposal to show the guardian.`,
+  ];
+  if (plan.blocks.length) {
+    for (const b of plan.blocks) {
+      lines.push(
+        `- ${at(b.start)}–${at(b.end)} ${b.title}${b.part ? ` (part ${b.part})` : ""} [${[b.projectName, b.priorityName].filter(Boolean).join(", ")}] (id: ${b.taskId})`,
+      );
+    }
+    lines.push(`Planned: ${plan.plannedMinutes} min.`);
+  } else {
+    lines.push("No task could be placed.");
+  }
+  if (plan.unplaced.length) {
+    lines.push("Not placed:");
+    for (const u of plan.unplaced) {
+      lines.push(
+        `- ${u.title} [${u.projectName}]: ${UNPLACED_REASON[u.reason]} (id: ${u.taskId})`,
+      );
+    }
+  }
+  if (plan.noCalendar) {
+    lines.push(
+      "No calendar is connected: only the hours limit this plan, meetings are not taken into account.",
+    );
+  }
+  for (const e of plan.calendarErrors) {
+    lines.push(
+      `Calendar ${e.account} (${e.provider}) could not be read: its meetings are not taken into account.`,
+    );
+  }
+  lines.push(
+    "Order used: due today or overdue first, then priority level, then the guardian's ranking on the board by priority.",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Read-only: today's tasks placed in the free time of the day, inside each
+ * project's hours and around the busy calendar events.
+ */
+export function executeTodoPlanDay(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+  deps?: CalendarDeps,
+) {
+  return run("todo_plan_day", todoPlanDayInputSchema, input, async () =>
+    formatDayPlan(await planDay(undefined, opts, deps)),
   );
 }

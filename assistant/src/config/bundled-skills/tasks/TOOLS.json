@@ -702,6 +702,18 @@
       },
       "executor": "tools/todo-timebox-settings.ts",
       "execution_target": "host"
+    },
+    {
+      "name": "todo_plan_day",
+      "description": "Propose a timeboxed plan for today: today's tasks placed in the free time left, inside each project's hours and around the busy calendar events. Tasks due today or overdue come first, then by priority level, then by the guardian's ranking. Read-only: nothing is written to a calendar or to the tasks; show the proposal to the guardian.",
+      "category": "tasks",
+      "risk": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "executor": "tools/todo-plan-day.ts",
+      "execution_target": "host"
     }
   ]
 }

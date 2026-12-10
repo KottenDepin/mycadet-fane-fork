@@ -202,7 +202,7 @@ not invite anyone.
 | A2   | Inbox suggestions and "Plan this"                                        | A1         |
 | A3   | Capture from chat and email (T3)                                         | A1         |
 | T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06/07 on the sandbox: store v2, settings page, `todo_timebox_settings`, Next 7 Days/Week/Projects) | T2m        |
-| T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync | T4a        |
+| T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync. Step 1 built 2026-12-10: read-only proposal, `todo_plan_day` (see the design, §8b "T4b in steps") | T4a        |
 | A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
 
 A1 is small and immediately useful; it could come before the iPhone work.

@@ -13,6 +13,7 @@ import {
   todoGetInputSchema,
   todoListInputSchema,
   todoMoveInputSchema,
+  todoPlanDayInputSchema,
   todoPriorityScaleInputSchema,
   todoProjectListInputSchema,
   todoProjectUpsertInputSchema,
@@ -104,5 +105,12 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
       "Read the guardian's Calendars & hours settings: which calendars Tasks shows in Today and counts as busy, where time blocks may go, and the hours (time maps). With a project or task: the calendar its blocks go to, its hours and the busy calendars. Read-only; the guardian changes these in Tasks › Calendars & hours.",
     risk: "low",
     schema: todoTimeboxSettingsInputSchema,
+  },
+  {
+    name: "todo_plan_day",
+    description:
+      "Propose a timeboxed plan for today: today's tasks placed in the free time left, inside each project's hours and around the busy calendar events. Tasks due today or overdue come first, then by priority level, then by the guardian's ranking. Read-only: nothing is written to a calendar or to the tasks; show the proposal to the guardian.",
+    risk: "low",
+    schema: todoPlanDayInputSchema,
   },
 ];

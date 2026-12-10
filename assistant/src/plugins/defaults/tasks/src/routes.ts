@@ -47,6 +47,7 @@ import { isLocalDate } from "./dates.js";
 import { TasksSchemaTooNewError } from "./db.js";
 import { exportTasksData } from "./export.js";
 import { notifyTasksChanged } from "./notify.js";
+import { planDay } from "./plan-day.js";
 import {
   completeTasks,
   convertProjectToTask,
@@ -927,6 +928,17 @@ export const ROUTES: RouteDefinition[] = [
         todayCalendarRefs(),
       );
     }),
+  },
+  {
+    operationId: "getTodoPlanDay",
+    endpoint: "todo/plan/day",
+    method: "GET",
+    policy: READ,
+    summary:
+      "Proposed timeboxed plan for the task day: today's tasks in the free time, inside each project's hours and around busy events (read-only, nothing is written)",
+    tags: ["tasks"],
+    responseBody: Loose,
+    handler: guardedAsync(() => planDay(undefined)),
   },
   {
     operationId: "getTodoCalendarWeek",

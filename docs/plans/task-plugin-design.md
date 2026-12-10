@@ -1222,6 +1222,24 @@ board by priority; "All projects" is the master list and a project's board
 shows the same ranking, filtered. So two ASAP tasks of different projects
 always have a defined order, and the planner never has to guess.
 
+**T4b in steps:**
+
+1. **Proposal, read-only (built 2026-12-10).** `src/plan-day.ts`: today's
+   tasks (no summary tasks) placed in the free time left today, inside each
+   project's hours and around the blocking events of the calendars that
+   count as busy, in the order above. Blocks sit on a 15-minute grid; a task
+   longer than any free slot is split (parts of 30 minutes or more); a task
+   without a duration, a waiting task and a task with no room are listed
+   with the reason. Tool `todo_plan_day` (no arguments) and route
+   `GET todo/plan/day`. Nothing is written, to a calendar or to the store.
+   Known limit: first fit, earliest slot. A task whose project has wide
+   hours may take an hour that a later task with narrow hours needed.
+2. **Draft plan** kept in the store (survives reloads), with the guardian's
+   changes: move, resize, remove, pull in, delay.
+3. **Plan my day page** in the web app (day grid, drag from the list).
+4. **Save the plan**: write the blocks to each project's calendar in one
+   confirmation, then two-way sync and End your day.
+
 T4a comes after the Tasks views (T2, T2m), because its settings page lives
 there (decided 2026-12-01).
 
