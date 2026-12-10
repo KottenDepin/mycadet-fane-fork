@@ -160,7 +160,7 @@ async function sendOp(op) {
   if (op.kind === "create") {
     return api("/tasks", { method: "POST", headers: { "Idempotency-Key": op.id }, body: JSON.stringify(op.body) });
   }
-  if (op.kind === "complete" || op.kind === "reopen") {
+  if (op.kind === "complete" || op.kind === "reopen" || op.kind === "cancel") {
     return api("/tasks/batch", {
       method: "POST",
       body: JSON.stringify({ ops: [{ op: op.kind, ids: [op.taskId] }], skip_missing: true }),
@@ -259,7 +259,7 @@ function sync() {
 
 /** Forget ticks Fane now reflects; keep those still waiting in the outbox. */
 function settleMarks() {
-  const waiting = new Set(state.outbox.filter((o) => o.kind === "complete" || o.kind === "reopen").map((o) => o.taskId));
+  const waiting = new Set(state.outbox.filter((o) => o.kind === "complete" || o.kind === "reopen" || o.kind === "cancel").map((o) => o.taskId));
   for (const id of [...state.marks.keys()]) if (!waiting.has(id)) state.marks.delete(id);
 }
 
@@ -324,9 +324,24 @@ async function tick(taskId) {
   syncSoon(UNDO_MS);
 }
 
-/** Undo of a tick: cancel it if not yet sent, otherwise reopen the task in Fane. */
+/** "Not doing this": the task is cancelled in Fane (kept, not deleted) and leaves the lists. */
+async function cancelTask(taskId) {
+  const pendingCreate = state.outbox.find((o) => o.kind === "create" && o.id === taskId);
+  if (pendingCreate) return tick(taskId);
+  for (const o of state.outbox.filter((x) => x.taskId === taskId && (x.kind === "complete" || x.kind === "reopen"))) {
+    await idb.del("outbox", o.id);
+  }
+  await loadOutbox();
+  state.marks.set(taskId, "done");
+  await enqueue({ kind: "cancel", taskId, label: findTask(taskId)?.title });
+  render();
+  toast("Cancelled", { undo: () => reopen(taskId) });
+  syncSoon(UNDO_MS);
+}
+
+/** Undo of a tick or a cancel: drop it if not yet sent, otherwise reopen the task in Fane. */
 async function reopen(taskId) {
-  const pending = state.outbox.find((o) => o.taskId === taskId && o.kind === "complete");
+  const pending = state.outbox.find((o) => o.taskId === taskId && (o.kind === "complete" || o.kind === "cancel"));
   state.marks.set(taskId, "open");
   if (pending) {
     await idb.del("outbox", pending.id);
@@ -926,7 +941,8 @@ async function openTask(taskId) {
     <div class="actions">
       <button class="btn secondary" type="button" data-action="close-sheet">Close</button>
       <button class="btn" type="button" id="t-done">${icon("check")}${isDone(taskId) ? "Mark not done" : "Mark done"}</button>
-    </div>`,
+    </div>
+    ${isDone(taskId) ? "" : `<button class="btn quiet" type="button" id="t-cancel">Cancel task (not doing it)</button>`}`,
     async () => {
       draft.title = sheet.querySelector("#t-title").value.replace(/\s*\n\s*/g, " ").trim() || initial.title;
       draft.notes = sheet.querySelector("#t-notes").value;
@@ -990,6 +1006,13 @@ async function openTask(taskId) {
     await closeSheet();
     await tick(taskId);
   };
+  const cancelBtn = sheet.querySelector("#t-cancel");
+  if (cancelBtn) {
+    cancelBtn.onclick = async () => {
+      await closeSheet();
+      await cancelTask(taskId);
+    };
+  }
 
   // Subtasks come from Fane when it can be reached; the card works without them.
   try {

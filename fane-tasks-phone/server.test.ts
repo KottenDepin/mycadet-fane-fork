@@ -127,7 +127,16 @@ describe("forwarding", () => {
     expect(fake.calls[0]!.path).toBe("/v1/assistants/Fane-Cadet/todo/views/upcoming?days=7&limit=500");
   });
 
-  test("refuses batch operations other than complete, reopen and update", async () => {
+  test("forwards a cancel", async () => {
+    const res = await call("/api/tasks/batch", {
+      method: "POST",
+      body: JSON.stringify({ ops: [{ op: "cancel", ids: ["t_renew"] }], skip_missing: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(fake.calls.length).toBe(1);
+  });
+
+  test("refuses batch operations other than complete, reopen, cancel, update and move", async () => {
     const res = await call("/api/tasks/batch", {
       method: "POST",
       body: JSON.stringify({ ops: [{ op: "delete", ids: ["t_renew"] }] }),

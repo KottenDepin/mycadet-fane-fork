@@ -79,6 +79,8 @@ const VIEW_PARAMS = new Set(["days", "limit", "includeDone", "window"]);
 const BATCH_OPS: Record<string, Set<string>> = {
   complete: new Set(["op", "ids"]),
   reopen: new Set(["op", "ids"]),
+  // "Not doing this": the task is kept, struck out, and can be reopened.
+  cancel: new Set(["op", "ids"]),
   update: new Set(["op", "ids", "set"]),
   // Board column changes only: no reparenting or project moves from the phone.
   move: new Set(["op", "ids", "column"]),

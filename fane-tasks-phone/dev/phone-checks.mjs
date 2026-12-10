@@ -218,6 +218,24 @@ await settle(300);
 
 // Offline: Fane down, then the phone itself offline with a reload.
 console.log(results.join("\n")); results.length = 0;
+// Cancel ("not doing it") from the task sheet, and its undo.
+await p.tap("[data-view=someday]");
+await settle(400);
+await p.tap('.task-body[data-id="t_piano"]');
+await p.waitForSelector("#t-cancel");
+await p.screenshot({ path: `${out}/7b-cancel-button.png` });
+check("no sideways scroll (sheet with cancel)", (await overflow()) <= 0);
+await p.tap("#t-cancel");
+await settle(6500);
+check("cancel reaches Fane as cancelled", (await tasks()).find((x) => x.id === "t_piano").status === "cancelled");
+check("cancelled task leaves the list", (await p.locator('.task[data-id="t_piano"]:not(.done)').count()) === 0);
+await p.tap('.task-body[data-id="t_shelf"]');
+await p.tap("#t-cancel");
+await p.tap("[data-action=undo]");
+await settle(6500);
+check("undo keeps the task open", (await tasks()).find((x) => x.id === "t_shelf").status === "todo");
+await p.tap("[data-view=today]");
+await settle(400);
 await p.request.get(base + "/__down");
 await p.tap(".sync");
 await p.waitForSelector(".task");

@@ -1,6 +1,7 @@
 # Local models for Fane: proposal and plugin draft
 
 Status: proposal, 2026-12-07 · Nothing built from this doc yet.
+Updated 2026-12-10: mail follow-up of closed tasks (§3 Mail, §4, §6, §7).
 
 ## 1. Principle
 
@@ -9,8 +10,10 @@ shorten, rank and compare. Fane's paid model runs only when something needs
 judgement or an action. Three rules follow:
 
 - **The local model never acts irreversibly.** It labels, drafts and
-  proposes. Moving mail, writing calendar events and closing tasks stay with
-  Fane or with you.
+  proposes. Writing calendar events and closing tasks stay with Fane or
+  with you. Mail is moved only by the follow-up watch below: on a decision
+  you already took in Tasks, between labels, never deleted (owner,
+  2026-12-10).
 - **Code first, model second.** Rules, date math and slot finding are plain
   code. The model fills only the gap that code cannot (free text).
 - **Every answer is checked.** The model returns JSON that is validated
@@ -46,7 +49,40 @@ Call Ollama directly. Going through `assistant inference send` took about
    the mail as a link. This is capture step A3 without a paid call.
 5. One wake of Fane per run, only for mail that needs a decision or a draft.
 
-The watcher keeps your rule: it only adds labels.
+The watcher keeps your rule for new mail: it only adds labels.
+
+### Mail follow-up of closed tasks (owner rules, 2026-12-10)
+
+A recurrent watch of the plugin. Closing a task in Tasks (Mac, phone or
+Fane) is the decision; the watch only carries it over to the mail. The
+link already exists: a task made from mail holds `Source: gmail:<id>` (or
+`mail:<id>`) in its notes, plus an email link for Gmail.
+
+| You did | The mail in 01 - En Attente |
+| --- | --- |
+| **Cancelled** the task ("not doing it") | Goes back to the Inbox: label 01 - En Attente removed, Inbox added. The inbox-cleaning routine picks it up later, and you still see it. |
+| Marked the task **done** | Released and filed by the archiving rules shared with the Thunderbird plugin (and Fane). The watch applies those rules; it does not keep a second copy of them. |
+
+- **Each run (code, no model):** list tasks closed since the last run that
+  have a `Source:` id; keep those whose mail is still in 01 - En Attente;
+  apply the row above; log one line per mail.
+- **Where the model comes in:** only for a done task whose mail matches no
+  archiving rule. The local model proposes the folder, as it does for
+  unmatched new mail; an unsure answer leaves the mail where it is and
+  escalates to Fane.
+- **No report for a cancel.** You tapped it yourself, so it is not repeated
+  in the morning brief. The decision log keeps the trace. Only failures
+  are reported (mail not found, Gmail refused the change).
+- **Safety:** never deletes; touches only mail that is in 01 - En Attente
+  and is linked to a closed task; a mail linked to several tasks waits
+  until all of them are closed; reopening a task does not move the mail
+  back. Dry-run first, like every watch.
+- **Replaces** two brief rules once live: "mention expired ones so Jérémy
+  can archive them" for task-linked mail, and nothing changes for the
+  opposite direction (you archive the mail → Fane completes the task).
+
+Until this watch exists, nothing moves the mail: a cancelled task leaves
+its mail in 01 - En Attente.
 
 ### Tasks
 
@@ -95,7 +131,7 @@ sources, model and wake kept apart; settings out of the code):
 local-watch/
   sources/     gmail, calendar, tasks, bank-export   (read only, through Cadet's OAuth)
   jobs/        classify, extract, shorten, similar   (prompt + JSON schema + checks)
-  sinks/       label, task-capture, wake, digest-file, fridge-feed
+  sinks/       label, mail-release, task-capture, wake, digest-file, fridge-feed
   runner       timers started in the init hook, stopped in shutdown
   config       model, interval per watch, labels, quiet hours, dry-run
   log          one line per decision: input id, model answer, check result, action
@@ -180,12 +216,14 @@ Fane's copy (`Fane-Cadet/workspace/memory/concepts/fridge-e-paper-display.md`,
 
 1. Mail watch: dry run over 48 h, then one real wake, then schedule it
    (already the next step).
-2. Mail to Tasks capture (§3 Mail, steps 3 and 4).
-3. Fridge feed in a browser: Today view from Tasks, calendar and weather.
-4. Order the Waveshare parts (hardware decided, §5).
-5. Calendar change watch, then Inbox triage suggestions.
-6. Budget category suggestions.
-7. Package as the `local-watch` plugin.
+2. Mail follow-up of closed tasks (§3): cancelled → Inbox first (code
+   only), then done → archiving rules once those are readable by the plugin.
+3. Mail to Tasks capture (§3 Mail, steps 3 and 4).
+4. Fridge feed in a browser: Today view from Tasks, calendar and weather.
+5. Order the Waveshare parts (hardware decided, §5).
+6. Calendar change watch, then Inbox triage suggestions.
+7. Budget category suggestions.
+8. Package as the `local-watch` plugin.
 
 ## 7. Decisions
 
@@ -193,7 +231,14 @@ Taken 2026-12-07: Waveshare hardware; light 1,000 mAh battery with a
 30-minute refresh; Alix's schedule through Discord to Fane; this Mac as the
 always-on host (§5).
 
+Taken 2026-12-10: a cancelled task sends its mail back to the Inbox; a
+done task releases its mail through the Thunderbird archiving rules; no
+brief line for a cancel; this is a recurrent job of the plugin (§3).
+
 Still needed from you:
 
 1. Button position: side edge or bottom.
 2. Go to order the parts (panel, driver board, 1,000 mAh battery, magnets).
+3. Where the Thunderbird archiving rules live in a form the plugin can
+   read (one shared file is the suggestion), so done tasks can follow them.
+4. How often the follow-up watch runs: every 15 minutes is the suggestion.

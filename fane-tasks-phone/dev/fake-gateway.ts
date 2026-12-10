@@ -276,6 +276,9 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
               seq += 1;
               tasks.push({ ...task, id: `tsk_next_${seq}`, status: "todo", completedAt: null, doOn: isoDay(1, new Date(`${task.doOn ?? today()}T12:00:00`)) });
             }
+          } else if (op.op === "cancel" && open(task)) {
+            task.status = "cancelled";
+            task.completedAt = null;
           } else if (op.op === "reopen" && !open(task)) {
             task.status = "todo";
             task.completedAt = null;

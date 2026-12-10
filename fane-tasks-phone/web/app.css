@@ -216,6 +216,7 @@ textarea.notes { min-height: 96px; resize: vertical; line-height: 1.45; }
 .btn:active { transform: translateY(1px); background: var(--coral-dark); }
 .btn.secondary { border: 1px solid var(--line); background: var(--paper); color: var(--ink); }
 .btn:disabled { opacity: .5; }
+.btn.quiet { width: 100%; margin-top: 10px; border: 0; background: transparent; color: var(--ink); opacity: .7; text-decoration: underline; }
 .actions { display: flex; gap: 10px; margin-top: 16px; }
 .actions .btn { flex: 1; }
 .switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; }
