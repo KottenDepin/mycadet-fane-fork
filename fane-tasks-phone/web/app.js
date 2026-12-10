@@ -501,8 +501,9 @@ function rowHtml(item, opts = {}) {
     meta.push(`<span class="due ${cls}">${label}</span>`);
   }
   if (opts.showDo && t.doOn && !t.someday) meta.push(`<span>${icon("calendar")}${esc(relDay(t.doOn))}</span>`);
-  if (item.priority) meta.push(`<span class="badge" style="color:${esc(item.priority.color)}">${esc(item.priority.name)}</span>`);
-  if (t.status === "waiting") meta.push(`<span>${icon("pause")}Waiting</span>`);
+  if (opts.sticker) meta.unshift(`<span class="badge sticker" style="--c:${opts.sticker.color}">${esc(opts.sticker.name)}</span>`);
+  else if (item.priority) meta.push(`<span class="badge" style="color:${esc(item.priority.color)}">${esc(item.priority.name)}</span>`);
+  if (t.status === "waiting" && !opts.sticker) meta.push(`<span>${icon("pause")}Waiting</span>`);
   if (t.estimateMinutes) meta.push(`<span>${icon("clock")}${minutes(t.estimateMinutes)}</span>`);
   if (item.recurring) meta.push(`<span>${icon("repeat")}</span>`);
   if (item.progress) meta.push(`<span>${icon("list")}${item.progress.done}/${item.progress.total}</span>`);
@@ -642,7 +643,7 @@ function boardHtml() {
   }
   const cols = boardLayout(board);
   const accent = (c) => (c.status === "done" ? "accent-sage" : c.status === "in_progress" ? "accent-coral" : c.status === "waiting" ? "accent-gold" : "");
-  const rows = (items) => items.map((i) => rowHtml(i, { hideProject: !!p, showDo: true })).join("");
+  const rows = (items, sticker) => items.map((i) => rowHtml(i, { hideProject: !!p, showDo: true, sticker })).join("");
   if (state.board.group === "priority") return html + priorityBoardHtml(cols, rows);
   html += `<div class="board">${cols
     .map((c) => {
@@ -668,11 +669,10 @@ function boardHtml() {
 }
 
 /**
- * The same board turned a quarter: one column per priority level, and inside
- * it one band per open status column. Done tasks gather in a last column, for
- * information. Each list
- * keeps the status column and the level it stands for, so a drop works as on
- * the status board.
+ * The same board turned a quarter: one column per priority level, holding its
+ * open tasks in the order of the status columns, each card with a sticker for
+ * its status. Done tasks gather in a last column, for information. A list
+ * stands for a level only: a card dropped on it keeps its status.
  */
 function priorityBoardHtml(cols, rows) {
   const open = cols.filter((c) => c.status !== "done" && c.status !== "cancelled");
@@ -693,18 +693,16 @@ function priorityBoardHtml(cols, rows) {
         .map((c) => {
           const items = c.items.filter((i) => bandOf(i) === b.key);
           total += items.length;
-          return `<div class="band ${items.length ? "" : "empty"}">
-            <div class="band-label" style="--c:${tone[c.status] ?? "var(--muted)"}">${esc(c.name)}<span>${items.length}</span></div>
-            <ul class="tasks" data-col="${esc(c.key)}" data-band="${esc(b.key)}">${rows(items)}</ul></div>`;
+          return rows(items, { name: c.name, color: tone[c.status] ?? "var(--muted)" });
         })
         .join("");
       return `<section class="board-col card" data-prio="${esc(b.key)}" aria-label="${esc(b.name)}">
         <h2 class="card-header" style="color:${esc(b.color)}"><i class="pdot" style="background:${esc(b.color)}"></i>${esc(b.name)}<span class="count">${total}</span></h2>
-        ${body}
+        ${total ? "" : '<div class="col-empty">Empty</div>'}<ul class="tasks" data-col="" data-band="${esc(b.key)}">${body}</ul>
       </section>`;
     })
     .join("")}${doneCols}</div>
-    <p class="hint board-hint">Press and hold a card to drag it: into another status, or to the screen edge for the next priority.</p>`;
+    <p class="hint board-hint">Press and hold a card to drag it to the screen edge for the next priority, or on to Done. Its status changes from the card or the Status view.</p>`;
 }
 
 /** Priority bands of an open column, top to bottom: each level by rank, then none. */
@@ -1162,7 +1160,7 @@ function startDrag(li, x, y) {
     startX: x,
     startY: y,
     moved: false,
-    from: { column: list.dataset.col, band: list.dataset.band, before: siblings[at + 1]?.dataset.id, after: siblings[at - 1]?.dataset.id },
+    from: { column: list.dataset.col || columnOf(li.dataset.id), band: list.dataset.band, before: siblings[at + 1]?.dataset.id, after: siblings[at - 1]?.dataset.id },
     target: null,
     raf: 0,
   };
@@ -1227,7 +1225,7 @@ function findTarget() {
     list.insertBefore(drag.line, before ?? null);
   }
   drag.target = {
-    column: list.dataset.col,
+    column: list.dataset.col || drag.from.column,
     band: list.dataset.band,
     before: before?.dataset.id,
     after: before ? undefined : cards.at(-1)?.dataset.id,
@@ -1253,10 +1251,11 @@ async function dropTask(d) {
   const f = d.from;
   const sameSpot =
     t.column === f.column && t.band === f.band && (t.before ? t.before === f.before : t.after === f.after);
-  if (sameSpot) return;
+  const flat = state.board.group === "priority";
+  if (sameSpot || (flat && t.column === f.column && t.band === f.band)) return;
   const op = { kind: "boardmove", taskId: d.id, column: t.column, label: findTask(d.id)?.title };
   if (t.band && t.band !== f.band) op.priority = t.band === "none" ? null : t.band;
-  if (state.board.project !== "all") {
+  if (state.board.project !== "all" && !flat) {
     if (t.before) op.before_id = t.before;
     else if (t.after) op.after_id = t.after;
   }
