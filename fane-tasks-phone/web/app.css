@@ -257,6 +257,14 @@ textarea.notes { min-height: 96px; resize: vertical; line-height: 1.45; }
 .chip-scroll .chip { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }
 .chip-scroll .pdot { width: 9px; height: 9px; border-radius: 50%; }
 .chip-scroll.small .chip { min-height: 32px; padding: 5px 11px; font-size: 12.5px; }
+.board-filters { align-items: center; }
+.seg { display: inline-flex; flex: none; }
+.seg .chip { border-radius: 0; }
+.seg .chip + .chip { margin-left: -1px; }
+.seg .chip:first-child { border-radius: 999px 0 0 999px; }
+.seg .chip:last-child { border-radius: 0 999px 999px 0; }
+.seg .chip[aria-pressed="true"] { position: relative; }
+.chip-sep { flex: none; width: 1px; height: 18px; margin: 0 2px; background: var(--line); }
 .board {
   display: flex; align-items: flex-start; gap: 12px; margin: 6px -14px 0; padding: 0 14px 6px;
   overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding: 0 14px; scrollbar-width: none;

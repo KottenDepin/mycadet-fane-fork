@@ -137,6 +137,22 @@ await p.tap('[data-action=board-window][data-window="unplanned"]');
 await settle(800);
 check("No date filter hides dated tasks", (await p.getByText("Rappeler le fournisseur").count()) === 0);
 await p.tap('[data-action=board-window][data-window=""]');
+await settle(800);
+// The same board by priority: one column per level, status bands inside.
+await p.tap('[data-action=board-group][data-group="priority"]');
+await p.waitForSelector(".board-col[data-prio]");
+await p.screenshot({ path: `${out}/11b-board-priority.png` });
+check("priority board shows a column per level and one for none", (await p.locator(".board-col").count()) === 4);
+check("priority board keeps status bands", (await p.locator('.board-col[data-prio] .band-label').first().textContent()).length > 0);
+check("no sideways page scroll (priority board)", (await overflow()) <= 0);
+const statusCards = await p.locator(".board-col .task:not(.done)").count();
+check("priority board has open tasks", statusCards > 0);
+await p.reload();
+await p.waitForSelector(".board-col[data-prio]");
+check("priority grouping is remembered", (await p.locator('[data-group="priority"]').getAttribute("aria-pressed")) === "true");
+await p.tap('[data-action=board-group][data-group="status"]');
+await p.waitForSelector('.board-col[data-col]');
+check("back to status columns", (await p.locator(".board-col[data-prio]").count()) === 0);
 await p.tap("[data-view=today]");
 await settle(300);
 

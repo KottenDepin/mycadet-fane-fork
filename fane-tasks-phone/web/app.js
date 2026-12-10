@@ -19,6 +19,11 @@ const BOARD_WINDOWS = [
   { key: "next7", label: "Next 7 days" },
   { key: "unplanned", label: "No date" },
 ];
+/** What a board's columns are: Fane's status columns, or the priority levels. */
+const BOARD_GROUPS = [
+  { key: "status", label: "Status" },
+  { key: "priority", label: "Priority" },
+];
 const DURATIONS = [15, 30, 60, 120];
 const POLL_MS = 30_000;
 /** How long a tick waits before it is sent: as long as its Undo is offered. */
@@ -108,7 +113,9 @@ const state = {
   views: {},
   /** Boards seen, by "projectId|window"; the one shown is state.board. */
   boards: {},
-  board: { project: localStorage.getItem("board.project") || "all", window: localStorage.getItem("board.window") || "" },
+  board: { project: localStorage.getItem("board.project") || "all", window: localStorage.getItem("board.window") || "",
+    group: localStorage.getItem("board.group") === "priority" ? "priority" : "status",
+  },
   projects: [],
   levels: [],
   outbox: [],
@@ -285,6 +292,7 @@ function setBoard(change) {
   Object.assign(state.board, change);
   localStorage.setItem("board.project", state.board.project);
   localStorage.setItem("board.window", state.board.window);
+  localStorage.setItem("board.group", state.board.group);
 }
 
 let syncTimer = null;
@@ -544,12 +552,15 @@ function renderMain() {
   const eyebrow = fmt(today, { weekday: "long", day: "numeric", month: "long" });
   if (state.view === "boards") {
     const left = main.querySelector(".board")?.scrollLeft ?? 0;
-    const sameBoard = main.dataset.board === boardKey();
+    const shown = `${boardKey()}|${state.board.group}`;
+    const sameBoard = main.dataset.board === shown;
     main.innerHTML = boardHtml();
-    main.dataset.board = boardKey();
+    main.dataset.board = shown;
     if (sameBoard) main.querySelector(".board")?.scrollTo({ left });
-    const active = main.querySelector('.chip-scroll [aria-pressed="true"]');
-    active?.parentElement.scrollTo({ left: active.offsetLeft - 14 });
+    // Keep the chosen date chip in sight when the row is wider than the screen.
+    const active = main.querySelector('.chip-scroll [data-action="board-window"][aria-pressed="true"]');
+    const row = active?.parentElement;
+    if (row && active.offsetLeft + active.offsetWidth > row.clientWidth) row.scrollTo({ left: row.scrollWidth });
     return;
   }
   const v = state.views[state.view];
@@ -619,7 +630,11 @@ function boardHtml() {
         <button type="button" class="step" data-action="board-step" data-step="1" aria-label="Next board">${icon("right")}</button>
       </div>
     </div>
-    <div class="chip-scroll small" role="group" aria-label="Dates">
+    <div class="chip-scroll small board-filters">
+      <div class="seg" role="group" aria-label="Columns by">
+        ${BOARD_GROUPS.map((g) => `<button type="button" class="chip" data-action="board-group" data-group="${g.key}" aria-pressed="${g.key === state.board.group}">${g.label}</button>`).join("")}
+      </div>
+      <i class="chip-sep" aria-hidden="true"></i>
       ${BOARD_WINDOWS.map((w) => `<button type="button" class="chip" data-action="board-window" data-window="${w.key}" aria-pressed="${w.key === window}">${w.label}</button>`).join("")}
     </div>`;
   if (!board) {
@@ -628,6 +643,7 @@ function boardHtml() {
   const cols = boardLayout(board);
   const accent = (c) => (c.status === "done" ? "accent-sage" : c.status === "in_progress" ? "accent-coral" : c.status === "waiting" ? "accent-gold" : "");
   const rows = (items) => items.map((i) => rowHtml(i, { hideProject: !!p, showDo: true })).join("");
+  if (state.board.group === "priority") return html + priorityBoardHtml(cols, rows);
   html += `<div class="board">${cols
     .map((c) => {
       const open = c.status !== "done" && c.status !== "cancelled";
@@ -649,6 +665,36 @@ function boardHtml() {
     .join("")}</div>
     <p class="hint board-hint">Press and hold a card to drag it: up or down to reorder, into another priority, or to the screen edge for the next column.</p>`;
   return html;
+}
+
+/**
+ * The same board turned a quarter: one column per priority level, and inside
+ * it one band per open status column. Finished tasks are left out. Each list
+ * keeps the status column and the level it stands for, so a drop works as on
+ * the status board.
+ */
+function priorityBoardHtml(cols, rows) {
+  const open = cols.filter((c) => c.status !== "done" && c.status !== "cancelled");
+  const tone = { in_progress: "var(--coral)", waiting: "var(--gold)" };
+  return `<div class="board">${bands()
+    .map((b) => {
+      let total = 0;
+      const body = open
+        .map((c) => {
+          const items = c.items.filter((i) => bandOf(i) === b.key);
+          total += items.length;
+          return `<div class="band ${items.length ? "" : "empty"}">
+            <div class="band-label" style="--c:${tone[c.status] ?? "var(--muted)"}">${esc(c.name)}<span>${items.length}</span></div>
+            <ul class="tasks" data-col="${esc(c.key)}" data-band="${esc(b.key)}">${rows(items)}</ul></div>`;
+        })
+        .join("");
+      return `<section class="board-col card" data-prio="${esc(b.key)}" aria-label="${esc(b.name)}">
+        <h2 class="card-header" style="color:${esc(b.color)}"><i class="pdot" style="background:${esc(b.color)}"></i>${esc(b.name)}<span class="count">${total}</span></h2>
+        ${body}
+      </section>`;
+    })
+    .join("")}</div>
+    <p class="hint board-hint">Open tasks only. Press and hold a card to drag it: into another status, or to the screen edge for the next priority.</p>`;
 }
 
 /** Priority bands of an open column, top to bottom: each level by rank, then none. */
@@ -1155,7 +1201,11 @@ function findTarget() {
         return drag.x >= r.left && drag.x <= r.right;
       });
     if (!col) return;
-    list = col.querySelector(`ul.tasks[data-band="${drag.from.band}"]`) ?? col.querySelector("ul.tasks");
+    list =
+      col.querySelector(`ul.tasks[data-col="${drag.from.column}"][data-band="${drag.from.band}"]`) ??
+      col.querySelector(`ul.tasks[data-band="${drag.from.band}"]`) ??
+      col.querySelector(`ul.tasks[data-col="${drag.from.column}"]`) ??
+      col.querySelector("ul.tasks");
   }
   if (!list?.closest(".board")) return;
   const cards = [...list.querySelectorAll(":scope > .task")].filter((c) => c !== drag.li);
@@ -1244,6 +1294,9 @@ document.addEventListener("click", async (e) => {
     stepBoard(Number(el.dataset.step));
   } else if (action === "board-menu") {
     openBoardMenu();
+  } else if (action === "board-group") {
+    setBoard({ group: el.dataset.group });
+    render();
   } else if (action === "board-window") {
     showBoard({ window: el.dataset.window });
   }
