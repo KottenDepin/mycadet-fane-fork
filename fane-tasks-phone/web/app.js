@@ -1347,6 +1347,26 @@ loadCache().then(() => {
   render();
   sync();
 });
+// A new version: the phone checks for one each time the app comes back to the
+// front, and reloads once the new files are saved (not while a card is open).
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  const hadOne = !!navigator.serviceWorker.controller;
+  let stale = false;
+  const reloadIfStale = () => {
+    if (stale && $("#sheet").hidden && !drag) location.reload();
+  };
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    stale = hadOne;
+    reloadIfStale();
+  });
+  navigator.serviceWorker
+    .register("/sw.js")
+    .then((reg) => {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible") return;
+        reloadIfStale();
+        reg.update().catch(() => {});
+      });
+    })
+    .catch(() => {});
 }
