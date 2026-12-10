@@ -186,6 +186,26 @@ export { CredentialStoreError, storeCredential } from "./store-credential.js";
 // the same resolution as `webhooks register`, and registers the callback route
 // on the cloud branches. The plugin defaults to the one in context.
 export { resolveWebhookUrl, type WebhookUrlOptions } from "./webhook-url.js";
+// Sum the assistant's recorded LLM usage (estimated spend, tokens, call
+// counts) over a time range in epoch ms, so a plugin can act on what the
+// assistant has spent. Read only. Throws a RangeError on a malformed range.
+export {
+  getUsageTotals,
+  type UsageTotals,
+  type UsageTotalsRange,
+} from "./usage-totals.js";
+// Send the guardian a notification from the calling plugin, delivered as
+// written (the same path as `assistant notifications send`, so it costs no
+// classifier call). An optional dedupe key, namespaced by plugin, sends a
+// message at most once across processes. Requires a plugin in context; throws
+// GuardianNotificationError when there is none, the message is empty, or the
+// pipeline fails.
+export {
+  type GuardianNotification,
+  GuardianNotificationError,
+  type GuardianNotificationResult,
+  notifyGuardian,
+} from "./notify-guardian.js";
 // Resolve the redirect URI an authorization server should send a user back
 // to after consent. One shared route serves every OAuth flow in the
 // assistant, demultiplexed by OAuth `state`, so this takes no arguments and
