@@ -669,13 +669,23 @@ function boardHtml() {
 
 /**
  * The same board turned a quarter: one column per priority level, and inside
- * it one band per open status column. Finished tasks are left out. Each list
+ * it one band per open status column. Done tasks gather in a last column, for
+ * information. Each list
  * keeps the status column and the level it stands for, so a drop works as on
  * the status board.
  */
 function priorityBoardHtml(cols, rows) {
   const open = cols.filter((c) => c.status !== "done" && c.status !== "cancelled");
   const tone = { in_progress: "var(--coral)", waiting: "var(--gold)" };
+  const doneCols = cols
+    .filter((c) => c.status === "done")
+    .map(
+      (c) => `<section class="board-col card accent-sage" data-col="${esc(c.key)}" aria-label="${esc(c.name)}">
+        <h2 class="card-header">${esc(c.name)}<span class="count">${c.items.length}</span></h2>
+        ${c.items.length ? "" : '<div class="col-empty">Empty</div>'}<ul class="tasks" data-col="${esc(c.key)}" data-band="">${rows(c.items)}</ul>
+      </section>`,
+    )
+    .join("");
   return `<div class="board">${bands()
     .map((b) => {
       let total = 0;
@@ -693,8 +703,8 @@ function priorityBoardHtml(cols, rows) {
         ${body}
       </section>`;
     })
-    .join("")}</div>
-    <p class="hint board-hint">Open tasks only. Press and hold a card to drag it: into another status, or to the screen edge for the next priority.</p>`;
+    .join("")}${doneCols}</div>
+    <p class="hint board-hint">Press and hold a card to drag it: into another status, or to the screen edge for the next priority.</p>`;
 }
 
 /** Priority bands of an open column, top to bottom: each level by rank, then none. */

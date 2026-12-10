@@ -142,7 +142,7 @@ await settle(800);
 await p.tap('[data-action=board-group][data-group="priority"]');
 await p.waitForSelector(".board-col[data-prio]");
 await p.screenshot({ path: `${out}/11b-board-priority.png` });
-check("priority board shows a column per level and one for none", (await p.locator(".board-col").count()) === 4);
+check("priority board shows a column per level, one for none, then Done", (await p.locator(".board-col[data-prio]").count()) === 4 && (await p.locator(".board-col").last().getAttribute("aria-label")) === "Done");
 check("priority board keeps status bands", (await p.locator('.board-col[data-prio] .band-label').first().textContent()).length > 0);
 check("no sideways page scroll (priority board)", (await overflow()) <= 0);
 const statusCards = await p.locator(".board-col .task:not(.done)").count();
