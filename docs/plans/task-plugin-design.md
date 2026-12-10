@@ -1208,6 +1208,20 @@ Split T4 in two:
 - **T4b: planning.** Slot finding, `todo_plan_day` / `todo_timebox`,
   writing and syncing blocks, the morning review.
 
+**Which task gets the hours first (decided 2026-12-10).** When several tasks
+could take the same free hours, including tasks of two projects whose time
+maps overlap, the planner fills in this order:
+
+1. a task due today or overdue, earliest `due_on` first;
+2. priority level `rank` (ASAP before NEXT before NORM, then no priority);
+3. inside a level, the board order (`board_sort_key`, else `sort_key`).
+
+The board order is **one ranking across all projects** (since 2026-12-10;
+it was per project before). The guardian sets it by dragging cards on the
+board by priority; "All projects" is the master list and a project's board
+shows the same ranking, filtered. So two ASAP tasks of different projects
+always have a defined order, and the planner never has to guess.
+
 T4a comes after the Tasks views (T2, T2m), because its settings page lives
 there (decided 2026-12-01).
 

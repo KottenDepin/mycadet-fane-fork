@@ -712,7 +712,7 @@ function priorityBoardHtml(cols, rows) {
       </section>`;
     })
     .join("")}${doneCols}</div>
-    <p class="hint board-hint">Press and hold a card to drag it: up or down to order a priority${state.board.project === "all" ? " (on one project's board)" : ""}, or to the screen edge for the next priority.</p>`;
+    <p class="hint board-hint">Press and hold a card to drag it: up or down to order a priority, or to the screen edge for the next priority.</p>`;
 }
 
 /** Priority bands of an open column, top to bottom: each level by rank, then none. */
@@ -1097,8 +1097,8 @@ async function openTask(taskId) {
 // ---------- drag and drop on boards ----------
 // Press and hold a card (touch) to lift it; a quick swipe still scrolls and a
 // tap still opens the card. Dropped on a band it takes that priority; its
-// position among the band's cards is kept on a project's board (on "All
-// projects" the order is per project, so only column and priority change).
+// position among the band's cards is kept: Fane holds one order for all
+// projects, so this works on "All projects" too.
 const LONG_PRESS_MS = 320;
 let press = null;
 let drag = null;
@@ -1264,10 +1264,8 @@ async function dropTask(d) {
   if (sameSpot) return;
   const op = { kind: "boardmove", taskId: d.id, column: t.column, label: findTask(d.id)?.title };
   if (t.band && t.band !== f.band) op.priority = t.band === "none" ? null : t.band;
-  if (state.board.project !== "all") {
-    if (t.before) op.before_id = t.before;
-    else if (t.after) op.after_id = t.after;
-  }
+  if (t.before) op.before_id = t.before;
+  else if (t.after) op.after_id = t.after;
   const board = state.boards[boardKey()];
   const target = board?.columns.find((c) => c.key === t.column);
   if (target && t.column !== f.column) state.marks.set(d.id, target.status === "done" ? "done" : "open");

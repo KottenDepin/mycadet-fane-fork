@@ -997,4 +997,65 @@ describe("no project", () => {
     );
     expect(order()).toBe("ECBDA");
   });
+  test("board order is one ranking across projects", () => {
+    const opts = setup();
+    for (const [project, titles] of [
+      ["Desk", ["A", "B", "C"]],
+      ["Home", ["X", "Y", "Z"]],
+    ] as const) {
+      createTasks(
+        {
+          tasks: titles.map((title) => ({ title, priority: "asap" })),
+          project,
+          createProject: true,
+        },
+        assistant,
+        opts,
+      );
+    }
+    const asap = (ref: string) =>
+      projectBoard(ref, opts, { groupBy: "priority" })
+        .columns[0]!.items.map((i) => i.task.title)
+        .join("");
+    const id = (t: string) =>
+      projectBoard("all", opts)
+        .columns.flatMap((c) => c.items)
+        .find((i) => i.task.title === t)!.task.id;
+    const only = (letters: string) =>
+      [...asap("all")].filter((c) => letters.includes(c)).join("");
+    // Each project's own order survives the first cross-project drop.
+    moveTasks(
+      { ids: [id("Z")], priority: "asap", beforeId: id("A") },
+      assistant,
+      opts,
+    );
+    expect(asap("all")).toContain("ZA");
+    expect(asap("Desk")).toBe("ABC");
+    expect(only("XY")).toBe("XY");
+    moveTasks(
+      { ids: [id("B")], priority: "asap", afterId: id("X") },
+      assistant,
+      opts,
+    );
+    moveTasks(
+      { ids: [id("C")], priority: "asap", beforeId: id("Z") },
+      assistant,
+      opts,
+    );
+    expect(asap("all")).toContain("XB");
+    expect(asap("all")).toContain("CZA");
+    // A project's board is the same ranking, filtered.
+    expect(asap("Desk")).toBe(only("ABC"));
+    expect(asap("Home")).toBe(only("XYZ"));
+    // A drop inside one project leaves the other project's order alone.
+    const desk = asap("Desk");
+    moveTasks(
+      { ids: [id("Y")], priority: "asap", beforeId: id("Z") },
+      assistant,
+      opts,
+    );
+    expect(asap("all")).toContain("CYZA");
+    expect(asap("Desk")).toBe(desk);
+    expect(asap("all")).toHaveLength(6);
+  });
 });

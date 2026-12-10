@@ -1911,17 +1911,14 @@ export function moveTasks(
               : resolvePriority(ctx, input.priority).id;
         }
         if (input.beforeId || input.afterId) {
-          ensureBoardKeys(ctx, projectId);
+          ensureBoardKeys(ctx);
         }
+        // One order for every project: a card's place among the cards of
+        // its priority level is its relative priority, whatever its project.
         const boardKeys = ctx.db
           .select({ k: todoTasks.boardSortKey })
           .from(todoTasks)
-          .where(
-            and(
-              eq(todoTasks.projectId, projectId),
-              isNull(todoTasks.deletedAt),
-            ),
-          )
+          .where(isNull(todoTasks.deletedAt))
           .all()
           .map((r) => r.k)
           .filter((k): k is string => !!k)
@@ -1997,28 +1994,44 @@ export function moveTasks(
 }
 
 /**
- * Gives every card of a project a board key, in the order the board shows
- * them (board key, else outline key). Cards never dropped on a board have
- * none, and a drop placed before or after one of them could not find its
- * neighbour: the card landed at the wrong place.
+ * Gives every card a board key of its own, in the order the boards show them
+ * (board key, else outline key), across all projects. Cards never dropped on
+ * a board have none, and a drop placed before or after one of them could not
+ * find its neighbour: the card landed at the wrong place. Keys used to be
+ * handed out per project, so two projects could hold the same key; those are
+ * handed out again here, once, keeping each project's own order.
  */
-function ensureBoardKeys(ctx: Ctx, projectId: string): void {
+function ensureBoardKeys(ctx: Ctx): void {
   const rows = ctx.db
     .select({
       id: todoTasks.id,
+      projectId: todoTasks.projectId,
       board: todoTasks.boardSortKey,
       outline: todoTasks.sortKey,
     })
     .from(todoTasks)
-    .where(and(eq(todoTasks.projectId, projectId), isNull(todoTasks.deletedAt)))
+    .where(isNull(todoTasks.deletedAt))
     .all();
-  if (rows.every((r) => r.board)) {
+  const distinct = new Set(rows.map((r) => r.board));
+  if (rows.every((r) => r.board) && distinct.size === rows.length) {
     return;
   }
-  const shown = (r: (typeof rows)[number]) => r.board ?? r.outline;
-  rows.sort((a, b) => (shown(a) < shown(b) ? -1 : shown(a) > shown(b) ? 1 : 0));
+  const order = (r: (typeof rows)[number]) =>
+    [r.board ?? r.outline, r.projectId, r.id] as const;
+  rows.sort((a, b) => {
+    const [x, y] = [order(a), order(b)];
+    for (let i = 0; i < x.length; i++) {
+      if (x[i] !== y[i]) {
+        return x[i]! < y[i]! ? -1 : 1;
+      }
+    }
+    return 0;
+  });
   const keys = keysAfter(null, rows.length);
   rows.forEach((r, i) => {
+    if (r.board === keys[i]) {
+      return;
+    }
     ctx.db
       .update(todoTasks)
       .set({ boardSortKey: keys[i] })
