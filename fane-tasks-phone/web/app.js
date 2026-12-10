@@ -670,13 +670,28 @@ function boardHtml() {
 
 /**
  * The same board turned a quarter: one column per priority level, holding its
- * open tasks in the order of the status columns, each card with a sticker for
- * its status. Done tasks gather in a last column, for information. A list
- * stands for a level only: a card dropped on it keeps its status.
+ * open tasks in Fane's board order whatever their status, each card with a
+ * sticker for its status. Done tasks gather in a last column, for information.
+ * A list stands for a level only: a card dropped on it keeps its status, and
+ * its place among the level's cards is the relative priority.
  */
 function priorityBoardHtml(cols, rows) {
   const open = cols.filter((c) => c.status !== "done" && c.status !== "cancelled");
   const tone = { in_progress: "var(--coral)", waiting: "var(--gold)" };
+  const keyOf = (i) => i.task.boardSortKey ?? i.task.sortKey ?? "";
+  const cards = open
+    .flatMap((c) => c.items.map((item) => ({ item, col: c })))
+    .sort((x, y) => (keyOf(x.item) < keyOf(y.item) ? -1 : keyOf(x.item) > keyOf(y.item) ? 1 : 0));
+  // Drops still waiting to be sent: put each card where it was dropped.
+  for (const op of state.outbox) {
+    const ref = op.before_id ?? op.after_id;
+    if (op.kind !== "boardmove" || !ref) continue;
+    const at = cards.findIndex((x) => x.item.task.id === op.taskId);
+    if (at < 0) continue;
+    const [card] = cards.splice(at, 1);
+    const to = cards.findIndex((x) => x.item.task.id === ref);
+    cards.splice(to < 0 ? at : op.after_id ? to + 1 : to, 0, card);
+  }
   const doneCols = cols
     .filter((c) => c.status === "done")
     .map(
@@ -688,21 +703,16 @@ function priorityBoardHtml(cols, rows) {
     .join("");
   return `<div class="board">${bands()
     .map((b) => {
-      let total = 0;
-      const body = open
-        .map((c) => {
-          const items = c.items.filter((i) => bandOf(i) === b.key);
-          total += items.length;
-          return rows(items, { name: c.name, color: tone[c.status] ?? "var(--muted)" });
-        })
-        .join("");
+      const mine = cards.filter((x) => bandOf(x.item) === b.key);
+      const total = mine.length;
+      const body = mine.map((x) => rows([x.item], { name: x.col.name, color: tone[x.col.status] ?? "var(--muted)" })).join("");
       return `<section class="board-col card" data-prio="${esc(b.key)}" aria-label="${esc(b.name)}">
         <h2 class="card-header" style="color:${esc(b.color)}"><i class="pdot" style="background:${esc(b.color)}"></i>${esc(b.name)}<span class="count">${total}</span></h2>
         ${total ? "" : '<div class="col-empty">Empty</div>'}<ul class="tasks" data-col="" data-band="${esc(b.key)}">${body}</ul>
       </section>`;
     })
     .join("")}${doneCols}</div>
-    <p class="hint board-hint">Press and hold a card to drag it to the screen edge for the next priority, or on to Done. Its status changes from the card or the Status view.</p>`;
+    <p class="hint board-hint">Press and hold a card to drag it: up or down to order a priority${state.board.project === "all" ? " (on one project's board)" : ""}, or to the screen edge for the next priority.</p>`;
 }
 
 /** Priority bands of an open column, top to bottom: each level by rank, then none. */
@@ -1251,11 +1261,10 @@ async function dropTask(d) {
   const f = d.from;
   const sameSpot =
     t.column === f.column && t.band === f.band && (t.before ? t.before === f.before : t.after === f.after);
-  const flat = state.board.group === "priority";
-  if (sameSpot || (flat && t.column === f.column && t.band === f.band)) return;
+  if (sameSpot) return;
   const op = { kind: "boardmove", taskId: d.id, column: t.column, label: findTask(d.id)?.title };
   if (t.band && t.band !== f.band) op.priority = t.band === "none" ? null : t.band;
-  if (state.board.project !== "all" && !flat) {
+  if (state.board.project !== "all") {
     if (t.before) op.before_id = t.before;
     else if (t.after) op.after_id = t.after;
   }

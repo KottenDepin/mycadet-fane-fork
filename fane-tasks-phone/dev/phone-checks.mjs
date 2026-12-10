@@ -217,6 +217,24 @@ await drag(a, [
 const shoes = (await fane()).find((c) => c.key === "in_progress").items.find((i) => i.task.id === "t_shoes");
 check("drag to the edge moves to the next column, priority kept", !!shoes && shoes.priority?.key === "next");
 
+// By priority: cards of every status share one list, ordered by hand.
+await p.tap('[data-action=board-group][data-group="priority"]');
+await p.waitForSelector(".board-col[data-prio]");
+await p.locator(".board").evaluate((el) => (el.scrollLeft = 0));
+await settle(400);
+const asapOrder = () => p.$$eval('.board-col[data-prio="asap"] .task', (els) => els.map((e) => e.dataset.id));
+const before = await asapOrder();
+a = await centre(`.task[data-id="${before.at(-1)}"] .task-body`);
+await drag(a, [async () => ({ x: a.x, y: (await centre(`.task[data-id="${before[0]}"] .task-body`)).top + 6 })]);
+check("priority board: a card reorders inside its level", JSON.stringify(await asapOrder()) === JSON.stringify([before.at(-1), ...before.slice(0, -1)]));
+await settle(1500);
+const all = (await fane()).flatMap((c) => c.items).sort((x, y) => (x.task.boardSortKey < y.task.boardSortKey ? -1 : 1));
+const moved = all.find((i) => i.task.id === before.at(-1));
+check("Fane has the new order, status and priority kept", all.indexOf(moved) < all.findIndex((i) => i.task.id === before[0]) && moved.priority?.key === "asap" && moved.task.status === "todo");
+check("order still shown after the sync", JSON.stringify(await asapOrder()) === JSON.stringify([before.at(-1), ...before.slice(0, -1)]));
+await p.tap('[data-action=board-group][data-group="status"]');
+await p.waitForSelector(".board-col[data-col]");
+
 await p.locator(".board").evaluate((el) => (el.scrollLeft = 0));
 a = await centre('.task[data-id="t_run"] .task-body');
 await touch("touchStart", a.x, a.y);

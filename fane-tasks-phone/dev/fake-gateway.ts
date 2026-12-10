@@ -200,7 +200,11 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
         { key: "in_progress", name: "Doing", status: "in_progress" },
         { key: "waiting", name: "Waiting", status: "waiting" },
         { key: "done", name: "Done", status: "done" },
-      ].map((c) => ({ ...c, items: leaves.filter((t) => t.status === c.status).map(summary) }));
+      ].map((c) => ({ ...c, items: leaves
+          .filter((t) => t.status === c.status)
+          // Fane's board order is one key per card across the project's columns.
+          .map((t) => ({ ...summary(t), task: { ...t, boardSortKey: String(tasks.indexOf(t)).padStart(4, "0") } })),
+      }));
       return respond({ project: p, columns });
     }
     if (req.method === "GET" && route === "priority-levels") return respond({ levels: LEVELS });
