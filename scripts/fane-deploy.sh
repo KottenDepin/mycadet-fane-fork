@@ -38,6 +38,9 @@ done
 die() { echo "STOPPED: $1" >&2; exit 1; }
 
 git -C "$PROD_DIR" fetch --quiet origin
+# Names like HEAD or a branch mean "as seen from the working copy this script
+# is in", not from the pinned checkout (whose HEAD is what Fane runs now).
+COMMIT="$(git -C "$HERE/.." rev-parse --verify --quiet "$COMMIT^{commit}" || echo "$COMMIT")"
 target="$(git -C "$PROD_DIR" rev-parse --verify --quiet "$COMMIT^{commit}")" \
   || die "unknown commit $COMMIT (push it first, then retry)"
 current="$(git -C "$PROD_DIR" rev-parse HEAD)"
