@@ -264,10 +264,9 @@ check("other markup in notes stays text", (await p.locator("#t-notes-view b").co
 check("notes open in reading mode", await p.locator("#t-notes").isHidden());
 await p.waitForSelector("#t-links a", { timeout: 3000 });
 const chips = await p.locator("#t-links a").evaluateAll((as) => as.map((a) => [a.getAttribute("href"), a.textContent.trim()]));
-check("the task's links are buttons; one with an unsafe address is left out",
-  chips.length === 3 && chips[0][0] === "https://example.com/booking" && chips[0][1] === "Booking page" &&
-  chips[1][0].startsWith("https://mail.google.com/") && chips[1][1] === "Open in Gmail" &&
-  chips[2][0] === "message://%3Cabc.123%40mail.example%3E" && chips[2][1] === "Open in Mail");
+check("the task's links are buttons; a Gmail-only link and an unsafe address are left out",
+  chips.length === 2 && chips[0][0] === "https://example.com/booking" && chips[0][1] === "Booking page" &&
+  chips[1][0] === "message://%3Cabc.123%40mail.example%3E" && chips[1][1] === "Open in Mail");
 await p.tap("#t-notes-edit");
 check("Edit shows the text box with the raw note", (await p.locator("#t-notes").isVisible()) && (await p.locator("#t-notes").inputValue()).includes("[le devis](https://example.com/devis?id=42)"));
 await p.locator("#t-notes").fill("Nouveau: https://example.org/x");

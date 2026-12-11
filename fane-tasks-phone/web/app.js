@@ -94,9 +94,6 @@ function linkify(text) {
 /** Where a stored link opens, or null when it has nowhere to go from the phone. */
 function linkTarget(link) {
   if (link.url && SAFE_URL.test(link.url.trim())) return link.url.trim();
-  if (link.kind === "email" && link.provider === "gmail" && (link.threadId || link.externalId)) {
-    return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(link.threadId || link.externalId)}`;
-  }
   // A message known by its Message-ID opens in the Mail app (iPhone or Mac).
   if (link.kind === "email" && link.provider === "apple_mail" && link.externalId) {
     return `message://%3C${encodeURIComponent(link.externalId.replace(/^<|>$/g, ""))}%3E`;
@@ -110,7 +107,7 @@ function linksHtml(links) {
     .filter((x) => x.to)
     .map(
       ({ l, to }) =>
-        `<a class="chip link-chip" href="${esc(to)}" ${to.startsWith("message:") ? "" : 'target="_blank" rel="noopener noreferrer"'}>${icon(l.kind === "email" ? "mail" : "link")}<span>${esc(l.title && l.title !== "Source email" ? l.title : l.kind === "email" ? (l.provider === "apple_mail" ? "Open in Mail" : "Open in Gmail") : shortUrl(to))}</span></a>`,
+        `<a class="chip link-chip" href="${esc(to)}" ${to.startsWith("message:") ? "" : 'target="_blank" rel="noopener noreferrer"'}>${icon(l.kind === "email" ? "mail" : "link")}<span>${esc(l.title && l.title !== "Source email" ? l.title : l.kind === "email" ? "Open in Mail" : shortUrl(to))}</span></a>`,
     );
   return items.length ? `<span class="label">Links</span><div class="chips links">${items.join("")}</div>` : "";
 }
@@ -214,7 +211,7 @@ class HttpError extends Error {
   }
 }
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
-const APP_VERSION = "16";
+const APP_VERSION = "17";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
