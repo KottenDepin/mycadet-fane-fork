@@ -224,6 +224,7 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
             ? [
                 { kind: "url", url: "https://example.com/booking", title: "Booking page" },
                 { kind: "email", provider: "gmail", externalId: "18c0ffee", title: null },
+                { kind: "email", provider: "apple_mail", externalId: "abc.123@mail.example", title: "Source email" },
                 { kind: "url", url: "javascript:alert(1)", title: "Bad" },
               ]
             : [],
