@@ -117,9 +117,20 @@ steps by hand:
 ```bash
 cd ~/Developer/VSCode/cadet-fane-prod
 git fetch && git checkout --detach <commit> && bun install
-cadet sleep && cadet wake          # from your own shell, never through Fane
+CADET_ENVIRONMENT=production bun run cli/src/index.ts sleep   # from your own shell, never through Fane
+CADET_ENVIRONMENT=production bun run cli/src/index.ts wake
 CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart
 ```
+
+Since Cadet 0.14.2 (taken 2026-12-11):
+
+- Wake Fane with the checkout's CLI (`scripts/fane-wake.sh` does it), not the
+  installed `cadet wake`: the installed 0.14.1 looks for start files that
+  0.14.2 renamed and cannot start it.
+- The web app on 7840 asks for a login (user `cadet`). The password is printed
+  once, at the first `app restart`; the deploy script saves that line in
+  `~/.config/cadet-local/app-login.txt`. A new one:
+  `CADET_ENVIRONMENT=local bun run cli/src/index.ts app reset-password`.
 
 Watch out:
 
@@ -146,4 +157,4 @@ cadet wake && cadet app restart
 Everything since the switch is lost that way (move anything worth keeping
 from `Fane-Cadet.fork`). The embedding models are not in the backup and are
 downloaded again. Nothing on this Mac restarts Cadet at login (no launch
-agent): after a reboot run `cadet wake` and the checkout's `app restart`.
+agent): after a reboot run `scripts/fane-wake.sh`.

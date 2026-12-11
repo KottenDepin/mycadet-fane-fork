@@ -11,7 +11,7 @@
 #   1. checks the commit is on GitHub and the checkout is clean
 #   2. copies tasks.sqlite to backups/pre-deploy-<time>.sqlite
 #   3. moves the pinned checkout to the commit and runs bun install
-#   4. cadet sleep, cadet wake
+#   4. sleep and wake, with the checkout's own CLI
 #   5. restarts the web app from the checkout (the one with the Tasks screen)
 #   6. runs scripts/fane-status.sh
 # A Tasks schema upgrade needs --allow-schema-upgrade as well, because going
@@ -79,10 +79,25 @@ git -C "$PROD_DIR" checkout --quiet --detach "$target"
 (cd "$PROD_DIR" && bun install)
 
 rollback_hint="To go back: scripts/fane-deploy.sh ${current:0:10} --go"
-cadet sleep || echo "(cadet sleep reported an error; continuing to wake)"
-cadet wake || die "cadet wake failed. $rollback_hint"
-(cd "$PROD_DIR" && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart) \
-  || die "the web app did not restart. $rollback_hint"
+# Sleep and wake with the checkout's own CLI: the installed `cadet` can be
+# older than the checkout and then looks for start files that no longer exist
+# (0.14.1 cannot start 0.14.2).
+fane_cli() { (cd "$PROD_DIR" && CADET_ENVIRONMENT=production bun run cli/src/index.ts "$@"); }
+fane_cli sleep || echo "(sleep reported an error; continuing to wake)"
+fane_cli wake || die "wake failed. $rollback_hint"
+app_out="$( (cd "$PROD_DIR" && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart) 2>&1 )" \
+  || { echo "$app_out" | grep -v 'App server login'; die "the web app did not restart. $rollback_hint"; }
+# Since 0.14.2 the web app asks for a login and prints the password once.
+# Keep it out of the terminal scrollback: save it in a private file.
+if grep -q 'App server login' <<<"$app_out"; then
+  login_file="${XDG_CONFIG_HOME:-$HOME/.config}/cadet-local/app-login.txt"
+  (umask 077; grep 'App server login' <<<"$app_out" > "$login_file")
+  echo "$app_out" | grep -v 'App server login'
+  echo "The web app now asks for a login. It is saved in $login_file:"
+  echo "read it, keep the password in your password manager, then delete the file."
+else
+  echo "$app_out"
+fi
 
 echo
 if "$HERE/fane-status.sh"; then

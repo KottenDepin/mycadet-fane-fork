@@ -103,7 +103,7 @@ fi
 if [ -f "$FANE_DIR/gateway.pid" ] && kill -0 "$(cat "$FANE_DIR/gateway.pid")" 2>/dev/null; then
   echo "Fane:            awake"
 else
-  echo "Fane:            asleep (after a reboot: cadet wake, then the checkout's app restart)"
+  echo "Fane:            asleep (after a reboot: scripts/fane-wake.sh)"
 fi
 
 if [ "$PROBLEMS" = 0 ]; then
