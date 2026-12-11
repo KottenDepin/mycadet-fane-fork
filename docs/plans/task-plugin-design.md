@@ -1685,7 +1685,7 @@ To keep that short and safe:
   upgrade and `cadet upgrade` is refused. **Not yet run on the Mac** (waits
   for the owner's go), as is the move of the phone app to the checkout.
 - [ ] Fane's own `self-upgrade` skill still runs `bun install -g
-  mycadet@latest`; replace it with "ask the owner".
+mycadet@latest`; replace it with "ask the owner".
 - [ ] Nothing starts Fane at login; a login item running
       `scripts/fane-wake.sh` would.
 
