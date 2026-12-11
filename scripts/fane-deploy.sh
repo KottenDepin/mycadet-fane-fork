@@ -84,7 +84,7 @@ fi
 changed="$(git -C "$PROD_DIR" diff --name-only "$current" "$target")"
 light=1
 while IFS= read -r f; do
-  case "$f" in ""|fane-tasks-phone/*|scripts/*|docs/*|.github/*|*.md) ;; *) light=0 ;; esac
+  case "$f" in ""|fane-tasks-phone/*|scripts/*|docs/*|.github/*) ;; *) light=0 ;; esac
 done <<<"$changed"
 
 git -C "$PROD_DIR" checkout --quiet --detach "$target"
