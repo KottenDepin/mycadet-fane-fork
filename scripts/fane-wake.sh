@@ -9,5 +9,5 @@ set -euo pipefail
 PROD_DIR="${PROD_DIR:-$HOME/Developer/VSCode/cadet-fane-prod}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 (cd "$PROD_DIR" && CADET_ENVIRONMENT=production bun run cli/src/index.ts wake)
-(cd "$PROD_DIR" && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart)
+(cd "$PROD_DIR" && CADET_ENVIRONMENT=production bun run cli/src/index.ts app restart)
 "$HERE/fane-status.sh"

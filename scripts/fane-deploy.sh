@@ -10,9 +10,10 @@
 # What --go does, in order:
 #   1. checks the commit is on GitHub and the checkout is clean
 #   2. copies tasks.sqlite to backups/pre-deploy-<time>.sqlite
-#   3. moves the pinned checkout to the commit and runs bun install
-#   4. sleep and wake, with the checkout's own CLI
-#   5. restarts the web app from the checkout (the one with the Tasks screen)
+#   3. moves the pinned checkout to the commit
+#   4. if Cadet or Tasks code changed: bun install, sleep and wake with the
+#      checkout's own CLI, restart the web app (the one with the Tasks screen)
+#   5. if the phone app changed: restarts it
 #   6. runs scripts/fane-status.sh
 # A Tasks schema upgrade needs --allow-schema-upgrade as well, because going
 # back afterwards means restoring the tasks.sqlite.before-vN.bak copy.
@@ -75,28 +76,48 @@ if [ -f "$STORE" ]; then
   echo "Backup:     $copy"
 fi
 
-git -C "$PROD_DIR" checkout --quiet --detach "$target"
-(cd "$PROD_DIR" && bun install)
+# What changed decides what restarts. A deploy that only touches the phone
+# app, the scripts or the docs leaves Fane and the web app running.
+changed="$(git -C "$PROD_DIR" diff --name-only "$current" "$target")"
+light=1
+while IFS= read -r f; do
+  case "$f" in ""|fane-tasks-phone/*|scripts/*|docs/*|.github/*|*.md) ;; *) light=0 ;; esac
+done <<<"$changed"
 
+git -C "$PROD_DIR" checkout --quiet --detach "$target"
 rollback_hint="To go back: scripts/fane-deploy.sh ${current:0:10} --go"
-# Sleep and wake with the checkout's own CLI: the installed `cadet` can be
-# older than the checkout and then looks for start files that no longer exist
-# (0.14.1 cannot start 0.14.2).
 fane_cli() { (cd "$PROD_DIR" && CADET_ENVIRONMENT=production bun run cli/src/index.ts "$@"); }
-fane_cli sleep || echo "(sleep reported an error; continuing to wake)"
-fane_cli wake || die "wake failed. $rollback_hint"
-app_out="$( (cd "$PROD_DIR" && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart) 2>&1 )" \
-  || { echo "$app_out" | grep -v 'App server login'; die "the web app did not restart. $rollback_hint"; }
-# Since 0.14.2 the web app asks for a login and prints the password once.
-# Keep it out of the terminal scrollback: save it in a private file.
-if grep -q 'App server login' <<<"$app_out"; then
-  login_file="${XDG_CONFIG_HOME:-$HOME/.config}/cadet-local/app-login.txt"
-  (umask 077; grep 'App server login' <<<"$app_out" > "$login_file")
-  echo "$app_out" | grep -v 'App server login'
-  echo "The web app now asks for a login. It is saved in $login_file:"
-  echo "read it, keep the password in your password manager, then delete the file."
+
+if [ "$light" = 1 ]; then
+  echo "Only the phone app, scripts or docs changed: Fane and the web app keep running."
 else
-  echo "$app_out"
+  (cd "$PROD_DIR" && bun install)
+  # bun install rewrites bun.lock here (it prunes packages); keep the checkout clean.
+  git -C "$PROD_DIR" checkout --quiet -- bun.lock
+  # Sleep and wake with the checkout's own CLI, never an installed `cadet`:
+  # a launcher older than the checkout looks for start files that no longer
+  # exist (0.14.1 cannot start 0.14.2).
+  fane_cli sleep || echo "(sleep reported an error; continuing to wake)"
+  fane_cli wake || die "wake failed. $rollback_hint"
+  app_out="$(fane_cli app restart 2>&1)" \
+    || { echo "$app_out" | grep -v 'App server login'; die "the web app did not restart. $rollback_hint"; }
+  # Since 0.14.2 the web app asks for a login and prints a new password once
+  # (first start only). Keep it out of the terminal: save it in a private file.
+  if grep -q 'App server login' <<<"$app_out"; then
+    login_file="${XDG_CONFIG_HOME:-$HOME/.config}/cadet/app-login.txt"
+    (umask 077; grep 'App server login' <<<"$app_out" > "$login_file")
+    echo "$app_out" | grep -v 'App server login'
+    echo "The web app has a new login. It is saved in $login_file:"
+    echo "read it, keep the password in your password manager, then delete the file."
+  else
+    echo "$app_out"
+  fi
+fi
+
+# The phone app runs from the checkout too: restart it when its files changed.
+if grep -q '^fane-tasks-phone/' <<<"$changed" \
+  && launchctl print "gui/$(id -u)/com.fane.tasks-phone" 2>/dev/null | grep -qF "$PROD_DIR/"; then
+  launchctl kickstart -k "gui/$(id -u)/com.fane.tasks-phone" && echo "Phone app restarted."
 fi
 
 echo

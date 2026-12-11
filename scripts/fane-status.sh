@@ -81,11 +81,23 @@ done
 APP_PORT="${APP_PORT:-7840}"
 app_pid="$(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null | head -1)"
 if [ -z "$app_pid" ]; then
-  echo "Web app:         not running (start it from the checkout: CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart)"
+  echo "Web app:         not running (start it from the checkout: CADET_ENVIRONMENT=production bun run cli/src/index.ts app restart)"
 elif ps -o command= -p "$app_pid" | grep -qF "$PROD_DIR/cli/"; then
   echo "Web app:         served from the checkout (Tasks screen available)"
 else
-  problem "the web app on $APP_PORT is the stock one, without the Tasks screen. Fix: cd $PROD_DIR && CADET_ENVIRONMENT=local bun run cli/src/index.ts app restart"
+  problem "the web app on $APP_PORT is the stock one, without the Tasks screen. Fix: cd $PROD_DIR && CADET_ENVIRONMENT=production bun run cli/src/index.ts app restart"
+fi
+
+# 7. The `cadet` command should be the shim that runs the checkout's CLI.
+# A stock launcher drifts from the checkout's version, cannot wake Fane once
+# they differ, and its `app start` serves the stock web app.
+cadet_bin="$(command -v cadet 2>/dev/null || true)"
+if [ -z "$cadet_bin" ]; then
+  echo "cadet command:   none on PATH (scripts/fane-setup.sh installs it)"
+elif [ "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$cadet_bin")" = "$PROD_DIR/scripts/fane-cadet-shim.sh" ]; then
+  echo "cadet command:   runs the checkout's CLI"
+else
+  problem "the cadet command is a stock launcher, not the checkout's CLI. Fix: scripts/fane-setup.sh"
 fi
 
 # 8. Fane Tasks phone (fane-tasks-phone/): its server on 7850, published on
@@ -95,6 +107,9 @@ if curl -s -m 3 "http://127.0.0.1:$PHONE_PORT/healthz" 2>/dev/null | grep -q '"o
   phone_pid="$(lsof -nP -tiTCP:"$PHONE_PORT" -sTCP:LISTEN 2>/dev/null | head -1)"
   phone_from="$(ps -o command= -p "$phone_pid" 2>/dev/null | awk '{print $2}' | xargs dirname 2>/dev/null)"
   echo "Tasks phone app: running from ${phone_from:-?} (tailnet port 8443)"
+  case "$phone_from" in "$PROD_DIR"/*) ;; *)
+    echo "                 (not the pinned checkout: edits in that folder go live at once. $PROD_DIR/fane-tasks-phone/install.sh moves it)" ;;
+  esac
 else
   echo "Tasks phone app: not running (fane-tasks-phone/install.sh starts it)"
 fi
