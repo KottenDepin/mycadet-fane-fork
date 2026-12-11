@@ -1,3 +1,5 @@
+#!/usr/bin/env bun
+
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -9,17 +11,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import * as readline from "node:readline";
+import { createInterface } from "node:readline";
 
 import { z } from "zod";
 
 import type { AssistantEvent } from "./api/index.js";
+import { red } from "./cli/lib/cli-colors.js";
+import { sanitizeUrlForDisplay } from "./cli/lib/sanitize-url.js";
+import {
+  detectUnknownCommand,
+  formatUnknownCommandMessage,
+} from "./cli/lib/unknown-command.js";
 import {
   type MainScreenLayout,
   renderMainScreen,
   updateDaemonText,
   updateStatusText,
 } from "./cli/main-screen.jsx";
+import { buildCliProgramTree } from "./cli/program.js";
 import { renderHistoryContent } from "./daemon/handlers/shared.js";
 import {
   getConversation,
@@ -43,25 +52,6 @@ import { truncate } from "./util/truncate.js";
 
 /** Stable conversation key used by the built-in CLI. */
 const CLI_CONVERSATION_KEY = "builtin-cli:default";
-
-export function sanitizeUrlForDisplay(rawUrl: unknown): string {
-  const value = typeof rawUrl === "string" ? rawUrl : String(rawUrl ?? "");
-  if (!value) {
-    return "";
-  }
-
-  try {
-    const parsed = new URL(value);
-    if (!parsed.username && !parsed.password) {
-      return value;
-    }
-    parsed.username = "";
-    parsed.password = "";
-    return parsed.href;
-  } catch {
-    return value.replace(/\/\/([^/?#\s@]+)@/g, "//[REDACTED]@");
-  }
-}
 
 export async function startCli(): Promise<void> {
   let conversationKey = CLI_CONVERSATION_KEY;
@@ -121,7 +111,7 @@ export async function startCli(): Promise<void> {
     // No history file yet — start fresh
   }
 
-  const rl = readline.createInterface({
+  const rl = createInterface({
     input: process.stdin,
     output: process.stdout,
     history: savedHistory,
@@ -780,3 +770,17 @@ export async function startCli(): Promise<void> {
   process.stdout.write(`\n  Type your message. Ctrl+D to detach.\n\n`);
   prompt();
 }
+
+const program = buildCliProgramTree();
+
+// Commander processes `--help` before any action or hook fires, so
+// `assistant <unknown> --help` would dump the root help instead of flagging
+// the typo. Pre-scan argv so the unknown-command error wins over the help
+// short-circuit. See cli/lib/unknown-command.ts.
+const unknown = detectUnknownCommand(program, process.argv.slice(2));
+if (unknown) {
+  process.stderr.write(`${red(formatUnknownCommandMessage(unknown))}\n`);
+  process.exit(1);
+}
+
+program.parse();

@@ -8,7 +8,7 @@
  *  - POST /v1/conversations/inference-profile-session/close (inference_profile_close)
  */
 
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 
 // Stub the event hub to avoid spinning up real SSE infrastructure.
 setBroadcastOverrideForTesting(() => {});
@@ -21,16 +21,32 @@ import { useMemorySecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
 
 const secureKeys = useMemorySecureKeyMap();
 
-import { eq } from "drizzle-orm";
+import { mock } from "bun:test";
+import { afterAll } from "bun:test";
 
+import { eq } from "drizzle-orm";
+import { z } from "zod";
+
+import { resetDbForTesting } from "../../__tests__/db-test-helpers.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
-import { getDb } from "../../persistence/db-connection.js";
-import { initializeDb } from "../../persistence/db-init.js";
 import {
-  conversations,
-  cronJobs,
-  providerConnections,
-} from "../../persistence/schema/index.js";
+  addMessage,
+  clearAll,
+  createConversation,
+  getConversation,
+} from "../../persistence/conversation-crud.js";
+import { setConversationEnabledPlugins } from "../../persistence/conversation-crud.js";
+import { setConversationInferenceProfile } from "../../persistence/conversation-crud.js";
+import { getDb } from "../../persistence/db-connection.js";
+import {
+  getLogsSqlite,
+  getMemorySqlite,
+  getSqlite,
+} from "../../persistence/db-connection.js";
+import { initializeDb } from "../../persistence/db-init.js";
+import { conversations } from "../../persistence/schema/conversations.js";
+import { providerConnections } from "../../persistence/schema/inference.js";
+import { cronJobs } from "../../persistence/schema/infrastructure.js";
 import {
   createSchedule,
   getSchedule,
@@ -40,10 +56,17 @@ import {
   setBroadcastOverrideForTesting,
   setHubPublishOverrideForTesting,
 } from "../assistant-event-hub.js";
+import { enforcePolicy } from "../auth/route-policy.js";
+import type { AuthContext, Scope } from "../auth/types.js";
+import { RuntimeHttpServer } from "../http-server.js";
+import { buildConversationDetailResponse } from "../services/conversation-serializer.js";
 import {
   createConversationResponseSchema,
   ROUTES as CONVERSATION_MANAGEMENT_ROUTES,
+  ROUTES,
 } from "./conversation-management-routes.js";
+import { BadRequestError } from "./errors.js";
+import { NotFoundError } from "./errors.js";
 import {
   closeInferenceProfileSessionResponseSchema,
   listInferenceProfileSessionsResponseSchema,
@@ -51,6 +74,20 @@ import {
 } from "./inference-profile-session-routes.js";
 import { inferenceProfileSessionResponseSchema } from "./inference-profile-session-schema.js";
 import type { RouteDefinition } from "./types.js";
+
+const priorDisableHttpAuth = process.env.DISABLE_HTTP_AUTH;
+
+beforeAll(() => {
+  process.env.DISABLE_HTTP_AUTH = "true";
+});
+
+afterAll(() => {
+  if (priorDisableHttpAuth === undefined) {
+    delete process.env.DISABLE_HTTP_AUTH;
+  } else {
+    process.env.DISABLE_HTTP_AUTH = priorDisableHttpAuth;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // DB bootstrap
@@ -518,4 +555,585 @@ describe("DELETE /v1/conversations/:id (deleteConversation)", () => {
     expect(getDb().select().from(conversations).all()).toHaveLength(0);
     expect(getSchedule(job.id)).toBeNull();
   });
+});
+
+/**
+ * Safety tests for DELETE /v1/conversations (clear all conversations).
+ *
+ * Covers:
+ * - Route policy requires `settings.write` scope (not just `chat.write`)
+ * - Missing X-Confirm-Destructive header returns BadRequestError
+ * - Wrong header value returns BadRequestError
+ * - Correct header clears data
+ */
+
+// Auth is NOT disabled — we need enforcePolicy to actually check scopes.
+let authDisabled = false;
+
+/** Look up a route's policy by endpoint+method on the route module's ROUTES. */
+function routePolicy(endpoint: string, method?: string) {
+  const route = ROUTES.find(
+    (r) => r.endpoint === endpoint && (!method || r.method === method),
+  );
+  return route?.policy ?? null;
+}
+
+await initializeDb();
+
+/** Build a synthetic AuthContext for testing. */
+function buildAuthContext(overrides?: {
+  principalType?: AuthContext["principalType"];
+  scopes?: Scope[];
+}): AuthContext {
+  return {
+    subject: "actor:self:test-principal",
+    principalType: overrides?.principalType ?? "actor",
+    assistantId: "self",
+    actorPrincipalId: "test-principal",
+    scopeProfile: "actor_client_v1",
+    scopes: new Set(
+      overrides?.scopes ?? [
+        "chat.read",
+        "chat.write",
+        "approval.read",
+        "approval.write",
+      ],
+    ),
+    policyEpoch: 1,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Route policy tests (scope check — enforcePolicy level)
+// ---------------------------------------------------------------------------
+
+describe("DELETE /v1/conversations — route policy", () => {
+  test("DELETE /conversations requires settings.write scope", () => {
+    authDisabled = false;
+    const policy = routePolicy("conversations", "DELETE");
+    expect(policy).not.toBeNull();
+    expect(policy!.requiredScopes).toContain("settings.write");
+  });
+
+  test("chat.write-only token is rejected with 403 for clear-all", () => {
+    authDisabled = false;
+    const policy = routePolicy("conversations", "DELETE");
+    const ctx = buildAuthContext({
+      scopes: ["chat.read", "chat.write"],
+    });
+    const result = enforcePolicy("conversations", policy, ctx);
+    expect(result).not.toBeNull();
+    expect(result!.status).toBe(403);
+  });
+
+  test("settings.write token is allowed through clear-all policy", () => {
+    authDisabled = false;
+    const policy = routePolicy("conversations", "DELETE");
+    const ctx = buildAuthContext({
+      scopes: ["settings.write"],
+    });
+    const result = enforcePolicy("conversations", policy, ctx);
+    expect(result).toBeNull();
+  });
+
+  test("single-conversation DELETE only requires chat.write", () => {
+    authDisabled = false;
+    const policy = routePolicy("conversations/:id", "DELETE");
+    expect(policy).not.toBeNull();
+    expect(policy!.requiredScopes).toContain("chat.write");
+    expect(policy!.requiredScopes).not.toContain("settings.write");
+
+    const ctx = buildAuthContext({
+      scopes: ["chat.read", "chat.write"],
+    });
+    const result = enforcePolicy("conversations/:id", policy, ctx);
+    expect(result).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Route handler tests (header check + happy path)
+// ---------------------------------------------------------------------------
+
+describe("DELETE /v1/conversations — route handler", () => {
+  const clearRoute = ROUTES.find(
+    (r) => r.operationId === "clearAllConversations",
+  )!;
+
+  test("missing X-Confirm-Destructive header throws BadRequestError", async () => {
+    await expect(
+      Promise.resolve().then(() =>
+        clearRoute.handler({
+          pathParams: {},
+          body: {},
+          headers: {},
+        }),
+      ),
+    ).rejects.toThrow(BadRequestError);
+  });
+
+  test("wrong X-Confirm-Destructive header value throws BadRequestError", async () => {
+    await expect(
+      Promise.resolve().then(() =>
+        clearRoute.handler({
+          pathParams: {},
+          body: {},
+          headers: { "x-confirm-destructive": "wrong-value" },
+        }),
+      ),
+    ).rejects.toThrow(BadRequestError);
+  });
+
+  test("correct header clears data", async () => {
+    const conv = createConversation("safety-test-conv");
+    await addMessage(conv.id, "user", "hello from safety test");
+    expect(getConversation(conv.id)).not.toBeNull();
+
+    const result = await clearRoute.handler({
+      pathParams: {},
+      body: {},
+      headers: { "x-confirm-destructive": "clear-all-conversations" },
+    });
+    expect(result).toBeUndefined();
+
+    expect(getConversation(conv.id)).toBeNull();
+  });
+});
+
+mock.module("../../config/env.js", () => ({
+  isHttpAuthDisabled: () => authDisabled,
+  hasUngatedHttpAuthDisabled: () => false,
+}));
+mock.module("../../daemon/handlers/conversations.js", () => ({
+  cancelGeneration: () => true,
+  clearAllConversations: async () => {
+    await clearAll();
+    return 0;
+  },
+  switchConversation: async () => null,
+  undoLastMessage: async () => null,
+}));
+
+/**
+ * Tests that deleting a conversation with an associated schedule job also
+ * deletes the schedule, preventing orphaned scheduled automations.
+ */
+
+await initializeDb();
+
+const deleteRoute = ROUTES.find((r) => r.operationId === "deleteConversation")!;
+
+describe("DELETE /conversations/:id — schedule cleanup", () => {
+  beforeEach(() => {
+    getSqlite().run("DELETE FROM cron_runs");
+    getSqlite().run("DELETE FROM cron_jobs");
+    getMemorySqlite()!.run("DELETE FROM memory_graph_nodes");
+    getMemorySqlite()!.run("DELETE FROM memory_segments");
+    getMemorySqlite()!.run("DELETE FROM memory_summaries");
+    getMemorySqlite()!.run("DELETE FROM memory_embeddings");
+    getMemorySqlite()!.run("DELETE FROM memory_jobs");
+    getSqlite().run("DELETE FROM tool_invocations");
+    getLogsSqlite()!.run("DELETE FROM llm_request_logs");
+    getSqlite().run("DELETE FROM messages");
+    getSqlite().run("DELETE FROM conversations");
+  });
+
+  test("deleting a conversation with a scheduleJobId removes the schedule", async () => {
+    const schedule = await createSchedule({
+      name: "Daily standup",
+      expression: "0 9 * * 1-5",
+      message: "Time for standup!",
+    });
+
+    const conv = createConversation({
+      source: "schedule",
+      scheduleJobId: schedule.id,
+    });
+
+    expect(getSchedule(schedule.id)).not.toBeNull();
+
+    await deleteRoute.handler({
+      pathParams: { id: conv.id },
+      body: {},
+      headers: {},
+    });
+
+    expect(getSchedule(schedule.id)).toBeNull();
+    expect(getConversation(conv.id)).toBeNull();
+  });
+
+  test("deleting a conversation without a scheduleJobId does not affect schedules", async () => {
+    const schedule = await createSchedule({
+      name: "Unrelated schedule",
+      expression: "0 12 * * *",
+      message: "Noon check",
+    });
+
+    const conv = createConversation("no-schedule-conv");
+
+    await deleteRoute.handler({
+      pathParams: { id: conv.id },
+      body: {},
+      headers: {},
+    });
+
+    expect(getSchedule(schedule.id)).not.toBeNull();
+    expect(getConversation(conv.id)).toBeNull();
+  });
+
+  test("deleting a conversation with a schedule also removes its cron_runs", async () => {
+    const schedule = await createSchedule({
+      name: "Recurring job",
+      expression: "0 9 * * *",
+      message: "Daily task",
+    });
+
+    const conv = createConversation({
+      source: "schedule",
+      scheduleJobId: schedule.id,
+    });
+
+    const now = Date.now();
+    getSqlite()
+      .query(
+        `INSERT INTO cron_runs (id, job_id, conversation_id, status, started_at, created_at)
+         VALUES ('run-1', ?, ?, 'ok', ?, ?)`,
+      )
+      .run(schedule.id, conv.id, now, now);
+
+    const runBefore = getSqlite()
+      .query("SELECT * FROM cron_runs WHERE id = 'run-1'")
+      .get();
+    expect(runBefore).not.toBeNull();
+
+    await deleteRoute.handler({
+      pathParams: { id: conv.id },
+      body: {},
+      headers: {},
+    });
+
+    expect(getSchedule(schedule.id)).toBeNull();
+    const runAfter = getSqlite()
+      .query("SELECT * FROM cron_runs WHERE id = 'run-1'")
+      .get();
+    expect(runAfter).toBeNull();
+  });
+
+  test("deleting one of multiple conversations sharing a schedule preserves the schedule", async () => {
+    const schedule = await createSchedule({
+      name: "Recurring daily",
+      expression: "0 9 * * *",
+      message: "Daily task",
+    });
+
+    const conv1 = createConversation({
+      source: "schedule",
+      scheduleJobId: schedule.id,
+    });
+    createConversation({
+      source: "schedule",
+      scheduleJobId: schedule.id,
+    });
+
+    await deleteRoute.handler({
+      pathParams: { id: conv1.id },
+      body: {},
+      headers: {},
+    });
+
+    expect(getSchedule(schedule.id)).not.toBeNull();
+  });
+
+  test("deleting one scheduled conversation does not affect other schedules", async () => {
+    const scheduleA = await createSchedule({
+      name: "Schedule A",
+      expression: "0 9 * * *",
+      message: "Task A",
+    });
+    const scheduleB = await createSchedule({
+      name: "Schedule B",
+      expression: "0 17 * * *",
+      message: "Task B",
+    });
+
+    const convA = createConversation({
+      source: "schedule",
+      scheduleJobId: scheduleA.id,
+    });
+    createConversation({
+      source: "schedule",
+      scheduleJobId: scheduleB.id,
+    });
+
+    await deleteRoute.handler({
+      pathParams: { id: convA.id },
+      body: {},
+      headers: {},
+    });
+
+    expect(getSchedule(scheduleA.id)).toBeNull();
+    expect(getSchedule(scheduleB.id)).not.toBeNull();
+  });
+});
+
+await initializeDb();
+
+const pluginsRoute = ROUTES.find(
+  (r) => r.operationId === "conversations_by_id_enabledplugins_put",
+)!;
+
+function clearTables(): void {
+  const db = getDb();
+  db.run("DELETE FROM conversation_assistant_attention_state");
+  db.run("DELETE FROM external_conversation_bindings");
+  db.run("DELETE FROM conversation_keys");
+  db.run("DELETE FROM messages");
+  db.run("DELETE FROM conversations");
+}
+
+describe("PUT /v1/conversations/:id/enabledplugins", () => {
+  beforeEach(() => {
+    clearTables();
+  });
+
+  afterAll(() => {
+    resetDbForTesting();
+  });
+
+  test("persists a string[] scope and reflects it on the conversation", async () => {
+    const conversation = createConversation("enabledplugins-route");
+
+    const result = await pluginsRoute.handler({
+      pathParams: { id: conversation.id },
+      body: { enabledPlugins: ["plugin-a", "plugin-b"] },
+      headers: {},
+    });
+
+    expect(result).toMatchObject({
+      conversationId: conversation.id,
+      enabledPlugins: ["plugin-a", "plugin-b"],
+    });
+    expect(getConversation(conversation.id)?.enabledPlugins).toEqual([
+      "plugin-a",
+      "plugin-b",
+    ]);
+
+    // The HTTP conversation-detail response (what the web `conversationsByIdGet`
+    // reads) must also carry the scope, not just the internal DB getter.
+    const detail = buildConversationDetailResponse(conversation.id);
+    expect(detail?.conversation.enabledPlugins).toEqual([
+      "plugin-a",
+      "plugin-b",
+    ]);
+  });
+
+  test("detail response omits enabledPlugins by default and preserves an explicit []", async () => {
+    const conversation = createConversation("enabledplugins-detail-shape");
+
+    // Default (no per-chat restriction): the field is omitted from the wire.
+    expect(
+      "enabledPlugins" in
+        buildConversationDetailResponse(conversation.id)!.conversation,
+    ).toBe(false);
+
+    // Explicit empty scope (user cleared all optional plugins): preserved as [].
+    await pluginsRoute.handler({
+      pathParams: { id: conversation.id },
+      body: { enabledPlugins: [] },
+      headers: {},
+    });
+    expect(
+      buildConversationDetailResponse(conversation.id)?.conversation
+        .enabledPlugins,
+    ).toEqual([]);
+  });
+
+  test("clears the scope to default when enabledPlugins is null", async () => {
+    const conversation = createConversation("enabledplugins-clear");
+
+    await pluginsRoute.handler({
+      pathParams: { id: conversation.id },
+      body: { enabledPlugins: ["plugin-x"] },
+      headers: {},
+    });
+    expect(getConversation(conversation.id)?.enabledPlugins).toEqual([
+      "plugin-x",
+    ]);
+
+    const result = await pluginsRoute.handler({
+      pathParams: { id: conversation.id },
+      body: { enabledPlugins: null },
+      headers: {},
+    });
+
+    expect(result).toMatchObject({
+      conversationId: conversation.id,
+      enabledPlugins: null,
+    });
+    expect(getConversation(conversation.id)?.enabledPlugins).toBeNull();
+  });
+
+  test("rejects a non-array, non-null body with BadRequestError", async () => {
+    const conversation = createConversation("enabledplugins-bad");
+
+    await expect(
+      pluginsRoute.handler({
+        pathParams: { id: conversation.id },
+        body: { enabledPlugins: "not-an-array" },
+        headers: {},
+      }),
+    ).rejects.toThrow(BadRequestError);
+    expect(getConversation(conversation.id)?.enabledPlugins).toBeNull();
+  });
+
+  test("rejects an array containing a non-string with BadRequestError", async () => {
+    const conversation = createConversation("enabledplugins-bad-element");
+
+    await expect(
+      pluginsRoute.handler({
+        pathParams: { id: conversation.id },
+        body: { enabledPlugins: ["ok", 123] },
+        headers: {},
+      }),
+    ).rejects.toThrow(BadRequestError);
+    expect(getConversation(conversation.id)?.enabledPlugins).toBeNull();
+  });
+
+  test("rejects a missing enabledPlugins field without clearing the scope", async () => {
+    const conversation = createConversation("enabledplugins-missing");
+    // Seed an explicit scope, then send a body with no `enabledPlugins`.
+    setConversationEnabledPlugins(conversation.id, ["plugin-a"]);
+
+    await expect(
+      pluginsRoute.handler({
+        pathParams: { id: conversation.id },
+        body: {},
+        headers: {},
+      }),
+    ).rejects.toThrow(BadRequestError);
+    // The existing scope must survive a malformed request (null is the only
+    // explicit clear signal).
+    expect(getConversation(conversation.id)?.enabledPlugins).toEqual([
+      "plugin-a",
+    ]);
+  });
+
+  test("throws NotFoundError when the conversation does not exist", async () => {
+    await expect(
+      pluginsRoute.handler({
+        pathParams: { id: "missing" },
+        body: { enabledPlugins: [] },
+        headers: {},
+      }),
+    ).rejects.toThrow(NotFoundError);
+  });
+});
+
+/**
+ * Tests that deleting a conversation with an associated schedule job also
+ * deletes the schedule, preventing orphaned scheduled automations.
+ */
+
+/**
+ * Tests that the conversation list/detail HTTP responses serialize the
+ * per-conversation `inferenceProfile` override.
+ *
+ * The macOS chat picker pill reads `inferenceProfile` from
+ * `GET /v1/conversations` and `GET /v1/conversations/:id`. Without it the
+ * pill renders "Default" for every conversation after an app restart, even
+ * when the DB has a pinned profile.
+ */
+
+process.env.DISABLE_HTTP_AUTH = "true";
+
+await initializeDb();
+
+describe("conversation HTTP responses include inferenceProfile", () => {
+  let server: RuntimeHttpServer | null = null;
+
+  beforeEach(async () => {
+    await server?.stop();
+    server = null;
+    clearTables();
+    authDisabled = true;
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+    resetDbForTesting();
+  });
+
+  test("GET /v1/conversations includes inferenceProfile for pinned conversations and omits it when unset", async () => {
+    const pinned = createConversation("Pinned-profile conversation");
+    const unset = createConversation("Default-profile conversation");
+    await setConversationInferenceProfile(pinned.id, "quality-optimized");
+
+    await startServer();
+
+    const response = await fetch(url("/conversations"));
+    expect(response.status).toBe(200);
+
+    const body = z
+      .looseObject({
+        conversations: z.array(
+          z.looseObject({
+            id: z.string(),
+            title: z.string(),
+            inferenceProfile: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(await response.json());
+    const pinnedListed = body.conversations.find((c) => c.id === pinned.id);
+    const unsetListed = body.conversations.find((c) => c.id === unset.id);
+    expect(pinnedListed).toBeDefined();
+    expect(unsetListed).toBeDefined();
+    expect(pinnedListed?.inferenceProfile).toBe("quality-optimized");
+    expect(unsetListed?.inferenceProfile).toBeUndefined();
+  });
+
+  test("GET /v1/conversations/:id includes inferenceProfile in the detail response", async () => {
+    const conv = createConversation("Detail-profile conversation");
+    await setConversationInferenceProfile(conv.id, "balanced");
+
+    await startServer();
+
+    const response = await fetch(url(`/conversations/${conv.id}`));
+    expect(response.status).toBe(200);
+
+    const body = z
+      .looseObject({
+        conversation: z.looseObject({
+          id: z.string(),
+          title: z.string(),
+          inferenceProfile: z.string().optional(),
+        }),
+      })
+      .parse(await response.json());
+    expect(body.conversation.id).toBe(conv.id);
+    expect(body.conversation.inferenceProfile).toBe("balanced");
+  });
+
+  function clearTables(): void {
+    const db = getDb();
+    db.run("DELETE FROM conversation_assistant_attention_state");
+    db.run("DELETE FROM external_conversation_bindings");
+    db.run("DELETE FROM conversation_keys");
+    db.run("DELETE FROM messages");
+    db.run("DELETE FROM conversations");
+  }
+
+  async function startServer(): Promise<void> {
+    server = new RuntimeHttpServer({
+      port: 0,
+    });
+    await server.start();
+  }
+
+  function url(pathname: string): string {
+    if (!server) {
+      throw new Error("server not started");
+    }
+    return `http://127.0.0.1:${server.actualPort}/v1${pathname}`;
+  }
 });

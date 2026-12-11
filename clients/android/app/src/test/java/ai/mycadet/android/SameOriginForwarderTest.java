@@ -79,6 +79,21 @@ public class SameOriginForwarderTest {
         assertFalse(SameOriginForwarder.isBodyFulMethod(""));
     }
 
+    // ── the fresh-device resolution composition ───────────────────────────
+
+    @Test
+    public void theIdlessProbeComposesEmptyWithoutAnOrigin() {
+        assertTrue(SameOriginForwarder.composesEmptyResolution("/v1/assistant"));
+    }
+
+    @Test
+    public void everyOtherPathFallsThroughWhenNoOriginIsChosen() {
+        assertFalse(SameOriginForwarder.composesEmptyResolution("/v1/assistants/"));
+        assertFalse(SameOriginForwarder.composesEmptyResolution("/v1/assistant/abc/"));
+        assertFalse(SameOriginForwarder.composesEmptyResolution("/web/assistant"));
+        assertFalse(SameOriginForwarder.composesEmptyResolution(null));
+    }
+
     // ── the local-origin gate ─────────────────────────────────────────────
 
     @Test
@@ -228,15 +243,6 @@ public class SameOriginForwarderTest {
         Map<String, List<String>> headers = new HashMap<>();
         headers.put("Set-Cookie", null);
         assertEquals(List.of(), SameOriginForwarder.setCookies(headers));
-    }
-
-    // ── the control-plane base short-circuit ──────────────────────────────
-
-    @Test
-    public void theConfiguredServerWinsWithoutTouchingTheBridge() {
-        URI configured = URI.create("https://selfhosted.example");
-
-        assertEquals(configured, SameOriginForwarder.controlPlaneBase(null, configured));
     }
 
     // ── the injected patch's contract pins ────────────────────────────────

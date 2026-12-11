@@ -20,7 +20,12 @@ import {
 } from "../../security/secret-normalize.js";
 import { getLogger } from "../../util/logger.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
-import * as pendingInteractions from "../pending-interactions.js";
+import {
+  get,
+  getAll,
+  getByConversation,
+  resolvePendingInteraction,
+} from "../pending-interactions.js";
 import { BadRequestError, NotFoundError } from "./errors.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
@@ -28,7 +33,7 @@ const log = getLogger("approval-routes");
 
 function canonicalizeConfirmDecision(params: {
   decision: string;
-  interaction: NonNullable<ReturnType<typeof pendingInteractions.get>>;
+  interaction: NonNullable<ReturnType<typeof get>>;
 }): UserDecision | null {
   const { decision } = params;
   if (decision === "allow" || decision === "deny") {
@@ -48,7 +53,7 @@ function handleConfirm({ body }: RouteHandlerArgs) {
     throw new BadRequestError("requestId is required");
   }
 
-  const peeked = pendingInteractions.get(requestId);
+  const peeked = get(requestId);
   if (!peeked) {
     log.warn(
       { requestId, decision },
@@ -67,7 +72,7 @@ function handleConfirm({ body }: RouteHandlerArgs) {
   }
 
   // Validation passed. Use get() here — the prompter (or ACP directResolve path)
-  // owns deregistration via pendingInteractions.resolve().
+  // owns deregistration via pendingInteractions.resolvePendingInteraction().
   const interaction = peeked;
 
   log.info(
@@ -83,7 +88,7 @@ function handleConfirm({ body }: RouteHandlerArgs) {
   // ACP permissions: resolve directly without a Conversation object.
   // No PermissionPrompter involved, so the route owns deregistration.
   if (interaction.directResolve) {
-    pendingInteractions.resolve(
+    resolvePendingInteraction(
       requestId,
       effectiveDecision === "allow" ? "approved" : "rejected",
     );
@@ -161,7 +166,7 @@ function handleSecret({ body }: RouteHandlerArgs) {
   const effectiveDelivery =
     isCancel || delivery === undefined ? undefined : delivery;
 
-  const interaction = pendingInteractions.get(requestId);
+  const interaction = get(requestId);
   if (!interaction) {
     throw new NotFoundError("No pending interaction found for this requestId");
   }
@@ -190,7 +195,7 @@ function handleSecret({ body }: RouteHandlerArgs) {
   // Conversation-less requests (e.g. the CLI `credentials prompt` command) and
   // any request no live conversation owns resolve generically via the resolver
   // stored on the interaction, with no Conversation in the loop.
-  const resolved = pendingInteractions.resolve(
+  const resolved = resolvePendingInteraction(
     requestId,
     value === undefined ? "cancelled" : "answered",
   );
@@ -228,7 +233,7 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
 
   // When no filters are provided, return all interactions (diagnostic mode).
   if (!conversationId && !conversationKey) {
-    const all = pendingInteractions.getAll();
+    const all = getAll();
     return {
       interactions: all.map((i) => ({
         requestId: i.requestId,
@@ -256,9 +261,7 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
     };
   }
 
-  const interactions = pendingInteractions.getByConversation(
-    resolvedConversationId,
-  );
+  const interactions = getByConversation(resolvedConversationId);
 
   const confirmation = interactions.find(
     (i) => i.kind === "confirmation" || i.kind === "acp_confirmation",

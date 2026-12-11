@@ -1,13 +1,5 @@
 /**
  * Standalone entry point for the memory jobs worker as its own OS process.
- *
- * Spawned by `assistant memory worker start`. Loads config, starts the
- * worker loop, writes a PID file, and stays alive until SIGTERM/SIGINT.
- *
- * The worker's internal `setTimeout` calls `.unref()`, which is correct
- * inside the daemon (don't keep the daemon alive for the worker) but would
- * cause this standalone process to exit immediately. A ref'd keep-alive
- * interval prevents that.
  */
 
 import { writeFileSync } from "node:fs";
@@ -27,7 +19,7 @@ import {
   terminateEmbeddingWorkersNow,
 } from "../../../persistence/embeddings/embedding-backend.js";
 import { disableStreamSeqStamping } from "../../../runtime/assistant-stream-state.js";
-import { initializeTools } from "../../../tools/registry.js";
+import { getMemoryWorkerPidPath } from "../../../util/layout.js";
 import {
   cleanupWorkerPidFile,
   startWorkerPidFileGuard,
@@ -36,7 +28,6 @@ import { registerWorkerPluginSurface } from "../../worker-plugin-surface.js";
 import { registerMemoryPluginJobHandlers } from "./job-handler-registration.js";
 import { startMemoryJobsWorkerLoop } from "./jobs-worker.js";
 import { getLogger } from "./logging.js";
-import { getMemoryWorkerPidPath } from "./paths.js";
 
 const log = getLogger("memory-worker-process");
 
@@ -56,9 +47,10 @@ async function main(): Promise<void> {
   log.info({ pid: process.pid, pidPath }, "Memory worker process started");
 
   // Rehydrate the cloud base URL and IDs from the credential store before
-  // any job runs. The daemon does this in initializeProvidersAndTools(); this
-  // standalone process must do it itself so resolveCloudBaseUrl() resolves to
-  // the persisted platform environment instead of the CADET_ENVIRONMENT
+  // any job runs. The daemon does this in main.ts before providers
+  // initialize; this standalone process must do it itself so
+  // resolveCloudBaseUrl() resolves to the persisted platform environment
+  // instead of the CADET_ENVIRONMENT
   // default. Retrospective and consolidation passes wake real agent
   // conversations whose inference requests go through the cloud proxy —
   // without rehydration those requests hit the wrong platform and are
@@ -71,23 +63,6 @@ async function main(): Promise<void> {
   // memory plugin's own plus the host's non-plugin domain handlers.
   registerWorkerPluginSurface();
   registerMemoryPluginJobHandlers();
-
-  // Populate the tool registry (core built-ins + workspace tools), exactly as
-  // the daemon and the schedule worker do at startup. Jobs in this process
-  // wake real agent conversations (retrospective and consolidation passes,
-  // and any subagents they spawn), and those conversations resolve their tool
-  // surface from this process's registry — without it, every tool such a pass
-  // is granted (including `remember`, the point of a retrospective) errors as
-  // "Unknown tool". Best-effort: a registry failure must not take the worker
-  // down; passes degrade to a reduced tool surface instead.
-  try {
-    await initializeTools();
-  } catch (err) {
-    log.warn(
-      { err },
-      "Failed to initialize tools in memory worker; continuing degraded",
-    );
-  }
 
   // Sweep idle conversations out of the in-memory pool. The daemon starts
   // this at startup; this process hosts conversations too (retrospective and

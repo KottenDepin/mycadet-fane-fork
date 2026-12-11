@@ -26,8 +26,11 @@ export interface TTSProvider {
   displayName: string;
   subtitle: string;
   supportsVoiceSelection: boolean;
-  apiKeyPlaceholder: string;
+  /** Absent for keyless providers — local engines need no API key. */
+  apiKeyPlaceholder?: string;
   credentialsGuide: ProviderCredentialsGuide;
+  /** Setup help shown for keyless providers whose setup is local. */
+  setupWarning?: string;
 }
 
 export const TTS_PROVIDERS: readonly TTSProvider[] = [
@@ -105,6 +108,21 @@ export const TTS_PROVIDERS: readonly TTSProvider[] = [
       linkLabel: "Open xAI Console",
     },
   },
+  {
+    id: "local-piper",
+    displayName: "Local Piper",
+    subtitle:
+      "Speech synthesis running on this machine via the Piper binary. No API key; audio never leaves your device.",
+    supportsVoiceSelection: false,
+    credentialsGuide: {
+      description:
+        "Download the Piper binary for your platform and a voice model (.onnx) from the releases page.",
+      url: "https://github.com/rhasspy/piper",
+      linkLabel: "Open the Piper repository",
+    },
+    setupWarning:
+      "Install the Piper binary and a voice model, then set services.tts.providers.local-piper (voice or voicePath) in your daemon config. Batch synthesis only — phone-call audio falls back to a cloud provider.",
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -151,6 +169,14 @@ export const STT_PROVIDERS: readonly STTProvider[] = [
     displayName: "Cadet",
     subtitle:
       "Transcription through your Cadet account — billed to Cadet credits, no separate API key needed.",
+  },
+  {
+    id: "local-whisper",
+    displayName: "Local Whisper",
+    subtitle:
+      "Whisper running on this machine via whisper.cpp. No API key; audio never leaves your device.",
+    setupWarning:
+      "Install whisper.cpp and ffmpeg, place a ggml model at /workspace/models/ggml-base.bin, and set services.stt.providers.local-whisper in your daemon config. Batch dictation only — live partials are not supported yet.",
   },
   {
     id: "deepgram",
@@ -259,6 +285,7 @@ export const IMAGE_GEN_PROVIDERS = [
   "gemini",
   "openai",
   "openrouter",
+  "local",
 ] as const;
 
 export const IMAGE_GEN_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
@@ -266,6 +293,7 @@ export const IMAGE_GEN_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   gemini: "Gemini",
   openai: "OpenAI",
   openrouter: "OpenRouter",
+  local: "Local server",
 };
 
 export const DEFAULT_OPENROUTER_IMAGE_MODEL =
@@ -277,7 +305,7 @@ export const DEFAULT_OPENROUTER_IMAGE_MODEL =
  * the models their key can serve.
  */
 export function imageGenModelsForProvider(provider: string): string[] {
-  if (provider === "openrouter") {
+  if (provider === "openrouter" || provider === "local") {
     return [];
   }
   if (provider === "cadet") {

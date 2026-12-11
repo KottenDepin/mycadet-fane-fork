@@ -7,6 +7,7 @@ import type {
   StreamingTranscriber,
   SttProviderId,
 } from "../../stt/types.js";
+import { isCredentialFreeSttProvider } from "../../stt/types.js";
 import { SttError } from "../../stt/types.js";
 import { getLogger } from "../../util/logger.js";
 import {
@@ -132,9 +133,16 @@ export async function resolveBatchTranscriber(
   logRoleSelection(options.role, provider, resolveSttCatalogKey(stt));
   const language = effectiveSttLanguage(provider, stt.language);
 
-  // Look up credential provider via the catalog.
-  const credentialProviderName = getCredentialProvider(provider);
-  if (!credentialProviderName) {
+  // Unknown providers resolve to null (the caller's "no STT backend" state)
+  // before anything else — a miss is not a configuration error worth naming.
+  const entry = getProviderEntry(provider);
+  if (!entry) {
+    return null;
+  }
+
+  // Credential-free providers skip the key lookup: their setup is local, and
+  // an API key has nothing to unlock. Keyed providers need their mapping.
+  if (entry.setupMode !== "cli" && !entry.credentialProvider) {
     return null;
   }
 
@@ -145,7 +153,11 @@ export async function resolveBatchTranscriber(
     throw new SttError("provider-error", reason, { userFacing: true });
   }
 
-  const apiKey = await getProviderKeyAsync(credentialProviderName);
+  const credentialProvider = entry.credentialProvider;
+  const apiKey =
+    entry.setupMode === "cli" || credentialProvider === undefined
+      ? null
+      : await getProviderKeyAsync(credentialProvider);
   return createDaemonBatchTranscriber(apiKey, provider, language);
 }
 
@@ -220,6 +232,15 @@ export async function resolveTelephonySttCapability(): Promise<TelephonySttCapab
       status: "unsupported",
       providerId: entry.id,
       reason: `STT provider "${entry.id}" does not support telephony`,
+    };
+  }
+
+  // Telephony-eligible providers all take API keys today; a row that
+  // reaches here without a credential mapping is a catalog inconsistency.
+  if (!entry.credentialProvider) {
+    return {
+      status: "unconfigured",
+      reason: `STT provider "${entry.id}" has no credential mapping`,
     };
   }
 
@@ -309,6 +330,15 @@ export async function resolveConversationStreamingSttCapability(): Promise<Conve
       status: "unsupported",
       providerId: entry.id,
       reason: `STT provider "${entry.id}" does not support conversation streaming`,
+    };
+  }
+
+  // Streaming-eligible providers all take API keys today; a row that
+  // reaches here without a credential mapping is a catalog inconsistency.
+  if (!entry.credentialProvider) {
+    return {
+      status: "unconfigured",
+      reason: `STT provider "${entry.id}" has no credential mapping`,
     };
   }
 
@@ -571,6 +601,10 @@ async function createStreamingTranscriber(
   providerId: SttProviderId,
   options: CreateStreamingTranscriberOptions = {},
 ): Promise<StreamingTranscriber | null> {
+  if (isCredentialFreeSttProvider(providerId)) {
+    return null;
+  }
+
   switch (providerId) {
     case "deepgram": {
       const { DeepgramRealtimeTranscriber } =

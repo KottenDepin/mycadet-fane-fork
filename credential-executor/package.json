@@ -1,6 +1,6 @@
 {
   "name": "@mycadet/credential-executor",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/vargasjr-dev/mycadet-temp.git"
@@ -14,7 +14,7 @@
   },
   "scripts": {
     "dev": "bun run src/main.ts",
-    "lint": "eslint . --max-warnings 87",
+    "lint": "eslint . --max-warnings 57",
     "lint:unused": "knip --include files,dependencies,unlisted",
     "test": "bun test src/",
     "typecheck": "bunx tsc --noEmit"

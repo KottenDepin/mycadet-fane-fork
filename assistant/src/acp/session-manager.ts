@@ -15,8 +15,8 @@ import type { AssistantEvent } from "../api/index.js";
 import { findConversation } from "../daemon/conversation-registry.js";
 import { SYNC_TAGS } from "../daemon/message-types/sync.js";
 import { getDb } from "../persistence/db-connection.js";
-import { acpSessionHistory } from "../persistence/schema/index.js";
-import * as pendingInteractions from "../runtime/pending-interactions.js";
+import { acpSessionHistory } from "../persistence/schema/acp.js";
+import { resolvePendingInteraction } from "../runtime/pending-interactions.js";
 import { isAbortLikeError } from "../tools/shared/abort.js";
 import { getLogger } from "../util/logger.js";
 import {
@@ -342,7 +342,7 @@ export class AcpSessionManager {
       agentModel: agentConfig.model,
     });
 
-    let configOptions: SessionConfigOption[] = [];
+    let configOptions: SessionConfigOption[];
     try {
       log.info({ acpSessionId, agentId }, "ACP spawning child process");
       agentProcess.spawn(cwd);
@@ -1000,7 +1000,7 @@ export class AcpSessionManager {
     // Seed before the child process spawns so no live update can fire first.
     entry.clientHandler.seedSeq(maxSeq);
 
-    let configOptions: SessionConfigOption[] = [];
+    let configOptions: SessionConfigOption[];
     try {
       log.info(
         { acpSessionId, agentId: row.agentId },
@@ -1369,7 +1369,7 @@ export class AcpSessionManager {
    */
   private teardownSession(acpSessionId: string, entry: SessionEntry): void {
     for (const requestId of entry.clientHandler.pendingRequestIds) {
-      const interaction = pendingInteractions.resolve(requestId, "cancelled");
+      const interaction = resolvePendingInteraction(requestId, "cancelled");
       if (interaction?.directResolve) {
         interaction.directResolve("deny");
       }

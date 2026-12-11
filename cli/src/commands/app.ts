@@ -1,3 +1,8 @@
+import {
+  appAuthProviderSchema,
+  resetAppCredentials,
+  type AppAuthProvider,
+} from "../lib/servers/app-auth.js";
 import { cliCommand } from "@mycadet/local-mode";
 import {
   ensureAppServer,
@@ -15,7 +20,7 @@ import { printRootProcessDetail } from "./ps.js";
 
 function printAppHelp(): void {
   console.log(
-    `Usage: ${cliCommand()} app start [options]\n       ${cliCommand()} app stop\n       ${cliCommand()} app status\n       ${cliCommand()} app restart`,
+    `Usage: ${cliCommand()} app start [--provider local|workos]\n       ${cliCommand()} app stop\n       ${cliCommand()} app status\n       ${cliCommand()} app restart [--provider local|workos]\n       ${cliCommand()} app reset-password`,
   );
   console.log("");
   console.log(
@@ -24,19 +29,29 @@ function printAppHelp(): void {
   console.log(
     "for assistant management commands, and proxies all assistant-specific",
   );
-  console.log("APIs & webhooks to the correct Cadet.");
+  console.log("APIs to the correct Cadet.");
+  console.log(
+    "The first start prints the local app login. Default provider: local.",
+  );
+  console.log("Use --provider workos to select WorkOS AuthKit.");
+  console.log(
+    "WorkOS requires WORKOS_CLIENT_ID, WORKOS_API_KEY, CADET_APP_WORKOS_USER_ID,",
+  );
+  console.log(
+    "and CADET_APP_PUBLIC_URL (HTTPS). Register /_cadet/auth/callback at that origin.",
+  );
   console.log("");
   console.log(
-    `The App server is spun up automatically as part of the \`${cliCommand()} tunnel start\` command.`,
+    `Start the app server before running \`${cliCommand()} tunnel start\`.`,
   );
   process.exit(0);
 }
 
 /** `cadet app start`: bring the app server up for the active local assistant. */
-async function startAppServer(): Promise<void> {
+async function startAppServer(provider?: AppAuthProvider): Promise<void> {
   let server: AppServer;
   try {
-    server = await ensureAppServer();
+    server = await ensureAppServer(provider);
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
@@ -93,6 +108,16 @@ async function stopAppServerCommand(): Promise<void> {
   }
 }
 
+function parseProvider(args: string[]): AppAuthProvider | undefined {
+  if (args.length === 0) return undefined;
+  const parsed = appAuthProviderSchema.safeParse(args[1]);
+  if (args.length !== 2 || args[0] !== "--provider" || !parsed.success) {
+    console.error("Usage: app start|restart [--provider local|workos]");
+    process.exit(1);
+  }
+  return parsed.data;
+}
+
 export const app = Object.assign(
   async function app(): Promise<void> {
     const subcommand = process.argv[3];
@@ -100,14 +125,21 @@ export const app = Object.assign(
       printAppHelp();
       return;
     }
-    if (subcommand === "start") return startAppServer();
+    if (subcommand === "start")
+      return startAppServer(parseProvider(process.argv.slice(4)));
+    if (subcommand === "reset-password") {
+      resetAppCredentials();
+      return;
+    }
     if (subcommand === "stop") return stopAppServerCommand();
     if (subcommand === "status") {
       await printRootProcessDetail("app");
       return;
     }
     if (subcommand === "restart") {
-      const server = await restartAppServer();
+      const server = await restartAppServer(
+        parseProvider(process.argv.slice(4)),
+      );
       console.log(`App server restarted on 127.0.0.1:${server.port}.`);
       return;
     }

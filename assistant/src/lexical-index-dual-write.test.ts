@@ -78,7 +78,7 @@ import { initializeDb } from "./persistence/db-init.js";
 import { enqueueLexicalIndexForMessage } from "./persistence/job-handlers/message-lexical.js";
 import type { MemoryJobType } from "./persistence/jobs-store.js";
 import { enqueueMemoryJob } from "./persistence/jobs-store.js";
-import { memoryJobs } from "./persistence/schema/index.js";
+import { memoryJobs } from "./persistence/schema/memory-core.js";
 import memoryConversationDeleted from "./plugins/defaults/memory/hooks/conversation-deleted.js";
 
 await initializeDb();
@@ -252,7 +252,7 @@ describe("messages lexical-index dual-write", () => {
     // One memory-plugin job type, one host-owned job type — both keyed by the
     // conversation id.
     enqueueMemoryJob("graph_extract", { conversationId: conv.id });
-    enqueueMemoryJob("media_processing", { conversationId: conv.id });
+    enqueueMemoryJob("build_conversation_summary", { conversationId: conv.id });
 
     deleteConversation(conv.id);
 
@@ -282,7 +282,7 @@ describe("messages lexical-index dual-write", () => {
     // The sweep is scoped to the plugin's own job types: host-owned jobs —
     // including the purge the delete primitive itself enqueued — stay
     // runnable.
-    expect(jobStatus("media_processing")).toBe("pending");
+    expect(jobStatus("build_conversation_summary")).toBe("pending");
     expect(jobStatus("purge_conversation_lexical")).toBe("pending");
   });
 

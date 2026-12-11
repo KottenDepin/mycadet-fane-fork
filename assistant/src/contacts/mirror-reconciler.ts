@@ -35,7 +35,7 @@ import { ContactsIdentitySnapshotIpcResponseSchema } from "@mycadet/gateway-clie
 import { getDbMigrationReadiness } from "../daemon/daemon-readiness.js";
 import { ipcCallPersistent } from "../ipc/gateway-client.js";
 import { getDb } from "../persistence/db-connection.js";
-import { contactChannels, contacts } from "../persistence/schema/index.js";
+import { contactChannels, contacts } from "../persistence/schema/contacts.js";
 import { getLogger } from "../util/logger.js";
 import { upsertContact } from "./contact-store.js";
 import { upsertContactChannel } from "./contacts-write.js";
@@ -56,9 +56,8 @@ let running = false;
 let rerunRequested = false;
 
 /**
- * Ask for a reconcile pass soon. Called (via dynamic import) from
- * `notifyContactsChanged`, so every contact write, gateway-emitted or
- * daemon-local, requests convergence. Coalesces bursts; a request landing
+ * Ask for a reconcile pass soon. Called from `notifyContactsChanged`, so
+ * every contact write, gateway-emitted or daemon-local, requests convergence. Coalesces bursts; a request landing
  * while a pass is running (including the pass's own writes re-notifying)
  * runs one follow-up pass after it, whose no-op result ends the cycle.
  */

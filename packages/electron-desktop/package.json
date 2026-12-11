@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./electron-builder": "./src/electron-builder.ts",
     "./app-name": "./src/app-name.ts",
     "./avatar": "./src/avatar.ts",
     "./avatar-image": "./src/avatar-image.ts",
@@ -20,7 +21,7 @@
     "./windows": "./src/windows.ts"
   },
   "scripts": {
-    "lint": "prettier --check src scripts test-setup.ts && eslint . --max-warnings 397",
+    "lint": "bun run scripts/lint.ts",
     "format:check": "prettier --check src scripts test-setup.ts",
     "test": "bun scripts/run-tests.ts",
     "typecheck": "bunx tsc --noEmit"

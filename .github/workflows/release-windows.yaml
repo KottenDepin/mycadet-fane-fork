@@ -18,6 +18,11 @@ on:
         description: "Release version string (e.g. 0.6.0, 0.6.1-staging.1)"
         required: true
         type: string
+      batch_signing:
+        description: "Use Microsoft Artifact Signing batches for the dev Windows payload"
+        required: false
+        type: boolean
+        default: false
       tolerate_failure:
         description: "Continue (green) when the build fails (release-channel canary)"
         required: false
@@ -154,6 +159,7 @@ jobs:
           tar -cf native-build.tar \
             package.json \
             resources/cli-runtime \
+            resources/app-dist \
             "resources/native-helper/$ELECTRON_TARGET_ARCH" \
             native/Cadet.PreviewHandler/build/*/Release/Cadet.PreviewHandler.dll \
             native/Cadet.PreviewHandler/build/*/Release/registration.json
@@ -187,6 +193,7 @@ jobs:
       ELECTRON_TARGET_ARCH: x64
       CADET_ENVIRONMENT: ${{ inputs.environment }}
       WINDOWS_SIGNING_PUBLISHER_NAME: Vargas JR LLC
+      ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.electron-builder-cache
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -198,6 +205,19 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile --filter=@mycadet/windows
+
+      - name: Read electron-builder version
+        id: builder
+        shell: bash
+        run: |
+          version=$(bun -p 'require("./package.json").devDependencies["electron-builder"]')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache electron-builder tools
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.ELECTRON_BUILDER_CACHE }}
+          key: electron-builder-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ELECTRON_TARGET_ARCH }}-${{ steps.builder.outputs.version }}
 
       - name: Download native payload
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -218,16 +238,21 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           allow-no-subscriptions: true
 
+      - name: Install Microsoft Artifact Signing module
+        if: ${{ inputs.environment == 'dev' && inputs.batch_signing }}
+        shell: pwsh
+        run: Install-Module ArtifactSigning -RequiredVersion 0.1.22 -Scope CurrentUser -Repository PSGallery -Force
+
       - name: Package and sign NSIS installer
         env:
-          WINDOWS_SIGNING_PROVIDER: azure-trusted-signing
+          WINDOWS_SIGNING_PROVIDER: ${{ inputs.environment == 'dev' && inputs.batch_signing && 'azure-batch' || 'azure-trusted-signing' }}
           WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
           AZURE_TRUSTED_SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
           AZURE_TRUSTED_SIGNING_ACCOUNT: mycadet
           AZURE_TRUSTED_SIGNING_PROFILE: mycadet
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-        run: bunx electron-builder --win --config electron-builder.config.cjs --publish never
+        run: bunx electron-builder --win --config electron-builder.config.ts --publish never
 
       - name: Verify signatures
         shell: pwsh

@@ -1,0 +1,408 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test } from "bun:test";
+import { beforeEach, describe } from "bun:test";
+import { afterAll, mock } from "bun:test";
+
+import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { getDb } from "./db-connection.js";
+import { getLogsDb } from "./db-connection.js";
+import { initializeDb } from "./db-init.js";
+import {
+  getRequestLogById,
+  getRequestLogsByConversationId,
+  recordRequestLog,
+  recordSyntheticAgentErrorMessageLog,
+} from "./llm-request-log-store.js";
+import {
+  backfillMessageIdOnLogs,
+  relinkLlmRequestLogs,
+  setAgentLoopExitReasonOnLatestLog,
+} from "./llm-request-log-store.js";
+import { llmRequestLogs } from "./schema/infrastructure.js";
+
+const originalWorkspaceDir = process.env.CADET_WORKSPACE_DIR;
+const originalAllowRealWorkspace =
+  process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+const originalTestRealWorkspace = process.env.CADET_TEST_REAL_WORKSPACE_DIR;
+const originalHome = process.env.HOME;
+
+afterEach(() => {
+  resetDbForTesting();
+  if (originalWorkspaceDir === undefined) {
+    delete process.env.CADET_WORKSPACE_DIR;
+  } else {
+    process.env.CADET_WORKSPACE_DIR = originalWorkspaceDir;
+  }
+
+  if (originalAllowRealWorkspace === undefined) {
+    delete process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+  } else {
+    process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS =
+      originalAllowRealWorkspace;
+  }
+
+  if (originalTestRealWorkspace === undefined) {
+    delete process.env.CADET_TEST_REAL_WORKSPACE_DIR;
+  } else {
+    process.env.CADET_TEST_REAL_WORKSPACE_DIR = originalTestRealWorkspace;
+  }
+
+  if (originalHome === undefined) {
+    delete process.env.HOME;
+  } else {
+    process.env.HOME = originalHome;
+  }
+});
+
+test("getDb refuses test runs without an isolated workspace", () => {
+  resetDbForTesting();
+  delete process.env.CADET_WORKSPACE_DIR;
+  delete process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+
+  expect(() => getDb()).toThrow(
+    "Refusing to open the assistant DB during tests without CADET_WORKSPACE_DIR",
+  );
+});
+
+test("getDb refuses the real workspace during tests even when explicitly set", () => {
+  resetDbForTesting();
+  process.env.CADET_TEST_REAL_WORKSPACE_DIR = join(
+    homedir(),
+    ".local",
+    "share",
+    "cadet",
+    "workspace",
+  );
+  process.env.CADET_WORKSPACE_DIR = join(
+    homedir(),
+    ".local",
+    "share",
+    "cadet",
+    "workspace",
+  );
+  delete process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+
+  expect(() => getDb()).toThrow(
+    "Refusing to open the real assistant workspace DB during tests",
+  );
+});
+
+test("getDb refuses symlink aliases to the real workspace during tests", () => {
+  resetDbForTesting();
+  const testRoot = realpathSync(
+    mkdtempSync(join(tmpdir(), "cadet-db-isolation-")),
+  );
+
+  try {
+    const fakeHome = join(testRoot, "home");
+    const realWorkspace = join(fakeHome, ".cadet", "workspace");
+    const aliasParent = join(testRoot, "aliases");
+    const workspaceAlias = join(aliasParent, "workspace-link");
+
+    mkdirSync(realWorkspace, { recursive: true });
+    mkdirSync(aliasParent, { recursive: true });
+    symlinkSync(realWorkspace, workspaceAlias, "dir");
+
+    process.env.HOME = fakeHome;
+    process.env.CADET_WORKSPACE_DIR = workspaceAlias;
+    process.env.CADET_TEST_REAL_WORKSPACE_DIR = realWorkspace;
+    delete process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+
+    expect(() => getDb()).toThrow(
+      "Refusing to open the real assistant workspace DB during tests",
+    );
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("getDb refuses missing children under symlink aliases to the real workspace", () => {
+  resetDbForTesting();
+  const testRoot = realpathSync(
+    mkdtempSync(join(tmpdir(), "cadet-db-isolation-")),
+  );
+
+  try {
+    const fakeHome = join(testRoot, "home");
+    const realWorkspace = join(fakeHome, ".cadet", "workspace");
+    const aliasParent = join(testRoot, "aliases");
+    const workspaceLink = join(aliasParent, "workspace-link");
+    const missingChild = join(workspaceLink, "new-test-workspace");
+
+    mkdirSync(realWorkspace, { recursive: true });
+    mkdirSync(aliasParent, { recursive: true });
+    symlinkSync(realWorkspace, workspaceLink, "dir");
+
+    process.env.HOME = fakeHome;
+    process.env.CADET_WORKSPACE_DIR = missingChild;
+    process.env.CADET_TEST_REAL_WORKSPACE_DIR = realWorkspace;
+    delete process.env.CADET_ALLOW_REAL_WORKSPACE_IN_TESTS;
+
+    expect(() => getDb()).toThrow(
+      "Refusing to open the real assistant workspace DB during tests",
+    );
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Tests the master switch for LLM request logging (`llmRequestLogs.enabled`).
+ * When logging is off, the store's insert paths (`recordRequestLog`,
+ * `recordSyntheticAgentErrorMessageLog`) must skip the write entirely — no
+ * prompt/completion payload lands on disk — and return `null`. The read-side
+ * 4xx is exercised separately at the route layer.
+ */
+
+function setLlmRequestLogging(enabled: boolean): void {
+  setConfig("llmRequestLogs", { readSource: "local", enabled });
+}
+
+await initializeDb();
+
+function resetLogs(): void {
+  getLogsDb()!.delete(llmRequestLogs).run();
+}
+
+describe("llmRequestLogs.enabled write gate", () => {
+  beforeEach(() => {
+    resetLogs();
+    setLlmRequestLogging(true);
+  });
+
+  test("recordRequestLog writes normally when logging is enabled", () => {
+    const id = recordRequestLog("conv-1", '{"req":1}', '{"res":1}');
+    expect(id).not.toBeNull();
+    expect(getRequestLogById(id!)).not.toBeNull();
+  });
+
+  test("recordRequestLog skips the write when logging is disabled", () => {
+    setLlmRequestLogging(false);
+    const id = recordRequestLog("conv-1", '{"req":1}', '{"res":1}');
+    expect(id).toBeNull();
+    expect(getRequestLogsByConversationId("conv-1")).toEqual([]);
+  });
+
+  test("recordSyntheticAgentErrorMessageLog skips the write when disabled", () => {
+    setLlmRequestLogging(false);
+    const id = recordSyntheticAgentErrorMessageLog({
+      conversationId: "conv-2",
+      messageId: "msg-2",
+      exitReason: "budget_yield_unrecovered",
+      noticeText: "Out of budget.",
+      preparedRequest: null,
+      createdAt: Date.now(),
+    });
+    expect(id).toBeNull();
+    expect(getRequestLogsByConversationId("conv-2")).toEqual([]);
+  });
+
+  test("re-enabling logging restores writes", () => {
+    setLlmRequestLogging(false);
+    expect(recordRequestLog("conv-3", '{"req":1}', '{"res":1}')).toBeNull();
+    setLlmRequestLogging(true);
+    const id = recordRequestLog("conv-3", '{"req":2}', '{"res":2}');
+    expect(id).not.toBeNull();
+    expect(getRequestLogsByConversationId("conv-3")).toHaveLength(1);
+  });
+});
+
+/**
+ * When ClickHouse owns LLM-request-log writes, the store's post-hoc mutators
+ * dispatch to the ClickHouse writer, whose mutation methods are no-ops
+ * (INSERT-only backend) — so stale local SQLite rows from earlier local-mode
+ * turns are never touched (e.g. `setAgentLoopExitReasonOnLatestLog` must not
+ * stamp this turn's reason onto an unrelated prior call). These tests seed a
+ * local row in local mode, flip `readSource` to `clickhouse`, and assert each
+ * mutator leaves the local row untouched.
+ */
+
+// The seeded read source drives the writer resolution: local SQLite writer
+// vs the ClickHouse sink (whose mutators are no-ops).
+const CLICKHOUSE_CONFIG = {
+  database: "default",
+  table: "llm_request_logs",
+  user: "default",
+};
+
+function setReadSource(readSource: "local" | "clickhouse"): void {
+  setConfig("llmRequestLogs", { readSource, clickhouse: CLICKHOUSE_CONFIG });
+}
+
+await initializeDb();
+
+/** Seed one local SQLite row in local-write mode and return its id. */
+function seedLocalRow(
+  conversationId: string,
+  opts: { messageId?: string } = {},
+): string {
+  setReadSource("local");
+  const id = recordRequestLog(
+    conversationId,
+    '{"req":1}',
+    '{"res":1}',
+    opts.messageId,
+    "anthropic",
+    "mainAgent",
+  );
+  expect(id).not.toBeNull();
+  return id!;
+}
+
+describe("SQLite mutators skip when ClickHouse owns writes", () => {
+  beforeEach(() => {
+    resetLogs();
+    setReadSource("local");
+  });
+
+  test("setAgentLoopExitReasonOnLatestLog stamps in local mode", () => {
+    const id = seedLocalRow("conv-1");
+    setAgentLoopExitReasonOnLatestLog("conv-1", "no_tool_calls");
+    expect(getRequestLogById(id)?.agentLoopExitReason).toBe("no_tool_calls");
+  });
+
+  test("setAgentLoopExitReasonOnLatestLog leaves stale local rows untouched in ClickHouse mode", () => {
+    // An older local-mode row with a NULL exit reason (a normal intermediate
+    // call). A later ClickHouse-mode turn must NOT stamp it.
+    const staleId = seedLocalRow("conv-1");
+    setReadSource("clickhouse");
+    setAgentLoopExitReasonOnLatestLog("conv-1", "yield_to_user");
+    expect(getRequestLogById(staleId)?.agentLoopExitReason).toBeNull();
+  });
+
+  test("backfillMessageIdOnLogs leaves stale local rows untouched in ClickHouse mode", () => {
+    const staleId = seedLocalRow("conv-2"); // messageId NULL
+    expect(getRequestLogById(staleId)?.messageId).toBeNull();
+    setReadSource("clickhouse");
+    backfillMessageIdOnLogs("conv-2", "msg-new");
+    expect(getRequestLogById(staleId)?.messageId).toBeNull();
+  });
+
+  test("relinkLlmRequestLogs leaves stale local rows untouched in ClickHouse mode", () => {
+    const staleId = seedLocalRow("conv-3", { messageId: "m1" });
+    expect(getRequestLogById(staleId)?.messageId).toBe("m1");
+    setReadSource("clickhouse");
+    relinkLlmRequestLogs(["m1"], "m2");
+    expect(getRequestLogById(staleId)?.messageId).toBe("m1");
+  });
+
+  test("backfillMessageIdOnLogs still works in local mode", () => {
+    const id = seedLocalRow("conv-4");
+    backfillMessageIdOnLogs("conv-4", "msg-local");
+    expect(getRequestLogById(id)?.messageId).toBe("msg-local");
+  });
+});
+
+/**
+ * Tests that the store's write path routes to ClickHouse instead of local
+ * SQLite when a ClickHouse sink is configured — and stays on SQLite
+ * otherwise. The sink module is mocked so the routing decision is observable
+ * without a live ClickHouse.
+ */
+
+// Logging stays enabled and writes stay on local SQLite — both are the
+// schema defaults, so no config seeding is needed (the sink factory itself
+// is mocked below).
+
+// Mutable fake sink: when non-null, the store must route to it. Mirrors the
+// `LlmRequestLogWriter` surface the store dispatches through.
+interface CapturedRow {
+  id: string;
+  conversationId: string;
+  callSite: string | null;
+}
+let capturedRows: CapturedRow[] = [];
+let sinkActive = false;
+
+afterAll(() => {
+  sinkActive = false;
+});
+
+await initializeDb();
+
+describe("write routing between SQLite and ClickHouse", () => {
+  beforeEach(() => {
+    resetLogs();
+    capturedRows = [];
+    sinkActive = false;
+  });
+
+  test("writes to local SQLite when no ClickHouse sink is configured", () => {
+    const id = recordRequestLog(
+      "conv-local",
+      '{"req":1}',
+      '{"res":1}',
+      undefined,
+      "anthropic",
+      "mainAgent",
+    );
+    expect(id).not.toBeNull();
+    expect(capturedRows).toHaveLength(0);
+    const rows = getRequestLogsByConversationId("conv-local");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.provider).toBe("anthropic");
+  });
+
+  test("routes to ClickHouse and skips SQLite when a sink is configured", () => {
+    sinkActive = true;
+    const id = recordRequestLog(
+      "conv-ch",
+      '{"req":1}',
+      '{"res":1}',
+      "msg-ch",
+      "openai",
+      "mainAgent",
+    );
+    expect(id).not.toBeNull();
+    // Nothing landed in the local table.
+    expect(getRequestLogsByConversationId("conv-ch")).toEqual([]);
+    // The row went to the sink, carrying the same id and call site.
+    expect(capturedRows).toHaveLength(1);
+    expect(capturedRows[0]!.id).toBe(id!);
+    expect(capturedRows[0]!.conversationId).toBe("conv-ch");
+    expect(capturedRows[0]!.callSite).toBe("mainAgent");
+  });
+
+  test("routes synthetic error rows to ClickHouse too", () => {
+    sinkActive = true;
+    const id = recordSyntheticAgentErrorMessageLog({
+      conversationId: "conv-ch-2",
+      messageId: "msg-ch-2",
+      exitReason: "budget_yield_unrecovered",
+      noticeText: "Out of budget.",
+      preparedRequest: null,
+      createdAt: 1_700_000_000_000,
+    });
+    expect(id).not.toBeNull();
+    expect(getRequestLogsByConversationId("conv-ch-2")).toEqual([]);
+    expect(capturedRows).toHaveLength(1);
+    expect(capturedRows[0]!.callSite).toBe("syntheticAgentErrorMessage");
+  });
+});
+
+const { getClickHouseLlmRequestLogSink: getRealClickHouseLlmRequestLogSink } =
+  await import("./llm-request-log-sink-clickhouse.js");
+
+mock.module("./llm-request-log-sink-clickhouse.js", () => ({
+  getClickHouseLlmRequestLogSink: () =>
+    sinkActive
+      ? {
+          insertRequestLog: (row: CapturedRow) => {
+            capturedRows.push(row);
+          },
+          setAgentLoopExitReasonOnLatestLog: () => {},
+          backfillMessageIdOnLogs: () => {},
+          relinkLlmRequestLogs: () => {},
+          backfillMessageIdOnRecoveredLogs: () => {},
+        }
+      : getRealClickHouseLlmRequestLogSink(),
+}));

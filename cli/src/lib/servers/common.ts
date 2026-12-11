@@ -8,6 +8,13 @@
  * stays one-directional: bun -> common) and shares every contract with it.
  */
 
+import {
+  appAuthFingerprint,
+  appAuthProviderSchema,
+  appAuthSettings,
+  initializeAppCredentials,
+  type AppAuthProvider,
+} from "./app-auth.js";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -31,6 +38,7 @@ import {
   clearAppProcessRecord,
   probePort,
   resolveConfigDir,
+  cliCommand,
   resolveDataDir,
   waitForDaemonReady,
 } from "@mycadet/local-mode";
@@ -198,6 +206,8 @@ export function appServerStatePath(): string {
 const AppServerStateSchema = z.object({
   listenPort: z.number(),
   remoteWebConfigHash: z.string().optional(),
+  authFingerprint: z.string().optional(),
+  authProvider: appAuthProviderSchema.optional(),
   serve: z
     .object({
       webDistDir: z.string(),
@@ -219,6 +229,16 @@ export function readAppServerState(): AppServerState | null {
   }
   const result = AppServerStateSchema.safeParse(raw ?? {});
   return result.success ? result.data : null;
+}
+
+export function authenticatedAppServerPort(): number {
+  const state = readAppServerState();
+  if (!state?.authFingerprint || !state.serve || !isAppServerRunning()) {
+    throw new Error(
+      `Start an authenticated app server with ${cliCommand()} app start before opening a tunnel.`,
+    );
+  }
+  return state.listenPort;
 }
 
 function clearStoppedAppServer(pidPath: string): void {
@@ -250,9 +270,13 @@ async function waitForPidExit(
  * core of `cadet app restart` and the upgrade command's post-upgrade
  * restart.
  */
-export async function restartAppServer(): Promise<AppServer> {
+export async function restartAppServer(
+  provider?: AppAuthProvider,
+): Promise<AppServer> {
+  const selected = provider ?? readAppServerState()?.authProvider;
+  appAuthSettings(selected);
   await stopAppServer();
-  return ensureAppServer();
+  return ensureAppServer(selected);
 }
 
 /**
@@ -525,7 +549,10 @@ export type StartAppServerResult =
 /**
  * Start the assistant agnostic application server
  */
-export async function startAppServer(): Promise<StartAppServerResult> {
+export async function startAppServer(
+  provider?: AppAuthProvider,
+): Promise<StartAppServerResult> {
+  const { provider: authProvider } = appAuthSettings(provider);
   let listenPort = DEFAULT_APP_SERVER_PORT;
 
   const running = isAppServerRunning();
@@ -553,7 +580,11 @@ export async function startAppServer(): Promise<StartAppServerResult> {
   );
   // A record without a fingerprint predates the field and counts as drifted
   // (see AppServerState).
-  const configMatches = recorded?.remoteWebConfigHash === fingerprint;
+  initializeAppCredentials();
+  const authFingerprint = appAuthFingerprint(authProvider);
+  const authMatches = recorded?.authFingerprint === authFingerprint;
+  const configMatches =
+    authMatches && recorded?.remoteWebConfigHash === fingerprint;
   const alreadyRunning = (): AppServerAlreadyRunningResult => ({
     status: "already-running",
     listenPort: recorded?.listenPort ?? listenPort,
@@ -567,6 +598,8 @@ export async function startAppServer(): Promise<StartAppServerResult> {
     return alreadyRunning();
   }
   if (running && !(await stopAppServer()) && isAppServerRunning()) {
+    if (!authMatches)
+      throw new Error("Could not stop the app server to apply authentication.");
     return alreadyRunning();
   }
 
@@ -598,6 +631,8 @@ export async function startAppServer(): Promise<StartAppServerResult> {
   saveAppServerState({
     listenPort,
     remoteWebConfigHash: fingerprint,
+    authFingerprint,
+    authProvider,
     serve: {
       webDistDir,
       appDistDir,
@@ -617,6 +652,7 @@ export async function startAppServer(): Promise<StartAppServerResult> {
     [fileURLToPath(new URL("./bun.ts", import.meta.url)), paths.dir],
     {
       detached: true,
+      env: { ...process.env, CADET_APP_AUTH_PROVIDER: authProvider },
       stdio: ["ignore", fd, fd],
       windowsHide: true,
     },
@@ -701,8 +737,10 @@ export interface AppServer {
 /**
  * Bring up the app server fronting all assistants for remote clients
  */
-export async function ensureAppServer(): Promise<AppServer> {
-  const result = await startAppServer();
+export async function ensureAppServer(
+  provider?: AppAuthProvider,
+): Promise<AppServer> {
+  const result = await startAppServer(provider);
 
   switch (result.status) {
     case "started":

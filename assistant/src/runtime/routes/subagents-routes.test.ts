@@ -34,7 +34,7 @@ interface FakeChild {
 const fakeChildren = new Map<string, FakeChild[]>();
 const fakeStates = new Map<string, FakeChild>();
 
-mock.module("../../subagent/index.js", () => ({
+mock.module("../../subagent/manager.js", () => ({
   getSubagentManager: () => ({
     getChildrenOf: (parentConversationId: string) =>
       fakeChildren.get(parentConversationId) ?? [],
@@ -44,7 +44,10 @@ mock.module("../../subagent/index.js", () => ({
 
 import { getDb } from "../../persistence/db-connection.js";
 import { initializeDb } from "../../persistence/db-init.js";
-import { conversations, messages } from "../../persistence/schema/index.js";
+import {
+  conversations,
+  messages,
+} from "../../persistence/schema/conversations.js";
 import { ROUTES as SUBAGENT_ROUTES } from "./subagents-routes.js";
 import type { RouteDefinition } from "./types.js";
 

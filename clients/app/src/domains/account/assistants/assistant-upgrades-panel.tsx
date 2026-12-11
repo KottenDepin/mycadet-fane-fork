@@ -1,5 +1,5 @@
 import { Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   compareParsed,
@@ -7,6 +7,7 @@ import {
   type ReleaseListItem,
   fetchReleases,
   fetchRuntimeVersion,
+  latestRelease,
   parseSemver,
 } from "@app/domains/account/assistants/assistants-management-api";
 import { useTranslation } from "@app/i18n";
@@ -47,7 +48,7 @@ export function AssistantUpgradesPanel({
     string | null | undefined
   >(undefined);
   const [releases, setReleases] = useState<ReleaseListItem[] | null>(null);
-  const [releasesLoading, setReleasesLoading] = useState(true);
+  const [releasesLoading, setReleasesLoading] = useState(false);
   const [isPollingUpgrade, setIsPollingUpgrade] = useState(false);
   const [isUpgrading, setIsUpgrading] = useState(false);
   const targetVersionRef = useRef<string | null>(null);
@@ -79,19 +80,13 @@ export function AssistantUpgradesPanel({
     setReleasesLoading(true);
     void fetchReleases()
       .then((rows) => {
-        if (!cancelled) {
-          setReleases(rows);
-        }
+        if (!cancelled) setReleases(rows);
       })
       .catch(() => {
-        if (!cancelled) {
-          setReleases([]);
-        }
+        if (!cancelled) setReleases([]);
       })
       .finally(() => {
-        if (!cancelled) {
-          setReleasesLoading(false);
-        }
+        if (!cancelled) setReleasesLoading(false);
       });
     return () => {
       cancelled = true;
@@ -110,7 +105,8 @@ export function AssistantUpgradesPanel({
           if (
             version &&
             targetVersionRef.current &&
-            version === targetVersionRef.current
+            version.replace(/^[vV]/, "") ===
+              targetVersionRef.current.replace(/^[vV]/, "")
           ) {
             const msg = t("assistantUpgrades.successUpdated", {
               version: targetVersionRef.current,
@@ -122,9 +118,7 @@ export function AssistantUpgradesPanel({
               id: "runtime-upgrade-complete",
               tone: "strong",
             });
-            void fetchRuntimeVersion(assistantId).then((fresh) => {
-              setRuntimeVersion(fresh);
-            });
+            setRuntimeVersion(version);
           }
         })
         .catch(() => {
@@ -134,33 +128,21 @@ export function AssistantUpgradesPanel({
     return () => clearInterval(timer);
   }, [assistantId, isPollingUpgrade, t]);
 
-  const latestRelease = releases?.[0];
-  const latestVersion = latestRelease?.version ?? null;
+  const release = latestRelease(releases ?? []);
+  const latestVersion = release?.version ?? null;
 
-  const upgradeAvailable = useMemo(() => {
-    if (!latestVersion) {
-      return false;
-    }
-    if (!runtimeVersion) {
-      return true;
-    }
-    const target = parseSemver(latestVersion);
-    const current = parseSemver(runtimeVersion);
-    if (!target || !current) {
-      return latestVersion !== runtimeVersion;
-    }
-    return compareParsed(target, current) > 0;
-  }, [latestVersion, runtimeVersion]);
+  const target = latestVersion ? parseSemver(latestVersion) : null;
+  const current = runtimeVersion ? parseSemver(runtimeVersion) : null;
+  const comparison = target && current ? compareParsed(target, current) : null;
+  const upgradeAvailable = comparison !== null && comparison > 0;
 
   const handleUpgrade = async () => {
     setShowConfirmation(false);
     setSuccessMessage(null);
-    // No picker: nothing is on screen to honour, so the server resolves
-    // latest. That is deliberately not the same as this panel's
-    // `latestRelease`, which does not filter `local` pre-release builds.
+    if (!latestVersion) return;
     setIsUpgrading(true);
     try {
-      const result = await createUpgrade(assistantId, {});
+      const result = await createUpgrade(assistantId, latestVersion);
       const detail = result.detail;
       const isNoOp = detail?.includes("Already on the latest");
       if (isNoOp && detail !== undefined) {
@@ -170,17 +152,14 @@ export function AssistantUpgradesPanel({
         toast.warning(detail);
         return;
       }
-      targetVersionRef.current = result.version ?? null;
+      targetVersionRef.current = result.version ?? latestVersion;
       toast.success(
         result.detail ||
           t("assistantUpgrades.toastUpdateInitiated", {
-            version: result.version ?? t("assistantUpgrades.latest"),
+            version: result.version ?? latestVersion,
           }),
       );
       setIsPollingUpgrade(true);
-      void fetchRuntimeVersion(assistantId).then((fresh) => {
-        setRuntimeVersion(fresh);
-      });
     } catch {
       toast.error(t("assistantUpgrades.toastUpdateFailed"));
     } finally {
@@ -225,16 +204,14 @@ export function AssistantUpgradesPanel({
               string and the button at full width. */}
           <div className="flex min-w-0 flex-col gap-3 md:flex-row md:items-center md:gap-4">
             <span className="block min-w-0 flex-1">
-              {releasesLoading ? (
+              {runtimeVersion === undefined || releasesLoading ? (
                 <span className="flex items-center gap-1 text-body-medium-lighter text-[var(--content-tertiary)]">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   {t("assistantUpgrades.loading")}
                 </span>
-              ) : releases && releases.length > 0 ? (
+              ) : release ? (
                 <span className="block min-w-0 break-all text-body-medium-lighter text-[var(--content-default)]">
-                  {latestRelease
-                    ? releaseLabel(latestRelease, runtimeVersion)
-                    : "—"}
+                  {releaseLabel(release, runtimeVersion)}
                 </span>
               ) : (
                 t("assistantUpgrades.noReleases")
@@ -262,7 +239,7 @@ export function AssistantUpgradesPanel({
         </div>
       </div>
 
-      {!upgradeAvailable && runtimeVersion && !releasesLoading && (
+      {comparison === 0 && !releasesLoading && (
         <p className="text-body-medium-lighter text-[var(--system-positive-strong)]">
           {successMessage ?? t("assistantUpgrades.alreadyOnVersion")}
         </p>

@@ -1,7 +1,7 @@
 import { desc, eq } from "drizzle-orm";
 
 import { getDb } from "../persistence/db-connection.js";
-import { acpSessionHistory } from "../persistence/schema/index.js";
+import { acpSessionHistory } from "../persistence/schema/acp.js";
 import { getLogger } from "../util/logger.js";
 import { acpAuthMarkerStillCurrent } from "./acp-auth-marker-store.js";
 import { getAcpSessionManager } from "./index.js";
@@ -183,27 +183,6 @@ export async function withCurrentAuthMarkers<
     judged.push(current ? session : { ...session, authErrorCode: undefined });
   }
   return judged;
-}
-
-export function getAcpSessionSnapshot(
-  acpSessionId: string,
-  opts: SnapshotOptions = {},
-): AcpSessionSnapshot | undefined {
-  const manager = getAcpSessionManager();
-  const snapshotOptions = {
-    includeEventLog: opts.includeEventLog ?? true,
-  };
-  const live = manager.getStatus().find((state) => state.id === acpSessionId);
-  if (live) {
-    return fromLiveState(live, manager, snapshotOptions);
-  }
-
-  const row = getDb()
-    .select()
-    .from(acpSessionHistory)
-    .where(eq(acpSessionHistory.id, acpSessionId))
-    .get();
-  return row ? snapshotHistoryRow(row, snapshotOptions) : undefined;
 }
 
 export function listAcpSessionSnapshots(opts: {

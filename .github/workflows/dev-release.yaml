@@ -17,7 +17,11 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build and test everything, publish nothing"
+        description: "Dry Run"
+        type: boolean
+        default: false
+      windows_batch_signing:
+        description: "Windows Batch Signing"
         type: boolean
         default: false
 
@@ -1183,7 +1187,7 @@ jobs:
       - name: Provision the Communication Notifications profile
         env:
           MAC_PROVISIONING_PROFILE: ${{ secrets.MAC_PROVISIONING_PROFILE }}
-          # electron-builder.config.cjs derives the app id from
+          # electron-builder.config.ts derives the app id from
           # CADET_ENVIRONMENT, and the pack step below runs --environment dev.
           EXPECTED_BUNDLE_ID: ai.mycadet.electron-dev
         run: |
@@ -1864,6 +1868,7 @@ jobs:
     with:
       environment: dev
       version: ${{ needs.compute-version.outputs.version }}
+      batch_signing: ${{ inputs.windows_batch_signing || false }}
       tolerate_failure: true
     secrets: inherit
 

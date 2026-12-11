@@ -33,16 +33,14 @@ import {
   rawGet,
   rawRun,
 } from "../../../../../persistence/raw-query.js";
-import {
-  conversations,
-  memoryGraphNodes,
-  memorySegments,
-} from "../../../../../persistence/schema/index.js";
+import { conversations } from "../../../../../persistence/schema/conversations.js";
+import { memorySegments } from "../../../../../persistence/schema/memory-core.js";
+import { memoryGraphNodes } from "../../../../../persistence/schema/memory-graph.js";
+import { getWorkspaceDir } from "../../../../../util/layout.js";
 import { resolveQdrantUrl } from "../../embeddings.js";
 import { countNodes } from "../../graph/store.js";
 import { getLogger } from "../../logging.js";
 import { memoryDbOrNull } from "../../memory-db.js";
-import { getWorkspaceDir } from "../../paths.js";
 import { runGraphExtraction } from "./extraction.js";
 
 const log = getLogger("graph-bootstrap");
@@ -302,14 +300,13 @@ interface LegacyItem {
 
 /** Source prefix mapping from old kind to new sourceConversations key. */
 const KIND_TO_PREFIX: Record<string, string> = {
-  playbook: "playbook:",
   style: "style:",
   relationship: "relationship:",
 };
 
 /**
- * Migrate tool-created memoryItems (playbooks, style patterns, relationship
- * dynamics) into graph nodes. These were created directly by tool handlers
+ * Migrate tool-created memoryItems (style patterns, relationship dynamics)
+ * into graph nodes. These were created directly by tool handlers
  * and won't be picked up by the conversation-based graph bootstrap.
  *
  * Idempotent: uses a checkpoint to run only once. Skips items whose

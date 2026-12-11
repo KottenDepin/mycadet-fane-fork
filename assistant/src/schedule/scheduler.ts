@@ -1,3 +1,5 @@
+import type { StopTask } from "@mycadet/shared/lifecycle";
+
 import { resolveSingleRouteProfileKey } from "../config/llm-resolver.js";
 import { getConfig } from "../config/loader.js";
 import { findConversationOrSubagent } from "../daemon/conversation-registry.js";
@@ -22,8 +24,7 @@ import { hasPendingAgentWake } from "../runtime/agent-wake-queue.js";
 import { broadcastMessage } from "../runtime/assistant-event-hub.js";
 import { runBackgroundJob } from "../runtime/background-job-runner.js";
 import { publishConversationListChanged } from "../runtime/sync/resource-sync-events.js";
-import { runSequencesOnce } from "../sequence/engine.js";
-import { getSubagentManager } from "../subagent/index.js";
+import { getSubagentManager } from "../subagent/manager.js";
 import {
   cancelBackgroundTools,
   hasBackgroundToolWork,
@@ -48,6 +49,7 @@ import {
   completeScheduleRun,
   createScheduleRun,
   deferClaimedSchedule,
+  discardScheduleRun,
   failOneShotPermanently,
   getLastScheduleConversationId,
   recordAdministrativeSkipRun,
@@ -449,6 +451,40 @@ async function stopScheduleOverCostLimit(params: {
 }
 
 /**
+ * The spending limit a workflow-mode schedule hands its workflow run. The run
+ * outlives the tick that started it (its schedule run is recorded as soon as
+ * it launches), so the workflow run manager guards the spend, and an overspend
+ * reaches the schedule afterwards: it is paused and the user is told, the same
+ * as an execute-mode run that went over.
+ */
+function workflowSpendLimit(
+  job: ScheduleJob,
+  isOneShot: boolean,
+): {
+  maxCostUsd?: number;
+  onCostLimitExceeded?: (costUsd: number) => Promise<void>;
+} {
+  const limitUsd = job.maxRunCostUsd;
+  if (limitUsd === null) {
+    return {};
+  }
+  return {
+    maxCostUsd: limitUsd,
+    onCostLimitExceeded: async (costUsd) => {
+      log.warn(
+        { jobId: job.id, name: job.name, costUsd, limitUsd },
+        "Workflow schedule run went over its spending limit",
+      );
+      await stopScheduleOverCostLimit({
+        job,
+        isOneShot,
+        message: describeOverspend(costUsd, limitUsd, isOneShot),
+      });
+    },
+  };
+}
+
+/**
  * The provider scope a schedule's failing runs resolved through: its pinned
  * profile when that names a single provider route, else the route the
  * mainAgent winner actually served (a deleted pin falls through to it). A
@@ -510,11 +546,11 @@ function emitScheduleWorkerDownNotification(consecutiveFailures: number): void {
   });
 }
 
-export function startScheduler(): SchedulerHandle {
+export function startScheduler(): StopTask {
   // Schedule execution is owned by the schedule worker process; spawn it now as
   // a child of the daemon so it is running immediately. Fire-and-forget — a
   // worker failure must never block boot. The daemon's own tick below runs only
-  // watchers and sequences.
+  // watchers.
   startScheduleWorker();
 
   // Liveness watchdog: the worker calls process.exit() on any uncaught error
@@ -589,7 +625,7 @@ export function startScheduler(): SchedulerHandle {
     },
   };
 
-  return instance;
+  return instance.stop;
 }
 
 /**
@@ -615,7 +651,7 @@ export async function runScheduleOnce(): Promise<number> {
 }
 
 /**
- * Run the daemon's due background work: watchers and sequences. Schedule
+ * Run the daemon's due background work: watchers. Schedule
  * execution is owned by the schedule worker process (see `runDueSchedulesOnce`,
  * driven by `worker.ts`), so this daemon-side path never claims schedules and
  * reports none of them as its own pending work.
@@ -669,14 +705,6 @@ async function runScheduleDueWork(
     result.completed += watcherProcessed;
   } catch (err) {
     log.error({ err }, "Watcher tick failed");
-  }
-
-  // ── Sequences (multi-step outreach) ──────────────────────────────
-  try {
-    const sequenceProcessed = await runSequencesOnce();
-    result.completed += sequenceProcessed;
-  } catch (err) {
-    log.error({ err }, "Sequence engine tick failed");
   }
 
   const processed = result.completed + result.failed + result.skipped;
@@ -946,17 +974,36 @@ export async function runDueSchedulesOnce(
         continue;
       }
 
+      // The run is recorded for the whole firing, so the woken turn's usage is
+      // stamped with its id (which the spending guard reads) and the run shows
+      // as in progress. A wake that turns out not to run leaves no record.
+      const runId = await createScheduleRun(job.id, wakeConversationId);
+      const costGuard = startRunCostGuard({
+        runId,
+        limitUsd: job.maxRunCostUsd,
+        onExceeded: (costUsd) => {
+          log.warn(
+            { jobId: job.id, runId, costUsd, limitUsd: job.maxRunCostUsd },
+            "Wake schedule run went over its spending limit; stopping it",
+          );
+          cancelScheduledRunWork(wakeConversationId, runId);
+        },
+      });
+
       let failed = false;
       try {
         log.info(
           { jobId: job.id, name: job.name, wakeConversationId, isOneShot },
           "Executing wake schedule",
         );
-        const result = await wakeAgentForOpportunity(
-          buildWakeScheduleOptions(job, wakeConversationId),
-        );
+        const result = await wakeAgentForOpportunity({
+          ...buildWakeScheduleOptions(job, wakeConversationId),
+          cronRunId: runId,
+        });
+        const overspendUsd = costGuard.finish();
 
         if (result.reason === "timeout" && isOneShot) {
+          await discardScheduleRun(runId);
           // The conversation is busy processing a tool call. Retry on
           // the next scheduler tick unless we've exceeded the retry cap.
           if (job.retryCount >= WAKE_MAX_RETRIES) {
@@ -990,6 +1037,7 @@ export async function runDueSchedulesOnce(
         // a recurring schedule, not_found, archived, no_resolver), skip
         // the success feed event — the wake did not actually fire.
         if (!result.invoked) {
+          await discardScheduleRun(runId);
           log.warn(
             {
               jobId: job.id,
@@ -1006,25 +1054,30 @@ export async function runDueSchedulesOnce(
           continue;
         }
 
-        if (isOneShot) {
-          const successRunId = await createScheduleRun(
-            job.id,
-            `wake-ok:${job.id}`,
+        if (overspendUsd !== null && job.maxRunCostUsd !== null) {
+          const message = describeOverspend(
+            overspendUsd,
+            job.maxRunCostUsd,
+            isOneShot,
           );
-          await completeScheduleRun(successRunId, { status: "ok" });
-          await completeOneShot(job.id);
+          await completeScheduleRun(runId, { status: "error", error: message });
+          cancelScheduledRunWork(wakeConversationId, runId);
+          await stopScheduleOverCostLimit({ job, isOneShot, message });
+          failed = true;
+        } else {
+          await completeScheduleRun(runId, { status: "ok" });
+          if (isOneShot) {
+            await completeOneShot(job.id);
+          }
         }
       } catch (err) {
+        costGuard.finish();
         log.warn(
           { err, jobId: job.id, name: job.name, wakeConversationId, isOneShot },
           "Wake schedule execution failed",
         );
         const errorMsg = err instanceof Error ? err.message : String(err);
-        const wakeErrorRunId = await createScheduleRun(
-          job.id,
-          `wake-error:${job.id}`,
-        );
-        await completeScheduleRun(wakeErrorRunId, {
+        await completeScheduleRun(runId, {
           status: "error",
           error: errorMsg,
         });
@@ -1075,6 +1128,7 @@ export async function runDueSchedulesOnce(
           // baseline.
           manifest: normalizeCapabilityManifest(job.capabilities),
           trustContext: INTERNAL_GUARDIAN_TRUST_CONTEXT,
+          ...workflowSpendLimit(job, isOneShot),
         });
         // `start` launches the run fire-and-forget and returns synchronously;
         // a successful trigger is recorded as ok. Workflow completion/failure

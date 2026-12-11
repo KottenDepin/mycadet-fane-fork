@@ -177,6 +177,11 @@ export interface RemoteWebPairingTokenApprovedResponse {
   refreshAfter: string;
   guardianId: string;
   assistantId: string;
+  /**
+   * The assistant's own display name, when the gateway could read it off the
+   * runtime's identity. Absent when it could not, or on older gateways.
+   */
+  assistantName?: string;
   /** Device-bound refresh token, present only for a `deviceId` exchange. */
   refreshToken?: string;
   /** ISO-8601 instant the device-bound refresh token expires. */
@@ -671,6 +676,13 @@ export type PairingFailureReason =
    */
   | "gateway-retryable"
   /**
+   * The address answered, but nothing served the pairing endpoint there: a
+   * proxy in front of the assistant that does not forward `/v1/remote-web/*`,
+   * or an assistant too old to carry the route. The device code behind the
+   * attempt is untouched, but polling the same address cannot recover.
+   */
+  | "route-missing"
+  /**
    * The assistant answered, but with a reply this device cannot use. The code
    * behind it is spent or unknowable, so the attempt is settled.
    */
@@ -717,6 +729,7 @@ const PAIRING_REASON_RETRYABLE = {
   expired: false,
   unreachable: true,
   "gateway-retryable": true,
+  "route-missing": false,
   gateway: false,
   import: false,
   "import-precheck": false,
@@ -761,6 +774,7 @@ const PAIRING_REASON_SESSION_LIVE = {
   expired: false,
   unreachable: true,
   "gateway-retryable": true,
+  "route-missing": false,
   gateway: false,
   import: false,
   "import-precheck": true,

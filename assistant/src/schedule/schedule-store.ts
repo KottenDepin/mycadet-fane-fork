@@ -19,7 +19,7 @@ import { getDb } from "../persistence/db-connection.js";
 import { getGroup } from "../persistence/group-crud.js";
 import { isLifecycleQuiesced } from "../persistence/lifecycle-quiesce.js";
 import { rawChanges } from "../persistence/raw-query.js";
-import { cronJobs, cronRuns } from "../persistence/schema/index.js";
+import { cronJobs, cronRuns } from "../persistence/schema/infrastructure.js";
 import { publishSchedulesChanged } from "../runtime/sync/resource-sync-events.js";
 import { UserError } from "../util/errors.js";
 import { getLogger } from "../util/logger.js";
@@ -167,15 +167,6 @@ export interface ScheduleRun {
   error: string | null;
   conversationId: string | null;
   createdAt: number;
-}
-
-export function isValidCronExpression(expr: string): boolean {
-  try {
-    new Cron(expr, { maxRuns: 0 });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -1445,6 +1436,23 @@ export async function createScheduleRun(
   return id;
 }
 
+/**
+ * Delete a run that never ran: a still-`running` row whose firing turned out
+ * to be a no-op, such as a wake whose target conversation was busy or gone.
+ * Finished runs are history and are never removed.
+ */
+export async function discardScheduleRun(runId: string): Promise<void> {
+  const db = getDb();
+  await withSqliteRetry(
+    () =>
+      db
+        .delete(cronRuns)
+        .where(and(eq(cronRuns.id, runId), eq(cronRuns.status, "running")))
+        .run(),
+    { op: "discardScheduleRun", context: { runId } },
+  );
+}
+
 export function getScheduleRunStatus(
   runId: string,
 ): ScheduleRun["status"] | undefined {
@@ -1679,17 +1687,6 @@ export function getScheduleRuns(
     .limit(limit ?? 10)
     .all();
   return rows.map(parseRunRow);
-}
-
-export function formatLocalDate(timestamp: number): string {
-  return new Date(timestamp).toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
 }
 
 // Convert a cron expression to a human-readable description.

@@ -617,3 +617,398 @@ describe("deriveTitle", () => {
     expect(deriveTitle("  trimmed  ")).toBe("trimmed");
   });
 });
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+function buildGuardianDecisionSignal(
+  payloadOverrides: Record<string, unknown> = {},
+  sourceChannel: "slack" | "telegram" | "cadet" = "slack",
+): NotificationSignal {
+  return {
+    signalId: "test-signal-gd",
+    createdAt: Date.now(),
+    sourceChannel,
+    sourceContextId: "test-ctx-1",
+    sourceEventName: "ingress.trusted_contact.guardian_decision",
+    contextPayload: {
+      sourceChannel,
+      requesterExternalUserId: "U07CLDQ4TB3",
+      requesterChatId: "D0AQ9C5PPPF",
+      decidedByExternalUserId: "U099H19C0KA",
+      requesterDisplayName: null,
+      decidedByDisplayName: null,
+      decision: "denied",
+      ...payloadOverrides,
+    },
+    attentionHints: {
+      requiresAction: false,
+      urgency: "medium",
+      isAsyncBackground: false,
+      visibleInSourceNow: false,
+    },
+  };
+}
+
+// ── guardian_decision template ────────────────────────────────────────────────
+
+describe("guardian_decision fallback copy", () => {
+  test("uses display names when both are present", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice",
+      decidedByDisplayName: "Bob",
+      decision: "denied",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.title).toBe("Access request denied");
+    expect(copy.body).toBe("Alice's access request has been denied by Bob.");
+  });
+
+  test("falls back to Slack <@ID> mention format when display names are absent on Slack", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: null,
+      decidedByDisplayName: null,
+      requesterExternalUserId: "U07CLDQ4TB3",
+      decidedByExternalUserId: "U099H19C0KA",
+      sourceChannel: "slack",
+      decision: "denied",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toBe(
+      "<@U07CLDQ4TB3>'s access request has been denied by <@U099H19C0KA>.",
+    );
+  });
+
+  test("uses raw user IDs without Slack formatting on non-Slack channels", () => {
+    const signal = buildGuardianDecisionSignal(
+      {
+        requesterDisplayName: null,
+        decidedByDisplayName: null,
+        requesterExternalUserId: "U07CLDQ4TB3",
+        decidedByExternalUserId: "U099H19C0KA",
+        sourceChannel: "telegram",
+        decision: "denied",
+      },
+      "telegram",
+    );
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toBe(
+      "U07CLDQ4TB3's access request has been denied by U099H19C0KA.",
+    );
+    expect(copy.body).not.toContain("<@");
+  });
+
+  test("produces distinct copy for approved vs denied decisions", () => {
+    const deniedSignal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice",
+      decidedByDisplayName: "Bob",
+      decision: "denied",
+    });
+    const approvedSignal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice",
+      decidedByDisplayName: "Bob",
+      decision: "approved",
+    });
+
+    const deniedCopy = composeFallbackCopy(deniedSignal, ["cadet"]).cadet!;
+    const approvedCopy = composeFallbackCopy(approvedSignal, ["cadet"]).cadet!;
+
+    expect(deniedCopy.body).toContain("denied");
+    expect(deniedCopy.body).not.toContain("approved");
+    expect(approvedCopy.body).toContain("approved");
+    expect(approvedCopy.body).not.toContain("denied");
+  });
+
+  test("does not expose raw conversation IDs (requesterChatId) in output", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: null,
+      decidedByDisplayName: null,
+      requesterChatId: "D0AQ9C5PPPF",
+      requesterExternalUserId: "U07CLDQ4TB3",
+      decidedByExternalUserId: "U099H19C0KA",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).not.toContain("D0AQ9C5PPPF");
+  });
+
+  test("falls back to 'Someone' when requester identity is entirely absent", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: null,
+      requesterExternalUserId: null,
+      decidedByDisplayName: "Bob",
+      decision: "denied",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toBe("Someone's access request has been denied by Bob.");
+  });
+
+  test("falls back to 'a guardian' when decider identity is entirely absent", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice",
+      decidedByDisplayName: null,
+      decidedByExternalUserId: null,
+      decision: "approved",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toBe(
+      "Alice's access request has been approved by a guardian.",
+    );
+  });
+
+  test("prefers display name over Slack user ID when both are present", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice",
+      requesterExternalUserId: "U07CLDQ4TB3",
+      decidedByDisplayName: "Bob",
+      decidedByExternalUserId: "U099H19C0KA",
+      sourceChannel: "slack",
+      decision: "denied",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toBe("Alice's access request has been denied by Bob.");
+    expect(copy.body).not.toContain("<@");
+  });
+
+  test("sanitizes control characters from display names", () => {
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: "Alice\x00\x07\nEvil",
+      decidedByDisplayName: "Bob\r\nMalicious",
+      decision: "approved",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(copy.body).toContain("Alice");
+    expect(copy.body).toContain("Bob");
+  });
+
+  test("clamps excessively long display names", () => {
+    const longName = "A".repeat(200);
+    const signal = buildGuardianDecisionSignal({
+      requesterDisplayName: longName,
+      decidedByDisplayName: "Bob",
+      decision: "denied",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    // sanitizeIdentityField clamps to 120 chars + ellipsis
+    expect(copy.body.length).toBeLessThan(longName.length);
+    expect(copy.body).toContain("…");
+  });
+
+  test("degrades to generic copy when the payload fails to parse", () => {
+    // A payload that doesn't match the schema (here, an out-of-range
+    // `decision`) is not trusted for identity rendering — the template must
+    // still produce safe, generic copy rather than throw or leak fields.
+    const signal = buildGuardianDecisionSignal({
+      decision: "totally-bogus",
+      requesterDisplayName: "Alice",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.title).toBe("Access request denied");
+    expect(copy.body).toBe(
+      "Someone's access request has been denied by a guardian.",
+    );
+  });
+});
+
+/**
+ * Tests for the callback handoff notification fallback copy template.
+ *
+ * Verifies that the `ingress.access_request.callback_handoff` template in
+ * copy-composer.ts renders caller identity, request code, and trusted-contact
+ * member reference correctly — including graceful fallback when fields are missing.
+ */
+
+function buildSignal(
+  payloadOverrides: Record<string, unknown> = {},
+): NotificationSignal {
+  return {
+    signalId: "test-signal-1",
+    createdAt: Date.now(),
+    sourceChannel: "phone",
+    sourceContextId: "test-session-1",
+    sourceEventName: "ingress.access_request.callback_handoff",
+    contextPayload: {
+      requestId: "req-123",
+      requestCode: null,
+      callSessionId: "call-456",
+      sourceChannel: "phone",
+      reason: "timeout",
+      callbackOptIn: true,
+      callerPhoneNumber: "+15551234567",
+      callerName: null,
+      requesterExternalUserId: "+15551234567",
+      requesterChatId: "+15551234567",
+      requesterMemberId: null,
+      requesterMemberSourceChannel: null,
+      ...payloadOverrides,
+    },
+    attentionHints: {
+      requiresAction: false,
+      urgency: "medium",
+      isAsyncBackground: true,
+      visibleInSourceNow: false,
+    },
+  };
+}
+
+describe("callback handoff copy template", () => {
+  test("renders caller name and phone when both are present", () => {
+    const signal = buildSignal({
+      callerName: "Alice",
+      callerPhoneNumber: "+15551234567",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.title).toBe("Callback Requested");
+    expect(copy.body).toContain("Alice (+15551234567)");
+    expect(copy.body).toContain("callback");
+    expect(copy.body).toContain("unreachable");
+  });
+
+  test("renders phone number only when caller name is missing", () => {
+    const signal = buildSignal({
+      callerName: null,
+      callerPhoneNumber: "+15559876543",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toContain("+15559876543");
+    expect(copy.body).not.toContain("null");
+  });
+
+  test("renders caller name only when phone is missing", () => {
+    const signal = buildSignal({
+      callerName: "Bob",
+      callerPhoneNumber: null,
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toContain("Bob");
+  });
+
+  test('falls back to "An unknown caller" when both name and phone are missing', () => {
+    const signal = buildSignal({
+      callerName: null,
+      callerPhoneNumber: null,
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toContain("An unknown caller");
+  });
+
+  test("includes request code when present", () => {
+    const signal = buildSignal({
+      callerName: "Charlie",
+      callerPhoneNumber: "+15551111111",
+      requestCode: "a1b2c3",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toContain("A1B2C3");
+  });
+
+  test("omits request code line when not present", () => {
+    const signal = buildSignal({
+      callerName: "Charlie",
+      callerPhoneNumber: "+15551111111",
+      requestCode: null,
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).not.toContain("Request code");
+  });
+
+  test("includes trusted-contact member reference when requesterMemberId is present", () => {
+    const signal = buildSignal({
+      callerName: "Diana",
+      callerPhoneNumber: "+15552222222",
+      requesterMemberId: "member-789",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).toContain("trusted contact");
+    expect(copy.body).toContain("member-789");
+  });
+
+  test("omits member reference line when requesterMemberId is null", () => {
+    const signal = buildSignal({
+      callerName: "Eve",
+      callerPhoneNumber: "+15553333333",
+      requesterMemberId: null,
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.body).not.toContain("trusted contact");
+    expect(copy.body).not.toContain("member");
+  });
+
+  test("telegram channel gets deliveryText fallback", () => {
+    const signal = buildSignal({
+      callerName: "Frank",
+      callerPhoneNumber: "+15554444444",
+    });
+    const result = composeFallbackCopy(signal, ["telegram"]);
+    const copy = result.telegram!;
+
+    expect(copy.deliveryText).toBeDefined();
+    expect(copy.deliveryText!.length).toBeGreaterThan(0);
+    expect(copy.deliveryText).toContain("Frank");
+  });
+
+  test("telegram channel gets deliveryText fallback", () => {
+    const signal = buildSignal({
+      callerName: "Grace",
+      callerPhoneNumber: "+15555555555",
+    });
+    const result = composeFallbackCopy(signal, ["telegram"]);
+    const copy = result.telegram!;
+
+    expect(copy.deliveryText).toBeDefined();
+    expect(copy.deliveryText!.length).toBeGreaterThan(0);
+  });
+
+  test("full payload renders all fields correctly", () => {
+    const signal = buildSignal({
+      callerName: "Hank",
+      callerPhoneNumber: "+15556666666",
+      requestCode: "ff00aa",
+      requesterMemberId: "member-full-test",
+    });
+    const result = composeFallbackCopy(signal, ["cadet"]);
+    const copy = result.cadet!;
+
+    expect(copy.title).toBe("Callback Requested");
+    expect(copy.body).toContain("Hank (+15556666666)");
+    expect(copy.body).toContain("FF00AA");
+    expect(copy.body).toContain("member-full-test");
+    expect(copy.body).toContain("callback");
+    expect(copy.body).toContain("unreachable");
+  });
+});

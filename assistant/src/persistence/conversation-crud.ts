@@ -145,14 +145,12 @@ import {
   attachments,
   channelInboundEvents,
   conversations,
-  llmRequestLogs,
-  memoryEmbeddings,
-  memorySegments,
   messageAttachments,
   messages,
-  telemetryEvents,
   toolInvocations,
-} from "./schema/index.js";
+} from "./schema/conversations.js";
+import { llmRequestLogs, telemetryEvents } from "./schema/infrastructure.js";
+import { memoryEmbeddings, memorySegments } from "./schema/memory-core.js";
 import { timeSyncSection } from "./slow-sync-log.js";
 import { deleteSubagentRecordsByParent } from "./subagent-store.js";
 
@@ -3172,8 +3170,9 @@ const PAGINATION_CHUNK_MIN = 50;
 const PAGINATION_SCAN_CAP = 10_000;
 // Turn mode's payload bound: the walk collects whole turns until the turn
 // limit, but never more rows than the old row-clamp's worst case (500)
-// before trimming to the oldest complete turn.
-const PAGINATION_ROW_BUDGET = 500;
+// before trimming to the oldest complete turn. Exported so the budget test
+// seeds from the real value instead of an override seam.
+export const PAGINATION_ROW_BUDGET = 500;
 
 // Test-only override for PAGINATION_SCAN_CAP so tests can exercise the
 // cap-truncation branch with a small cap instead of seeding >10k rows (which
@@ -3182,15 +3181,6 @@ const PAGINATION_ROW_BUDGET = 500;
 let paginationScanCapOverride: number | undefined;
 export function _setPaginationScanCapForTesting(cap: number | undefined): void {
   paginationScanCapOverride = cap;
-}
-
-// Same seam for the turn mode's row budget — the payload bound tests shrink
-// to force the trim-to-oldest-complete-turn path.
-let paginationRowBudgetOverride: number | undefined;
-export function _setPaginationRowBudgetForTesting(
-  budget: number | undefined,
-): void {
-  paginationRowBudgetOverride = budget;
 }
 
 export function getMessagesPaginated(
@@ -3238,7 +3228,6 @@ export function getMessagesPaginated(
   // status is only decidable once the row OLDER than it arrives, so each
   // arrival evaluates its predecessor and the walk's final row is evaluated
   // at the end.
-  const rowBudget = paginationRowBudgetOverride ?? PAGINATION_ROW_BUDGET;
   const turnStarts: number[] = [];
   let turnLimitStop = false;
   let rowBudgetStop = false;
@@ -3280,13 +3269,7 @@ export function getMessagesPaginated(
         ? undefined
         : cursorMessageId === undefined
           ? lt(messages.createdAt, cursorCreatedAt)
-          : or(
-              lt(messages.createdAt, cursorCreatedAt),
-              and(
-                eq(messages.createdAt, cursorCreatedAt),
-                lt(messages.id, cursorMessageId),
-              ),
-            );
+          : sql`(${messages.createdAt}, ${messages.id}) < (${cursorCreatedAt}, ${cursorMessageId})`;
 
     const chunk = db
       .select()
@@ -3315,7 +3298,7 @@ export function getMessagesPaginated(
           turnLimitStop = true;
           break;
         }
-        if (visible.length >= rowBudget) {
+        if (visible.length >= PAGINATION_ROW_BUDGET) {
           rowBudgetStop = true;
           break;
         }
@@ -3335,8 +3318,11 @@ export function getMessagesPaginated(
   let hasMore: boolean;
   // The walk's oldest collected row only meets "no older neighbor" on
   // exhaustion — a turn/budget stop leaves its status undecidable, and
-  // the trim below never needs it.
-  if (exhausted) {
+  // the trim below never needs it. The two stops can co-occur with a short
+  // final chunk (the DB ran out inside the same chunk the stop fired in),
+  // and end-evaluating then would bless a mid-run row as a turn start —
+  // opening the page mid-turn — so the stops win.
+  if (exhausted && !turnLimitStop && !rowBudgetStop) {
     evaluateTurnStartAt(visible.length - 1, undefined);
   }
   if (turnStarts.length >= limit + 1) {
@@ -3471,12 +3457,34 @@ export function updateConversationTitle(
   }
 }
 
+let _usageWriteFaultsForTesting:
+  | { remaining: number; code: string }
+  | undefined;
+
+export function setUsageWriteFaultsForTesting(
+  faults: { count: number; code: string } | undefined,
+): void {
+  _usageWriteFaultsForTesting = faults
+    ? { remaining: faults.count, code: faults.code }
+    : undefined;
+}
+
 export function updateConversationUsage(
   id: string,
   totalInputTokens: number,
   totalOutputTokens: number,
   totalEstimatedCost: number,
 ): void {
+  if (_usageWriteFaultsForTesting) {
+    if (_usageWriteFaultsForTesting.remaining <= 0) {
+      _usageWriteFaultsForTesting = undefined;
+    } else {
+      _usageWriteFaultsForTesting.remaining--;
+      throw Object.assign(new Error("database is locked"), {
+        code: _usageWriteFaultsForTesting.code,
+      });
+    }
+  }
   const db = getDb();
   db.update(conversations)
     .set({

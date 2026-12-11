@@ -154,6 +154,11 @@ export {
   isInterfaceId,
 } from "../channels/types.js";
 export {
+  SEARCH_PROVIDER_CATALOG,
+  SEARCH_PROVIDER_IDS,
+  type SearchProviderCatalogEntry,
+} from "../providers/search-provider-catalog.js";
+export {
   APP_MUTATION_TOOL_NAMES,
   APP_MUTATION_TOOLS,
   type AppMutationTool,

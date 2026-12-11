@@ -14,18 +14,6 @@ mock.module("./channels/gateway-guardian-requests.js", () => ({
   }),
 }));
 
-mock.module("./persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  addMessage: async () => ({ id: "message-id" }),
-  getConversation: () => null,
-  getMessageById: () => null,
-  provenanceFromTrustContext: () => ({}),
-  setConversationOriginChannelIfUnset: () => {},
-  setConversationOriginInterfaceIfUnset: () => {},
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
 mock.module("./persistence/conversation-disk-view.js", () => ({
   updateMetaFile: () => {},
 }));
@@ -42,7 +30,7 @@ mock.module("./runtime/confirmation-request-guardian-bridge.js", () => ({
 
 mock.module("./runtime/pending-interactions.js", () => ({
   register: () => {},
-  resolve: () => {},
+  resolvePendingInteraction: () => {},
 }));
 
 mock.module("./security/secret-scanner.js", () => ({

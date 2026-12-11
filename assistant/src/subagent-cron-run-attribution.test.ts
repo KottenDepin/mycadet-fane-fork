@@ -105,12 +105,6 @@ mock.module("./prompts/system-prompt.js", () => ({
   buildSubagentSystemPrompt: () => "subagent system",
 }));
 
-mock.module("./persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  getConversationOverrideProfile: () => undefined,
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
 const anthropicStub = { name: "anthropic" };
 
 mock.module("./providers/registry.js", () => ({
@@ -146,7 +140,7 @@ setConfig("llm", {
 
 // ── Imports (after mocks) ───────────────────────────────────────────────────
 
-import { getSubagentManager } from "./subagent/index.js";
+import { getSubagentManager } from "./subagent/manager.js";
 import { SubagentManager } from "./subagent/manager.js";
 import { executeSubagentSpawn } from "./tools/subagent/spawn.js";
 

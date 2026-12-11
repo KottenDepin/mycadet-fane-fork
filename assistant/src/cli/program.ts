@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
 
+// New CLI commands invoke the logic they need directly — `cliIpcCall` is
+// deprecated. See AGENTS.md in this directory.
 import { Command } from "commander";
 
 import { getWorkspaceDir } from "../util/layout.js";
 import { APP_VERSION } from "../version.js";
+import { registerAcpCommand } from "./commands/acp.js";
 import { registerAppsCommand } from "./commands/apps.js";
 import { registerAttachmentCommand } from "./commands/attachment.js";
 import { registerAuditCommand } from "./commands/audit.js";
@@ -41,7 +44,6 @@ import { registerPluginsCommand } from "./commands/plugins.js";
 import { registerPsCommand } from "./commands/ps.js";
 import { registerRoutesCommand } from "./commands/routes.js";
 import { registerSchedulesCommand } from "./commands/schedules.js";
-import { registerSequenceCommand } from "./commands/sequence.js";
 import { registerSkillsCommand } from "./commands/skills.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerSttCommand } from "./commands/stt.js";
@@ -92,6 +94,7 @@ Examples:
   registerAuditCommand(program);
   registerAuthCommand(program);
   registerAvatarCommand(program);
+  registerAcpCommand(program);
   registerBashCommand(program);
   registerBrowserCommand(program);
   registerCacheCommand(program);
@@ -123,7 +126,6 @@ Examples:
   registerPsCommand(program);
   registerRoutesCommand(program);
   registerSchedulesCommand(program);
-  registerSequenceCommand(program);
   registerStatusCommand(program);
   registerSkillsCommand(program);
   registerSttCommand(program);

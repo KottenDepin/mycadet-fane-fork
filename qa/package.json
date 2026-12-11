@@ -1,6 +1,6 @@
 {
   "name": "@mycadet/qa",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "private": true,
   "description": "Cadet QA sandbox — one Baseten image that builds and drives the desktop, Android, and web clients headless",
   "scripts": {
@@ -13,6 +13,7 @@
     "typescript": "5.9.3"
   },
   "bin": {
-    "cadet-test": "./cadet-test.ts"
+    "cadet-test": "./cadet-test.ts",
+    "qa": "./cli.ts"
   }
 }

@@ -43,7 +43,9 @@ final class SameOriginAPIHandler: NSObject, WKURLSchemeHandler {
     /// open with nothing delivered until the connection closes. The shared
     /// session can't take a delegate after creation, so the handler owns
     /// one built on the injected session's configuration; a `nil` queue
-    /// serializes the delegate callbacks.
+    /// serializes the delegate callbacks. The caller supplies the configured
+    /// self-hosted origin (the app target reads it — this file compiles
+    /// host-less in the test bundle without it).
     init(wrapping: WKURLSchemeHandler, base: URL?, session: URLSession = .shared) {
         self.wrapped = wrapping
         self.base = base
@@ -61,9 +63,19 @@ final class SameOriginAPIHandler: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        guard let url = task.request.url,
-              let base,
-              Self.isForwardedPath(url.path),
+        guard let url = task.request.url else {
+            wrapped.webView(webView, start: task)
+            return
+        }
+        guard let base else {
+            if let body = Self.emptyResolutionAnswer(path: url.path) {
+                Self.answer(task, body: body)
+            } else {
+                wrapped.webView(webView, start: task)
+            }
+            return
+        }
+        guard Self.isForwardedPath(url.path),
               let request = Self.forwardedRequest(for: task.request, to: base),
               let target = request.url
         else {
@@ -104,6 +116,34 @@ final class SameOriginAPIHandler: NSObject, WKURLSchemeHandler {
         path.hasPrefix("/v1")
             || path.hasPrefix("/web/")
             || path.hasPrefix("/assistant/assets/")
+    }
+
+    /// The resolution probe's locally composed answer, or `nil` when the
+    /// request isn't the id-less probe. A shell with no chosen origin has a
+    /// null selected origin — the cloud URL is not the user's origin until
+    /// they sign in — so its resolution is the union's `empty` arm, composed
+    /// here without any backend call. The decision is the origin model's
+    /// whole footprint in the forward path.
+    static func emptyResolutionAnswer(path: String) -> Data? {
+        guard path == "/v1/assistant" else {
+            return nil
+        }
+        return Data("{\"status\":\"empty\"}".utf8)
+    }
+
+    /// Answer a scheme task locally: a 200 JSON response carrying `body`.
+    private static func answer(_ task: WKURLSchemeTask, body: Data) {
+        let response = HTTPURLResponse(
+            url: task.request.url ?? URL(string: "cadet://local")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )
+        if let response {
+            task.didReceive(response)
+        }
+        task.didReceive(body)
+        task.didFinish()
     }
 
     /// Persist the response's cookies against the TARGET origin — the jar

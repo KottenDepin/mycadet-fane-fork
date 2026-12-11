@@ -20,6 +20,11 @@
  *    background shell jobs use to report finished background work to a
  *    conversation.
  *
+ *  - **Spending limit.** A run started with `maxCostUsd` has its spend (the
+ *    usage rows its leaves stamp with the run id) re-read while it goes and is
+ *    aborted once it passes the limit; the caller hears about it through
+ *    `onCostLimitExceeded`.
+ *
  * `status` and `list` are thin reads over the journal store (the engine flushes
  * live counts to the run row, so `getRun` is the single source of truth).
  */
@@ -37,8 +42,13 @@ import { getConfig } from "../config/loader.js";
 import type { AssistantConfig } from "../config/schema.js";
 import { FALLBACK_TURN_TRUST } from "../daemon/trust-context.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
+import { getUsageCostForWorkflowRun } from "../persistence/llm-usage-store.js";
 import { wakeAgentForOpportunity } from "../runtime/agent-wake.js";
 import { broadcastMessage } from "../runtime/assistant-event-hub.js";
+import {
+  RUN_COST_POLL_MS,
+  startRunCostGuard,
+} from "../schedule/run-cost-guard.js";
 import { getLogger } from "../util/logger.js";
 import { safeStringSlice } from "../util/unicode.js";
 import type { CapabilityManifest } from "./capabilities.js";
@@ -52,9 +62,19 @@ import {
   WorkflowNotFoundError,
 } from "./engine.js";
 import type { WorkflowRun } from "./journal-store.js";
-import * as journalStore from "./journal-store.js";
+import type * as journalStore from "./journal-store.js";
+import {
+  appendJournalEntry,
+  createRun,
+  finishRun,
+  getJournalEntry,
+  getRun,
+  listRuns,
+  markRunningAsInterrupted,
+  updateRun,
+} from "./journal-store.js";
 import { runLeaf } from "./leaf-runner.js";
-import * as library from "./library.js";
+import { getWorkflow } from "./library.js";
 
 const log = getLogger("workflow-run-manager");
 
@@ -129,6 +149,17 @@ interface StartWorkflowCommon {
   label?: string;
   /** Trust/auth context forwarded to every leaf. */
   trustContext: TrustContext;
+  /**
+   * Most the run may spend on LLM calls, in USD. Once its spend passes this
+   * the run is aborted. Omit for no limit. Not persisted: a run resumed after
+   * a crash carries no limit.
+   */
+  maxCostUsd?: number;
+  /**
+   * Called once, after the run has finished, with what it spent when that
+   * went over `maxCostUsd`. A throw or rejection is logged and ignored.
+   */
+  onCostLimitExceeded?: (costUsd: number) => void | Promise<void>;
 }
 
 /**
@@ -145,19 +176,34 @@ export interface WorkflowRunManagerDeps {
   broadcast: typeof broadcastMessage;
   newRunId: () => string;
   /** Resolve a saved workflow's source by name (for `start({ name })`). */
-  getWorkflow: typeof library.getWorkflow;
+  getWorkflow: typeof getWorkflow;
+  /** What a run has spent so far, in USD. */
+  readRunCostUsd: (runId: string) => number;
+  /** How often a run with a spending limit has its spend re-read. */
+  costPollMs: number;
 }
 
 function defaultDeps(): WorkflowRunManagerDeps {
   return {
     executeWorkflow,
     leafRunner: runLeaf,
-    journal: journalStore,
+    journal: {
+      appendJournalEntry,
+      createRun,
+      finishRun,
+      getJournalEntry,
+      getRun,
+      listRuns,
+      markRunningAsInterrupted,
+      updateRun,
+    },
     getConfig,
     wake: wakeAgentForOpportunity,
     broadcast: broadcastMessage,
     newRunId: randomUUID,
-    getWorkflow: library.getWorkflow,
+    getWorkflow: getWorkflow,
+    readRunCostUsd: getUsageCostForWorkflowRun,
+    costPollMs: RUN_COST_POLL_MS,
   };
 }
 
@@ -252,6 +298,12 @@ export class WorkflowRunManager {
         args: opts.args,
         conversationId: opts.conversationId,
         trustContext: opts.trustContext,
+        ...(opts.maxCostUsd !== undefined
+          ? { maxCostUsd: opts.maxCostUsd }
+          : {}),
+        ...(opts.onCostLimitExceeded
+          ? { onCostLimitExceeded: opts.onCostLimitExceeded }
+          : {}),
       },
     );
 
@@ -413,6 +465,14 @@ export class WorkflowRunManager {
     // stay gated on `conversationId` since they exist solely to drive the inline
     // workflow card in that conversation.
     const conversationId = ctx.conversationId;
+    const limitUsd = ctx.maxCostUsd ?? null;
+    const costGuard = startRunCostGuard({
+      runId,
+      limitUsd,
+      onExceeded: () => controller.abort(),
+      pollMs: this.deps.costPollMs,
+      readCostUsd: this.deps.readRunCostUsd,
+    });
     try {
       const result = await this.deps.executeWorkflow({
         runId,
@@ -474,6 +534,22 @@ export class WorkflowRunManager {
             }
           : {}),
       });
+      // Stop polling and read the total once more, so spend that landed
+      // after the last poll still counts.
+      const overspentUsd = costGuard.finish();
+
+      if (
+        overspentUsd !== null &&
+        limitUsd !== null &&
+        result.status === "aborted"
+      ) {
+        // The engine records an abort without a reason; name the limit so
+        // `status` and the completion summary say why the run stopped.
+        this.deps.journal.finishRun(runId, {
+          status: "aborted",
+          error: describeWorkflowOverspend(overspentUsd, limitUsd),
+        });
+      }
 
       const summary = buildCompletionSummary(
         runId,
@@ -494,13 +570,32 @@ export class WorkflowRunManager {
       });
 
       await this.injectCompletionSummary(ctx, summary);
+
+      if (overspentUsd !== null) {
+        await this.reportOverspend(runId, ctx, overspentUsd);
+      }
     } catch (err) {
       // The engine finishes the run row even on internal errors, so this only
       // fires for an unexpected throw (e.g. a bug in the manager glue). Log and
       // move on — the in-flight slot is released in finally.
       log.error({ err, runId }, "Workflow run manager: run threw unexpectedly");
     } finally {
+      // Stops the polling when the run threw before the check above.
+      costGuard.finish();
       this.inflight.delete(runId);
+    }
+  }
+
+  /** Tell the caller its run went over its limit. Best-effort. */
+  private async reportOverspend(
+    runId: string,
+    ctx: RunContext,
+    costUsd: number,
+  ): Promise<void> {
+    try {
+      await ctx.onCostLimitExceeded?.(costUsd);
+    } catch (err) {
+      log.warn({ err, runId }, "Workflow overspend handler failed");
     }
   }
 
@@ -543,6 +638,13 @@ interface RunContext {
   args: unknown;
   conversationId: string | undefined;
   trustContext: TrustContext;
+  maxCostUsd?: number;
+  onCostLimitExceeded?: (costUsd: number) => void | Promise<void>;
+}
+
+/** Run-row error for a run its spending limit stopped. */
+function describeWorkflowOverspend(costUsd: number, limitUsd: number): string {
+  return `Stopped after spending $${costUsd.toFixed(2)}, over its $${limitUsd.toFixed(2)} spending limit`;
 }
 
 const resumeTrustSchema = z.looseObject({
@@ -657,4 +759,28 @@ export function getWorkflowRunManager(): WorkflowRunManager {
     _instance = new WorkflowRunManager();
   }
   return _instance;
+}
+
+/**
+ * Reconcile workflow runs orphaned by a crash: any row still `running` was
+ * in flight when the process died (the engine always finishes its row on
+ * exit), so flip it to `interrupted` to make it eligible for an explicit
+ * resume. Status only — accounting counters are preserved. Never blocks
+ * startup on failure.
+ */
+export function startWorkflowManager(): void {
+  try {
+    const reconciled = getWorkflowRunManager().reconcileOrphanedRuns();
+    if (reconciled > 0) {
+      log.info(
+        { reconciled },
+        "Reconciled orphaned workflow runs to interrupted",
+      );
+    }
+  } catch (err) {
+    log.error(
+      { err },
+      "Workflow run reconciliation failed — continuing startup",
+    );
+  }
 }

@@ -93,7 +93,9 @@ interface SendCall {
   };
 }
 
-let lastResolveOpts: { overrideProfile?: string } | undefined;
+let lastResolveOpts:
+  | { overrideProfile?: string; usageRunId?: string }
+  | undefined;
 let lastSendCall: SendCall | undefined;
 
 // Programmable provider response. Each test sets this before invoking runLeaf.
@@ -115,7 +117,10 @@ const sendMessage = mock(
 );
 
 const getConfiguredProvider = mock(
-  async (_callSite: string, opts: { overrideProfile?: string } = {}) => {
+  async (
+    _callSite: string,
+    opts: { overrideProfile?: string; usageRunId?: string } = {},
+  ) => {
     lastResolveOpts = opts;
     return { name: "test-provider", sendMessage };
   },
@@ -134,7 +139,7 @@ mock.module("../providers/provider-send-message.js", () => ({
 
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
-import { conversations } from "../persistence/schema/index.js";
+import { conversations } from "../persistence/schema/conversations.js";
 import { setBroadcastOverrideForTesting } from "../runtime/assistant-event-hub.js";
 import type { Tool, ToolContext, ToolExecutionResult } from "../tools/types.js";
 import { getWorkspaceDir } from "../util/layout.js";
@@ -570,10 +575,6 @@ describe("runLeaf — tool path", () => {
   });
 
   test("a leaf with no schema and an empty tool set runs the tool path (no throw)", async () => {
-    // An empty resolved tool set with no schema must NOT fall through to the
-    // schema path (where schemaToInputSchema(undefined) throws) — it runs the
-    // agent loop with zero tools, i.e. a plain text leaf. This is the
-    // momentarily-empty-baseline case (schedule fires before initializeTools()).
     responseQueue = [
       {
         content: [{ type: "text", text: "plain text leaf" }],
@@ -594,6 +595,70 @@ describe("runLeaf — tool path", () => {
     // forced-tool-choice schema call.
     expect(lastSendCall?.options.tools ?? []).toEqual([]);
     expect(lastSendCall?.options.config?.tool_choice).toBeUndefined();
+  });
+});
+
+describe("runLeaf — spend attribution", () => {
+  test("a schema leaf bills its calls to the workflow run", async () => {
+    responseQueue = [
+      {
+        content: [
+          {
+            type: "tool_use",
+            name: "emit_result",
+            id: "t",
+            input: { a: "ok" },
+          },
+        ],
+        model: "test",
+        usage: { inputTokens: 1, outputTokens: 1 },
+        stopReason: "tool_use",
+      },
+    ];
+
+    await runLeaf({
+      prompt: "x",
+      schema: z.object({ a: z.string() }),
+      runId: "wf-run-7",
+      trustContext,
+    });
+
+    expect(lastResolveOpts?.usageRunId).toBe("wf-run-7");
+  });
+
+  test("a tool leaf bills its calls to the workflow run", async () => {
+    responseQueue = [
+      {
+        content: [{ type: "text", text: "done" }],
+        model: "test",
+        usage: { inputTokens: 1, outputTokens: 1 },
+        stopReason: "end_turn",
+      },
+    ];
+
+    await runLeaf({
+      prompt: "x",
+      tools: [],
+      runId: "wf-run-8",
+      trustContext,
+    });
+
+    expect(lastResolveOpts?.usageRunId).toBe("wf-run-8");
+  });
+
+  test("a leaf outside a run bills to no run", async () => {
+    responseQueue = [
+      {
+        content: [{ type: "text", text: "done" }],
+        model: "test",
+        usage: { inputTokens: 1, outputTokens: 1 },
+        stopReason: "end_turn",
+      },
+    ];
+
+    await runLeaf({ prompt: "x", tools: [], trustContext });
+
+    expect(lastResolveOpts).not.toHaveProperty("usageRunId");
   });
 });
 

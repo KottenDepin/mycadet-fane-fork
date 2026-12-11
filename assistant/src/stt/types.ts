@@ -24,9 +24,22 @@
  * endpoint family, and which member runs is decided downstream from the spoken
  * language. Providers offering a single family ignore the setting.
  */
-export const VALID_STT_MODELS = ["nova-3", "flux"] as const;
+export const VALID_STT_MODELS = [
+  "nova-3",
+  "flux",
+  "tiny",
+  "base",
+  "small",
+] as const;
 
 export type SttModelFamily = (typeof VALID_STT_MODELS)[number];
+
+/** Catalog rows served by a local engine instead of a remote API. */
+export type CredentialFreeSttProviderId =
+  | "local-whisper"
+  | "local-whisper-tiny"
+  | "local-whisper-base"
+  | "local-whisper-small";
 
 /**
  * Catalog identity for a daemon-hosted STT backend.
@@ -52,7 +65,25 @@ export type SttProviderId =
    */
   | "deepgram-flux"
   | "google-gemini"
-  | "xai";
+  | "xai"
+  | "local-whisper"
+  | "local-whisper-tiny"
+  | "local-whisper-base"
+  | "local-whisper-small";
+
+const CREDENTIAL_FREE_STT_PROVIDERS: ReadonlySet<SttProviderId> = new Set([
+  "local-whisper",
+  "local-whisper-tiny",
+  "local-whisper-base",
+  "local-whisper-small",
+]);
+
+/** True when the row resolves through local setup rather than a stored key. */
+export function isCredentialFreeSttProvider(
+  id: SttProviderId,
+): id is CredentialFreeSttProviderId {
+  return CREDENTIAL_FREE_STT_PROVIDERS.has(id);
+}
 
 /**
  * Telephony-specific STT capability class.

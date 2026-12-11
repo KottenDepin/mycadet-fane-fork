@@ -23,8 +23,8 @@ import java.util.Map;
  * the iOS {@code SameOriginAPIHandler}. Requests under the forwarded arms
  * ({@code /v1}, {@code /web}, {@code /assistant/assets/}) aimed at the
  * webview's local origin are forwarded over {@link HttpURLConnection} to the
- * environment's control-plane base — the configured self-hosted server, else
- * the baked config's {@code cloudUrl} — and everything else falls through to
+ * shell's one chosen origin — null until the user signs in to the cloud or
+ * pairs a self-hosted assistant — and everything else falls through to
  * Capacitor's stock asset server.
  *
  * <p>The webview's local origin serves only baked assets: its SPA fallback
@@ -91,10 +91,14 @@ final class SameOriginForwarder {
      */
     WebResourceResponse intercept(WebResourceRequest request) {
         try {
-            URI base = controlPlaneBase(bridge, activity.effectiveServer);
-            if (base == null) return null;
+            URI base = activity.effectiveServer;
             URI source = parse(request.getUrl());
             if (source == null || !isLocalOrigin(source, bridge.getConfig())) return null;
+            if (base == null) {
+                WebResourceResponse empty = emptyResolutionResponse(source.getPath());
+                if (empty != null) return empty;
+                return null;
+            }
             if (isBodyFulMethod(request.getMethod())) return null;
             if (!isForwardedPath(source.getRawPath())) return null;
             return forward(source, base, request.getRequestHeaders());
@@ -106,23 +110,7 @@ final class SameOriginForwarder {
         }
     }
 
-    // ── the control-plane base ────────────────────────────────────────────
-
-    /** The configured self-hosted server wins, else the baked cloud origin. */
-    static URI controlPlaneBase(Bridge bridge, URI configured) {
-        if (configured != null) return configured;
-        String cloud = bridge
-            .getConfig()
-            .getPluginConfiguration("CadetCloud")
-            .getString("cloudUrl");
-        if (cloud == null || cloud.isEmpty()) return null;
-        try {
-            URI parsed = URI.create(cloud.trim());
-            return parsed.getScheme() == null || parsed.getHost() == null ? null : parsed;
-        } catch (IllegalArgumentException exception) {
-            return null;
-        }
-    }
+    // ── the webview's local origin ────────────────────────────────────────
 
     // ── the pure gates (unit-tested) ──────────────────────────────────────
 
@@ -144,6 +132,36 @@ final class SameOriginForwarder {
             path.startsWith("/assistant/assets/")
         );
     }
+
+    /**
+     * Whether a forwarded response composes into the resolution union's
+     * {@code empty} arm. The cloud URL is not the user's selected origin
+     * until they sign in, so a shell with no chosen origin composes the
+     * {@code empty} arm itself — before any backend call — instead of
+     * letting a baked default's auth verdict speak for its resolution.
+     */
+    static boolean composesEmptyResolution(String path) {
+        return "/v1/assistant".equals(path);
+    }
+
+    /** The {@code empty} resolution arm, or {@code null} for other paths. */
+    static WebResourceResponse emptyResolutionResponse(String path) {
+        if (!composesEmptyResolution(path)) return null;
+        return new WebResourceResponse(
+            "application/json",
+            "utf-8",
+            200,
+            "OK",
+            new HashMap<>(),
+            new ByteArrayInputStream(
+                EMPTY_RESOLUTION_BODY.getBytes(StandardCharsets.UTF_8)
+            )
+        );
+    }
+
+    /** The {@code empty} resolution arm, serialized. */
+    static final String EMPTY_RESOLUTION_BODY = "{\"status\":\"empty\"}";
+
 
     /**
      * Whether the method needs a request body the interceptor could never

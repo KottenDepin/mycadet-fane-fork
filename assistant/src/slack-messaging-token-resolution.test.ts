@@ -60,7 +60,6 @@ mock.module("./messaging/providers/slack/client.js", () => ({}));
 mock.module("./messaging/providers/gmail/client.js", () => ({
   GMAIL_REQUIRED_SCOPES: ["https://www.googleapis.com/auth/gmail.readonly"],
 }));
-mock.module("./messaging/providers/gmail/people-client.js", () => ({}));
 
 // Telegram client stubs
 mock.module("./messaging/providers/telegram-bot/client.js", () => ({}));
@@ -72,15 +71,7 @@ import {
 import { gmailMessagingProvider } from "./messaging/providers/gmail/adapter.js";
 import { slackProvider } from "./messaging/providers/slack/adapter.js";
 import { telegramBotMessagingProvider } from "./messaging/providers/telegram-bot/adapter.js";
-import {
-  getConnectedProviders,
-  registerMessagingProvider,
-} from "./messaging/registry.js";
-
-// Register providers for integration tests
-registerMessagingProvider(slackProvider);
-registerMessagingProvider(gmailMessagingProvider);
-registerMessagingProvider(telegramBotMessagingProvider);
+import { getConnectedProviders } from "./messaging/registry.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 

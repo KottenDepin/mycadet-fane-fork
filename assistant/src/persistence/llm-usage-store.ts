@@ -21,7 +21,8 @@ import {
   type ScheduleAttributionFilter,
   type ScheduleAttributionSqlParam,
 } from "./schedule-attribution-sql.js";
-import { conversations, llmUsageEvents } from "./schema/index.js";
+import { conversations } from "./schema/conversations.js";
+import { llmUsageEvents } from "./schema/infrastructure.js";
 import {
   bucketEventsByDay,
   bucketEventsByHour,
@@ -410,6 +411,23 @@ export function getUsageCostForRun({
     WHERE ${predicate}
     `,
     ...params,
+  );
+  return rows[0]?.total_cost ?? 0;
+}
+
+/**
+ * Total spend of one workflow run: the usage rows its leaves stamped with the
+ * run's id (`run_id`).
+ */
+export function getUsageCostForWorkflowRun(runId: string): number {
+  const rows = rawAll<{ total_cost: number | null }>(
+    "usage:costForWorkflowRun",
+    /*sql*/ `
+    SELECT COALESCE(SUM(estimated_cost_usd), 0) AS total_cost
+    FROM llm_usage_events
+    WHERE run_id = ?1
+    `,
+    runId,
   );
   return rows[0]?.total_cost ?? 0;
 }

@@ -13,8 +13,8 @@ import { z } from "zod";
 import type { InterfaceId } from "../channels/types.js";
 import { getLogger } from "../util/logger.js";
 import type { DrizzleDb } from "./db-connection.js";
-import * as dbConnection from "./db-connection.js";
-import { clientConnectionEvents } from "./schema/index.js";
+import { getDb, isDbOpen } from "./db-connection.js";
+import { clientConnectionEvents } from "./schema/infrastructure.js";
 
 const log = getLogger("client-connection-events-store");
 
@@ -116,11 +116,11 @@ function resolveDb(database?: DrizzleDb): DrizzleDb | null {
   }
   // Namespace import so a test mock of db-connection that omits `isDbOpen`
   // still loads. Incomplete mocks skip the probe and try `getDb()`.
-  if (typeof dbConnection.isDbOpen === "function" && !dbConnection.isDbOpen()) {
+  if (typeof isDbOpen === "function" && !isDbOpen()) {
     return null;
   }
   try {
-    return dbConnection.getDb();
+    return getDb();
   } catch (err) {
     log.debug({ err }, "client connection history skipped: database unready");
     return null;

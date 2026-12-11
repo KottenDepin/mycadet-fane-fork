@@ -17,7 +17,10 @@ import { resolvedClaudeCredentialDigest } from "../../acp/acp-claude-oauth.js";
 import { resolveAgentWithAutoInstall } from "../../acp/auto-install.js";
 import { getAcpSessionManager } from "../../acp/index.js";
 import { prepareAgentEnv } from "../../acp/prepare-agent-env.js";
-import { formatResolveFailure } from "../../acp/resolve-agent.js";
+import {
+  formatResolveFailure,
+  listAcpAgents,
+} from "../../acp/resolve-agent.js";
 import {
   AcpResumeError,
   AcpSessionNotFoundError,
@@ -38,11 +41,14 @@ import { createGuardianRequestForConfirmation } from "../../permissions/confirma
 import type { UserDecision } from "../../permissions/types.js";
 import { getDb } from "../../persistence/db-connection.js";
 import { rawChanges } from "../../persistence/raw-query.js";
-import { acpSessionHistory } from "../../persistence/schema/index.js";
+import { acpSessionHistory } from "../../persistence/schema/acp.js";
 import { getLogger } from "../../util/logger.js";
 import { broadcastMessage } from "../assistant-event-hub.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
-import * as pendingInteractions from "../pending-interactions.js";
+import {
+  register,
+  resolvePendingInteraction,
+} from "../pending-interactions.js";
 import {
   BadRequestError,
   ConflictError,
@@ -174,7 +180,7 @@ function awaitRouteApproval(args: {
       // Idempotent: the `/v1/confirm` directResolve path already removed the
       // entry before invoking us, so this is a no-op there and only fires
       // `interaction_resolved` for the timeout/abort paths.
-      pendingInteractions.resolve(requestId, state);
+      resolvePendingInteraction(requestId, state);
       resolve(decision);
     };
 
@@ -194,7 +200,7 @@ function awaitRouteApproval(args: {
     }
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    pendingInteractions.register(requestId, {
+    register(requestId, {
       conversationId,
       kind: "confirmation",
       confirmationDetails: {
@@ -278,8 +284,7 @@ async function spawnSession({ body, abortSignal }: RouteHandlerArgs) {
   }
 
   // Resolve the agent, silently auto-installing a missing allowlisted
-  // adapter binary (see acp/auto-install.ts). Shared with the skill-tool
-  // path in tools/acp/spawn.ts; only the transport mapping differs.
+  // adapter binary (see acp/auto-install.ts).
   const { resolved, failureMessage } = await resolveAgentWithAutoInstall(agent);
   if (failureMessage) {
     throw new FailedDependencyError(failureMessage);
@@ -293,9 +298,7 @@ async function spawnSession({ body, abortSignal }: RouteHandlerArgs) {
   }
 
   // Inject required env vars and preflight via the shared helper. See
-  // `acp/prepare-agent-env.ts` for the full rationale; calling it here
-  // keeps the HTTP route in lockstep with the skill-tool spawn path
-  // (`tools/acp/spawn.ts`).
+  // `acp/prepare-agent-env.ts` for the full rationale.
   const agentConfig = await prepareAgentEnv(resolved.agent);
 
   log.info(
@@ -858,6 +861,35 @@ export const ROUTES: RouteDefinition[] = [
     tags: ["acp"],
     responseBody: z.object({
       deleted: z.boolean(),
+    }),
+  },
+  {
+    operationId: "acp_list_agents",
+    endpoint: "acp/agents",
+    method: "GET",
+    policy: {
+      requiredScopes: ["chat.read"],
+      allowedPrincipalTypes: ACTOR_PRINCIPALS,
+    },
+    handler: listAcpAgents,
+    summary: "List ACP agents",
+    description:
+      "List the ACP coding agents available to spawn (configured plus " +
+      "bundled defaults), each marked with its source, whether the binary " +
+      "is on PATH, and an install hint when missing.",
+    tags: ["acp"],
+    responseBody: z.object({
+      agents: z.array(
+        z.object({
+          id: z.string(),
+          command: z.string(),
+          description: z.string().nullable().optional(),
+          source: z.string(),
+          available: z.boolean(),
+          unavailableReason: z.string().optional(),
+          setupHint: z.string().optional(),
+        }),
+      ),
     }),
   },
 ];

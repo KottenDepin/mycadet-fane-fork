@@ -40,7 +40,7 @@ function useVellumOffer(): VellumOffer {
 
 /** Resume the host's saved assistant; welcome is only for an empty host. */
 export function StartupPage() {
-  const { state } = useAssistantRequest({});
+  const { state } = useAssistantRequest();
   const offer = useVellumOffer();
 
   if (offer === "checking" || state.status === "loading") {

@@ -6,7 +6,6 @@ import {
 } from "@/generated/daemon/sdk.gen";
 import { assertHasResponse, extractErrorMessage } from "@/utils/api-errors";
 import { fetchConversationMessages } from "@/domains/chat/api/messages";
-import { supportsLlmContextSummaryView } from "@/lib/backwards-compat/llm-context-summary-view";
 
 import type {
   ConversationMessage,
@@ -33,18 +32,10 @@ import type {
  *   either from the per-message "Inspect this message" hover action,
  *   or from the in-page "filter to this message" control.
  *
- * On assistants supporting it (see `lib/backwards-compat/
- * llm-context-summary-view.ts`), both modes request `view=summary`,
- * which omits the heavy per-log request/response sections. The
- * selected call's sections are then fetched lazily via
- * `useLlmCallDetail` (`inspector-detail-api.ts`). Older assistants
- * keep receiving the full list, which downstream consumers treat as
- * already-loaded detail.
+ * Both modes request `view=summary`, which omits the heavy per-log
+ * request/response sections. The selected call's sections are then
+ * fetched lazily via `useLlmCallDetail` (`inspector-detail-api.ts`).
  */
-
-function summaryViewQuery(): { view?: "summary" } {
-  return supportsLlmContextSummaryView() ? { view: "summary" } : {};
-}
 
 /**
  * Stable error code the daemon returns (in the standard `{ error: { code } }`
@@ -146,49 +137,6 @@ export function useLlmContext(
 }
 
 /**
- * Best-effort fetch of the conversation's full log list, used in
- * message-scoped mode to map each scoped call back to its position in
- * the whole conversation ("Call 12" instead of renumbering from 1).
- *
- * Deliberately hits ONLY `GET /v1/conversations/llm-context` — no
- * legacy per-message fan-out. On daemons that predate that endpoint
- * (or on any failure) it resolves to `null` and the UI falls back to
- * subset-relative numbering, rather than issuing one request per
- * message just to compute labels.
- */
-export function useConversationCallNumbering(
-  assistantId: string | undefined,
-  conversationId: string | undefined,
-  enabled: boolean,
-) {
-  return useQuery({
-    queryKey: [
-      "assistants",
-      assistantId,
-      "llm-context-call-numbering",
-      conversationId,
-    ] as const,
-    queryFn: async ({ signal }): Promise<LLMRequestLogEntry[] | null> => {
-      if (!assistantId || !conversationId) {
-        return null;
-      }
-      const { data, response } = await conversationsLlmcontextGet({
-        path: { assistant_id: assistantId },
-        query: { conversationId, ...summaryViewQuery() },
-        signal,
-        throwOnError: false,
-      });
-      if (!response || !response.ok || !data) {
-        return null;
-      }
-      return data.logs ?? [];
-    },
-    enabled: Boolean(enabled && assistantId && conversationId),
-    staleTime: 30_000,
-  });
-}
-
-/**
  * Lightweight query used by the "filter to message" dropdown in
  * conversation mode. Returns the conversation's message list so the
  * UI can render a labelled scope selector.
@@ -245,7 +193,7 @@ export async function fetchConversationLlmContext(
   // strictly more correct.
   const { data, error, response } = await conversationsLlmcontextGet({
     path: { assistant_id: assistantId },
-    query: { conversationId, ...summaryViewQuery() },
+    query: { conversationId, view: "summary" },
     signal,
     throwOnError: false,
   });
@@ -296,7 +244,7 @@ export async function fetchMessageLlmContextOrThrow(
 ): Promise<LlmContextResponse> {
   const { data, error, response } = await messagesByIdLlmcontextGet({
     path: { assistant_id: assistantId, id: messageId },
-    query: summaryViewQuery(),
+    query: { view: "summary" },
     signal,
     throwOnError: false,
   });

@@ -298,17 +298,17 @@ export async function execViaTerminalSession(
         );
       }
 
-      // Wait for shell prompt before sending command
+      // Wait for the shell prompt before sending the command.
       if (!commandSent) {
         const joined = Buffer.concat(output).toString("utf-8");
-        if (
-          joined.includes("$") ||
-          joined.includes("#") ||
-          joined.includes("%")
-        ) {
+        if (promptAtEnd(joined)) {
           commandSent = true;
-          const shellCmd = shellEscapeArgs(command);
-          const fullCmd = `echo '${startSentinel}'; ${shellCmd}; __ec=$?; echo '${endSentinel}'; echo '${exitCodeSentinel}'$__ec; exit $__ec\r`;
+          const fullCmd = buildExecCommand(
+            startSentinel,
+            shellEscapeArgs(command),
+            endSentinel,
+            exitCodeSentinel,
+          );
           dbg(`prompt detected — sending command`);
           if (verbose) {
             dbg(`full command: ${JSON.stringify(fullCmd)}`);
@@ -438,6 +438,31 @@ export async function nonInteractiveExec(
 // ---------------------------------------------------------------------------
 
 const EXIT_CODE_SENTINEL = "__CADET_EXIT_";
+
+/**
+ * The command the exec channel writes once the shell is ready: print the
+ * start sentinel, run the command, print the end sentinel plus the exit
+ * code, then leave the shell. Terminated with `\n` — the cloud runs
+ * `docker exec -i ... sh -i` WITHOUT a tty, so nothing translates `\r` and
+ * ash reading a pipe never sees the line end.
+ */
+export function buildExecCommand(
+  startSentinel: string,
+  shellCmd: string,
+  endSentinel: string,
+  exitCodeSentinel: string,
+): string {
+  return `echo '${startSentinel}'; ${shellCmd}; __ec=$?; echo '${endSentinel}'; echo '${exitCodeSentinel}'$__ec; exit $__ec\n`;
+}
+
+/**
+ * The PTY's last line is a bare shell prompt (`# `, `$ `, `% ` — optional
+ * path text may precede the char) — the signal that the shell is reading
+ * stdin and the command can be sent.
+ */
+export function promptAtEnd(joined: string): boolean {
+  return /(?:^|\n)[^\n]*[$#%]\s*$/.test(joined);
+}
 
 /**
  * Strip ANSI escape sequences and carriage returns from raw PTY output.

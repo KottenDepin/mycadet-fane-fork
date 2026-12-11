@@ -11,6 +11,7 @@
  * the memory indexer no longer needs `buildCliProgramTree()`.
  */
 
+import { acpHelp } from "./commands/acp.help.js";
 import { appsHelp } from "./commands/apps.help.js";
 import { attachmentHelp } from "./commands/attachment.help.js";
 import { auditHelp } from "./commands/audit.help.js";
@@ -47,7 +48,6 @@ import { pluginsHelp } from "./commands/plugins.help.js";
 import { psHelp } from "./commands/ps.help.js";
 import { routesHelp } from "./commands/routes.help.js";
 import { schedulesHelp } from "./commands/schedules.help.js";
-import { sequenceHelp } from "./commands/sequence.help.js";
 import { skillsHelp } from "./commands/skills.help.js";
 import { statusHelp } from "./commands/status.help.js";
 import { sttHelp } from "./commands/stt.help.js";
@@ -61,6 +61,7 @@ import { webhooksHelp } from "./commands/webhooks.help.js";
 import type { CliCommandHelp } from "./lib/cli-command-help.js";
 
 export const CLI_COMMAND_HELP: readonly CliCommandHelp[] = [
+  acpHelp,
   appsHelp,
   attachmentHelp,
   auditHelp,
@@ -98,7 +99,6 @@ export const CLI_COMMAND_HELP: readonly CliCommandHelp[] = [
   psHelp,
   routesHelp,
   schedulesHelp,
-  sequenceHelp,
   skillsHelp,
   statusHelp,
   sttHelp,

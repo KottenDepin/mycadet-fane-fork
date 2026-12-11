@@ -63,6 +63,7 @@ const STT_DAEMON_PROVIDER: Record<
   cadet: { provider: "cadet" },
   deepgram: { provider: "deepgram", credentialService: "deepgram" },
   openai: { provider: "openai-whisper", credentialService: "openai" },
+  "local-whisper": { provider: "local-whisper" },
 };
 
 /**
@@ -75,6 +76,7 @@ const CARD_ID_BY_DAEMON_PROVIDER: Record<string, string> = {
   cadet: "cadet",
   deepgram: "deepgram",
   "openai-whisper": "openai",
+  "local-whisper": "local-whisper",
 };
 
 /**
