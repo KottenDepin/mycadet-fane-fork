@@ -26,6 +26,10 @@ iPhone ──Tailscale──▶ https://<mac>.ts.net:8443 ──▶ server.ts (1
   and board drops: column, priority and position only). Everything else is refused before Fane.
 - It only listens on 127.0.0.1, and only answers a request whose
   `Tailscale-User-Login` (added by `tailscale serve`) is in `allowedLogins`.
+- It only answers a request addressed to 127.0.0.1, localhost or a name in
+  `allowedHosts` (the Mac's tailnet name), so a web page that points its own
+  name at 127.0.0.1 is refused. Its pages carry a Content-Security-Policy:
+  scripts from, and calls to, this server only.
 - It uses its own pairing with Fane (device `fane-tasks-phone-server`). The
   credential is refreshed before it expires and rewritten atomically, mode 0600.
 - A create carries an `Idempotency-Key`; the server remembers the answer for 7
@@ -43,7 +47,7 @@ iPhone ──Tailscale──▶ https://<mac>.ts.net:8443 ──▶ server.ts (1
 State lives in `~/.local/share/fane-tasks-phone/` (mode 700):
 
 1. `config.json`:
-   `{"allowedLogins":["<your tailscale login>"],"assistantId":"Fane-Cadet","gateway":"http://127.0.0.1:7830","port":7850}`
+   `{"allowedLogins":["<your tailscale login>"],"allowedHosts":["<this mac>.<tailnet>.ts.net"],"assistantId":"Fane-Cadet","gateway":"http://127.0.0.1:7830","port":7850}`
 2. `credential.json`: a device-bound pairing, minted from the assistant's
    `gateway-security/` folder:
    ```sh

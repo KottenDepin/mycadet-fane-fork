@@ -151,7 +151,7 @@ class HttpError extends Error {
   }
 }
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
-const APP_VERSION = "13";
+const APP_VERSION = "14";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -503,7 +503,7 @@ function rowHtml(item, opts = {}) {
     meta.push(`<span class="due ${cls}">${label}</span>`);
   }
   if (opts.showDo && t.doOn && !t.someday) meta.push(`<span>${icon("calendar")}${esc(relDay(t.doOn))}</span>`);
-  if (opts.sticker) meta.unshift(`<span class="badge sticker" style="--c:${opts.sticker.color}">${esc(opts.sticker.name)}</span>`);
+  if (opts.sticker) meta.unshift(`<span class="badge sticker" style="--c:${esc(opts.sticker.color)}">${esc(opts.sticker.name)}</span>`);
   else if (item.priority) meta.push(`<span class="badge" style="color:${esc(item.priority.color)}">${esc(item.priority.name)}</span>`);
   if (t.status === "waiting" && !opts.sticker) meta.push(`<span>${icon("pause")}Waiting</span>`);
   if (t.estimateMinutes) meta.push(`<span>${icon("clock")}${minutes(t.estimateMinutes)}</span>`);

@@ -14,7 +14,7 @@ let distDir: string;
 let handle: (req: Request) => Promise<Response>;
 let now = Date.now();
 
-function setup(credential: Record<string, unknown> = {}) {
+function setup(credential: Record<string, unknown> = {}, allowedHosts?: string[]) {
   fake = createFakeGateway();
   stateDir = mkdtempSync(join(tmpdir(), "ftp-state-"));
   distDir = mkdtempSync(join(tmpdir(), "ftp-dist-"));
@@ -33,6 +33,7 @@ function setup(credential: Record<string, unknown> = {}) {
   );
   const config: Config = {
     allowedLogins: [LOGIN],
+    ...(allowedHosts ? { allowedHosts } : {}),
     assistantId: "Fane-Cadet",
     gateway: "http://gateway.test",
     port: 0,
@@ -66,6 +67,46 @@ describe("access", () => {
 
   test("health needs no login", async () => {
     expect((await call("/healthz", { login: null })).status).toBe(200);
+  });
+});
+
+describe("address", () => {
+  const at = (host: string, headers: Record<string, string> = {}) =>
+    handle(
+      new Request(`http://${host}/api/views/today`, {
+        headers: { "tailscale-user-login": LOGIN, ...headers },
+      }),
+    );
+
+  test("refuses a request addressed to another name, even with the login (DNS rebinding)", async () => {
+    expect((await at("evil.example:7850")).status).toBe(421);
+    expect((await at("127.0.0.1", { host: "evil.example:7850" })).status).toBe(421);
+  });
+
+  test("answers on the loopback names and on a configured tailnet name", async () => {
+    expect((await at("127.0.0.1:7850")).status).toBe(200);
+    expect((await at("localhost:7850")).status).toBe(200);
+    expect((await at("My-Mac.tail1234.ts.net:8443")).status).toBe(421);
+    setup({}, ["my-mac.tail1234.ts.net"]);
+    expect((await at("My-Mac.tail1234.ts.net:8443")).status).toBe(200);
+  });
+});
+
+describe("bad requests", () => {
+  test("a body that is not a JSON object is refused, not a crash", async () => {
+    for (const body of ["{not json", "[]", '"text"']) {
+      expect((await call("/api/tasks/batch", { method: "POST", body })).status).toBe(400);
+    }
+    expect((await call("/api/tasks/batch", { method: "POST", body: '{"ops":[{"op":"constructor","ids":["a"]}]}' })).status).toBe(400);
+  });
+
+  test("an Idempotency-Key named like a built-in is just a key", async () => {
+    const res = await call("/api/tasks", {
+      method: "POST",
+      headers: { "Idempotency-Key": "constructor" },
+      body: JSON.stringify({ tasks: [{ title: "x" }] }),
+    });
+    expect(res.status).toBeLessThan(500);
   });
 });
 
@@ -276,6 +317,14 @@ describe("static files", () => {
     const res = await call("/");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
+  test("pages carry a policy: scripts and calls to this server only", async () => {
+    const policy = (await call("/")).headers.get("content-security-policy") ?? "";
+    expect(policy).toContain("default-src 'none'");
+    expect(policy).toContain("script-src 'self'");
+    expect(policy).toContain("connect-src 'self'");
+    expect(policy).not.toContain("script-src 'self' 'unsafe-inline'");
   });
 
   test("never serves outside the build folder", async () => {

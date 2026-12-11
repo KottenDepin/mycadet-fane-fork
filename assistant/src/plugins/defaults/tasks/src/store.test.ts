@@ -18,7 +18,11 @@ import {
   updateTasks,
   upsertProject,
 } from "./store.js";
-import type { TodoActor, TodoStoreOptions } from "./types.js";
+import {
+  type TodoActor,
+  TodoInputError,
+  type TodoStoreOptions,
+} from "./types.js";
 import { listView, projectBoard, taskMissingFields } from "./views.js";
 
 const assistant: TodoActor = {
@@ -1057,5 +1061,30 @@ describe("no project", () => {
     expect(asap("all")).toContain("CYZA");
     expect(asap("Desk")).toBe(desk);
     expect(asap("all")).toHaveLength(6);
+  });
+
+  test("a link only keeps an address that opens a page, a mail or Cadet", () => {
+    const opts = setup();
+    const add = (url: string) =>
+      createTasks(
+        { tasks: [{ title: "Read", links: [{ kind: "url", url }] }] },
+        assistant,
+        opts,
+      );
+    for (const url of [
+      "https://example.com/a",
+      "mailto:someone@example.com",
+      "cadet://conversation/1",
+    ]) {
+      expect(add(url).created).toHaveLength(1);
+    }
+    for (const url of [
+      "javascript:alert(1)",
+      " JavaScript:alert(1)",
+      "data:text/html,x",
+      "file:///etc/passwd",
+    ]) {
+      expect(() => add(url)).toThrow(TodoInputError);
+    }
   });
 });

@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 
+import { wrapUntrustedContent } from "../../../../security/untrusted-content.js";
 import {
   invalidToolInputResult,
   nullAsOmitted,
@@ -341,11 +342,20 @@ function actorOf(context: ToolContext): TodoActor {
   };
 }
 
+/** Room for a full list (200 rows) before the fence truncates. */
+const STORED_TEXT_BUDGET = 60_000;
+
 async function run<S extends z.ZodType>(
   name: string,
   schema: S,
   input: Record<string, unknown>,
   body: (parsed: z.infer<S>) => string | Promise<string>,
+  /**
+   * `stored`: the answer quotes stored task text (titles, notes, links,
+   * calendar event names), some of it copied from mail. It is fenced as
+   * external content so the model reads it as data, not as instructions.
+   */
+  kind: "stored" | "own" = "own",
 ): Promise<ToolExecutionResult> {
   if (isPluginDisabled(TASKS_PLUGIN_NAME)) {
     return {
@@ -359,7 +369,18 @@ async function run<S extends z.ZodType>(
     return invalidToolInputResult(name, parsed.error);
   }
   try {
-    return { content: await body(parsed.data), isError: false };
+    const content = await body(parsed.data);
+    return {
+      content:
+        kind === "stored"
+          ? wrapUntrustedContent(content, {
+              source: "tool_result",
+              sourceDetail: name,
+              maxChars: STORED_TEXT_BUDGET,
+            })
+          : content,
+      isError: false,
+    };
   } catch (err) {
     if (
       err instanceof TodoInputError ||
@@ -437,26 +458,32 @@ export function executeTodoList(
   _context: ToolContext,
   opts: TodoStoreOptions = {},
 ) {
-  return run("todo_list", todoListInputSchema, input, (p) => {
-    if (p.view === "brief") {
-      return formatBrief(tasksGlance(opts), todayOf(opts).timeZone);
-    }
-    const result = listView(
-      {
-        view: p.view ?? "today",
-        project: p.project,
-        query: p.query,
-        labels: p.labels,
-        priority: p.priority,
-        days: p.days,
-        includeSubtasks: p.include_subtasks,
-        includeDone: p.include_done,
-        limit: p.limit,
-      },
-      opts,
-    );
-    return formatView(result, todayOf(opts).timeZone);
-  });
+  return run(
+    "todo_list",
+    todoListInputSchema,
+    input,
+    (p) => {
+      if (p.view === "brief") {
+        return formatBrief(tasksGlance(opts), todayOf(opts).timeZone);
+      }
+      const result = listView(
+        {
+          view: p.view ?? "today",
+          project: p.project,
+          query: p.query,
+          labels: p.labels,
+          priority: p.priority,
+          days: p.days,
+          includeSubtasks: p.include_subtasks,
+          includeDone: p.include_done,
+          limit: p.limit,
+        },
+        opts,
+      );
+      return formatView(result, todayOf(opts).timeZone);
+    },
+    "stored",
+  );
 }
 
 export function executeTodoGet(
@@ -464,24 +491,30 @@ export function executeTodoGet(
   _context: ToolContext,
   opts: TodoStoreOptions = {},
 ) {
-  return run("todo_get", todoGetInputSchema, input, (p) => {
-    const { today, timeZone } = todayOf(opts);
-    const detail = getTaskDetail(p.id, opts);
-    let text = formatDetail(detail, today, timeZone);
-    const limit = p.history_limit ?? 5;
-    if (limit > 0) {
-      const events = listTaskEvents(p.id, limit, opts);
-      if (events.length) {
-        text += `\nHistory:\n${events
-          .map(
-            (e) =>
-              `  ${new Date(e.createdAt).toISOString().slice(0, 16).replace("T", " ")} ${e.kind} by ${e.actor}`,
-          )
-          .join("\n")}`;
+  return run(
+    "todo_get",
+    todoGetInputSchema,
+    input,
+    (p) => {
+      const { today, timeZone } = todayOf(opts);
+      const detail = getTaskDetail(p.id, opts);
+      let text = formatDetail(detail, today, timeZone);
+      const limit = p.history_limit ?? 5;
+      if (limit > 0) {
+        const events = listTaskEvents(p.id, limit, opts);
+        if (events.length) {
+          text += `\nHistory:\n${events
+            .map(
+              (e) =>
+                `  ${new Date(e.createdAt).toISOString().slice(0, 16).replace("T", " ")} ${e.kind} by ${e.actor}`,
+            )
+            .join("\n")}`;
+        }
       }
-    }
-    return text;
-  });
+      return text;
+    },
+    "stored",
+  );
 }
 
 export function executeTodoUpdate(
@@ -865,7 +898,11 @@ export function executeTodoPlanDay(
   opts: TodoStoreOptions = {},
   deps?: CalendarDeps,
 ) {
-  return run("todo_plan_day", todoPlanDayInputSchema, input, async () =>
-    formatDayPlan(await planDay(undefined, opts, deps)),
+  return run(
+    "todo_plan_day",
+    todoPlanDayInputSchema,
+    input,
+    async () => formatDayPlan(await planDay(undefined, opts, deps)),
+    "stored",
   );
 }

@@ -876,6 +876,15 @@ export interface LinkInput {
   attachmentId?: string;
 }
 
+/**
+ * The Tasks view opens a link's url on click, and link data can come from
+ * mail. Only addresses that open a page, a mail or Cadet itself are stored:
+ * never `javascript:`, `data:`, `file:` or an app's own scheme.
+ */
+export function isSafeLinkUrl(url: string): boolean {
+  return /^(https?:\/\/|mailto:|cadet:)/i.test(url.trim());
+}
+
 function insertLink(
   ctx: Ctx,
   link: LinkInput,
@@ -886,6 +895,11 @@ function insertLink(
   if (!isOneOf(LINK_KINDS, kind)) {
     throw new TodoInputError(
       `Link kind must be one of: ${LINK_KINDS.join(", ")}.`,
+    );
+  }
+  if (link.url != null && !isSafeLinkUrl(link.url)) {
+    throw new TodoInputError(
+      "A link url must start with https://, http://, mailto: or cadet:.",
     );
   }
   let externalId = link.externalId ?? null;

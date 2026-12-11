@@ -58,6 +58,7 @@ const MISSING_LABEL_KEYS = {
   priority: "missing.priority",
 } as const;
 import { formatDuration, parseDuration } from "@/domains/tasks/utils/duration";
+import { isSafeLinkUrl } from "@/domains/tasks/utils/link-url";
 
 /** Repeat presets offered in the picker; anything else shows as "Custom". */
 export const REPEAT_PRESETS = {
@@ -153,7 +154,7 @@ function LinkLine({
   }
   const icon =
     link.kind === "email" ? <Mail size={14} /> : <ExternalLink size={14} />;
-  if (link.url) {
+  if (link.url && isSafeLinkUrl(link.url)) {
     return (
       <Button
         variant="link"

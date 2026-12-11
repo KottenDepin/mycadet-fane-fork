@@ -25,6 +25,12 @@ export interface Config {
   /** Tailscale logins allowed to use the app. */
   allowedLogins: string[];
   assistantId: string;
+  /**
+   * Names this server answers to besides 127.0.0.1 and localhost: the Mac's
+   * tailnet name, e.g. "my-mac.tail1234.ts.net". Without it the app only
+   * works on the Mac itself.
+   */
+  allowedHosts?: string[];
   /** Gateway base, e.g. http://127.0.0.1:7830 */
   gateway: string;
   port: number;
@@ -98,6 +104,29 @@ const TYPES: Record<string, string> = {
   ".json": "application/json",
 };
 
+/**
+ * What the app's pages may do: load and call this server only. If task text
+ * ever reached the page as markup, it could neither run a script from
+ * elsewhere nor send the tasks anywhere. (Inline styles stay allowed: the
+ * app sets colours with them.)
+ */
+const PAGE_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "manifest-src 'self'",
+    "worker-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; "),
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -128,6 +157,10 @@ export function createServer(deps: ServerDeps) {
   let answers: Record<string, IdempotentAnswer> = existsSync(idempotencyPath)
     ? JSON.parse(readFileSync(idempotencyPath, "utf8"))
     : {};
+  /** Names a request may be addressed to (lower case, without the port). */
+  const hosts = new Set(
+    ["127.0.0.1", "localhost", ...(config.allowedHosts ?? [])].map((h) => h.toLowerCase()),
+  );
 
   function saveAnswers(): void {
     const cutoff = now() - IDEMPOTENCY_TTL_MS;
@@ -199,10 +232,25 @@ export function createServer(deps: ServerDeps) {
     const query = params.size ? `?${params}` : "";
     const body = req.method === "GET" ? null : await req.text();
 
+    let sent: unknown = null;
+    if (body !== null) {
+      try {
+        sent = JSON.parse(body);
+      } catch {
+        return json({ error: "bad_json" }, 400);
+      }
+      if (typeof sent !== "object" || sent === null || Array.isArray(sent)) {
+        return json({ error: "bad_json" }, 400);
+      }
+    }
+
     if (route.to(match) === "tasks/batch" && body !== null) {
-      const ops = (JSON.parse(body) as { ops?: Record<string, unknown>[] }).ops ?? [];
+      const ops = (sent as { ops?: Record<string, unknown>[] }).ops ?? [];
+      if (!Array.isArray(ops) || !ops.every((o) => typeof o === "object" && o !== null)) {
+        return json({ error: "op_not_allowed" }, 400);
+      }
       const allowed = (o: Record<string, unknown>) => {
-        const fields = BATCH_OPS[String(o.op)];
+        const fields = Object.hasOwn(BATCH_OPS, String(o.op)) ? BATCH_OPS[String(o.op)] : undefined;
         return !!fields && Object.keys(o).every((k) => fields.has(k));
       };
       if (!ops.every(allowed)) {
@@ -211,14 +259,14 @@ export function createServer(deps: ServerDeps) {
     }
 
     if (route.to(match) === "tasks/move" && body !== null) {
-      const move = JSON.parse(body) as Record<string, unknown>;
+      const move = sent as Record<string, unknown>;
       if (!Object.keys(move).every((k) => MOVE_FIELDS.has(k)) || typeof move.column !== "string") {
         return json({ error: "move_not_allowed" }, 400);
       }
     }
 
     const key = req.method === "POST" ? req.headers.get("idempotency-key") : null;
-    if (key && answers[key]) {
+    if (key && Object.hasOwn(answers, key)) {
       const a = answers[key]!;
       return new Response(a.body, {
         status: a.status,
@@ -234,7 +282,7 @@ export function createServer(deps: ServerDeps) {
       return json({ error: "fane_unreachable" }, 503);
     }
     const text = await res.text();
-    if (key && res.ok) {
+    if (key && res.ok && key !== "__proto__") {
       answers[key] = { at: now(), status: res.status, body: text };
       saveAnswers();
     }
@@ -245,7 +293,12 @@ export function createServer(deps: ServerDeps) {
   }
 
   async function file(url: URL): Promise<Response> {
-    const rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
+    let rel: string;
+    try {
+      rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
     const full = resolve(distRoot, normalize(rel));
     if (full !== distRoot && !full.startsWith(distRoot + sep)) {
       return new Response("Not found", { status: 404 });
@@ -258,6 +311,7 @@ export function createServer(deps: ServerDeps) {
       headers: {
         "Content-Type": TYPES[extname(full)] ?? "application/octet-stream",
         "Cache-Control": "no-cache",
+        ...PAGE_HEADERS,
       },
     });
   }
@@ -268,6 +322,14 @@ export function createServer(deps: ServerDeps) {
     const url = new URL(req.url);
     if (url.pathname === "/healthz") {
       return json({ ok: true });
+    }
+    // The address the request was sent to must be this server's. A web page
+    // elsewhere can point its own name at 127.0.0.1 (DNS rebinding) and would
+    // then be free to add the login header below; its name is not ours.
+    const host = (req.headers.get("host") ?? url.host).toLowerCase().replace(/:\d+$/, "");
+    if (!hosts.has(host)) {
+      log(`refused a request addressed to "${host.slice(0, 80)}"`);
+      return json({ error: "wrong_host" }, 421);
     }
     const login = req.headers.get("tailscale-user-login");
     if (!login || !config.allowedLogins.includes(login)) {

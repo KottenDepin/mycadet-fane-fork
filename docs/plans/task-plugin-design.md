@@ -1238,7 +1238,8 @@ always have a defined order, and the planner never has to guess.
    changes: move, resize, remove, pull in, delay.
 3. **Plan my day page** in the web app (day grid, drag from the list).
 4. **Save the plan**: write the blocks to each project's calendar in one
-   confirmation, then two-way sync and End your day.
+   confirmation, then two-way sync and End your day. Before it: the
+   tool-risk review of §14.2.
 
 T4a comes after the Tasks views (T2, T2m), because its settings page lives
 there (decided 2026-12-01).
@@ -1623,3 +1624,69 @@ owner's go.
 **Not scheduled:** sort-key re-spacing, SQL filtering of old done tasks,
 optimistic updates in the web view (§11.5); proposing a smaller seam
 upstream (§12.3, item 8).
+
+---
+
+## 14. Security review (2026-12-11)
+
+A read-through of the plugin (routes, tools, store, what reaches the model),
+the phone app (`fane-tasks-phone/`: server and page code) and the fork's own
+changes. Not a penetration test. Asked by the owner after Cadet 0.14.2 added
+a login to the app server.
+
+### 14.1 Findings and fixes
+
+| #   | Finding                                                                                                                                                                                                               | Risk   | Fix (2026-12-11)                                                                                                                                                                                                                        |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1  | The phone server trusted `Tailscale-User-Login` whatever name the request was addressed to. A web page that points its own name at 127.0.0.1 (DNS rebinding) could add the header and read or change tasks.           | Medium | The server answers only to 127.0.0.1, localhost and the names in `allowedHosts` (config: the Mac's tailnet name); anything else gets 421 and a log line.                                                                                |
+| S2  | Stored task text (titles, notes, links, calendar event names), some copied from mail, reached the model unmarked: in the per-turn glance block and in tool answers. A crafted mail could plant a lasting instruction. | Medium | `todo_list`, `todo_get` and `todo_plan_day` answers are fenced with Cadet's `wrapUntrustedContent` (source `tool_result`). Glance lines are kept on one line, cannot close the block or open a fence, and the block says they are data. |
+| S3  | A link's `url` accepted any scheme, and the Tasks view opens it on click (`javascript:`, `file:`, another app's scheme).                                                                                              | Low    | The store refuses a url that does not start with `https://`, `http://`, `mailto:` or `cadet:`; the Tasks view shows an older link with another scheme as text.                                                                          |
+| S4  | The phone app's pages had no Content-Security-Policy: nothing behind the escaping if task text ever reached the page as markup.                                                                                       | Low    | Pages carry a policy (scripts and calls to the server only, no framing), `nosniff` and `no-referrer`. The one unescaped value (a sticker colour) is escaped.                                                                            |
+| S5  | The phone server answered 500 to a body that is not JSON, and looked up batch operations and `Idempotency-Key` values on plain objects (`constructor` matched).                                                       | Low    | Bad bodies get 400; lookups use own keys only.                                                                                                                                                                                          |
+
+Checked and found sound: database access is parameterised (drizzle; the two
+`VACUUM INTO` paths are the plugin's own); the routes sit behind Cadet's
+route policy (`settings.read` / `settings.write`); the phone app escapes
+every stored value it renders; the phone server's state folder and files are
+owner-only; the fork's diff holds no secret and no personal identifier.
+
+### 14.2 Left open
+
+- [ ] **A program running as the owner on the Mac** can still call the phone
+      server on 127.0.0.1 with the login header. It could as well read the
+      server's credential file, so the header check is not the boundary
+      there; a real fix is a per-device secret, to weigh against the pairing
+      step it adds.
+- [ ] **Write tools echo stored titles** (`todo_update`, `todo_complete`,
+      `todo_move` answers) outside the fence. Short and mostly the model's
+      own input; fence them if a real case shows up.
+- [ ] **All `todo_*` tools are `low` risk** (auto-approved). Right while they
+      only change tasks. Review again before T4b step 4 (blocks written to
+      calendars): §8b already limits those writes to Tasks' own blocks.
+- [ ] **The phone server forwards `PATCH tasks/:id` and `POST tasks` bodies
+      unfiltered** (batch and move are filtered). Limit the fields to those
+      the app sends.
+- [ ] **No size limit on `title` and `notes`** in the tool and route schemas.
+- [ ] Run this review again after T4b step 4 and after the mail follow-up
+      watch (`local-models-plugin.md`), which both add writes outside Tasks.
+
+### 14.3 Running Fane on a fork (decided and built 2026-12-11)
+
+Cadet's security fixes reach Fane only when a release is merged here.
+To keep that short and safe:
+
+- `scripts/fane-upgrade.sh vX.Y.Z` takes a release in one command (merge,
+  check, test assistant); the daily watch workflow on `main` says when a
+  release needs Tasks work first.
+- Everything of Fane runs from the pinned checkout in one Cadet environment;
+  `scripts/fane-deploy.sh` restarts only what a commit changed.
+- `scripts/fane-setup.sh` makes the `cadet` command a link to the checkout's
+  CLI (`scripts/fane-cadet-shim.sh`), so there is no second launcher to
+  upgrade and `cadet upgrade` is refused. **Not yet run on the Mac** (waits
+  for the owner's go), as is the move of the phone app to the checkout.
+- [ ] Fane's own `self-upgrade` skill still runs `bun install -g
+  mycadet@latest`; replace it with "ask the owner".
+- [ ] Nothing starts Fane at login; a login item running
+      `scripts/fane-wake.sh` would.
+
+Details: `docs/plans/try-tasks.md` §4 and §6.
