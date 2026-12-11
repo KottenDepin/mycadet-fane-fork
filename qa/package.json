@@ -1,8 +1,8 @@
 {
   "name": "@mycadet/qa",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "private": true,
-  "description": "Cadet QA sandbox \u2014 one Baseten image that builds and drives the desktop, Android, and web clients headless",
+  "description": "Cadet QA sandbox — one Baseten image that builds and drives the desktop, Android, and web clients headless",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test ."

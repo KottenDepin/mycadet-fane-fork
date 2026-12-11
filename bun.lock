@@ -7,7 +7,7 @@
     },
     "assistant": {
       "name": "@mycadet/assistant",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "bin": {
         "assistant": "./src/cli.ts",
       },
@@ -97,7 +97,7 @@
     },
     "cli": {
       "name": "@mycadet/cli",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "bin": {
         "cadet": "./src/index.ts",
       },
@@ -130,7 +130,7 @@
     },
     "clients/android": {
       "name": "@mycadet/android",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "devDependencies": {
         "@capacitor-community/camera-preview": "8.0.1",
         "@capacitor/android": "8.3.4",
@@ -154,7 +154,7 @@
     },
     "clients/app": {
       "name": "@mycadet/app",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "@capacitor-mlkit/barcode-scanning": "8.2.2",
         "@capacitor/app": "8.1.0",
@@ -209,7 +209,7 @@
     },
     "clients/chrome-extension": {
       "name": "@mycadet/chrome-extension",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "react": "19.2.6",
         "react-dom": "19.2.6",
@@ -268,7 +268,7 @@
     },
     "clients/ios": {
       "name": "@mycadet/ios",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "devDependencies": {
         "@capacitor-community/camera-preview": "8.0.1",
         "@capacitor-mlkit/barcode-scanning": "8.2.2",
@@ -294,7 +294,7 @@
     },
     "clients/linux": {
       "name": "@mycadet/linux",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "@mycadet/electron-desktop": "workspace:*",
         "@mycadet/ipc-contract": "workspace:*",
@@ -320,7 +320,7 @@
     },
     "clients/macos": {
       "name": "@mycadet/macos",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "@mycadet/electron-desktop": "workspace:*",
         "@mycadet/ipc-contract": "workspace:*",
@@ -350,7 +350,7 @@
     },
     "clients/web": {
       "name": "@mycadet/web",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "@capacitor-community/camera-preview": "8.0.1",
         "@capacitor/app": "8.1.0",
@@ -459,7 +459,7 @@
     },
     "clients/windows": {
       "name": "@mycadet/windows",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "dependencies": {
         "@mycadet/electron-desktop": "workspace:*",
         "@mycadet/ipc-contract": "workspace:*",
@@ -485,7 +485,7 @@
     },
     "credential-executor": {
       "name": "@mycadet/credential-executor",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "bin": {
         "credential-executor": "./src/main.ts",
         "ces": "./src/cli.ts",
@@ -511,7 +511,7 @@
     },
     "gateway": {
       "name": "@mycadet/gateway",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "bin": {
         "gateway": "./src/cli/index.ts",
       },
@@ -828,7 +828,7 @@
     },
     "qa": {
       "name": "@mycadet/qa",
-      "version": "0.14.1",
+      "version": "0.14.2",
       "bin": {
         "cadet-test": "./cadet-test.ts",
       },
