@@ -251,6 +251,36 @@ await settle(300);
 await p.tap("[data-view=today]");
 await settle(300);
 
+// Notes: addresses are tappable, the text box only shows on "Edit".
+await p.tap('.task-body[data-id="t_shoes"]');
+await p.waitForSelector("#t-notes-view a", { timeout: 3000 });
+const noteLinks = await p.locator("#t-notes-view a").evaluateAll((as) => as.map((a) => [a.getAttribute("href"), a.textContent, a.target, a.rel]));
+check("addresses in notes are links that open outside the app",
+  noteLinks.length === 2 &&
+  noteLinks[0][0] === "https://cordonnier.example.com/horaires-et-tarifs/atelier-centre-ville" && noteLinks[0][1].startsWith("cordonnier.example.com/") && noteLinks[0][1].length < 60 &&
+  noteLinks[1][0] === "https://example.com/devis?id=42" && noteLinks[1][1] === "le devis" &&
+  noteLinks.every((l) => l[2] === "_blank" && l[3].includes("noopener")));
+check("other markup in notes stays text", (await p.locator("#t-notes-view b").count()) === 0 && (await p.locator("#t-notes-view").textContent()).includes("<b>pas du html</b>"));
+check("notes open in reading mode", await p.locator("#t-notes").isHidden());
+await p.waitForSelector("#t-links a", { timeout: 3000 });
+const chips = await p.locator("#t-links a").evaluateAll((as) => as.map((a) => [a.getAttribute("href"), a.textContent.trim()]));
+check("the task's links are buttons; one with an unsafe address is left out",
+  chips.length === 2 && chips[0][0] === "https://example.com/booking" && chips[0][1] === "Booking page" &&
+  chips[1][0].startsWith("https://mail.google.com/") && chips[1][1] === "Open the mail");
+await p.tap("#t-notes-edit");
+check("Edit shows the text box with the raw note", (await p.locator("#t-notes").isVisible()) && (await p.locator("#t-notes").inputValue()).includes("[le devis](https://example.com/devis?id=42)"));
+await p.locator("#t-notes").fill("Nouveau: https://example.org/x");
+await p.locator("#t-title").focus();
+await settle(200);
+check("leaving the text box shows the new note with its link", (await p.locator("#t-notes").isHidden()) && (await p.locator("#t-notes-view a").getAttribute("href")) === "https://example.org/x");
+await p.tap(".actions [data-action=close-sheet]");
+await settle(500);
+await p.tap('.task-body[data-id="t_shoes"]');
+await p.waitForSelector("#t-notes-view a", { timeout: 3000 });
+check("the edited note was saved", (await p.locator("#t-notes-view").textContent()).startsWith("Nouveau:"));
+await p.tap(".actions [data-action=close-sheet]");
+await settle(300);
+
 // Offline: Fane down, then the phone itself offline with a reload.
 console.log(results.join("\n")); results.length = 0;
 // Cancel ("not doing it") from the task sheet, and its undo.

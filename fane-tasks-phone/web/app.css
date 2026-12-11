@@ -308,3 +308,13 @@ body.dragging { overflow: hidden; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 @media (prefers-contrast: more) { .card, .input, .chip, .task { border-width: 2px; } }
+
+/* Notes read view and links */
+.label-row { display: flex; align-items: baseline; justify-content: space-between; }
+.link-btn { background: none; border: 0; padding: 4px 0 4px 12px; color: var(--ink); font-weight: 600; font-size: 14px; text-decoration: underline; }
+.notes-view { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; padding: 10px 12px; border-radius: 12px; background: rgba(33,70,65,.06); }
+.notes-view a { color: var(--ink); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.chips.links { flex-wrap: wrap; }
+a.link-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; text-decoration: none; color: inherit; }
+a.link-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.link-chip svg { flex: none; width: 16px; height: 16px; }

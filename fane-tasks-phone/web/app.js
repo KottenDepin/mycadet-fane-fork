@@ -40,6 +40,7 @@ const ICONS = {
   mail: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 6-10 7L2 6"/>',
   clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   left: '<path d="m15 18-6-6 6-6"/>',
   right: '<path d="m9 18 6-6-6-6"/>',
@@ -51,6 +52,64 @@ const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const $ = (sel) => document.querySelector(sel);
+
+// ---------- links ----------
+// Only addresses that open a page or a mail become tappable (as in Fane).
+const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+const URL_IN_TEXT = /\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"]+)/g;
+
+/** A long address shown short: its site and the start of its path. */
+function shortUrl(url) {
+  try {
+    const u = new URL(url);
+    const rest = (u.pathname === "/" ? "" : u.pathname) + u.search;
+    return u.host.replace(/^www\./, "") + (rest.length > 28 ? `${rest.slice(0, 27)}…` : rest);
+  } catch {
+    return url;
+  }
+}
+
+function anchor(url, label) {
+  return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+}
+
+/** Notes as text with tappable links: bare addresses and [label](address). */
+function linkify(text) {
+  let html = "";
+  let at = 0;
+  for (const m of String(text ?? "").matchAll(URL_IN_TEXT)) {
+    html += esc(text.slice(at, m.index));
+    if (m[2]) {
+      html += anchor(m[2], m[1]);
+    } else {
+      // Punctuation that ends the sentence is not part of the address.
+      const url = m[3].replace(/[.,;:!?)\]]+$/, "");
+      html += anchor(url, shortUrl(url)) + esc(m[3].slice(url.length));
+    }
+    at = m.index + m[0].length;
+  }
+  return html + esc(String(text ?? "").slice(at));
+}
+
+/** Where a stored link opens, or null when it has nowhere to go from the phone. */
+function linkTarget(link) {
+  if (link.url && SAFE_URL.test(link.url.trim())) return link.url.trim();
+  if (link.kind === "email" && link.provider === "gmail" && (link.threadId || link.externalId)) {
+    return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(link.threadId || link.externalId)}`;
+  }
+  return null;
+}
+
+function linksHtml(links) {
+  const items = links
+    .map((l) => ({ l, to: linkTarget(l) }))
+    .filter((x) => x.to)
+    .map(
+      ({ l, to }) =>
+        `<a class="chip link-chip" href="${esc(to)}" target="_blank" rel="noopener noreferrer">${icon(l.kind === "email" ? "mail" : "link")}<span>${esc(l.title || (l.kind === "email" ? "Open the mail" : shortUrl(to)))}</span></a>`,
+    );
+  return items.length ? `<span class="label">Links</span><div class="chips links">${items.join("")}</div>` : "";
+}
 
 // ---------- dates ----------
 function isoDay(offset = 0, from = new Date()) {
@@ -151,7 +210,7 @@ class HttpError extends Error {
   }
 }
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
-const APP_VERSION = "14";
+const APP_VERSION = "15";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -1002,7 +1061,10 @@ async function openTask(taskId) {
       ${state.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === draft.projectId ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
     </select></label>
     <label class="switch"><span>Someday</span><input type="checkbox" id="t-someday" ${draft.someday ? "checked" : ""}></label>
-    <label class="field"><span class="label">Notes</span><textarea class="notes" id="t-notes" rows="4">${esc(draft.notes)}</textarea></label>
+    <div id="t-links" class="field"></div>
+    <div class="field" id="t-notes-field"><div class="label-row"><label class="label" for="t-notes">Notes</label><button type="button" class="link-btn" id="t-notes-edit" ${draft.notes ? "" : "hidden"}>Edit</button></div>
+      <div class="notes-view" id="t-notes-view" ${draft.notes ? "" : "hidden"}>${linkify(draft.notes)}</div>
+      <textarea class="notes" id="t-notes" rows="4" ${draft.notes ? "hidden" : ""}>${esc(draft.notes)}</textarea></div>
     <div id="t-subtasks"></div>
     <div class="actions">
       <button class="btn" type="button" id="t-done">${icon("check")}${isDone(taskId) ? "Mark not done" : "Mark done"}</button>
@@ -1044,6 +1106,28 @@ async function openTask(taskId) {
     },
   );
   const duration = wireDuration(sheet.querySelector("#t-dur"), base.estimateMinutes ?? null);
+  // Notes are read with tappable links; "Edit" (or an empty note) shows the
+  // text box, which grows with the text and goes back to reading on leave.
+  const notesView = sheet.querySelector("#t-notes-view");
+  const notesBox = sheet.querySelector("#t-notes");
+  const notesEdit = sheet.querySelector("#t-notes-edit");
+  const growNotes = () => {
+    notesBox.style.height = "auto";
+    notesBox.style.height = `${Math.min(notesBox.scrollHeight + 2, Math.round(window.innerHeight * 0.5))}px`;
+  };
+  notesEdit.onclick = () => {
+    notesView.hidden = notesEdit.hidden = true;
+    notesBox.hidden = false;
+    growNotes();
+    notesBox.focus();
+  };
+  notesBox.oninput = growNotes;
+  notesBox.onblur = () => {
+    if (!notesBox.value.trim()) return;
+    notesView.innerHTML = linkify(notesBox.value);
+    notesView.hidden = notesEdit.hidden = false;
+    notesBox.hidden = true;
+  };
   const colChips = sheet.querySelector("#t-col");
   if (colChips) {
     colChips.onclick = (e) => {
@@ -1083,6 +1167,8 @@ async function openTask(taskId) {
   // Subtasks come from Fane when it can be reached; the card works without them.
   try {
     const detail = await api(`/tasks/${encodeURIComponent(taskId)}`);
+    const linkBox = sheet.querySelector("#t-links");
+    if (linkBox) linkBox.innerHTML = linksHtml([...(detail.links ?? []), ...(detail.series?.links ?? [])]);
     const subs = (detail.subtree ?? []).filter((s) => s.task.id !== taskId);
     const box = sheet.querySelector("#t-subtasks");
     if (box && subs.length) {

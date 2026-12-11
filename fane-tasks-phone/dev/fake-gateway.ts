@@ -59,7 +59,7 @@ export function seedTasks(): FakeTask[] {
   return [
     t({ id: "t_late", title: "Envoyer le formulaire de la mutuelle", projectId: "prj_home", doOn: isoDay(-2), dueOn: isoDay(-1), priorityLevelId: "pl_asap" }),
     t({ id: "t_renew", title: "Renouveler l'adhésion avant vendredi", projectId: "prj_home", doOn: isoDay(0), dueOn: isoDay(2), priorityLevelId: "pl_asap", estimateMinutes: 15 }),
-    t({ id: "t_shoes", title: "Déposer les chaussures chez le cordonnier", projectId: "prj_home", doOn: isoDay(0), priorityLevelId: "pl_next", estimateMinutes: 30 }),
+    t({ id: "t_shoes", title: "Déposer les chaussures chez le cordonnier", projectId: "prj_home", doOn: isoDay(0), priorityLevelId: "pl_next", estimateMinutes: 30, notes: "Horaires: https://cordonnier.example.com/horaires-et-tarifs/atelier-centre-ville.\nVoir aussi [le devis](https://example.com/devis?id=42) <b>pas du html</b>" }),
     t({ id: "t_deck", title: "Préparer la note de synthèse pour le comité de pilotage de jeudi", projectId: "prj_work", doOn: isoDay(0), dueOn: isoDay(3), priorityLevelId: "pl_asap", estimateMinutes: 120 }),
     t({ id: "t_deck_1", title: "Rassembler les chiffres", projectId: "prj_work", parentId: "t_deck", doOn: isoDay(0), estimateMinutes: 45 }),
     t({ id: "t_deck_2", title: "Rédiger le plan", projectId: "prj_work", parentId: "t_deck", status: "done", completedAt: 1 }),
@@ -220,7 +220,13 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
           labels: [],
           parentChain: task.parentId ? [tasks.find((t) => t.id === task.parentId)] : [],
           subtree: tasks.filter((t) => t.parentId === task.id).map((t) => ({ task: t, depth: 1 })),
-          links: [],
+          links: task.id === "t_shoes"
+            ? [
+                { kind: "url", url: "https://example.com/booking", title: "Booking page" },
+                { kind: "email", provider: "gmail", externalId: "18c0ffee", title: null },
+                { kind: "url", url: "javascript:alert(1)", title: "Bad" },
+              ]
+            : [],
           series: null,
           previousSessions: [],
           history: [],
