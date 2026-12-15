@@ -88,6 +88,16 @@ describe("thinking-block binding controls", () => {
     expect(calls[0].betas).toContain("thinking-binding-controls-2026-08-01");
   });
 
+  // Fane fork: the API 400s on `thinking.disabled.block_binding`.
+  test("a disabled thinking config carries no block_binding", async () => {
+    const { provider, calls } = stubProvider("claude-sonnet-4-6");
+    await provider.sendMessage(
+      [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      { config: { thinking: { type: "disabled" } } },
+    );
+    expect(calls[0].thinking).toEqual({ type: "disabled" });
+  });
+
   test("Haiku requests stay on the plain endpoint without the binding field", async () => {
     const { provider, calls } = stubProvider("claude-haiku-4-5");
     await provider.sendMessage(
