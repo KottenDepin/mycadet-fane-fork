@@ -9,7 +9,7 @@ import {
 import { useStickyProfiles } from "@/assistant/use-sticky-profiles";
 
 import {
-  modelProfiles,
+  effectiveModelProfiles,
   favoriteModelProfiles,
   serializeComposerWrite,
 } from "@/domains/chat/utils/composer-configuration";
@@ -20,6 +20,8 @@ import {
   configGetQueryKey,
   conversationsByIdGetOptions,
   conversationsByIdGetQueryKey,
+  inferenceProfilesGetOptions,
+  inferenceProfilesGetQueryKey,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import {
   composerSettingsPatch,
@@ -28,12 +30,14 @@ import {
 import type {
   ComposerSettingsGetResponse,
   ConfigGetResponse,
+  InferenceProfilesGetResponse,
 } from "@/generated/daemon/types.gen";
 import {
   assistantCapabilityOptions,
   useAssistantCapabilityQuery,
 } from "@/hooks/use-assistant-capability";
 import { useSupportsCompleteProfileSnapshots } from "@/lib/backwards-compat/complete-profile-snapshots";
+import { useSupportsInferenceProfiles } from "@/lib/backwards-compat/use-supports-inference-profiles";
 import { useTranslation } from "@/i18n";
 import { useComposerStore } from "@/domains/chat/composer-store";
 import { useConversationStore } from "@/stores/conversation-store";
@@ -97,9 +101,18 @@ export function useModelProfileSelection() {
     config.data?.llm,
     assistantId,
   );
+  // Fane fork: list from the effective catalog so the code-resolved default
+  // profiles are offered on an own-key install (see `effectiveModelProfiles`).
+  const supportsEffectiveCatalog = useSupportsInferenceProfiles();
+  const effectiveCatalog = useQuery({
+    ...inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
+    enabled: supportsEffectiveCatalog,
+    staleTime: 30_000,
+  });
+  const catalogProfiles = effectiveCatalog.data?.profiles;
   const allProfiles = useMemo<ProfilePickerEntry[]>(
-    () => modelProfiles(profiles, profileOrder),
-    [profiles, profileOrder],
+    () => effectiveModelProfiles(profiles, profileOrder, catalogProfiles),
+    [profiles, profileOrder, catalogProfiles],
   );
   const requireOwnProviderAndModel = useSupportsCompleteProfileSnapshots();
   const [optimistic, setOptimistic] = useState<{
@@ -266,7 +279,15 @@ export function useModelProfileSelection() {
         configGetQueryKey({ path: { assistant_id: assistantId } }),
       )?.llm;
       const catalog = llm?.profiles
-        ? modelProfiles(llm.profiles, llm.profileOrder ?? [])
+        ? effectiveModelProfiles(
+            llm.profiles,
+            llm.profileOrder ?? [],
+            queryClient.getQueryData<InferenceProfilesGetResponse>(
+              inferenceProfilesGetQueryKey({
+                path: { assistant_id: assistantId },
+              }),
+            )?.profiles,
+          )
         : allProfiles;
       const result = await composerSettingsPatch({
         path: { assistant_id: assistantId },

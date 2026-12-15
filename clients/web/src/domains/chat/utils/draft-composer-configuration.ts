@@ -3,16 +3,18 @@ import type { QueryClient } from "@tanstack/react-query";
 import { isDispatchableProfile } from "@/assistant/profile-pickers";
 import { useComposerStore } from "@/domains/chat/composer-store";
 import {
-  modelProfiles,
+  effectiveModelProfiles,
   type Autonomy,
 } from "@/domains/chat/utils/composer-configuration";
 import {
   composerSettingsGetOptions,
   configGetOptions,
+  inferenceProfilesGetOptions,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import type {
   ComposerSettingsGetResponse,
   ConfigGetResponse,
+  InferenceProfileSummary,
 } from "@/generated/daemon/types.gen";
 import { assistantCapabilityOptions } from "@/hooks/use-assistant-capability";
 import { getGlobalThresholds } from "@/lib/threshold-api";
@@ -30,6 +32,9 @@ export function initializeDraftComposerConfiguration(
   llm: ConfigGetResponse["llm"],
   globalThreshold: Autonomy,
   preferences?: ComposerSettingsGetResponse["preferences"],
+  // Fane fork: the effective catalog, so a remembered default profile
+  // (`balanced`, ...) is recognized on an own-key install.
+  catalog?: readonly InferenceProfileSummary[],
 ) {
   const store = useConversationStore.getState();
   if (
@@ -38,9 +43,10 @@ export function initializeDraftComposerConfiguration(
   ) {
     return;
   }
-  const profiles = modelProfiles(
+  const profiles = effectiveModelProfiles(
     llm?.profiles ?? {},
     llm?.profileOrder ?? [],
+    catalog,
   );
   const preferred = profiles.find(
     (entry) => entry.name === preferences?.lastModeId,
@@ -83,7 +89,7 @@ export async function resolveDraftComposerConfiguration(
   if (useComposerStore.getState().sessionGeneration !== sessionGeneration) {
     throw new Error("Composer context changed");
   }
-  const [config, threshold, settings] = await Promise.all([
+  const [config, threshold, settings, catalog] = await Promise.all([
     queryClient.ensureQueryData(
       configGetOptions({ path: { assistant_id: assistantId } }),
     ),
@@ -93,6 +99,11 @@ export async function resolveDraftComposerConfiguration(
           composerSettingsGetOptions({ path: { assistant_id: assistantId } }),
         )
       : undefined,
+    queryClient
+      .ensureQueryData(
+        inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
+      )
+      .catch(() => undefined),
   ]);
   if (useComposerStore.getState().sessionGeneration !== sessionGeneration) {
     throw new Error("Composer context changed");
@@ -102,5 +113,6 @@ export async function resolveDraftComposerConfiguration(
     config.llm,
     threshold.interactive,
     settings?.preferences,
+    catalog?.profiles,
   );
 }

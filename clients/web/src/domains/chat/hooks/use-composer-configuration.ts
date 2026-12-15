@@ -8,9 +8,11 @@ import {
 import {
   composerSettingsGetOptions,
   configGetOptions,
+  inferenceProfilesGetOptions,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import type { ComposerSettingsGetResponse } from "@/generated/daemon/types.gen";
 import { useAssistantCapabilityQuery } from "@/hooks/use-assistant-capability";
+import { useSupportsInferenceProfiles } from "@/lib/backwards-compat/use-supports-inference-profiles";
 import { useComposerStore } from "@/domains/chat/composer-store";
 import { useConversationStore } from "@/stores/conversation-store";
 
@@ -56,6 +58,18 @@ export function useComposerConfiguration(
     enabled: supportsPreferences,
   });
   const preferences = settings.data?.preferences ?? DEFAULT_PREFERENCES;
+  // Fane fork: the effective catalog, so a draft can be seeded with a
+  // remembered default profile on an own-key install. A failed fetch settles
+  // the query and the seed falls back to the stored profile map.
+  const supportsEffectiveCatalog = useSupportsInferenceProfiles();
+  const effectiveCatalog = useQuery({
+    ...inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
+    enabled: supportsEffectiveCatalog,
+    staleTime: 30_000,
+  });
+  const catalogSettled =
+    !supportsEffectiveCatalog || !effectiveCatalog.isPending;
+  const catalogProfiles = effectiveCatalog.data?.profiles;
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -71,6 +85,7 @@ export function useComposerConfiguration(
       !config.isSuccess ||
       !globalThreshold.isSuccess ||
       !capabilityKnown ||
+      !catalogSettled ||
       (supportsPreferences && !settings.isSuccess)
     ) {
       return;
@@ -80,6 +95,7 @@ export function useComposerConfiguration(
       config.data.llm,
       globalThreshold.data.interactive,
       supportsPreferences ? preferences : undefined,
+      catalogProfiles,
     );
   }, [
     id,
@@ -93,6 +109,8 @@ export function useComposerConfiguration(
     supportsPreferences,
     settings.isSuccess,
     preferences,
+    catalogSettled,
+    catalogProfiles,
   ]);
 
   return {
