@@ -81,6 +81,7 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .card.accent-coral { border-top: 4px solid var(--coral); }
 .card.accent-gold { border-top: 4px solid var(--gold); }
 .card.accent-sage { border-top: 4px solid var(--sage); }
+.card.accent-muted { border-top: 4px solid var(--line); }
 .card-header {
   display: flex; align-items: center; gap: 9px; padding: 11px 15px 9px;
   border-bottom: 1px solid var(--line); font: 700 17px var(--heading-font);

@@ -189,6 +189,68 @@ describe("tasks awareness", () => {
     expect(closed[1]!.items.map((i) => i.task.title)).toEqual(["Someday idea"]);
   });
 
+  test("waiting tasks: their own Today section, never overdue or due today", () => {
+    const opts = setup("2026-12-07");
+    createTasks(
+      {
+        tasks: [
+          { title: "Pay URSSAF", dueOn: "2026-12-05" },
+          {
+            title: "Reply from Brian",
+            dueOn: "2026-12-05",
+            status: "waiting",
+            priority: "ASAP",
+          },
+          {
+            title: "Quote from the plumber",
+            doOn: "2026-12-07",
+            status: "waiting",
+          },
+          { title: "Lawyer's draft", dueOn: "2026-12-13", status: "waiting" },
+          { title: "Visa decision", dueOn: "2026-12-14", status: "waiting" },
+          { title: "Someday reply", status: "waiting" },
+        ],
+      },
+      you,
+      opts,
+    );
+    const today = listView({ view: "today" }, opts);
+    const keys = today.groups.map((g) => g.key);
+    expect(keys.indexOf("waiting")).toBe(keys.indexOf("today") + 1);
+    const titlesOf = (key: string) =>
+      today.groups.find((g) => g.key === key)!.items.map((i) => i.task.title);
+    expect(titlesOf("overdue")).toEqual(["Pay URSSAF"]);
+    expect(titlesOf("today")).toEqual([]);
+    // Past through today + 6 (13 Dec); 14 Dec and undated are left out.
+    expect(titlesOf("waiting").sort()).toEqual(
+      ["Lawyer's draft", "Quote from the plumber", "Reply from Brian"].sort(),
+    );
+    const late = today.groups
+      .find((g) => g.key === "waiting")!
+      .items.find((i) => i.task.title === "Reply from Brian")!;
+    expect(late.isOverdue).toBe(true);
+
+    const g = tasksGlance(opts);
+    expect(g.overdue.map((i) => i.task.title)).toEqual(["Pay URSSAF"]);
+    expect(g.dueToday).toEqual([]);
+    expect(g.waiting).toHaveLength(3);
+    // A waiting ASAP task is not "urgent" and not the one to start with.
+    expect(g.urgent.map((i) => i.task.title)).not.toContain("Reply from Brian");
+    expect(startWith(g)?.task.title).toBe("Pay URSSAF");
+    expect(g.nextDeadlines.map((i) => i.task.title)).not.toContain(
+      "Lawyer's draft",
+    );
+
+    const block = formatGlanceBlock(g);
+    expect(block).toContain("1 overdue");
+    expect(block).toContain("3 waiting (1 past its deadline)");
+    const brief = formatBrief(g);
+    expect(brief).toContain("Overdue (1)");
+    expect(brief).toContain("Waiting on others");
+    expect(brief).toMatch(/Waiting on others[^\n]*\(3\)/);
+    expect(brief).toMatch(/Reply from Brian.*OVERDUE/);
+  });
+
   test("a task title cannot close the glance block or open one of its own", () => {
     const opts = setup();
     createTasks(

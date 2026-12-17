@@ -445,12 +445,27 @@ export function listView(
 
   switch (params.view) {
     case "today": {
+      // Waiting tasks (blocked on someone else) get their own section: those
+      // with a do date or deadline from the past through the next 7 days.
+      // They never count as overdue or due today; a late one keeps its
+      // overdue marker inside the section.
+      const weekLast = addDays(s.today, 6);
+      const isWaitingSoon = (t: TaskRow) =>
+        t.status === "waiting" &&
+        ((t.doOn !== null && t.doOn <= weekLast) ||
+          (t.dueOn !== null && t.dueOn <= weekLast));
+      const waiting = applyFilters(
+        s,
+        s.tasks.filter((t) => isActive(t) && keepDepth(t) && isWaitingSoon(t)),
+        params,
+      ).sort(byPriorityThenOrder(s));
       const items = applyFilters(
         s,
         s.tasks.filter(
           (t) =>
             isActive(t) &&
             keepDepth(t) &&
+            t.status !== "waiting" &&
             ((t.doOn !== null && t.doOn <= s.today) ||
               (t.dueOn !== null && t.dueOn <= s.today)),
         ),
@@ -479,6 +494,11 @@ export function listView(
           key: "today",
           title: "Today",
           items: today.map((t) => summarize(s, t)),
+        },
+        {
+          key: "waiting",
+          title: "Waiting",
+          items: waiting.map((t) => summarize(s, t)),
         },
         {
           key: "rolled_over",

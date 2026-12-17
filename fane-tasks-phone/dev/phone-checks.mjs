@@ -27,7 +27,16 @@ await p.waitForSelector(".task");
 check("every row has a tick circle", await p.evaluate(() => [...document.querySelectorAll(".check .ring")].every((r) => getComputedStyle(r).borderTopColor !== "rgba(0, 0, 0, 0)" && parseFloat(getComputedStyle(r).borderTopWidth) > 0)));
 await settle(600);
 await p.screenshot({ path: `${out}/1-today.png` });
-check("today shows overdue and today cards", (await p.locator(".card").count()) === 2);
+check("today shows overdue, today and waiting cards", (await p.locator(".card").count()) === 3);
+check("a waiting task sits in its own Waiting card, not counted as to do", await p.evaluate(() => {
+  const waiting = [...document.querySelectorAll(".card")].find((c) => c.querySelector(".card-header")?.textContent.startsWith("Waiting"));
+  return !!waiting && !!waiting.querySelector('[data-id="t_call"]') && /1 waiting/.test(document.body.textContent);
+}));
+check("the Today badge leaves waiting tasks out", await p.evaluate(() => {
+  const todo = parseInt(document.querySelector(".page-subtitle")?.textContent ?? "", 10);
+  const badge = parseInt(document.querySelector("[data-view=today] .n")?.textContent ?? "", 10);
+  return Number.isFinite(badge) && badge === todo;
+}));
 check("no sideways scroll (today)", (await overflow()) <= 0);
 
 for (const [i, v] of ["upcoming", "inbox", "someday"].entries()) {

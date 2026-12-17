@@ -527,7 +527,11 @@ function openCount(viewKey) {
   const v = state.views[viewKey];
   if (!v) return 0;
   let n = 0;
-  for (const g of v.groups) for (const i of g.items) if (!isDone(i.task.id)) n++;
+  for (const g of v.groups) {
+    // Waiting tasks are not "to do": the Today badge leaves them out.
+    if (viewKey === "today" && g.key === "waiting") continue;
+    for (const i of g.items) if (!isDone(i.task.id)) n++;
+  }
   return n + pendingCreates(viewKey).length;
 }
 
@@ -639,14 +643,20 @@ function renderMain() {
 
   if (state.view === "today") {
     const all = groups.flatMap((g) => g.items);
-    const open = all.filter((i) => !isDone(i.task.id));
+    // Waiting tasks (blocked on someone else) are shown apart and are not "to do".
+    const open = groups
+      .filter((g) => g.key !== "waiting")
+      .flatMap((g) => g.items)
+      .filter((i) => !isDone(i.task.id));
+    const waitingCount = (groups.find((g) => g.key === "waiting")?.items ?? []).length;
     const planned = open.reduce((n, i) => n + (i.task.estimateMinutes ?? 0), 0);
-    const sub = `${open.length + pend.length} to do${planned ? ` · ${minutes(planned)} planned` : ""}`;
+    const sub = `${open.length + pend.length} to do${waitingCount ? ` · ${waitingCount} waiting` : ""}${planned ? ` · ${minutes(planned)} planned` : ""}`;
     html += header(eyebrow, "Today", sub);
     html += card("Just added", pend, { accent: "accent-gold" });
     const by = Object.fromEntries(groups.map((g) => [g.key, g.items]));
     html += card("Overdue", by.overdue ?? [], { accent: "accent-coral", headClass: "coral" });
     html += card("Today", by.today ?? [], { accent: "accent-sage" });
+    html += card("Waiting", by.waiting ?? [], { accent: "accent-muted", showDo: true });
     html += card("Carried over", by.rolled_over ?? [], { accent: "accent-gold" });
     if (!all.length && !pend.length) html += empty("sun", "All clear", "Nothing planned for today. Enjoy it.");
   } else if (state.view === "upcoming") {

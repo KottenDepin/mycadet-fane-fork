@@ -116,10 +116,21 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
     const live = tasks.filter(open);
     let groups: { key: string; title: string; date?: string; items: unknown[] }[] = [];
     if (name === "today") {
+      // As in the Tasks plugin: waiting tasks dated up to today + 6 have their
+      // own section and never count as overdue or today.
+      const weekLast = isoDay(6, new Date(`${t0}T12:00:00`));
+      const acting = live.filter((t) => t.status !== "waiting");
       groups = [
-        { key: "overdue", title: "Overdue", items: live.filter((t) => t.doOn && t.doOn < t0 && t.dueOn && t.dueOn < t0).map(summary) },
-        { key: "today", title: "Today", items: live.filter((t) => t.doOn === t0).map(summary) },
-        { key: "rolled_over", title: "Rolled over", items: live.filter((t) => t.doOn && t.doOn < t0 && !(t.dueOn && t.dueOn < t0)).map(summary) },
+        { key: "overdue", title: "Overdue", items: acting.filter((t) => t.doOn && t.doOn < t0 && t.dueOn && t.dueOn < t0).map(summary) },
+        { key: "today", title: "Today", items: acting.filter((t) => t.doOn === t0).map(summary) },
+        {
+          key: "waiting",
+          title: "Waiting",
+          items: live
+            .filter((t) => t.status === "waiting" && ((t.doOn && t.doOn <= weekLast) || (t.dueOn && t.dueOn <= weekLast)))
+            .map(summary),
+        },
+        { key: "rolled_over", title: "Rolled over", items: acting.filter((t) => t.doOn && t.doOn < t0 && !(t.dueOn && t.dueOn < t0)).map(summary) },
       ];
     } else if (name === "upcoming") {
       groups = Array.from({ length: days }, (_, i) => {

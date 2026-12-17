@@ -18,6 +18,12 @@ export interface TasksGlance {
   dueToday: TaskSummary[];
   /** Planned for today (do date today or rolled over), not due today. */
   plannedToday: TaskSummary[];
+  /**
+   * Waiting on someone else, with a date from the past through the next 7
+   * days (the Today tab's Waiting section). Never counted as overdue or due
+   * today; a late one says so on its own line.
+   */
+  waiting: TaskSummary[];
   /** Open tasks at the top priority level, not already listed above. */
   urgent: TaskSummary[];
   urgentLevel: string | null;
@@ -54,25 +60,31 @@ export function tasksGlance(opts: TodoStoreOptions = {}): TasksGlance {
     ...todays.filter((i) => i.task.dueOn !== today),
     ...group("rolled_over"),
   ];
+  const waiting = group("waiting");
 
   const listed = new Set(
-    [...overdue, ...dueToday, ...plannedToday].map((i) => i.task.id),
+    [...overdue, ...dueToday, ...plannedToday, ...waiting].map(
+      (i) => i.task.id,
+    ),
   );
   const outline = listView({ view: "outline", limit: WIDE }, opts);
   const open = outline.groups
     .flatMap((g) => g.items)
     .filter((i) => isOpen(i) && !i.task.someday);
+  // Waiting tasks have their own line; they are not "urgent" or upcoming
+  // deadlines for the guardian to act on.
+  const actionable = open.filter((i) => i.task.status !== "waiting");
   const topRank = Math.min(
-    ...open.map((i) => i.priority?.rank ?? Number.POSITIVE_INFINITY),
+    ...actionable.map((i) => i.priority?.rank ?? Number.POSITIVE_INFINITY),
   );
   const urgentAll = Number.isFinite(topRank)
-    ? open.filter((i) => i.priority?.rank === topRank && !i.hasChildren)
+    ? actionable.filter((i) => i.priority?.rank === topRank && !i.hasChildren)
     : [];
   const urgent = urgentAll.filter((i) => !listed.has(i.task.id));
 
   const tomorrow = addDays(today, 1);
   const weekEnd = addDays(today, 7);
-  const nextDeadlines = open
+  const nextDeadlines = actionable
     .filter(
       (i) =>
         i.task.dueOn !== null &&
@@ -99,6 +111,7 @@ export function tasksGlance(opts: TodoStoreOptions = {}): TasksGlance {
     overdue,
     dueToday,
     plannedToday,
+    waiting,
     urgent,
     urgentLevel: urgentAll[0]?.priority?.name ?? null,
     inboxCount: listView({ view: "inbox", limit: 1 }, opts).total,
@@ -113,6 +126,7 @@ export function isGlanceEmpty(g: TasksGlance): boolean {
     !g.overdue.length &&
     !g.dueToday.length &&
     !g.plannedToday.length &&
+    !g.waiting.length &&
     !g.urgent.length &&
     !g.inboxCount &&
     !g.nextDeadlines.length &&
@@ -159,19 +173,32 @@ function asData(line: string): string {
   );
 }
 
+/** "2 waiting (1 past its deadline)". */
+function waitingCount(g: TasksGlance): string {
+  const late = g.waiting.filter((i) => i.isOverdue).length;
+  return `${g.waiting.length} waiting${late ? ` (${late} past ${late === 1 ? "its deadline" : "their deadlines"})` : ""}`;
+}
+
 export function formatGlanceBlock(g: TasksGlance, timeZone?: string): string {
   const day = formatShortDate(g.today, dateParts(g.today).year);
   const counts = [
     g.overdue.length && `${g.overdue.length} overdue`,
     g.dueToday.length && `${g.dueToday.length} due today`,
     g.plannedToday.length && `${g.plannedToday.length} planned today`,
+    g.waiting.length && waitingCount(g),
     g.urgent.length &&
       `${g.urgent.length} more ${g.urgentLevel ?? "urgent"} open`,
     g.inboxCount && `${g.inboxCount} in Inbox to triage`,
     g.nextDeadlines[0] &&
       `next deadline ${formatShortDate(g.nextDeadlines[0].task.dueOn!, dateParts(g.today).year)}`,
   ].filter(Boolean);
-  const top = [...g.overdue, ...g.dueToday, ...g.urgent, ...g.plannedToday]
+  const top = [
+    ...g.overdue,
+    ...g.dueToday,
+    ...g.urgent,
+    ...g.plannedToday,
+    ...g.waiting,
+  ]
     .slice(0, MAX_GLANCE_LINES)
     .map(
       (i) =>
@@ -204,6 +231,10 @@ export function formatBrief(g: TasksGlance, timeZone?: string): string {
     ...section("Overdue", g.overdue),
     ...section("Due today", g.dueToday),
     ...section("Planned today", g.plannedToday),
+    ...section(
+      "Waiting on others (dates through the next 7 days; not counted as overdue)",
+      g.waiting,
+    ),
     ...section(`Other ${g.urgentLevel ?? "urgent"} tasks`, g.urgent),
     ...section("Deadlines in the next 7 days", g.nextDeadlines),
     ...(g.inboxCount
