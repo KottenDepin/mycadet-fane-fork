@@ -53,7 +53,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_update",
     description:
-      "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time.",
+      "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time. Change a status or move a task to another project only when the guardian asked for it; otherwise propose the change and wait for a yes.",
     risk: "low",
     schema: todoUpdateInputSchema,
   },
@@ -88,8 +88,8 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_project_upsert",
     description:
-      "Create, rename, recolor, archive or restore a task project, and set its board to status columns or custom columns.",
-    risk: "low",
+      "Create, rename, recolor, archive or restore a task project, and set its board to status columns or custom columns. The guardian approves each call: propose the change first and say why.",
+    risk: "medium",
     schema: todoProjectUpsertInputSchema,
   },
   {

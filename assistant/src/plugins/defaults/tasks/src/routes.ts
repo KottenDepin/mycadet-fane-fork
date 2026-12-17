@@ -69,7 +69,7 @@ import {
 import {
   TASKS_PLUGIN_NAME,
   todoCompleteInputSchema,
-  todoCreateInputSchema,
+  todoCreateRouteBodySchema,
   todoMoveInputSchema,
   todoPriorityScaleInputSchema,
   todoProjectUpsertInputSchema,
@@ -440,13 +440,13 @@ export const ROUTES: RouteDefinition[] = [
     summary: "Create tasks (same body as the todo_create tool)",
     tags: ["tasks"],
     requestBody: jsonBody(
-      todoCreateInputSchema.extend({ source: SourceSchema }),
+      todoCreateRouteBodySchema.extend({ source: SourceSchema }),
     ),
     responseStatus: "201",
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(
-        todoCreateInputSchema.extend({ source: SourceSchema }),
+        todoCreateRouteBodySchema.extend({ source: SourceSchema }),
         args.body,
       );
       const { created, allIds } = createTasks(

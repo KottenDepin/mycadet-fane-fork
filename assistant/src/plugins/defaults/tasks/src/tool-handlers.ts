@@ -150,6 +150,15 @@ export const todoCreateInputSchema = z.object({
   project: optString.describe(
     "Project name or id. Omit for no project (the task shows in the Inbox view until filed).",
   ),
+});
+
+/**
+ * The app's create body: the tool's, plus `create_project` (the guardian
+ * creating a project from the app). The assistant cannot create a project
+ * on the fly: it proposes one and uses `todo_project_upsert`, which the
+ * guardian approves.
+ */
+export const todoCreateRouteBodySchema = todoCreateInputSchema.extend({
   create_project: nullAsOmitted(z.boolean()).describe(
     "Create the project if no project has that name.",
   ),
@@ -438,16 +447,28 @@ export function executeTodoCreate(
   opts: TodoStoreOptions = {},
 ) {
   return run("todo_create", todoCreateInputSchema, input, (p) => {
-    const { allIds } = createTasks(
-      {
-        tasks: p.tasks.map(toNewTask),
-        parentId: p.parent_id,
-        project: p.project,
-        createProject: p.create_project,
-      },
-      actorOf(context),
-      opts,
-    );
+    let allIds: string[];
+    try {
+      ({ allIds } = createTasks(
+        {
+          tasks: p.tasks.map(toNewTask),
+          parentId: p.parent_id,
+          project: p.project,
+        },
+        actorOf(context),
+        opts,
+      ));
+    } catch (err) {
+      if (
+        err instanceof TodoNotFoundError &&
+        /^No project named/.test(err.message)
+      ) {
+        throw new TodoInputError(
+          `${err.message.replace(/ Pass create_project: true to create it\.$/, "")} Ask the guardian before creating a project; if they agree, create it with todo_project_upsert (they approve it), or file the task under an existing project or no project.`,
+        );
+      }
+      throw err;
+    }
     notifyTasksChanged({ taskIds: allIds });
     return `Created ${allIds.length} task(s) (today is ${todayOf(opts).today}):\n${lines(allIds, opts)}`;
   });

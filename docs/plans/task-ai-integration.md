@@ -68,6 +68,71 @@ deletes it).
 - Done vs Abandoned for mail stays different: Done means the action
   happened (the guardian archives the mail himself); Abandoned means drop it.
 
+## 3c. Ask Fane from a card: `@Fane` in the notes (A5, asked 2026-12-17)
+
+The guardian writes a request to the assistant inside a task's notes, from
+any surface (the Tasks view, the phone app), and the assistant does it later,
+without a chat. Example on the card "Board meeting Thursday": _@Fane please
+add the outline of my arguments from my profile for the meeting_.
+
+**How it works**
+
+1. **Spot the request.** When notes are saved, the store looks for a mention
+   of the assistant by name (`@Fane`, case-insensitive, or `@assistant`) on a
+   line not yet handled. It records a request on the task: the text of that
+   line, who wrote it, when, status `pending`. The card shows a small
+   "Asked Fane" badge so the guardian sees it was picked up.
+2. **Do it in the background.** The heartbeat (or a short-delay background
+   job) runs pending requests one by one, each in its own background
+   conversation that starts from the task: title, notes, links, project,
+   subtasks, and the request text. The assistant uses its usual tools and
+   memory (here: the guardian's profile and what it knows about the meeting).
+3. **Write the answer back on the card.** The result is appended under the
+   request in the notes, marked as the assistant's ("**Fane, 17 Dec:** …"),
+   and links it found are added to the task's links. The mention line becomes
+   "✓ @Fane …" so it is never run twice. The guardian gets a notification
+   ("Added the outline to _Board meeting Thursday_") with a link to the card.
+4. **When it cannot**, it writes a short question under the request instead
+   ("Which profile: LinkedIn or the CV in Drive?") and notifies; the guardian
+   answers in the notes with another `@Fane`.
+
+**Rules**
+
+- Only the guardian's own edits trigger it (not text the assistant wrote,
+  not a mention pasted from an email), so a forwarded message cannot make the
+  assistant act.
+- Same approval rules as chat: anything outside the card (sending a mail,
+  creating events or projects, changing other tasks) is proposed, never done
+  without the guardian's approval. Writing on the card itself is allowed.
+- Cost guard: at most N requests a day (setting), and a request is run once.
+
+**Open questions**
+
+- Run right away (a minute after saving) or at the next heartbeat?
+- Answer in the notes (simple, visible everywhere) or in a separate
+  "Fane's notes" section of the card (keeps the guardian's text clean)?
+- Also accept `@Fane` in a subtask's title, or only in notes?
+
+## 3d. Ask before reorganizing (asked 2026-12-17)
+
+Seen on Fane: it created projects and set tasks to Waiting on its own. Both
+were sensible, but the guardian wants to approve structural changes first.
+
+- **Built (2026-12-17):** creating, renaming or archiving a project goes
+  through `todo_project_upsert`, now risk "medium": Cadet asks the guardian
+  to approve each call. `todo_create` no longer creates a missing project for
+  the assistant (`create_project` is only for the app); the error tells the
+  assistant to ask. The skill and the `todo_update` description say: change
+  a status or move a task to another project only when the guardian asked;
+  otherwise propose it and wait for a yes.
+- **Still a rule, not a lock:** status and project moves go through
+  `todo_update`, whose other changes (dates, notes) must stay prompt-free.
+  To enforce it, either a Cadet seam that rates a tool call by its input
+  (`todo_update` with `status` or `project` → medium; core tools already get
+  this in `permissions/checker.ts`), or **suggested changes**: the
+  assistant's unrequested changes land as proposals on the card ("Fane
+  suggests: Waiting on Brian · Accept / Dismiss") instead of being applied.
+
 ## 4. Triage and planning help (the Inbox and the outline)
 
 - **Fill the gaps**: on Inbox tasks, Cadet suggests the missing project,
@@ -194,16 +259,18 @@ not invite anyone.
 
 ## 7. Phasing
 
-| Step | Content                                                                  | Depends on |
-| ---- | ------------------------------------------------------------------------ | ---------- |
-| A1 ✅ | Awareness injector + briefing Tasks section (store only), built 12-06   | T2 done    |
-| T5   | Abandoned status in the UI; abandoned mail-linked tasks move their mail to "To delete" (§3b) | A1 |
-| A1b  | Tasks tools reachable without guesswork: when the model calls a `todo_*` tool before loading the `tasks` skill, the "Unknown tool" error says to run `skill_load tasks` (or the skill loads itself). Seen on Fane 2026-12-07: a Discord chat called `todo_create` directly, got "Unknown tool", and the task went nowhere | A1 |
-| A2   | Inbox suggestions and "Plan this"                                        | A1         |
-| A3   | Capture from chat and email (T3)                                         | A1         |
-| T4a  | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06/07 on the sandbox: store v2, settings page, `todo_timebox_settings`, Next 7 Days/Week/Projects) | T2m        |
-| T4b  | Plan my day page (choose, then timebox), End your day mode, two-way sync. Step 1 built 2026-12-10: read-only proposal, `todo_plan_day` (see the design, §8b "T4b in steps") | T4a        |
-| A4   | Proactive nudges through the heartbeat                                   | A1, T4a    |
+| Step  | Content                                                                                                                                                                                                                                                                                                                   | Depends on    |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| A1 ✅ | Awareness injector + briefing Tasks section (store only), built 12-06                                                                                                                                                                                                                                                     | T2 done       |
+| T5    | Abandoned status in the UI; abandoned mail-linked tasks move their mail to "To delete" (§3b)                                                                                                                                                                                                                              | A1            |
+| A1b   | Tasks tools reachable without guesswork: when the model calls a `todo_*` tool before loading the `tasks` skill, the "Unknown tool" error says to run `skill_load tasks` (or the skill loads itself). Seen on Fane 2026-12-07: a Discord chat called `todo_create` directly, got "Unknown tool", and the task went nowhere | A1            |
+| A2    | Inbox suggestions and "Plan this"                                                                                                                                                                                                                                                                                         | A1            |
+| A3    | Capture from chat and email (T3)                                                                                                                                                                                                                                                                                          | A1            |
+| T4a   | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06/07 on the sandbox: store v2, settings page, `todo_timebox_settings`, Next 7 Days/Week/Projects)                                                                                                                                        | T2m           |
+| T4b   | Plan my day page (choose, then timebox), End your day mode, two-way sync. Step 1 built 2026-12-10: read-only proposal, `todo_plan_day` (see the design, §8b "T4b in steps")                                                                                                                                               | T4a           |
+| A4    | Proactive nudges through the heartbeat                                                                                                                                                                                                                                                                                    | A1, T4a       |
+| A5    | Ask Fane from a card: `@Fane …` in a task's notes is done later in the background and answered on the card (§3c)                                                                                                                                                                                                          | A1, heartbeat |
+| A6    | Ask before reorganizing: project changes need approval (built 12-17); status and project moves enforced or turned into suggested changes (§3d)                                                                                                                                                                            | A1            |
 
 A1 is small and immediately useful; it could come before the iPhone work.
 

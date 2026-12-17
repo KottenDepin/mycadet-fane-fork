@@ -13,6 +13,7 @@ import {
   executeTodoList,
   executeTodoPriorityScale,
   executeTodoProjectList,
+  executeTodoProjectUpsert,
   executeTodoUpdate,
 } from "./tool-handlers.js";
 import { TODO_TOOL_SPECS } from "./tool-specs.js";
@@ -80,12 +81,39 @@ describe("todo_* tools", () => {
     }
   });
 
-  test("create, list, complete and read back through the tools", async () => {
+  test("the assistant cannot create a project on the fly; projects need the guardian's approval", async () => {
     const opts = setup();
-    const created = await executeTodoCreate(
+    const refused = await executeTodoCreate(
       {
         project: "Launch",
         create_project: true,
+        tasks: [{ title: "Ship v1" }],
+      },
+      context,
+      opts,
+    );
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toContain('No project named "Launch"');
+    expect(refused.content).toContain(
+      "Ask the guardian before creating a project",
+    );
+    expect(refused.content).not.toContain("create_project");
+    const upsert = TODO_TOOL_SPECS.find(
+      (s) => s.name === "todo_project_upsert",
+    )!;
+    expect(upsert.risk).toBe("medium");
+    const createSpec = TODO_TOOL_SPECS.find((s) => s.name === "todo_create")!;
+    expect(JSON.stringify(toToolInputSchema(createSpec.schema))).not.toContain(
+      "create_project",
+    );
+  });
+
+  test("create, list, complete and read back through the tools", async () => {
+    const opts = setup();
+    await executeTodoProjectUpsert({ name: "Launch" }, context, opts);
+    const created = await executeTodoCreate(
+      {
+        project: "Launch",
         tasks: [
           {
             title: "Ship v1",
