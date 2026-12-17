@@ -11,6 +11,7 @@ import {
   todoCreateInputSchema,
   todoDeleteInputSchema,
   todoGetInputSchema,
+  todoLabelCreateInputSchema,
   todoListInputSchema,
   todoMoveInputSchema,
   todoPlanDayInputSchema,
@@ -53,7 +54,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_update",
     description:
-      "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time. Change a status or move a task to another project only when the guardian asked for it; otherwise propose the change and wait for a yes.",
+      "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels (existing ones; a new label needs todo_label_create) and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time.",
     risk: "low",
     schema: todoUpdateInputSchema,
   },
@@ -91,6 +92,13 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
       "Create, rename, recolor, archive or restore a task project, and set its board to status columns or custom columns. The guardian approves each call: propose the change first and say why.",
     risk: "medium",
     schema: todoProjectUpsertInputSchema,
+  },
+  {
+    name: "todo_label_create",
+    description:
+      "Create new labels. Labels are the guardian's own way of organizing: the guardian approves each call, so propose a new label first and say why; prefer an existing label. Existing labels can be added to tasks freely (todo_create labels, todo_update add_labels).",
+    risk: "medium",
+    schema: todoLabelCreateInputSchema,
   },
   {
     name: "todo_priority_scale",

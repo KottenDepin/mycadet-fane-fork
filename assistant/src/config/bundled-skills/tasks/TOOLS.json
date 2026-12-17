@@ -240,7 +240,7 @@
     },
     {
       "name": "todo_update",
-      "description": "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time. Change a status or move a task to another project only when the guardian asked for it; otherwise propose the change and wait for a yes.",
+      "description": "Change tasks: title, notes, do date, deadline, priority, estimate, status (todo/in_progress/waiting), Someday, repeat rule, project, labels (existing ones; a new label needs todo_label_create) and links. null clears a field. For repeating tasks, notes_scope and links_scope choose this time or every time.",
       "category": "tasks",
       "risk": "low",
       "input_schema": {
@@ -612,6 +612,30 @@
         }
       },
       "executor": "tools/todo-project-upsert.ts",
+      "execution_target": "host"
+    },
+    {
+      "name": "todo_label_create",
+      "description": "Create new labels. Labels are the guardian's own way of organizing: the guardian approves each call, so propose a new label first and say why; prefer an existing label. Existing labels can be added to tasks freely (todo_create labels, todo_update add_labels).",
+      "category": "tasks",
+      "risk": "medium",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "names": {
+            "minItems": 1,
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Label names to create, without the @ (e.g. [\"waiting\"])."
+          }
+        },
+        "required": ["names"]
+      },
+      "executor": "tools/todo-label-create.ts",
       "execution_target": "host"
     },
     {

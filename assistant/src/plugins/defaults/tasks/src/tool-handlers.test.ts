@@ -10,6 +10,7 @@ import {
   executeTodoComplete,
   executeTodoCreate,
   executeTodoGet,
+  executeTodoLabelCreate,
   executeTodoList,
   executeTodoPriorityScale,
   executeTodoProjectList,
@@ -108,9 +109,41 @@ describe("todo_* tools", () => {
     );
   });
 
+  test("the assistant uses existing labels but needs approval for a new one", async () => {
+    const opts = setup();
+    const refused = await executeTodoCreate(
+      { tasks: [{ title: "Chase Brian", labels: ["waiting"] }] },
+      context,
+      opts,
+    );
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toContain('No label named "waiting"');
+    expect(refused.content).toContain("todo_label_create");
+    // Nothing was created: the whole call is refused.
+    const listed = await executeTodoList({ view: "inbox" }, context, opts);
+    expect(listed.content).not.toContain("Chase Brian");
+
+    const spec = TODO_TOOL_SPECS.find((s) => s.name === "todo_label_create")!;
+    expect(spec.risk).toBe("medium");
+    const made = await executeTodoLabelCreate(
+      { names: ["@waiting", "waiting"] },
+      context,
+      opts,
+    );
+    expect(made.content).toContain("Created @waiting");
+    const ok = await executeTodoCreate(
+      { tasks: [{ title: "Chase Brian", labels: ["Waiting"] }] },
+      context,
+      opts,
+    );
+    expect(ok.isError).toBe(false);
+    expect(ok.content).toContain("@waiting");
+  });
+
   test("create, list, complete and read back through the tools", async () => {
     const opts = setup();
     await executeTodoProjectUpsert({ name: "Launch" }, context, opts);
+    await executeTodoLabelCreate({ names: ["work"] }, context, opts);
     const created = await executeTodoCreate(
       {
         project: "Launch",

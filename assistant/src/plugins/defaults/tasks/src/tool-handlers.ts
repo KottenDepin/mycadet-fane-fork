@@ -35,6 +35,7 @@ import { notifyTasksChanged } from "./notify.js";
 import { type DayPlanResult, planDay } from "./plan-day.js";
 import {
   completeTasks,
+  createLabels,
   createTasks,
   deleteTasks,
   getTaskDetail,
@@ -289,6 +290,14 @@ export const todoTimeboxSettingsInputSchema = z.object({
 });
 
 export const todoPlanDayInputSchema = z.object({});
+
+export const todoLabelCreateInputSchema = z.object({
+  names: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(10)
+    .describe('Label names to create, without the @ (e.g. ["waiting"]).'),
+});
 
 export const todoProjectUpsertInputSchema = z.object({
   id: optString.describe("Project id to change."),
@@ -744,6 +753,27 @@ export function executeTodoProjectUpsert(
       return `${created ? "Created" : "Updated"} project ${project.id} ${project.name}${project.archivedAt ? " (archived)" : ""} · board: ${project.boardMode}`;
     },
   );
+}
+
+export function executeTodoLabelCreate(
+  input: Record<string, unknown>,
+  _context: ToolContext,
+  opts: TodoStoreOptions = {},
+) {
+  return run("todo_label_create", todoLabelCreateInputSchema, input, (p) => {
+    const { created, existing } = createLabels(p.names, opts);
+    if (created.length) {
+      notifyTasksChanged({});
+    }
+    const parts = [];
+    if (created.length) {
+      parts.push(`Created ${created.map((n) => `@${n}`).join(", ")}`);
+    }
+    if (existing.length) {
+      parts.push(`already existed: ${existing.map((n) => `@${n}`).join(", ")}`);
+    }
+    return `${parts.join("; ")}. Add them to tasks with todo_update add_labels.`;
+  });
 }
 
 export function executeTodoPriorityScale(

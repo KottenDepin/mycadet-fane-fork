@@ -1087,4 +1087,27 @@ describe("no project", () => {
       expect(() => add(url)).toThrow(TodoInputError);
     }
   });
+  test("only the guardian creates labels on the fly", () => {
+    const opts = setup();
+    const guardian: TodoActor = { kind: "guardian", source: "ui" };
+    const { created } = createTasks(
+      { tasks: [{ title: "Errand", labels: ["errand"] }] },
+      guardian,
+      opts,
+    );
+    expect(() =>
+      updateTasks(
+        { ids: [created[0]!.id], addLabels: ["waiting"] },
+        assistant,
+        opts,
+      ),
+    ).toThrow(/No label named "waiting"/);
+    // An existing label is fine for the assistant.
+    updateTasks(
+      { ids: [created[0]!.id], addLabels: ["Errand"] },
+      assistant,
+      opts,
+    );
+    expect(getTaskDetail(created[0]!.id, opts).labels).toEqual(["errand"]);
+  });
 });

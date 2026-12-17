@@ -585,7 +585,74 @@ function labelIdsFor(ctx: Ctx, names: string[], create: boolean): string[] {
   return ids;
 }
 
-function addLabels(ctx: Ctx, taskId: string, names: string[]): void {
+/**
+ * Labels are part of how the guardian organizes their list, so the assistant
+ * may use existing labels but never invent one: a new label needs the
+ * guardian's approval (`todo_label_create`, risk medium).
+ */
+function assertLabelsExist(ctx: Ctx, names: string[]): void {
+  const all = ctx.db.select().from(todoLabels).all();
+  const known = new Set(all.map((l) => l.name.toLowerCase()));
+  const missing = [
+    ...new Set(
+      names
+        .map((n) => n.trim().replace(/^@/, ""))
+        .filter((n) => n && !known.has(n.toLowerCase())),
+    ),
+  ];
+  if (missing.length === 0) {
+    return;
+  }
+  const existing = all.length
+    ? all.map((l) => `@${l.name}`).join(", ")
+    : "none yet";
+  throw new TodoInputError(
+    `No label named ${missing.map((n) => `"${n}"`).join(", ")} (existing labels: ${existing}). New labels need the guardian's approval: ask them first; if they agree, create it with todo_label_create, or use an existing label or none. Nothing was changed.`,
+  );
+}
+
+/** Create labels (the guardian, or the assistant once they approved). */
+export function createLabels(
+  names: string[],
+  opts: TodoStoreOptions = {},
+): { created: string[]; existing: string[] } {
+  const ctx = ctxOf(opts);
+  return ctx.db.transaction(() => {
+    const before = new Set(
+      ctx.db
+        .select()
+        .from(todoLabels)
+        .all()
+        .map((l) => l.name.toLowerCase()),
+    );
+    const created: string[] = [];
+    const existing: string[] = [];
+    for (const raw of names) {
+      const name = raw.trim().replace(/^@/, "");
+      if (!name) {
+        continue;
+      }
+      if (before.has(name.toLowerCase())) {
+        existing.push(name);
+        continue;
+      }
+      labelIdsFor(ctx, [name], true);
+      before.add(name.toLowerCase());
+      created.push(name);
+    }
+    return { created, existing };
+  });
+}
+
+function addLabels(
+  ctx: Ctx,
+  taskId: string,
+  names: string[],
+  actor?: TodoActor,
+): void {
+  if (actor?.kind === "assistant") {
+    assertLabelsExist(ctx, names);
+  }
   for (const labelId of labelIdsFor(ctx, names, true)) {
     ctx.db
       .insert(todoTaskLabels)
@@ -1088,7 +1155,7 @@ export function createTasks(
       ctx.db.insert(todoTasks).values(row).run();
       allIds.push(row.id);
       if (t.labels?.length) {
-        addLabels(ctx, row.id, t.labels);
+        addLabels(ctx, row.id, t.labels, actor);
       }
       for (const link of t.links ?? []) {
         insertLink(
@@ -1349,7 +1416,7 @@ export function updateTasks(
         changed.push("someday");
       }
       if (input.addLabels?.length) {
-        addLabels(ctx, task.id, input.addLabels);
+        addLabels(ctx, task.id, input.addLabels, actor);
         changed.push("labels");
       }
       if (input.removeLabels?.length) {

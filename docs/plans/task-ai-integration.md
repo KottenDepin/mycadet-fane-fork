@@ -113,25 +113,29 @@ add the outline of my arguments from my profile for the meeting_.
   "Fane's notes" section of the card (keeps the guardian's text clean)?
 - Also accept `@Fane` in a subtask's title, or only in notes?
 
-## 3d. Ask before reorganizing (asked 2026-12-17)
+## 3d. Ask before adding structure (asked 2026-12-17)
 
-Seen on Fane: it created projects and set tasks to Waiting on its own. Both
-were sensible, but the guardian wants to approve structural changes first.
+Seen on Fane: it created projects and a label "waiting" on its own. Setting a
+task's status to Waiting is fine (corrected by the guardian the same day);
+inventing structure (projects, labels) without approval is not.
 
-- **Built (2026-12-17):** creating, renaming or archiving a project goes
-  through `todo_project_upsert`, now risk "medium": Cadet asks the guardian
-  to approve each call. `todo_create` no longer creates a missing project for
-  the assistant (`create_project` is only for the app); the error tells the
-  assistant to ask. The skill and the `todo_update` description say: change
-  a status or move a task to another project only when the guardian asked;
-  otherwise propose it and wait for a yes.
-- **Still a rule, not a lock:** status and project moves go through
-  `todo_update`, whose other changes (dates, notes) must stay prompt-free.
-  To enforce it, either a Cadet seam that rates a tool call by its input
-  (`todo_update` with `status` or `project` → medium; core tools already get
-  this in `permissions/checker.ts`), or **suggested changes**: the
-  assistant's unrequested changes land as proposals on the card ("Fane
-  suggests: Waiting on Brian · Accept / Dismiss") instead of being applied.
+**Built (2026-12-17):**
+
+- Labels: the store refuses a label that does not exist yet when the
+  assistant adds it (`todo_create labels`, `todo_update add_labels`); the
+  whole call is refused, nothing half-done, and the error lists the existing
+  labels. New labels go through `todo_label_create`, risk "medium": Cadet
+  asks the guardian to approve. The guardian still creates labels freely in
+  the app.
+- Projects: `todo_project_upsert` (create, rename, archive) is risk
+  "medium"; `todo_create` no longer creates a missing project for the
+  assistant (`create_project` stays for the app).
+- Status changes (todo, in progress, waiting) stay free.
+- The skill says: use the existing projects and labels freely, propose new
+  ones and wait for a yes.
+
+**Not covered yet:** the priority scale (`todo_priority_scale` can add or
+rename levels without approval). Same treatment if wanted.
 
 ## 4. Triage and planning help (the Inbox and the outline)
 
@@ -270,7 +274,7 @@ not invite anyone.
 | T4b   | Plan my day page (choose, then timebox), End your day mode, two-way sync. Step 1 built 2026-12-10: read-only proposal, `todo_plan_day` (see the design, §8b "T4b in steps")                                                                                                                                               | T4a           |
 | A4    | Proactive nudges through the heartbeat                                                                                                                                                                                                                                                                                    | A1, T4a       |
 | A5    | Ask Fane from a card: `@Fane …` in a task's notes is done later in the background and answered on the card (§3c)                                                                                                                                                                                                          | A1, heartbeat |
-| A6    | Ask before reorganizing: project changes need approval (built 12-17); status and project moves enforced or turned into suggested changes (§3d)                                                                                                                                                                            | A1            |
+| A6 ✅ | Ask before adding structure: new projects and labels need the guardian's approval (built 12-17, §3d)                                                                                                                                                                                                                      | A1            |
 
 A1 is small and immediately useful; it could come before the iPhone work.
 
