@@ -181,11 +181,17 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 @keyframes rise { from { transform: translateY(12px); opacity: 0; } }
 
 /* Sheets */
-.sheet-root { position: fixed; inset: 0; z-index: 40; display: flex; align-items: flex-end; }
+/* The root follows the visible part of the screen (--vv-top/--vv-h, set from
+   visualViewport in app.js): on iPhone the keyboard does not shrink the page,
+   so without this the bottom of a sheet stays behind the keyboard. */
+.sheet-root {
+  position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100%);
+  z-index: 40; display: flex; align-items: flex-end;
+}
 .scrim { position: absolute; inset: 0; background: rgba(17,46,44,.42); animation: fade .2s ease-out; }
 @keyframes fade { from { opacity: 0; } }
 .sheet {
-  position: relative; width: 100%; max-height: calc(100vh - var(--safe-top) - 24px); overflow: auto;
+  position: relative; width: 100%; max-height: calc(var(--vv-h, 100vh) - var(--safe-top) - 24px); overflow: auto;
   padding: 8px 16px calc(var(--safe-bottom) + 18px); border-radius: 20px 20px 0 0;
   background: var(--card); box-shadow: 0 -12px 40px rgba(17,46,44,.25); animation: slide .26s cubic-bezier(.2,.8,.2,1);
   overscroll-behavior: contain;

@@ -278,6 +278,29 @@ await settle(500);
 await p.tap('.task-body[data-id="t_shoes"]');
 await p.waitForSelector("#t-notes-view a", { timeout: 3000 });
 check("the edited note was saved", (await p.locator("#t-notes-view").textContent()).startsWith("Nouveau:"));
+
+// A long note with the keyboard up (the visible screen shrinks to ~500 px):
+// typing at the end keeps the end of the note above the keyboard.
+await p.tap("#t-notes-edit");
+await p.locator("#t-notes").fill(Array.from({ length: 40 }, (_, i) => `Ligne ${i + 1}`).join("\n"));
+await p.setViewportSize({ width: 390, height: 500 });
+await settle(300);
+await p.locator("#t-notes").press("End");
+await p.locator("#t-notes").press("Control+End");
+await p.keyboard.type(" fin");
+await settle(300);
+const fit = await p.evaluate(() => {
+  const vh = window.visualViewport.height;
+  const box = document.querySelector("#t-notes").getBoundingClientRect();
+  const sheet = document.querySelector(".sheet").getBoundingClientRect();
+  return { vh, boxBottom: box.bottom, sheetBottom: sheet.bottom, boxScrolls: document.querySelector("#t-notes").scrollHeight > document.querySelector("#t-notes").clientHeight + 4 };
+});
+await p.screenshot({ path: `${out}/notes-keyboard.png` });
+check("with the keyboard up the sheet ends above it", fit.sheetBottom <= fit.vh + 1);
+check("typing at the end of a long note keeps the end in view", fit.boxBottom <= fit.sheetBottom + 1);
+check("the notes box grows instead of scrolling inside the sheet", !fit.boxScrolls);
+await p.setViewportSize({ width: 390, height: 844 });
+await settle(200);
 await p.tap(".actions [data-action=close-sheet]");
 await settle(300);
 

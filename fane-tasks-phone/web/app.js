@@ -928,6 +928,36 @@ function toast(text, { undo } = {}) {
 }
 
 // ---------- sheets ----------
+// Track the visible part of the screen. On iPhone the on-screen keyboard
+// covers the page instead of shrinking it, so sheets size themselves from
+// these variables (see .sheet-root in app.css) to stay above the keyboard.
+function trackVisualViewport() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const root = document.documentElement.style;
+  const update = () => {
+    root.setProperty("--vv-h", `${Math.round(vv.height)}px`);
+    root.setProperty("--vv-top", `${Math.round(vv.offsetTop)}px`);
+    keepCaretInView();
+  };
+  vv.addEventListener("resize", update);
+  vv.addEventListener("scroll", update);
+  update();
+}
+
+/**
+ * When the caret sits at the end of a growing text box in a sheet (typing at
+ * the bottom of the notes), scroll the sheet so the end of the box is visible.
+ */
+function keepCaretInView() {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLTextAreaElement)) return;
+  const sheet = el.closest(".sheet");
+  if (!sheet || el.selectionEnd < el.value.length) return;
+  const gap = el.getBoundingClientRect().bottom - sheet.getBoundingClientRect().bottom + 24;
+  if (gap > 0) sheet.scrollTop += gap;
+}
+
 let sheetClose = null;
 function openSheet(html, onClose) {
   const root = $("#sheet");
@@ -1112,9 +1142,13 @@ async function openTask(taskId) {
   const notesView = sheet.querySelector("#t-notes-view");
   const notesBox = sheet.querySelector("#t-notes");
   const notesEdit = sheet.querySelector("#t-notes-edit");
+  // The box grows to its full text, so the sheet is the only thing that
+  // scrolls (a box that scrolls inside a scrolling sheet hides its end behind
+  // the keyboard), and typing at the end keeps the end in view.
   const growNotes = () => {
     notesBox.style.height = "auto";
-    notesBox.style.height = `${Math.min(notesBox.scrollHeight + 2, Math.round(window.innerHeight * 0.5))}px`;
+    notesBox.style.height = `${notesBox.scrollHeight + 2}px`;
+    keepCaretInView();
   };
   notesEdit.onclick = () => {
     notesView.hidden = notesEdit.hidden = true;
@@ -1123,6 +1157,7 @@ async function openTask(taskId) {
     notesBox.focus();
   };
   notesBox.oninput = growNotes;
+  notesBox.onfocus = () => setTimeout(keepCaretInView, 300);
   notesBox.onblur = () => {
     if (!notesBox.value.trim()) return;
     notesView.innerHTML = linkify(notesBox.value);
@@ -1429,6 +1464,7 @@ setInterval(() => {
 }, POLL_MS);
 
 // ---------- start ----------
+trackVisualViewport();
 readHash();
 loadCache().then(() => {
   render();
