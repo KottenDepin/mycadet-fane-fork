@@ -98,6 +98,10 @@ function linkTarget(link) {
   if (link.kind === "email" && link.provider === "apple_mail" && link.externalId) {
     return `message://%3C${encodeURIComponent(link.externalId.replace(/^<|>$/g, ""))}%3E`;
   }
+  // Trial: the same message in the Spark app, also found by its Message-ID.
+  if (link.kind === "email" && link.provider === "spark" && link.externalId) {
+    return `readdle-spark://openmessage?messageId=%3C${encodeURIComponent(link.externalId.replace(/^<|>$/g, ""))}%3E`;
+  }
   return null;
 }
 
@@ -107,7 +111,7 @@ function linksHtml(links) {
     .filter((x) => x.to)
     .map(
       ({ l, to }) =>
-        `<a class="chip link-chip" href="${esc(to)}" ${to.startsWith("message:") ? "" : 'target="_blank" rel="noopener noreferrer"'}>${icon(l.kind === "email" ? "mail" : "link")}<span>${esc(l.title && l.title !== "Source email" ? l.title : l.kind === "email" ? "Open in Mail" : shortUrl(to))}</span></a>`,
+        `<a class="chip link-chip" href="${esc(to)}" ${/^(message|readdle-spark):/.test(to) ? "" : 'target="_blank" rel="noopener noreferrer"'}>${icon(l.kind === "email" ? "mail" : "link")}<span>${esc(l.title && l.title !== "Source email" ? l.title : l.provider === "spark" ? "Open in Spark" : l.kind === "email" ? "Open in Mail" : shortUrl(to))}</span></a>`,
     );
   return items.length ? `<span class="label">Links</span><div class="chips links">${items.join("")}</div>` : "";
 }
