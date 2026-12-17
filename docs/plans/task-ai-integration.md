@@ -82,11 +82,12 @@ add the outline of my arguments from my profile for the meeting_.
    line not yet handled. It records a request on the task: the text of that
    line, who wrote it, when, status `pending`. The card shows a small
    "Asked Fane" badge so the guardian sees it was picked up.
-2. **Do it in the background.** The heartbeat (or a short-delay background
-   job) runs pending requests one by one, each in its own background
-   conversation that starts from the task: title, notes, links, project,
-   subtasks, and the request text. The assistant uses its usual tools and
-   memory (here: the guardian's profile and what it knows about the meeting).
+2. **Do it at the next check-in** (decided 2026-12-17: not right after
+   saving). The heartbeat runs pending requests one by one, each in its own
+   background conversation that starts from the task: title, notes, links,
+   project, subtasks, and the request text. The assistant uses its usual
+   tools and memory (here: the guardian's profile and what it knows about the
+   meeting).
 3. **Write the answer back on the card.** The result is appended under the
    request in the notes, marked as the assistant's ("**Fane, 17 Dec:** …"),
    and links it found are added to the task's links. The mention line becomes
@@ -108,7 +109,8 @@ add the outline of my arguments from my profile for the meeting_.
 
 **Open questions**
 
-- Run right away (a minute after saving) or at the next heartbeat?
+- ~~Run right away or at the next heartbeat?~~ Decided: at the next
+  check-in (heartbeat).
 - Answer in the notes (simple, visible everywhere) or in a separate
   "Fane's notes" section of the card (keeps the guardian's text clean)?
 - Also accept `@Fane` in a subtask's title, or only in notes?
@@ -130,7 +132,9 @@ inventing structure (projects, labels) without approval is not.
 - Projects: `todo_project_upsert` (create, rename, archive) is risk
   "medium"; `todo_create` no longer creates a missing project for the
   assistant (`create_project` stays for the app).
-- Status changes (todo, in progress, waiting) stay free.
+- Reorganizing with what exists stays free: status changes (including
+  waiting), moving a task to another existing project, applying existing
+  labels, reordering, nesting.
 - The skill says: use the existing projects and labels freely, propose new
   ones and wait for a yes.
 
