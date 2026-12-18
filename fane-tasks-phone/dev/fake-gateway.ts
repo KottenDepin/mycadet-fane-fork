@@ -324,6 +324,7 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
     if ("do_on" in set) task.doOn = (set.do_on as string | null) ?? null;
     if ("due_on" in set) task.dueOn = (set.due_on as string | null) ?? null;
     if ("someday" in set) task.someday = set.someday ? 1 : 0;
+    if (set.status === "todo" || set.status === "in_progress" || set.status === "waiting") task.status = set.status;
     if ("estimate_minutes" in set) task.estimateMinutes = (set.estimate_minutes as number | null) ?? null;
     if ("priority" in set) task.priorityLevelId = LEVELS.find((l) => l.key === set.priority)?.id ?? null;
     if (typeof set.project === "string") task.projectId = PROJECTS.find((p) => p.id === set.project || p.name === set.project)?.id ?? task.projectId;

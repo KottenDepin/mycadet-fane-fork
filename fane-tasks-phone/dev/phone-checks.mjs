@@ -118,8 +118,9 @@ await settle(800);
 check("menu closes after choosing", await p.locator("#sheet").isHidden());
 check("project board shows its tasks", (await p.locator(".page-title").textContent()) === "Dossier client" && (await p.getByText("Rappeler le fournisseur").count()) === 1);
 await p.tap('.task-body[data-id="t_call"]');
-await p.waitForSelector("#t-col");
-await p.tap('#t-col [data-col="in_progress"]');
+await p.waitForSelector("#t-status");
+check("a status board's card has a Status row and no repeated Column row", (await p.locator("#t-col").count()) === 0);
+await p.tap('#t-status [data-status="in_progress"]');
 await p.tap('#t-dur [data-min="60"]');
 await p.screenshot({ path: `${out}/11-card-board.png` });
 await p.tap(".actions [data-action=close-sheet]");
@@ -312,6 +313,28 @@ await p.setViewportSize({ width: 390, height: 844 });
 await settle(200);
 await p.tap(".actions [data-action=close-sheet]");
 await settle(300);
+
+// Status: every open row says it, To do included; the card always has a
+// Status row, wherever it was opened from.
+await p.tap("[data-view=today]");
+await settle(300);
+const statusRows = await p.evaluate(() =>
+  [...document.querySelectorAll(".task:not(.done)")].map((li) => li.querySelector(".status")?.textContent.trim() ?? null),
+);
+check("every open row shows its status", statusRows.length > 0 && statusRows.every((s) => s === "To do" || s === "Doing" || s === "Waiting"));
+check("a To do task shows To do", statusRows.includes("To do"));
+const todoId = await p.evaluate(() =>
+  [...document.querySelectorAll(".task:not(.done)")].find((li) => li.querySelector(".status")?.textContent.trim() === "To do")?.dataset.id,
+);
+await p.tap(`.task-body[data-id="${todoId}"]`);
+await p.waitForSelector("#t-status", { timeout: 3000 }).catch(() => {});
+check("the card opened from Today has a Status row showing To do", (await p.locator("#t-status [aria-pressed=true]").textContent().catch(() => "")) === "To do");
+await p.tap('#t-status [data-status="in_progress"]');
+await p.tap(".actions [data-action=close-sheet]");
+await settle(5500);
+check("a status change reaches Fane", (await tasks()).find((t) => t.id === todoId).status === "in_progress");
+check("the row then shows Doing", (await p.locator(`.task[data-id="${todoId}"] .status`).textContent()).trim() === "Doing");
+await p.screenshot({ path: `${out}/status-rows.png` });
 
 // Offline: Fane down, then the phone itself offline with a reload.
 console.log(results.join("\n")); results.length = 0;

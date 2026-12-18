@@ -47,6 +47,8 @@ const ICONS = {
   down: '<path d="m6 9 6 6 6-6"/>',
   columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/>',
   pause: '<circle cx="12" cy="12" r="10"/><path d="M10 15V9M14 15V9"/>',
+  circle: '<circle cx="12" cy="12" r="9"/>',
+  play: '<circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 const esc = (s) =>
@@ -470,6 +472,7 @@ function withEdits(task) {
       ...("due_on" in s ? { dueOn: s.due_on } : {}),
       ...("someday" in s ? { someday: s.someday ? 1 : 0 } : {}),
       ...("estimate_minutes" in s ? { estimateMinutes: s.estimate_minutes } : {}),
+      ...("status" in s ? { status: s.status } : {}),
     };
   }
   return t;
@@ -548,6 +551,10 @@ function projectOf(id) {
   return state.projects.find((p) => p.id === id);
 }
 
+/** The open statuses, as the guardian names them. */
+const STATUS_LABELS = { todo: "To do", in_progress: "Doing", waiting: "Waiting" };
+const STATUS_ICONS = { todo: "circle", in_progress: "play", waiting: "pause" };
+
 function rowHtml(item, opts = {}) {
   const t = withEdits(item.task);
   const done = isDone(t.id);
@@ -569,7 +576,11 @@ function rowHtml(item, opts = {}) {
   if (opts.showDo && t.doOn && !t.someday) meta.push(`<span>${icon("calendar")}${esc(relDay(t.doOn))}</span>`);
   if (opts.sticker) meta.unshift(`<span class="badge sticker" style="--c:${esc(opts.sticker.color)}">${esc(opts.sticker.name)}</span>`);
   else if (item.priority) meta.push(`<span class="badge" style="color:${esc(item.priority.color)}">${esc(item.priority.name)}</span>`);
-  if (t.status === "waiting" && !opts.sticker) meta.push(`<span>${icon("pause")}Waiting</span>`);
+  // Every open task shows its status, To do included, except on a board,
+  // where the column or the card's sticker already says it.
+  if (!opts.board && !done && STATUS_LABELS[t.status]) {
+    meta.push(`<span class="status st-${esc(t.status)}">${icon(STATUS_ICONS[t.status])}${STATUS_LABELS[t.status]}</span>`);
+  }
   if (t.estimateMinutes) meta.push(`<span>${icon("clock")}${minutes(t.estimateMinutes)}</span>`);
   if (item.recurring) meta.push(`<span>${icon("repeat")}</span>`);
   if (item.progress) meta.push(`<span>${icon("list")}${item.progress.done}/${item.progress.total}</span>`);
@@ -715,7 +726,7 @@ function boardHtml() {
   }
   const cols = boardLayout(board);
   const accent = (c) => (c.status === "done" ? "accent-sage" : c.status === "in_progress" ? "accent-coral" : c.status === "waiting" ? "accent-gold" : "");
-  const rows = (items, sticker) => items.map((i) => rowHtml(i, { hideProject: !!p, showDo: true, sticker })).join("");
+  const rows = (items, sticker) => items.map((i) => rowHtml(i, { hideProject: !!p, showDo: true, sticker, board: true })).join("");
   if (state.board.group === "priority") return html + priorityBoardHtml(cols, rows);
   html += `<div class="board">${cols
     .map((c) => {
@@ -1076,9 +1087,15 @@ async function openTask(taskId) {
     projectId: base.projectId,
     priority: summary.priority?.inherited ? null : (summary.priority?.key ?? null),
     column: columnOf(taskId),
+    status: base.status,
   };
   const board = state.boards[boardKey()];
-  const columns = draft.column && board ? board.columns : [];
+  // The status always shows (Status row). A board's columns only add a row
+  // of their own when they are custom columns; status or priority columns
+  // would repeat the Status or Priority rows.
+  const customColumns = board?.columns.some((c) => c.key !== c.status && !String(c.key).startsWith("priority:"));
+  const columns = draft.column && board && customColumns ? board.columns : [];
+  const statusOpen = !!STATUS_LABELS[draft.status];
   const initial = { ...draft };
   const project = summary.project ?? projectOf(base.projectId);
   const sheet = openSheet(
@@ -1087,6 +1104,9 @@ async function openTask(taskId) {
       ${summary.parentTitle ? `<div class="crumbs">↳ ${esc(summary.parentTitle)}</div>` : ""}</div>
       <button class="close-btn" type="button" data-action="close-sheet" aria-label="Close">${icon("x")}</button></div>
     <textarea class="input title-input" id="t-title" rows="1" enterkeyhint="done" aria-label="Title">${esc(draft.title)}</textarea>
+    ${statusOpen ? `<div class="field"><span class="label">Status</span><div class="chips" id="t-status">
+      ${Object.entries(STATUS_LABELS).map(([key, label]) => `<button type="button" class="chip" data-status="${key}" aria-pressed="${key === draft.status}">${label}</button>`).join("")}
+    </div></div>` : ""}
     ${columns.length ? `<div class="field"><span class="label">Column</span><div class="chips" id="t-col">
       ${columns.map((c) => `<button type="button" class="chip" data-col="${esc(c.key)}" aria-pressed="${c.key === draft.column}">${esc(c.name)}</button>`).join("")}
     </div></div>` : ""}
@@ -1127,6 +1147,14 @@ async function openTask(taskId) {
       if (draft.someday !== initial.someday) set.someday = draft.someday;
       if (draft.projectId !== initial.projectId) set.project = draft.projectId;
       if (draft.priority !== initial.priority) set.priority = draft.priority;
+      // On a status board the status is the card's column: move it there (it
+      // shows in its new column at once). Elsewhere it is a plain edit. A
+      // custom column change decides the status itself.
+      const onStatusBoard = !!initial.column && board && !customColumns;
+      if (draft.status !== initial.status && draft.column === initial.column) {
+        if (onStatusBoard) draft.column = draft.status;
+        else set.status = draft.status;
+      }
       const est = duration.get();
       if (est !== (base.estimateMinutes ?? null)) set.estimate_minutes = est;
       let changed = false;
@@ -1136,7 +1164,7 @@ async function openTask(taskId) {
       }
       if (draft.column !== initial.column) {
         await enqueue({ kind: "move", taskId, column: draft.column, label: draft.title });
-        const target = columns.find((c) => c.key === draft.column);
+        const target = (board?.columns ?? []).find((c) => c.key === draft.column);
         state.marks.set(taskId, target?.status === "done" ? "done" : "open");
         changed = true;
       }
@@ -1174,6 +1202,15 @@ async function openTask(taskId) {
     notesView.hidden = notesEdit.hidden = false;
     notesBox.hidden = true;
   };
+  const statusChips = sheet.querySelector("#t-status");
+  if (statusChips) {
+    statusChips.onclick = (e) => {
+      const b = e.target.closest("[data-status]");
+      if (!b) return;
+      draft.status = b.dataset.status;
+      statusChips.querySelectorAll("[data-status]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    };
+  }
   const colChips = sheet.querySelector("#t-col");
   if (colChips) {
     colChips.onclick = (e) => {

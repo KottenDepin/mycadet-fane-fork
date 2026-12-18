@@ -319,7 +319,8 @@ export function TaskDetailPanel({
     !!task.dueOn || missing.has("deadline"),
     !!task.estimateMinutes || missing.has("duration"),
     !detail.project.isInbox || missing.has("project"),
-    task.status !== "todo",
+    // The status always shows, To do included (asked 2026-12-18).
+    true,
     !!repeatActive || customRule !== null,
     !!task.someday,
   ];
@@ -668,7 +669,7 @@ export function TaskDetailPanel({
             )}
           </PropertyChip>
         ) : null}
-        {show(task.status !== "todo") ? (
+        {show(true) ? (
           <PropertyChip
             icon={
               task.status === "cancelled" ? (

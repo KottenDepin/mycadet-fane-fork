@@ -325,3 +325,8 @@ body.dragging { overflow: hidden; }
 a.link-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; text-decoration: none; color: inherit; }
 a.link-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.link-chip svg { flex: none; width: 16px; height: 16px; }
+
+/* Status label on list rows: always shown for open tasks (To do included). */
+.status { font-weight: 600; }
+.status.st-in_progress { color: var(--coral); }
+.status.st-waiting { color: var(--gold); }
