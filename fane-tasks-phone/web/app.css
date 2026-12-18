@@ -38,6 +38,7 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
   background: var(--ink); color: var(--paper);
 }
 .brand { display: flex; align-items: center; gap: 9px; }
+.brand-version { font-size: 12px; opacity: .6; align-self: flex-end; padding-bottom: 2px; }
 .brand-icon {
   display: grid; width: 30px; height: 30px; place-items: center; border-radius: 9px;
   background: var(--side2); color: var(--gold);

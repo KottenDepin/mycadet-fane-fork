@@ -213,7 +213,9 @@ class HttpError extends Error {
   }
 }
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
-const APP_VERSION = "17";
+// Shown at the top of the app; the same number as the cache name in sw.js
+// (server.test.ts checks they match). Raise both with every phone change.
+const APP_VERSION = "23";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -507,7 +509,7 @@ function renderTop() {
   }
   if (state.syncing && !state.online) cls = "offline busy";
   $("#top").innerHTML = `
-    <div class="brand"><span class="brand-icon">${icon("check")}</span><span class="brand-name">Fane Tasks</span></div>
+    <div class="brand"><span class="brand-icon">${icon("check")}</span><span class="brand-name">Fane Tasks</span><span class="brand-version">v${APP_VERSION}</span></div>
     <button class="sync ${cls}" data-action="sync" type="button" aria-label="Sync now: ${esc(text)}"><span class="dot"></span>${esc(text)}</button>`;
 
   const banner = $("#banner");

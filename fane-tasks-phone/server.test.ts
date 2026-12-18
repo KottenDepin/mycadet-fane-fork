@@ -334,4 +334,14 @@ describe("static files", () => {
   });
 });
 
+test("the version shown in the app is the one in the cache name", async () => {
+  const web = new URL("./web/", import.meta.url);
+  const app = await Bun.file(new URL("app.js", web)).text();
+  const sw = await Bun.file(new URL("sw.js", web)).text();
+  const shown = /const APP_VERSION = "(\d+)";/.exec(app)?.[1];
+  const cached = /fane-tasks-phone-v(\d+)/.exec(sw)?.[1];
+  expect(shown).toBeDefined();
+  expect(shown).toBe(cached);
+});
+
 afterEach(() => {});
