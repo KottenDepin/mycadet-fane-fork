@@ -215,7 +215,7 @@ class HttpError extends Error {
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
 // Shown at the top of the app; the same number as the cache name in sw.js
 // (server.test.ts checks they match). Raise both with every phone change.
-const APP_VERSION = "24";
+const APP_VERSION = "25";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,

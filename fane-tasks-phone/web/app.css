@@ -223,7 +223,7 @@ textarea.notes { min-height: 96px; resize: vertical; line-height: 1.45; }
 .chip.prio[aria-pressed="true"] { border-color: var(--c); background: var(--c); color: #fff; }
 /* The chosen status on the task sheet: the same colours as on the list rows. */
 #t-status .chip[data-status="in_progress"][aria-pressed="true"] { border-color: var(--coral); background: var(--coral); color: #fff; }
-#t-status .chip[data-status="waiting"][aria-pressed="true"] { border-color: var(--gold); background: var(--gold); color: var(--ink); }
+#t-status .chip[data-status="waiting"][aria-pressed="true"] { border-color: var(--gold); background: var(--gold); color: #fff; }
 .btn {
   display: inline-flex; min-height: 46px; align-items: center; justify-content: center; gap: 7px; padding: 10px 16px;
   border-radius: 11px; background: var(--coral); color: #fff; font-weight: 750; transition: transform .12s, background .12s;
