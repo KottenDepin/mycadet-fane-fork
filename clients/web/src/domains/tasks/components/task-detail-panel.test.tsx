@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
 
 import { TaskDetailPanel } from "@/domains/tasks/components/task-detail-panel";
+import { useTaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import { makeTask } from "@/domains/tasks/tasks-test-fixtures";
 
-import type { TaskMutations } from "@/domains/tasks/hooks/use-tasks";
 import type { Project, TaskDetail, TaskRow } from "@/domains/tasks/types";
 
 afterEach(cleanup);
@@ -20,12 +21,6 @@ const project: Project = {
   sortKey: "a",
   columns: [],
 };
-
-// The panel only calls `.mutate` on what the user clicks; nothing is clicked.
-const mutations = new Proxy(
-  {},
-  { get: () => ({ mutate() {}, mutateAsync: async () => {} }) },
-) as unknown as TaskMutations;
 
 function detailOf(task: TaskRow): TaskDetail {
   return {
@@ -44,8 +39,10 @@ function detailOf(task: TaskRow): TaskDetail {
   };
 }
 
-function renderCard(task: TaskRow) {
-  render(
+/** The real mutations; nothing is clicked, so nothing is sent. */
+function Card({ task }: { task: TaskRow }) {
+  const mutations = useTaskMutations("assistant-test");
+  return (
     <TaskDetailPanel
       detail={detailOf(task)}
       isLoading={false}
@@ -54,7 +51,15 @@ function renderCard(task: TaskRow) {
       onClose={() => {}}
       onSelectTask={() => {}}
       onOpenConversation={() => {}}
-    />,
+    />
+  );
+}
+
+function renderCard(task: TaskRow) {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Card task={task} />
+    </QueryClientProvider>,
   );
 }
 
