@@ -177,6 +177,15 @@ function LinkLine({
 const MISSING_FIELD_CLASS =
   "rounded-[var(--app-radius-sm,6px)] outline-dashed outline-1 outline-offset-4 outline-[#F5A524]";
 
+/**
+ * Colour of the status button on the card: Doing coral, Waiting gold (the
+ * phone app's colours); To do and the closed statuses keep the plain look.
+ */
+const STATUS_COLORS: Partial<Record<string, string>> = {
+  in_progress: "#D86445",
+  waiting: "#C9951F",
+};
+
 const STATUS_KEYS = {
   todo: "status.todo",
   in_progress: "status.inProgress",
@@ -680,6 +689,7 @@ export function TaskDetailPanel({
             }
             text={t(STATUS_KEYS[task.status])}
             label={`${t("detail.status")}: ${t(STATUS_KEYS[task.status])}`}
+            color={STATUS_COLORS[task.status]}
             contentClassName="w-44 p-1"
           >
             {(close) => (

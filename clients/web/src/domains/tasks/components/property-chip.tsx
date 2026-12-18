@@ -13,6 +13,7 @@ interface PropertyChipProps {
   empty?: boolean;
   /** Still needed to leave the Inbox: dashed amber outline. */
   missing?: boolean;
+  /** Text and outline colour, e.g. the status colour. */
   color?: string | null;
   /** The editor shown in the popover; `close` hides it. */
   children: (close: () => void) => ReactNode;
@@ -50,7 +51,7 @@ export function PropertyChip({
               : "border-[var(--border-subtle)] bg-[var(--tag-bg-neutral)] text-[var(--content-secondary)]",
             missing && "border-dashed border-[#F5A524]",
           )}
-          style={color ? { color } : undefined}
+          style={color ? { color, borderColor: color } : undefined}
         >
           <span aria-hidden className="inline-flex shrink-0">
             {icon}

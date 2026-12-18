@@ -56,7 +56,7 @@ function Card({ task }: { task: TaskRow }) {
 }
 
 function renderCard(task: TaskRow) {
-  render(
+  return render(
     <QueryClientProvider client={new QueryClient()}>
       <Card task={task} />
     </QueryClientProvider>,
@@ -71,5 +71,26 @@ describe("task card status", () => {
   ] as const)("a %s task always shows its status (%s)", (status, label) => {
     renderCard(makeTask({ title: "McKinsey follow-up", status }));
     expect(screen.getByLabelText(`Status: ${label}`)).toBeTruthy();
+  });
+
+  test("Doing and Waiting have their own colour, To do has none", () => {
+    const colorOf = (
+      status: "todo" | "in_progress" | "waiting",
+      label: string,
+    ) => {
+      const { unmount } = renderCard(
+        makeTask({ title: "McKinsey follow-up", status }),
+      );
+      const color = screen.getByLabelText(`Status: ${label}`).style.color;
+      unmount();
+      return color;
+    };
+    const todo = colorOf("todo", "To do");
+    const doing = colorOf("in_progress", "Doing");
+    const waiting = colorOf("waiting", "Waiting");
+    expect(todo).toBe("");
+    expect(doing).not.toBe("");
+    expect(waiting).not.toBe("");
+    expect(doing).not.toBe(waiting);
   });
 });
