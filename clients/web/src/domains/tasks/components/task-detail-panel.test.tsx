@@ -56,12 +56,24 @@ function Card({ task }: { task: TaskRow }) {
 }
 
 function renderCard(task: TaskRow) {
-  render(
+  return render(
     <QueryClientProvider client={new QueryClient()}>
       <Card task={task} />
     </QueryClientProvider>,
   );
 }
+
+describe("task card number", () => {
+  test("the card shows its number, and nothing when it has none", () => {
+    const first = renderCard(
+      makeTask({ title: "McKinsey follow-up", number: 142 }),
+    );
+    expect(screen.getByText("#142")).toBeTruthy();
+    first.unmount();
+    renderCard(makeTask({ title: "McKinsey follow-up" }));
+    expect(document.querySelector("[data-card-number]")).toBeNull();
+  });
+});
 
 describe("task card status", () => {
   test.each([

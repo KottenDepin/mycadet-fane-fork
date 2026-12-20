@@ -647,17 +647,20 @@ export function listView(
       if (!q) {
         throw new TodoInputError('view "search" needs a query.');
       }
+      // "#142" finds that card, whatever its status.
+      const cardNumber = /^#(\d{1,9})$/.exec(q)?.[1];
       const items = applyFilters(
         s,
-        s.tasks.filter(
-          (t) =>
-            (params.includeDone || isOpenStatus(t.status)) &&
-            keepDepth(t) &&
-            (t.title.toLowerCase().includes(q) ||
-              (t.notes ?? "").toLowerCase().includes(q) ||
-              (t.seriesId ? (s.series.get(t.seriesId)?.notes ?? "") : "")
-                .toLowerCase()
-                .includes(q)),
+        s.tasks.filter((t) =>
+          cardNumber
+            ? t.number === Number(cardNumber)
+            : (params.includeDone || isOpenStatus(t.status)) &&
+              keepDepth(t) &&
+              (t.title.toLowerCase().includes(q) ||
+                (t.notes ?? "").toLowerCase().includes(q) ||
+                (t.seriesId ? (s.series.get(t.seriesId)?.notes ?? "") : "")
+                  .toLowerCase()
+                  .includes(q)),
         ),
         params,
       ).sort(byPriorityThenOrder(s));

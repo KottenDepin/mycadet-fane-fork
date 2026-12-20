@@ -8,7 +8,9 @@ export type TodoSettingKey =
   | "seeded"
   | "awareness"
   /** Set once the guardian saved their calendar choice (T4a). */
-  | "calendars_configured";
+  | "calendars_configured"
+  /** The number the next new task gets (kept by the store's trigger). */
+  | "next_task_number";
 
 export function readSetting(db: TasksDb, key: TodoSettingKey): string | null {
   const row = db

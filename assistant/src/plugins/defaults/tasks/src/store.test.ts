@@ -10,9 +10,11 @@ import {
   convertTaskToProject,
   createTasks,
   deleteTasks,
+  getTask,
   getTaskDetail,
   listPriorityLevels,
   moveTasks,
+  resolveTaskRef,
   restoreTask,
   setPriorityScale,
   updateTasks,
@@ -1087,6 +1089,47 @@ describe("no project", () => {
       expect(() => add(url)).toThrow(TodoInputError);
     }
   });
+  test("card numbers: one per task, never reused, usable as a reference", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      {
+        tasks: [
+          { title: "First" },
+          { title: "Water plants", recurrence: "FREQ=DAILY" },
+          { title: "Third" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    expect(created.map((t) => getTask(t.id, opts).number)).toEqual([1, 2, 3]);
+    expect(resolveTaskRef("#2", opts)).toBe(created[1]!.id);
+    expect(resolveTaskRef(" 3 ", opts)).toBe(created[2]!.id);
+    expect(resolveTaskRef(created[0]!.id, opts)).toBe(created[0]!.id);
+    expect(() => resolveTaskRef("#99", opts)).toThrow(
+      /No card with number #99/,
+    );
+
+    // The next time of a repeating task is a new card with its own number.
+    const next = completeTasks(
+      { ids: ["#2"].map((r) => resolveTaskRef(r, opts)) },
+      assistant,
+      opts,
+    ).createdInstances[0]!;
+    expect(getTask(next.id, opts).number).toBe(4);
+
+    // A deleted card keeps its number: it is not given to the next task.
+    deleteTasks({ ids: [next.id] }, assistant, opts);
+    expect(() => resolveTaskRef("#4", opts)).toThrow();
+    const later = createTasks({ tasks: [{ title: "Later" }] }, assistant, opts);
+    expect(getTask(later.created[0]!.id, opts).number).toBe(5);
+
+    const found = listView({ view: "search", query: "#3" }, opts);
+    expect(
+      found.groups.flatMap((g) => g.items).map((i) => i.task.title),
+    ).toEqual(["Third"]);
+  });
+
   test("only the guardian creates labels on the fly", () => {
     const opts = setup();
     const guardian: TodoActor = { kind: "guardian", source: "ui" };

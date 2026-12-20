@@ -328,6 +328,7 @@ const todoId = await p.evaluate(() =>
 );
 await p.tap(`.task-body[data-id="${todoId}"]`);
 await p.waitForSelector("#t-status", { timeout: 3000 }).catch(() => {});
+check("the card shows its number next to the project", /^#\d+$/.test((await p.locator(".sheet-head .card-no").textContent().catch(() => "")) ?? ""));
 check("the card opened from Today has a Status row showing To do", (await p.locator("#t-status [aria-pressed=true]").textContent().catch(() => "")) === "To do");
 await p.tap('#t-status [data-status="in_progress"]');
 await p.tap(".actions [data-action=close-sheet]");

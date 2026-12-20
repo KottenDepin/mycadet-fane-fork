@@ -14,6 +14,8 @@ export interface TaskRow {
   parentId: string | null;
   title: string;
   notes: string | null;
+  /** The card number shown as #142; absent from an older assistant. */
+  number?: number | null;
   status: TaskStatus;
   boardColumnId: string | null;
   priorityLevelId: string | null;

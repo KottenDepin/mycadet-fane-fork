@@ -738,6 +738,33 @@ export function getTask(id: string, opts: TodoStoreOptions = {}): TaskRow {
   return taskRow(ctxOf(opts), id);
 }
 
+/** "#142" or "142": a card number, as the guardian says or types it. */
+const CARD_NUMBER = /^#?(\d{1,9})$/;
+
+/**
+ * The task id behind a reference: a card number ("#142", "142") becomes
+ * its task's id; anything else is taken as an id and returned unchanged.
+ */
+export function resolveTaskRef(
+  ref: string,
+  opts: TodoStoreOptions = {},
+): string {
+  const match = CARD_NUMBER.exec(ref.trim());
+  if (!match) {
+    return ref;
+  }
+  const number = Number(match[1]);
+  const row = ctxOf(opts)
+    .db.select({ id: todoTasks.id })
+    .from(todoTasks)
+    .where(and(eq(todoTasks.number, number), isNull(todoTasks.deletedAt)))
+    .get();
+  if (!row) {
+    throw new TodoNotFoundError(`No card with number #${number}.`);
+  }
+  return row.id;
+}
+
 function childrenOf(ctx: Ctx, parentId: string): TaskRow[] {
   return ctx.db
     .select()
@@ -1124,6 +1151,7 @@ export function createTasks(
       }
       const row: TaskRow = {
         id: newTodoId("tsk", ctx.clock.now),
+        number: null, // given by the store on insert
         projectId,
         parentId: parent,
         title,
@@ -1635,6 +1663,7 @@ function rollSeries(
   const row: TaskRow = {
     ...task,
     id: newTodoId("tsk", ctx.clock.now),
+    number: null, // a new card: its own number
     notes: null,
     status: "todo",
     boardColumnId: null,
@@ -1664,6 +1693,7 @@ function rollSeries(
       const copy: TaskRow = {
         ...child,
         id: newTodoId("tsk", ctx.clock.now),
+        number: null,
         parentId: toParent,
         notes: null,
         status: "todo",
@@ -2531,6 +2561,7 @@ export function convertProjectToTask(
     }
     const parent: TaskRow = {
       id: newTodoId("tsk", ctx.clock.now),
+      number: null,
       projectId: target.id,
       parentId: null,
       title: project.name,

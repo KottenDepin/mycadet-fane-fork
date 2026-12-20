@@ -1,7 +1,7 @@
 /**
  * Compact text rendering of tasks for tool results. One task per line:
  *
- *   [ ] tsk_01J… Title · Project · ASAP · do Tue 3 Dec · due Fri 6 Dec 17:00 · ~30m · ↻ every week · 2/5 · @errand
+ *   [ ] tsk_01J… #142 Title · Project · ASAP · do Tue 3 Dec · due Fri 6 Dec 17:00 · ~30m · ↻ every week · 2/5 · @errand
  *
  * Dates are always absolute so the model can confirm them to the guardian.
  */
@@ -19,6 +19,11 @@ const STATUS_MARK: Record<string, string> = {
   done: "[x]",
   cancelled: "[-]",
 };
+
+/** "#142 ", the number the guardian sees on the card (and may quote). */
+function cardNumber(t: TaskRow): string {
+  return t.number === null ? "" : `#${t.number} `;
+}
 
 function shortDate(date: string, today: string): string {
   return formatShortDate(date, dateParts(today).year);
@@ -42,7 +47,9 @@ export function formatSummaryLine(
   if (item.isPreview) {
     return `( ) next: ${t.title} · ${shortDate(item.previewOn!, today)} · ↻ ${item.recurring} (preview of ${t.id}; not a separate task)`;
   }
-  const parts = [`${STATUS_MARK[t.status] ?? "[?]"} ${t.id} ${t.title}`];
+  const parts = [
+    `${STATUS_MARK[t.status] ?? "[?]"} ${t.id} ${cardNumber(t)}${t.title}`,
+  ];
   if (opts.showProject !== false) {
     // The hidden container of unfiled tasks is "no project", not a project.
     parts.push(item.project.isInbox ? "no project" : item.project.name);
@@ -130,7 +137,7 @@ export function formatDetail(
   timeZone: string,
 ): string {
   const t = detail.task;
-  const lines = [`${STATUS_MARK[t.status]} ${t.id} ${t.title}`];
+  const lines = [`${STATUS_MARK[t.status]} ${t.id} ${cardNumber(t)}${t.title}`];
   const path = [
     detail.project.isInbox ? "No project" : detail.project.name,
     ...detail.parentChain.map((p) => p.title),

@@ -45,6 +45,7 @@ import {
   listTaskEvents,
   moveTasks,
   type NewTaskInput,
+  resolveTaskRef,
   setPriorityScale,
   updateTasks,
   upsertProject,
@@ -67,6 +68,7 @@ export const TASKS_PLUGIN_NAME = "default-tasks";
 // ─── Schemas ──────────────────────────────────────────────────────────────
 
 const optString = nullAsOmitted(z.string());
+/** Task ids (tsk_…); a card number ("#142") is accepted in their place. */
 const idList = (max: number) => z.array(z.string()).min(1).max(max);
 
 const linkSchema = z.object({
@@ -190,7 +192,7 @@ export const todoListInputSchema = z.object({
 });
 
 export const todoGetInputSchema = z.object({
-  id: z.string().describe("Task id (tsk_…)."),
+  id: z.string().describe("Task id (tsk_…) or card number (#142)."),
   history_limit: nullAsOmitted(z.number().int().min(0).max(50)).describe(
     "How many history events to include (default 5).",
   ),
@@ -441,6 +443,11 @@ function toNewTask(t: NewTaskShape): NewTaskInput {
   };
 }
 
+/** Ids for a tool's `ids`: card numbers ("#142") become task ids. */
+function taskRefs(ids: string[], opts: TodoStoreOptions): string[] {
+  return ids.map((id) => resolveTaskRef(id, opts));
+}
+
 function lines(ids: string[], opts: TodoStoreOptions): string {
   const { today, timeZone } = todayOf(opts);
   return summariesFor(ids, opts)
@@ -461,7 +468,9 @@ export function executeTodoCreate(
       ({ allIds } = createTasks(
         {
           tasks: p.tasks.map(toNewTask),
-          parentId: p.parent_id,
+          parentId: p.parent_id
+            ? resolveTaskRef(p.parent_id, opts)
+            : p.parent_id,
           project: p.project,
         },
         actorOf(context),
@@ -527,11 +536,12 @@ export function executeTodoGet(
     input,
     (p) => {
       const { today, timeZone } = todayOf(opts);
-      const detail = getTaskDetail(p.id, opts);
+      const id = resolveTaskRef(p.id, opts);
+      const detail = getTaskDetail(id, opts);
       let text = formatDetail(detail, today, timeZone);
       const limit = p.history_limit ?? 5;
       if (limit > 0) {
-        const events = listTaskEvents(p.id, limit, opts);
+        const events = listTaskEvents(id, limit, opts);
         if (events.length) {
           text += `\nHistory:\n${events
             .map(
@@ -556,7 +566,7 @@ export function executeTodoUpdate(
     const s = p.set ?? {};
     const { updated, messages } = updateTasks(
       {
-        ids: p.ids,
+        ids: taskRefs(p.ids, opts),
         set: {
           title: s.title,
           notes: s.notes,
@@ -601,7 +611,7 @@ export function executeTodoComplete(
 ) {
   return run("todo_complete", todoCompleteInputSchema, input, (p) => {
     const result = completeTasks(
-      { ids: p.ids, action: p.action, cascade: p.cascade },
+      { ids: taskRefs(p.ids, opts), action: p.action, cascade: p.cascade },
       actorOf(context),
       opts,
     );
@@ -637,12 +647,12 @@ export function executeTodoMove(
   return run("todo_move", todoMoveInputSchema, input, (p) => {
     const { moved, completed } = moveTasks(
       {
-        ids: p.ids,
-        parentId: p.parent_id,
+        ids: taskRefs(p.ids, opts),
+        parentId: p.parent_id ? resolveTaskRef(p.parent_id, opts) : p.parent_id,
         project: p.project,
         column: p.column,
-        beforeId: p.before_id,
-        afterId: p.after_id,
+        beforeId: p.before_id && resolveTaskRef(p.before_id, opts),
+        afterId: p.after_id && resolveTaskRef(p.after_id, opts),
       },
       actorOf(context),
       opts,
@@ -679,12 +689,13 @@ export function executeTodoDelete(
   opts: TodoStoreOptions = {},
 ) {
   return run("todo_delete", todoDeleteInputSchema, input, (p) => {
+    const ids = taskRefs(p.ids, opts);
     const { deleted } = deleteTasks(
-      { ids: p.ids, cascade: p.cascade },
+      { ids, cascade: p.cascade },
       actorOf(context),
       opts,
     );
-    notifyTasksChanged({ taskIds: p.ids });
+    notifyTasksChanged({ taskIds: ids });
     return `Deleted ${deleted} task(s). They can be restored from the Tasks view for 30 days.`;
   });
 }
@@ -858,7 +869,10 @@ export function executeTodoTimeboxSettings(
           throw new TodoNotFoundError(`No project "${p.project}".`);
         }
         const r = resolveTimebox(
-          { projectId, taskId: p.task_id ?? undefined },
+          {
+            projectId,
+            taskId: p.task_id ? resolveTaskRef(p.task_id, opts) : undefined,
+          },
           opts,
         );
         return [

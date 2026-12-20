@@ -106,6 +106,32 @@ describe("task store upgrades", () => {
     ).toContain("Idea: newsletter");
   });
 
+  test("an older store gets card numbers in creation order, then counts on", () => {
+    const dir = v1Store();
+    openTasksStore(dir);
+    closeTasksStore();
+    const sqlite = new Database(join(dir, TASKS_DB_FILENAME));
+    const rows = sqlite
+      .query<
+        { number: number },
+        []
+      >("SELECT number FROM todo_tasks ORDER BY created_at, id")
+      .all();
+    expect(rows.map((r) => r.number)).toEqual(rows.map((_, i) => i + 1));
+    sqlite.exec(
+      `INSERT INTO todo_tasks (id, project_id, title, sort_key, created_at, updated_at)
+       SELECT 'tsk_new', project_id, 'New', 'zz', 1, 1 FROM todo_tasks LIMIT 1`,
+    );
+    const added = sqlite
+      .query<
+        { number: number },
+        []
+      >("SELECT number FROM todo_tasks WHERE id = 'tsk_new'")
+      .get()!;
+    sqlite.close();
+    expect(added.number).toBe(rows.length + 1);
+  });
+
   test("reopening a current store changes nothing and makes no pre-upgrade copy", () => {
     const dir = v1Store();
     openTasksStore(dir);

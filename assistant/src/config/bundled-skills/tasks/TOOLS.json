@@ -224,7 +224,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Task id (tsk_…)."
+            "description": "Task id (tsk_…) or card number (#142)."
           },
           "history_limit": {
             "description": "How many history events to include (default 5).",

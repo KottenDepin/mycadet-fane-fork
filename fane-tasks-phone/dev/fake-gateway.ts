@@ -8,6 +8,7 @@
 
 export interface FakeTask {
   id: string;
+  number?: number;
   title: string;
   notes: string | null;
   projectId: string;
@@ -50,7 +51,7 @@ export function seedTasks(): FakeTask[] {
   const t = (o: Partial<FakeTask>): FakeTask => {
     n += 1;
     return {
-      id: `tsk_${n}`, title: `Task ${n}`, notes: null, projectId: "prj_home", parentId: null,
+      id: `tsk_${n}`, number: 140 + n, title: `Task ${n}`, notes: null, projectId: "prj_home", parentId: null,
       status: "todo", priorityLevelId: null, doOn: null, dueOn: null, someday: 0,
       estimateMinutes: null, seriesId: null, completedAt: null, createdAt: 0, updatedAt: 0,
       sortKey: `k${String(n).padStart(3, "0")}`, ...o,

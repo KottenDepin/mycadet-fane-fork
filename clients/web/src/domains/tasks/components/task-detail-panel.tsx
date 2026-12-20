@@ -409,7 +409,9 @@ export function TaskDetailPanel({
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           {/* Where it lives: project › parent tasks. */}
-          {detail.parentChain.length || !detail.project.isInbox ? (
+          {detail.parentChain.length ||
+          !detail.project.isInbox ||
+          task.number != null ? (
             <div className="flex flex-wrap items-center gap-1 text-body-small-default text-[var(--content-tertiary)]">
               {!detail.project.isInbox ? (
                 <span className="inline-flex items-center gap-1.5">
@@ -439,6 +441,15 @@ export function TaskDetailPanel({
                   </Button>
                 </span>
               ))}
+              {/* The card number, to quote when talking to the assistant. */}
+              {task.number != null ? (
+                <span
+                  data-card-number
+                  className="ml-auto select-all tabular-nums opacity-70"
+                >
+                  #{task.number}
+                </span>
+              ) : null}
             </div>
           ) : null}
           <Textarea

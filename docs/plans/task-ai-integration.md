@@ -279,6 +279,7 @@ not invite anyone.
 | A4    | Proactive nudges through the heartbeat                                                                                                                                                                                                                                                                                    | A1, T4a       |
 | A5    | Ask Fane from a card: `@Fane …` in a task's notes is done later in the background and answered on the card (§3c)                                                                                                                                                                                                          | A1, heartbeat |
 | A6 ✅ | Ask before adding structure: new projects and labels need the guardian's approval (built 12-17, §3d)                                                                                                                                                                                                                      | A1            |
+| A7 ✅ | Card numbers: every task has a short number (#142) shown on its card (Mac and phone) and in tool results; the tools take it in place of a task id; store v3 (built 12-20)                                                                                                                                                 | A1            |
 
 A1 is small and immediately useful; it could come before the iPhone work.
 

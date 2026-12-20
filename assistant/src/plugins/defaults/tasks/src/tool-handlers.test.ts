@@ -183,6 +183,11 @@ describe("todo_* tools", () => {
 
     const detail = await executeTodoGet({ id: shipId }, context, opts);
     expect(detail.content).toContain("[x] ");
+    // The card number is shown and works in place of the id.
+    const number = /tsk_\S+ (#\d+) /.exec(String(detail.content))?.[1];
+    expect(number).toBeDefined();
+    const byNumber = await executeTodoGet({ id: number! }, context, opts);
+    expect(byNumber.content).toBe(detail.content);
     expect(detail.content).toContain("Project: Launch");
     expect(detail.content).toContain("completed by assistant");
   });

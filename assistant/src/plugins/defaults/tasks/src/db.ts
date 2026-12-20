@@ -202,6 +202,27 @@ const MIGRATIONS: string[] = [
   ALTER TABLE todo_projects ADD COLUMN time_map_id TEXT;
   ALTER TABLE todo_projects ADD COLUMN block_show_as TEXT NOT NULL DEFAULT 'busy';
   `,
+  /* v3: card numbers (#142), short enough to say or type */ /*sql*/ `
+  ALTER TABLE todo_tasks ADD COLUMN number INTEGER;
+  UPDATE todo_tasks SET number = (
+    SELECT count(*) FROM todo_tasks older
+    WHERE older.created_at < todo_tasks.created_at
+       OR (older.created_at = todo_tasks.created_at AND older.id <= todo_tasks.id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_todo_tasks_number ON todo_tasks (number);
+  INSERT OR REPLACE INTO todo_settings (key, value)
+    VALUES ('next_task_number', (SELECT coalesce(max(number), 0) + 1 FROM todo_tasks));
+  -- Every new task takes the next number; a number is never given twice,
+  -- even after its task is deleted for good.
+  CREATE TRIGGER IF NOT EXISTS trg_todo_tasks_number
+  AFTER INSERT ON todo_tasks WHEN NEW.number IS NULL
+  BEGIN
+    UPDATE todo_tasks
+      SET number = (SELECT CAST(value AS INTEGER) FROM todo_settings WHERE key = 'next_task_number')
+      WHERE id = NEW.id;
+    UPDATE todo_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'next_task_number';
+  END;
+  `,
 ];
 
 export const TASKS_SCHEMA_VERSION = MIGRATIONS.length;

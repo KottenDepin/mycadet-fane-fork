@@ -81,6 +81,11 @@ export const todoTasks = sqliteTable(
   "todo_tasks",
   {
     id: text("id").primaryKey(),
+    /**
+     * The card number shown as #142: given by the store's insert trigger,
+     * never reused. Null only inside the insert itself.
+     */
+    number: integer("number"),
     projectId: text("project_id")
       .notNull()
       .references(() => todoProjects.id),

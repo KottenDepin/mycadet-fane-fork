@@ -202,6 +202,8 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .grabber { width: 38px; height: 5px; margin: 0 auto 10px; border-radius: 3px; background: var(--line); }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .sheet-head .eyebrow { margin: 0; }
+/* The card number next to the project: quiet, selectable, to quote to Fane. */
+.card-no { margin-left: 8px; color: var(--muted); font-weight: 600; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; user-select: all; -webkit-user-select: all; }
 .sheet h2 { margin: 2px 0 0; font: 700 22px var(--heading-font); }
 .close-btn { display: grid; width: 36px; height: 36px; place-items: center; border-radius: 50%; background: var(--paper); color: var(--muted); }
 .field { display: block; margin: 12px 0; }

@@ -215,7 +215,7 @@ class HttpError extends Error {
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
 // Shown at the top of the app; the same number as the cache name in sw.js
 // (server.test.ts checks they match). Raise both with every phone change.
-const APP_VERSION = "25";
+const APP_VERSION = "26";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -1102,7 +1102,7 @@ async function openTask(taskId) {
   const project = summary.project ?? projectOf(base.projectId);
   const sheet = openSheet(
     `<div class="grabber"></div>
-    <div class="sheet-head"><div><div class="eyebrow">${esc(project?.isInbox ? "Inbox" : (project?.name ?? "Task"))}</div>
+    <div class="sheet-head"><div><div class="eyebrow">${esc(project?.isInbox ? "Inbox" : (project?.name ?? "Task"))}${base.number != null ? `<span class="card-no" title="Card number">#${esc(String(base.number))}</span>` : ""}</div>
       ${summary.parentTitle ? `<div class="crumbs">↳ ${esc(summary.parentTitle)}</div>` : ""}</div>
       <button class="close-btn" type="button" data-action="close-sheet" aria-label="Close">${icon("x")}</button></div>
     <textarea class="input title-input" id="t-title" rows="1" enterkeyhint="done" aria-label="Title">${esc(draft.title)}</textarea>
