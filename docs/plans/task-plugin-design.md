@@ -1703,3 +1703,12 @@ Asked for by the guardian, not started.
 - **Known defect, to fix with this rework (reported 2026-12-21):** in the Outline of the web app, clicking a sub-task does not open that sub-task. Left as is for now: the fix belongs with the sub-task handling above.
 - **Rethink the workflow first.** Before building: decide how the Outline is meant to be used end to end (open a card, open a sub-task, add, fold, reorder), then design the gestures from that, instead of patching the current screen.
 - **Scope:** both the web app's Outline and the phone Outline; check which one the defect was seen on when the work starts.
+
+### 15.2 Manual order in Today (reported 2026-12-21)
+
+- **Today's behaviour.** The Today list cannot be reordered by hand, on the Mac or on the phone. It is sorted by priority, then by due date, then by the order set by dragging cards on a board. To change the order of two cards in Today, the guardian has to go to the board.
+- **Wanted.** Reorder cards directly in Today.
+- **To decide before building: what a drag in Today means.**
+  - *A day's own order:* Today gets its own manual order, which overrides the priority sort for that day and leaves the boards untouched. Closest to "this is the order I will do things in today". Needs a new field in the store (schema upgrade) and a rule for cards that arrive during the day and for the next morning (keep yesterday's order or start again from priority).
+  - *The board order, edited from Today:* a drag in Today changes the same order the boards use. No schema change, but a card could only move among cards of the same priority and due date, because priority still sorts first; a drag across priorities would have to be refused or change the priority.
+- **Related:** the read-only day plan (`todo_plan_day`, §8b) orders the day by its own rules; a manual order in Today should feed it.
