@@ -102,8 +102,6 @@ Thirteen tools, shipped as the `tasks` skill:
 | Tool | Purpose |
 |---|---|
 | `todo_list` | Read a view: today, upcoming, inbox, outline, project, search, waiting, someday, completed, brief |
-
-Search takes text (titles and notes), a card number (`#142`), a mail id (the provider's id, the thread id or the Message-ID finds the cards linked to that mail) or `has:mail` (every card made from a mail). The mail's ids live in the card's links, not in its notes; the notes end with a plain line saying which mail the card comes from.
 | `todo_get` | One task with its subtree, links, series memory and history |
 | `todo_create` | Create one or several tasks, with subtasks, links and a repeat rule |
 | `todo_update` | Change fields, labels, links, notes |
@@ -115,6 +113,8 @@ Search takes text (titles and notes), a card number (`#142`), a mail id (the pro
 | `todo_priority_scale` | Read or change the priority scale |
 | `todo_timebox_settings` | Read the calendars and hours the guardian chose |
 | `todo_plan_day` | Place today's tasks in the free time left around calendar events |
+
+Search takes text (titles and notes), a card number (`#142`), a mail id (the provider's id, the thread id or the Message-ID finds the cards linked to that mail) or `has:mail` (every card made from a mail). The mail's ids live in the card's links, not in its notes; the notes end with a plain line saying which mail the card comes from.
 
 Two hooks complete the picture: a short summary of what is due is added to the turn when relevant, and a tool-use hook tells the model to load the skill and retry when it calls a `todo_*` tool before the skill is loaded.
 
