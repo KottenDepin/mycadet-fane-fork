@@ -1702,13 +1702,16 @@ Asked for by the guardian, not started.
 - **To decide when it is taken up:** whether the fold state is shared between the Mac view and the phone or kept per device; what a search does with folded sections (the phone search opens what matches today); offline behaviour of a fold on the phone (outbox or local only); how deep sub-tasks may be added from the phone.
 - **Known defect, to fix with this rework (reported 2026-12-21):** in the Outline of the web app, clicking a sub-task does not open that sub-task. Left as is for now: the fix belongs with the sub-task handling above.
 - **Rethink the workflow first.** Before building: decide how the Outline is meant to be used end to end (open a card, open a sub-task, add, fold, reorder), then design the gestures from that, instead of patching the current screen.
-- **Scope:** both the web app's Outline and the phone Outline; check which one the defect was seen on when the work starts.
+- **Where:** the phone app (confirmed 2026-12-21). Checked on the preview data the same day: tapping a sub-task row in the Outline list does open its card; inside an open card, the Subtasks list is tick-only on purpose (a tap on the title does nothing). Probably the second is what was seen; confirm when the work starts.
 
 ### 15.2 Manual order in Today (reported 2026-12-21)
 
 - **Today's behaviour.** The Today list cannot be reordered by hand, on the Mac or on the phone. It is sorted by priority, then by due date, then by the order set by dragging cards on a board. To change the order of two cards in Today, the guardian has to go to the board.
 - **Wanted.** Reorder cards directly in Today.
-- **To decide before building: what a drag in Today means.**
-  - *A day's own order:* Today gets its own manual order, which overrides the priority sort for that day and leaves the boards untouched. Closest to "this is the order I will do things in today". Needs a new field in the store (schema upgrade) and a rule for cards that arrive during the day and for the next morning (keep yesterday's order or start again from priority).
-  - *The board order, edited from Today:* a drag in Today changes the same order the boards use. No schema change, but a card could only move among cards of the same priority and due date, because priority still sorts first; a drag across priorities would have to be refused or change the priority.
+- **Direction (guardian, 2026-12-21): one global order of open cards, used everywhere.** The store already keeps one ranking across all projects (`board_sort_key`, since 2026-12-10, §8b); no schema change is needed. What is missing: only the boards can write it, and every list sorts by priority and due date before reading it.
+  - Make the global order the main sort inside each section of Today, Next 7 days and the boards; a drag in any of them writes the same order.
+  - Priority stops being a sort and becomes a placement rule: a new card, or a card whose priority changes, is inserted after the last card of its priority level. A manual drag then wins.
+  - Sections stay (Overdue, Today, Waiting): a drag reorders inside a section, it does not change dates or status.
+  - On a board by priority, dragging to another column still changes the priority; inside a column it changes the order only.
+- **To decide when it is taken up:** whether a card dragged above a higher priority keeps its priority (proposed: yes, the label stays, the order is the guardian's); the order `todo_plan_day` uses (proposed: the same global order, with due today or overdue first); how sub-tasks fit (proposed: ordered under their parent, not in the global ranking).
 - **Related:** the read-only day plan (`todo_plan_day`, §8b) orders the day by its own rules; a manual order in Today should feed it.
