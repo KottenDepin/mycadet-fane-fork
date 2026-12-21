@@ -68,53 +68,6 @@ deletes it).
 - Done vs Abandoned for mail stays different: Done means the action
   happened (the guardian archives the mail himself); Abandoned means drop it.
 
-## 3c. Ask Fane from a card: `@Fane` in the notes (A5, asked 2026-12-17)
-
-The guardian writes a request to the assistant inside a task's notes, from
-any surface (the Tasks view, the phone app), and the assistant does it later,
-without a chat. Example on the card "Board meeting Thursday": _@Fane please
-add the outline of my arguments from my profile for the meeting_.
-
-**How it works**
-
-1. **Spot the request.** When notes are saved, the store looks for a mention
-   of the assistant by name (`@Fane`, case-insensitive, or `@assistant`) on a
-   line not yet handled. It records a request on the task: the text of that
-   line, who wrote it, when, status `pending`. The card shows a small
-   "Asked Fane" badge so the guardian sees it was picked up.
-2. **Do it at the next check-in** (decided 2026-12-17: not right after
-   saving). The heartbeat runs pending requests one by one, each in its own
-   background conversation that starts from the task: title, notes, links,
-   project, subtasks, and the request text. The assistant uses its usual
-   tools and memory (here: the guardian's profile and what it knows about the
-   meeting).
-3. **Write the answer back on the card.** The result is appended under the
-   request in the notes, marked as the assistant's ("**Fane, 17 Dec:** …"),
-   and links it found are added to the task's links. The mention line becomes
-   "✓ @Fane …" so it is never run twice. The guardian gets a notification
-   ("Added the outline to _Board meeting Thursday_") with a link to the card.
-4. **When it cannot**, it writes a short question under the request instead
-   ("Which profile: LinkedIn or the CV in Drive?") and notifies; the guardian
-   answers in the notes with another `@Fane`.
-
-**Rules**
-
-- Only the guardian's own edits trigger it (not text the assistant wrote,
-  not a mention pasted from an email), so a forwarded message cannot make the
-  assistant act.
-- Same approval rules as chat: anything outside the card (sending a mail,
-  creating events or projects, changing other tasks) is proposed, never done
-  without the guardian's approval. Writing on the card itself is allowed.
-- Cost guard: at most N requests a day (setting), and a request is run once.
-
-**Open questions**
-
-- ~~Run right away or at the next heartbeat?~~ Decided: at the next
-  check-in (heartbeat).
-- Answer in the notes (simple, visible everywhere) or in a separate
-  "Fane's notes" section of the card (keeps the guardian's text clean)?
-- Also accept `@Fane` in a subtask's title, or only in notes?
-
 ## 3d. Ask before adding structure (asked 2026-12-17)
 
 Seen on Fane: it created projects and a label "waiting" on its own. Setting a
@@ -277,7 +230,6 @@ not invite anyone.
 | T4a   | Calendars and hours settings, read-only calendar in Today/Next 7 (built 2026-12-06/07 on the sandbox: store v2, settings page, `todo_timebox_settings`, Next 7 Days/Week/Projects)                                                                                                                                        | T2m           |
 | T4b   | Plan my day page (choose, then timebox), End your day mode, two-way sync. Step 1 built 2026-12-10: read-only proposal, `todo_plan_day` (see the design, §8b "T4b in steps")                                                                                                                                               | T4a           |
 | A4    | Proactive nudges through the heartbeat                                                                                                                                                                                                                                                                                    | A1, T4a       |
-| A5    | Ask Fane from a card: `@Fane …` in a task's notes is done later in the background and answered on the card (§3c)                                                                                                                                                                                                          | A1, heartbeat |
 | A6 ✅ | Ask before adding structure: new projects and labels need the guardian's approval (built 12-17, §3d)                                                                                                                                                                                                                      | A1            |
 | A7 ✅ | Card numbers: every task has a short number (#142) shown on its card (Mac and phone) and in tool results; the tools take it in place of a task id; store v3 (built 12-20)                                                                                                                                                 | A1            |
 
