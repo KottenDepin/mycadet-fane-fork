@@ -72,6 +72,23 @@ export function seedTasks(): FakeTask[] {
     t({ id: "t_screen", title: "Écran e-paper du frigo", projectId: "prj_ideas", someday: 1 }),
     t({ id: "t_piano", title: "Apprendre le piano", projectId: "prj_ideas", someday: 1 }),
     t({ id: "t_shelf", title: "Fixer l'étagère du salon", projectId: "prj_home", someday: 1 }),
+    // Undated cards, some nested two levels deep: they fill the Outline and
+    // give its search something to find (accents, a number inside a title).
+    // None in "Maison": dev/phone-checks.mjs counts the cards of its board.
+    t({ id: "t_kitchen", title: "Refaire la cuisine", projectId: "prj_ideas", priorityLevelId: "pl_norm" }),
+    t({ id: "t_kitchen_tiles", title: "Choisir le carrelage", projectId: "prj_ideas", parentId: "t_kitchen" }),
+    t({ id: "t_kitchen_sample", title: "Demander un échantillon à l'atelier", projectId: "prj_ideas", parentId: "t_kitchen_tiles", estimateMinutes: 15 }),
+    t({ id: "t_kitchen_quotes", title: "Comparer les devis des artisans", projectId: "prj_ideas", parentId: "t_kitchen_tiles" }),
+    t({ id: "t_kitchen_bill", title: "Payer la facture 142 du plombier", projectId: "prj_ideas", parentId: "t_kitchen", estimateMinutes: 15 }),
+    t({ id: "t_hedge", title: "Tailler la haie du jardin", projectId: "prj_ideas", estimateMinutes: 60 }),
+    t({ id: "t_audit", title: "Audit annuel 2026", projectId: "prj_work", priorityLevelId: "pl_next" }),
+    t({ id: "t_audit_docs", title: "Réunir les pièces justificatives", projectId: "prj_work", parentId: "t_audit" }),
+    t({ id: "t_audit_meeting", title: "Fixer la réunion de clôture", projectId: "prj_work", parentId: "t_audit", estimateMinutes: 30 }),
+    t({ id: "t_tender", title: "Répondre à l'appel d'offres", projectId: "prj_work" }),
+    t({ id: "t_contract", title: "Relire le bail du local", projectId: "prj_work", estimateMinutes: 45 }),
+    t({ id: "t_trip", title: "Préparer le voyage à vélo", projectId: "prj_ideas" }),
+    t({ id: "t_trip_route", title: "Tracer l'itinéraire", projectId: "prj_ideas", parentId: "t_trip" }),
+    t({ id: "t_garden_post", title: "Écrire un article sur le potager", projectId: "prj_ideas" }),
   ];
 }
 
@@ -112,7 +129,7 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
     };
   }
 
-  function view(name: string, days: number) {
+  function view(name: string, days: number, includeDone = false) {
     const t0 = today();
     const live = tasks.filter(open);
     let groups: { key: string; title: string; date?: string; items: unknown[] }[] = [];
@@ -146,6 +163,17 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
         title: p.name,
         items: live.filter((t) => t.someday && t.projectId === p.id).map(summary),
       })).filter((g) => g.items.length);
+    } else if (name === "outline") {
+      // As in the Tasks plugin: every project (the tasks with no project
+      // first) with its open tasks in tree order, each with its depth.
+      const keep = (t: FakeTask) => includeDone || open(t);
+      const walk = (projectId: string, parentId: string | null, depth: number): unknown[] =>
+        tasks
+          .filter((t) => t.projectId === projectId && t.parentId === parentId && keep(t))
+          .flatMap((t) => [{ ...summary(t), depth }, ...walk(projectId, t.id, depth + 1)]);
+      groups = [...PROJECTS]
+        .sort((a, b) => b.isInbox - a.isInbox)
+        .map((p) => ({ key: p.id, title: p.isInbox ? "No project" : p.name, items: walk(p.id, null, 0) }));
     }
     const total = groups.reduce((n, g) => n + g.items.length, 0);
     return { view: name, today: t0, groups, total, truncated: 0 };
@@ -188,7 +216,7 @@ export function createFakeGateway(opts: { assistantId?: string; today?: () => st
     let m: RegExpMatchArray | null;
 
     if (req.method === "GET" && (m = route.match(/^views\/(\w+)$/))) {
-      return respond(view(m[1]!, Number(url.searchParams.get("days") ?? 7)));
+      return respond(view(m[1]!, Number(url.searchParams.get("days") ?? 7), url.searchParams.get("includeDone") === "true"));
     }
     if (req.method === "GET" && route === "projects") return respond({ projects: PROJECTS });
     if (req.method === "GET" && (m = route.match(/^projects\/([\w-]+)\/board$/))) {

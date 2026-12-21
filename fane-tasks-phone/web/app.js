@@ -6,6 +6,8 @@
 // Idempotency-Key, so a create sent twice makes one task; a tick sent twice
 // is harmless (completing a done task does nothing).
 
+import { filterOutline } from "./search.js";
+
 const VIEWS = [
   { key: "today", label: "Today", icon: "sun", query: "?limit=500" },
   { key: "upcoming", label: "Next 7", icon: "calendar", query: "?days=7&limit=500" },
@@ -14,6 +16,14 @@ const VIEWS = [
 ];
 /** The tabs: the views above, then the boards. */
 const NAV = [...VIEWS, { key: "boards", label: "Boards", icon: "columns" }];
+/**
+ * The Outline: every open card under its project, sub-tasks nested, with a
+ * search. Not a tab: it opens from the top bar (and from #/outline). Fane
+ * sends at most 500 cards for a view.
+ */
+const OUTLINE = { key: "outline", label: "Outline", icon: "search", query: "?limit=500" };
+/** Every view kept on the phone: the tabs' lists, then the outline. */
+const SAVED_VIEWS = [...VIEWS, OUTLINE];
 const BOARD_WINDOWS = [
   { key: "", label: "All dates" },
   { key: "next7", label: "Next 7 days" },
@@ -48,6 +58,7 @@ const ICONS = {
   columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/>',
   pause: '<circle cx="12" cy="12" r="10"/><path d="M10 15V9M14 15V9"/>',
   circle: '<circle cx="12" cy="12" r="9"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
   play: '<circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -172,6 +183,12 @@ const idb = {
 // ---------- state ----------
 const state = {
   view: "today",
+  /** The tab shown before the outline was opened: where its "Back" goes. */
+  backTo: "today",
+  /** The outline's search text, kept while a card is open and between visits. */
+  outlineQuery: "",
+  /** The server in front of Fane is older than this page and has no outline to give. */
+  outlineMissing: false,
   views: {},
   /** Boards seen, by "projectId|window"; the one shown is state.board. */
   boards: {},
@@ -192,7 +209,7 @@ const state = {
 let seq = 0;
 
 async function loadCache() {
-  for (const v of VIEWS) state.views[v.key] = (await idb.get("cache", `view:${v.key}`)) ?? null;
+  for (const v of SAVED_VIEWS) state.views[v.key] = (await idb.get("cache", `view:${v.key}`)) ?? null;
   state.projects = (await idb.get("cache", "projects")) ?? [];
   state.levels = (await idb.get("cache", "levels")) ?? [];
   state.syncedAt = (await idb.get("cache", "syncedAt")) ?? null;
@@ -215,7 +232,7 @@ class HttpError extends Error {
 /** Sent with each request, so the Mac's log shows which copy a phone runs. Keep in step with sw.js. */
 // Shown at the top of the app; the same number as the cache name in sw.js
 // (server.test.ts checks they match). Raise both with every phone change.
-const APP_VERSION = "26";
+const APP_VERSION = "27";
 async function api(path, init = {}) {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -294,20 +311,22 @@ function sync() {
     renderTop();
     try {
       await drain();
-      const [views, projects, levels] = await Promise.all([
+      const [views, outline, projects, levels] = await Promise.all([
         Promise.all(VIEWS.map((v) => api(`/views/${v.key}${v.query}`))),
+        fetchOutline(),
         api("/projects"),
         api("/priority-levels"),
         fetchBoard(),
       ]);
       VIEWS.forEach((v, i) => (state.views[v.key] = views[i]));
+      state.views.outline = outline;
       state.projects = projects.projects.filter((p) => !p.archivedAt);
       state.levels = levels.levels.slice().sort((a, b) => a.rank - b.rank);
       state.syncedAt = Date.now();
       state.online = true;
       state.forbidden = false;
       settleMarks();
-      for (const v of VIEWS) await idb.put("cache", state.views[v.key], `view:${v.key}`);
+      for (const v of SAVED_VIEWS) await idb.put("cache", state.views[v.key], `view:${v.key}`);
       await idb.put("cache", state.projects, "projects");
       await idb.put("cache", state.levels, "levels");
       await idb.put("cache", state.syncedAt, "syncedAt");
@@ -334,6 +353,23 @@ function sync() {
 function settleMarks() {
   const waiting = new Set(state.outbox.filter((o) => o.kind === "complete" || o.kind === "reopen" || o.kind === "cancel").map((o) => o.taskId));
   for (const id of [...state.marks.keys()]) if (!waiting.has(id)) state.marks.delete(id);
+}
+
+/**
+ * Loads the outline. A server started before this page was installed refuses
+ * the call (404): the rest of the app must keep working, so the saved copy,
+ * if any, stays and the Outline screen says what is wrong.
+ */
+async function fetchOutline() {
+  try {
+    const outline = await api(`/views/${OUTLINE.key}${OUTLINE.query}`);
+    state.outlineMissing = false;
+    return outline;
+  } catch (err) {
+    if (!(err instanceof HttpError) || err.status !== 404) throw err;
+    state.outlineMissing = true;
+    return state.views.outline ?? null;
+  }
 }
 
 const boardKey = () => `${state.board.project}|${state.board.window}`;
@@ -435,7 +471,7 @@ function isDone(taskId) {
 }
 
 function findSummary(taskId) {
-  for (const v of VIEWS) {
+  for (const v of SAVED_VIEWS) {
     for (const g of state.views[v.key]?.groups ?? []) {
       const hit = g.items.find((i) => i.task.id === taskId);
       if (hit) return hit;
@@ -510,7 +546,10 @@ function renderTop() {
   if (state.syncing && !state.online) cls = "offline busy";
   $("#top").innerHTML = `
     <div class="brand"><span class="brand-icon">${icon("check")}</span><span class="brand-name">Fane Tasks</span><span class="brand-version">v${APP_VERSION}</span></div>
-    <button class="sync ${cls}" data-action="sync" type="button" aria-label="Sync now: ${esc(text)}"><span class="dot"></span>${esc(text)}</button>`;
+    <div class="top-actions">
+      <button class="top-btn" data-action="outline" type="button" aria-label="Search and outline: every open card" ${state.view === "outline" ? 'aria-current="page"' : ""}>${icon("search")}</button>
+      <button class="sync ${cls}" data-action="sync" type="button" aria-label="Sync now: ${esc(text)}"><span class="dot"></span>${esc(text)}</button>
+    </div>`;
 
   const banner = $("#banner");
   if (state.forbidden) {
@@ -526,6 +565,8 @@ function renderTop() {
   } else {
     banner.hidden = true;
   }
+  // The outline's search bar sticks below the top bar and this banner.
+  document.documentElement.style.setProperty("--banner-h", `${banner.hidden ? 0 : banner.offsetHeight}px`);
 }
 
 function openCount(viewKey) {
@@ -561,8 +602,11 @@ function rowHtml(item, opts = {}) {
   const t = withEdits(item.task);
   const done = isDone(t.id);
   const meta = [];
+  // In the outline a card shows its number (the search finds it by it) and
+  // sits under its parent, so the parent is not named again.
+  if (opts.outline && t.number != null) meta.push(`<span class="row-no">#${esc(String(t.number))}</span>`);
   if (item.pending) meta.push(`<span class="pending">${icon("clock")}Waiting to reach Fane</span>`);
-  if (item.parentTitle) meta.push(`<span>↳ ${esc(item.parentTitle)}</span>`);
+  if (item.parentTitle && !opts.outline) meta.push(`<span>↳ ${esc(item.parentTitle)}</span>`);
   if (!opts.hideProject && item.project && !item.project.isInbox) {
     meta.push(`<span><i class="pdot" style="background:${esc(item.project.color ?? "#b9ae9b")}"></i>${esc(item.project.name)}</span>`);
   }
@@ -587,8 +631,13 @@ function rowHtml(item, opts = {}) {
   if (item.recurring) meta.push(`<span>${icon("repeat")}</span>`);
   if (item.progress) meta.push(`<span>${icon("list")}${item.progress.done}/${item.progress.total}</span>`);
   if (item.hasEmailLink) meta.push(`<span>${icon("mail")}</span>`);
-  return `<li class="task ${done ? "done" : ""} ${item.depth ? "child" : ""}" data-id="${esc(t.id)}">
-    <button class="check" type="button" data-action="tick" data-id="${esc(t.id)}" aria-pressed="${done}" aria-label="${done ? "Mark not done" : "Mark done"}: ${esc(t.title)}" ${item.priority?.color ? `style="--prio:${esc(item.priority.color)}"` : ""}>
+  // Fane refuses to close a task whose sub-tasks are open: in the outline,
+  // where those tasks show, their tick is off rather than a change that is
+  // sent and dropped. The card (tap the title) still opens.
+  const locked = !!opts.outline && !done && item.openDescendants > 0;
+  const depth = opts.outline ? Math.min(Math.max(item.depth ?? 0, 0), 5) : 0;
+  return `<li class="task ${done ? "done" : ""} ${item.depth ? "child" : ""} ${item.context ? "context" : ""}" data-id="${esc(t.id)}" ${depth ? `style="--depth:${depth}"` : ""}>
+    <button class="check" type="button" data-action="tick" data-id="${esc(t.id)}" aria-pressed="${done}" ${locked ? "disabled" : ""} aria-label="${locked ? "Has open sub-tasks, finish them first" : done ? "Mark not done" : "Mark done"}: ${esc(t.title)}" ${item.priority?.color ? `style="--prio:${esc(item.priority.color)}"` : ""}>
       <span class="ring">${icon("check")}</span></button>
     <button class="task-body" type="button" data-action="open" data-id="${esc(t.id)}" ${item.pending ? "disabled" : ""}>
       <span class="task-title">${esc(t.title)}</span><span class="task-meta">${meta.join("")}</span></button>
@@ -602,10 +651,13 @@ function card(title, items, { accent = "", headClass = "", dot = null, hideProje
     <ul class="tasks">${items.map((i) => rowHtml(i, { hideProject, showDo })).join("")}</ul></section>`;
 }
 
-/** Tasks added here that Fane hasn't confirmed yet, shown where they will land. */
+/**
+ * Tasks added here that Fane hasn't confirmed yet, shown where they will
+ * land: those of a view, or all of them (no view given) for the outline.
+ */
 function pendingCreates(viewKey) {
   return state.outbox
-    .filter((o) => o.kind === "create" && o.view === viewKey)
+    .filter((o) => o.kind === "create" && (viewKey === undefined || o.view === viewKey))
     .map((o) => ({
       pending: true,
       task: { id: o.id, title: o.body.tasks[0].title, doOn: o.body.tasks[0].do_on ?? null, dueOn: null, someday: o.body.tasks[0].someday ? 1 : 0, status: "todo" },
@@ -630,6 +682,10 @@ function renderMain() {
   }
   const today = todayIso();
   const eyebrow = fmt(today, { weekday: "long", day: "numeric", month: "long" });
+  if (state.view === "outline") {
+    renderOutline(main);
+    return;
+  }
   if (state.view === "boards") {
     const left = main.querySelector(".board")?.scrollLeft ?? 0;
     const shown = `${boardKey()}|${state.board.group}`;
@@ -699,6 +755,129 @@ function renderMain() {
     if (!groups.length && !pend.length) html += empty("moon", "Nothing for someday", "Ideas you park will gather here.");
   }
   main.innerHTML = html;
+}
+
+// ---------- outline and search ----------
+/**
+ * The outline as shown: Fane's groups (one per project, cards in tree
+ * order) with the edits waiting in the outbox applied, so the search reads
+ * the titles as the lists show them, and the tasks added here that Fane has
+ * not confirmed yet at the end of their project.
+ */
+function outlineGroups() {
+  const groups = (state.views.outline?.groups ?? []).map((g) => ({
+    ...g,
+    items: g.items.map((i) => ({ ...i, task: withEdits(i.task) })),
+  }));
+  const inbox = state.projects.find((p) => p.isInbox);
+  for (const item of pendingCreates()) {
+    const p = item.project ?? inbox;
+    const key = p?.id ?? "";
+    let g = groups.find((x) => x.key === key);
+    if (!g) {
+      g = { key, title: !p || p.isInbox ? "No project" : p.name, items: [] };
+      groups.push(g);
+    }
+    g.items.push({ ...item, depth: 0 });
+  }
+  return groups;
+}
+
+function outlineCard(title, items, { dot = null, count = items.length, showProject = false } = {}) {
+  return `<section class="card">
+    <h2 class="card-header">${dot ? `<i class="pdot" style="background:${esc(dot)}"></i>` : ""}${esc(title)}<span class="count">${count}</span></h2>
+    <ul class="tasks">${items.map((i) => rowHtml(i, { outline: true, hideProject: !showProject, showDo: true })).join("")}</ul></section>`;
+}
+
+/**
+ * The Outline screen. Its heading and search field are built once and left
+ * alone afterwards (a sync or a closing card re-renders the page: the field
+ * must keep its text, its caret and the keyboard); only the results change.
+ */
+function renderOutline(main) {
+  if (!main.querySelector("#outline-q")) {
+    const back = NAV.find((v) => v.key === state.backTo) ?? NAV[0];
+    main.innerHTML = `<div class="page-header outline-head">
+        <button type="button" class="eyebrow back-link" data-action="view" data-view="${back.key}">${icon("left")}Back to ${esc(back.label)}</button>
+        <h1 class="page-title">Outline</h1>
+        <p class="page-subtitle" id="outline-sub" role="status"></p>
+      </div>
+      <div class="outline-search" role="search">
+        <label class="search-box">${icon("search")}
+          <input id="outline-q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+            placeholder="Title or card number" aria-label="Search open cards by title or card number" aria-controls="outline-results" value="${esc(state.outlineQuery)}">
+        </label>
+        <button type="button" class="search-clear" data-action="outline-clear" aria-label="Clear the search" hidden>${icon("x")}</button>
+      </div>
+      <div id="outline-results" aria-live="off"></div>`;
+  }
+  renderOutlineResults();
+}
+
+function renderOutlineResults() {
+  const box = $("#outline-results");
+  if (!box) return;
+  const query = state.outlineQuery;
+  const searching = !!query.trim();
+  $(".search-clear").hidden = !query;
+  const v = state.views.outline;
+  const all = outlineGroups();
+  const total = all.reduce((n, g) => n + g.items.length, 0);
+  if (!v && !total) {
+    $("#outline-sub").textContent = "";
+    box.innerHTML = state.outlineMissing
+      ? empty("clock", "Not available yet", "The Tasks phone server on the Mac must be restarted before it can send the outline.")
+      : empty("clock", state.online ? "Loading…" : "Nothing saved yet", state.online ? "" : "Open the app once while connected to Tailscale.");
+    return;
+  }
+  const found = filterOutline(all, query);
+  const shownProjects = found.groups.length;
+  $("#outline-sub").textContent = searching
+    ? `${found.matches} of ${total} open ${total === 1 ? "card" : "cards"}`
+    : `${total} open ${total === 1 ? "card" : "cards"} in ${shownProjects} ${shownProjects === 1 ? "project" : "projects"}`;
+  let html = "";
+  if (found.exact) {
+    html += outlineCard(`Card #${found.exact.item.task.number}`, [{ ...found.exact.item, depth: 0 }], { showProject: true });
+  }
+  for (const g of found.groups) {
+    const p = projectOf(g.key);
+    html += outlineCard(g.title, g.items, { dot: p?.isInbox ? null : (p?.color ?? "#b9ae9b"), count: g.matched ?? g.items.length });
+  }
+  if (!found.matches) {
+    html += searching
+      ? empty("search", "No card found", `No open card has “${query.trim()}” in its title or as its number.`)
+      : empty("list", "Nothing open", "Every card is done. Add one with +.");
+  }
+  if (v?.truncated > 0) {
+    html += `<p class="hint outline-hint">Showing the first ${v.total - v.truncated} of ${v.total} open cards: the others are not on this phone.</p>`;
+  }
+  if (state.outlineMissing) {
+    html += `<p class="hint outline-hint">This is the copy saved earlier: the Tasks phone server on the Mac must be restarted to refresh it.</p>`;
+  }
+  box.innerHTML = html;
+}
+
+/** Opens the outline with the caret in its search field (the top bar's button). */
+function openOutline() {
+  if (state.view !== "outline") {
+    state.backTo = state.view;
+    state.view = "outline";
+    // Shown before the address changes: on iPhone the keyboard only comes
+    // up when the field is focused during the tap itself.
+    render();
+    window.scrollTo(0, 0);
+    location.hash = "#/outline";
+  }
+  const q = $("#outline-q");
+  if (!q) return;
+  q.focus();
+  q.select();
+}
+
+function setOutlineQuery(text) {
+  state.outlineQuery = text;
+  window.scrollTo(0, 0);
+  renderOutlineResults();
 }
 
 function boardHtml() {
@@ -1015,7 +1194,7 @@ const DATE_CHOICES = [
 ];
 
 function openQuickAdd() {
-  const defaults = { today: "today", upcoming: "tomorrow", inbox: "none", someday: "someday", boards: "none" };
+  const defaults = { today: "today", upcoming: "tomorrow", inbox: "none", someday: "someday", boards: "none", outline: "none" };
   const preset = state.view === "boards" && state.board.project !== "all" ? state.board.project : null;
   let when = defaults[state.view];
   let priority = null;
@@ -1476,6 +1655,13 @@ document.addEventListener("click", async (e) => {
     closeSheet();
   } else if (action === "sync") {
     sync();
+  } else if (action === "outline") {
+    openOutline();
+  } else if (action === "outline-clear") {
+    const q = $("#outline-q");
+    q.value = "";
+    setOutlineQuery("");
+    q.focus();
   } else if (action === "board-project") {
     if (!$("#sheet").hidden) await closeSheet();
     showBoard({ project: el.dataset.project });
@@ -1491,12 +1677,33 @@ document.addEventListener("click", async (e) => {
   }
 });
 
+// The search filters as it is typed; Enter only puts the keyboard away.
+document.addEventListener("input", (e) => {
+  if (e.target.id === "outline-q") setOutlineQuery(e.target.value);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.target.id !== "outline-q") return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    e.target.blur();
+  } else if (e.key === "Escape" && e.target.value) {
+    e.target.value = "";
+    setOutlineQuery("");
+  }
+});
+
 function readHash() {
   const key = location.hash.replace(/^#\/?/, "");
-  state.view = NAV.some((v) => v.key === key) ? key : "today";
+  const view = key === OUTLINE.key || NAV.some((v) => v.key === key) ? key : "today";
+  if (view === state.view) return false;
+  if (view === OUTLINE.key) state.backTo = state.view;
+  state.view = view;
+  return true;
 }
 window.addEventListener("hashchange", () => {
-  readHash();
+  // The top bar's button shows the outline itself, then sets the address:
+  // nothing to do then, and the page must not jump under the search field.
+  if (!readHash()) return;
   window.scrollTo(0, 0);
   render();
 });

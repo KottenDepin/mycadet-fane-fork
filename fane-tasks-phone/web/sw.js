@@ -1,7 +1,7 @@
 // Keeps the app's own files on the phone so it opens without a connection.
 // Task data is not handled here: the app keeps it in IndexedDB.
-const CACHE = "fane-tasks-phone-v26";
-const SHELL = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-180.png", "/icon-512.png"];
+const CACHE = "fane-tasks-phone-v27";
+const SHELL = ["/", "/app.css", "/app.js", "/search.js", "/manifest.webmanifest", "/icon.svg", "/icon-180.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));

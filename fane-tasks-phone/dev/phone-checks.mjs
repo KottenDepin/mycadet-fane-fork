@@ -383,6 +383,92 @@ await settle(3500);
 const t = await tasks();
 check("waiting changes sent once back", t.find((x) => x.id === "t_renew").status === "done" && t.filter((x) => x.title === "Acheter des ampoules").length === 1);
 check("nothing waiting after", (await p.locator(".sync").textContent()).includes("Up to date"));
+
+// Outline and its search: opened from the top bar, not a tab.
+await p.goto(base + "/#/today");
+await p.waitForSelector(".task");
+check("the bottom nav still has five tabs", (await p.locator(".nav-btn").count()) === 5);
+await p.tap(".top [data-action=outline]");
+await settle(300);
+await p.screenshot({ path: `${out}/20-outline.png` });
+check("the top bar's search button opens the outline at #/outline", (await p.evaluate(() => location.hash)) === "#/outline" && (await p.locator("#outline-results .card").count()) >= 3);
+check("the search field has the caret when opened from the top bar", (await p.evaluate(() => document.activeElement?.id)) === "outline-q");
+check("no tab is current on the outline, the top button is", (await p.locator('.nav-btn[aria-current="page"]').count()) === 0 && (await p.locator('.top-btn[aria-current="page"]').count()) === 1);
+check("a sub-task sits under its parent, stepped in", await p.evaluate(() => {
+  const child = document.querySelector('#outline-results .task[data-id="t_kitchen_sample"]');
+  const parent = document.querySelector('#outline-results .task[data-id="t_kitchen_tiles"]');
+  return !!child && !!parent && !!(parent.compareDocumentPosition(child) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+    child.querySelector(".check").getBoundingClientRect().left > parent.querySelector(".check").getBoundingClientRect().left;
+}));
+check("outline rows show the card number", /^#\d+$/.test((await p.locator('#outline-results .task[data-id="t_hedge"] .row-no').textContent().catch(() => "")) ?? ""));
+check("a task with open sub-tasks cannot be ticked in the outline", await p.locator('#outline-results .check[data-id="t_kitchen"]').isDisabled());
+check("no sideways scroll (outline)", (await overflow()) <= 0);
+await p.keyboard.type("ECHANTILLON");
+await settle(150);
+await p.screenshot({ path: `${out}/21-outline-search.png` });
+check("the search filters as typed, without accents or capitals, and shows the parents as context", await p.evaluate(() => {
+  const rows = [...document.querySelectorAll("#outline-results .task")];
+  return rows.map((r) => r.dataset.id).join() === "t_kitchen,t_kitchen_tiles,t_kitchen_sample" &&
+    rows.slice(0, 2).every((r) => r.classList.contains("context")) && !rows[2].classList.contains("context") &&
+    document.querySelectorAll("#outline-results .card").length === 1;
+}));
+check("the search field keeps the caret while it filters", (await p.evaluate(() => document.activeElement?.id)) === "outline-q");
+await p.fill("#outline-q", "plombier facture");
+await settle(150);
+check("several words must all match", (await p.locator("#outline-results .task:not(.context)").count()) === 1 && (await p.locator('#outline-results .task[data-id="t_kitchen_bill"]').count()) === 1);
+const billNo = (await tasks()).find((x) => x.id === "t_kitchen_bill").number;
+await p.fill("#outline-q", `#${billNo}`);
+await settle(150);
+check("a card number finds that card first", await p.evaluate((n) => {
+  const first = document.querySelector("#outline-results .card");
+  return !!first?.querySelector(".card-header")?.textContent.startsWith(`Card #${n}`) && first.querySelectorAll(".task").length === 1 && !!first.querySelector('[data-id="t_kitchen_bill"]');
+}, billNo));
+await p.tap('#outline-results .task-body[data-id="t_kitchen_bill"]');
+await p.waitForSelector(".sheet");
+check("a card opens from the outline with its number", (await p.locator(".sheet-head .card-no").textContent().catch(() => "")) === `#${billNo}`);
+await p.tap(".actions [data-action=close-sheet]");
+await settle(300);
+check("the search is kept when the card closes", (await p.inputValue("#outline-q")) === `#${billNo}` && (await p.locator('#outline-results .task[data-id="t_kitchen_bill"]').count()) === 1);
+await p.fill("#outline-q", "zzzz");
+await settle(150);
+await p.screenshot({ path: `${out}/22-outline-none.png` });
+check("nothing found says so", (await p.locator("#outline-results .empty-state").count()) === 1 && (await p.locator("#outline-results .task").count()) === 0);
+await p.tap("[data-action=outline-clear]");
+await settle(150);
+check("the clear button empties the search and brings every card back", (await p.inputValue("#outline-q")) === "" && (await p.locator("#outline-results .card").count()) >= 3 && (await p.locator(".search-clear").isHidden()));
+await p.fill("#outline-q", "haie");
+await settle(150);
+await p.tap('#outline-results .check[data-id="t_hedge"]');
+await settle(200);
+check("a tick in the outline shows at once", (await p.locator('#outline-results .task[data-id="t_hedge"].done').count()) === 1);
+await settle(5500);
+check("the tick made in the outline reached Fane", (await tasks()).find((x) => x.id === "t_hedge").status === "done");
+check("a sync leaves the search field and its text alone", (await p.inputValue("#outline-q")) === "haie");
+// Offline: the saved outline is searched, and a task added offline is found.
+await p.request.get(base + "/__down");
+await p.reload();
+await p.waitForSelector("#outline-q");
+await settle(800);
+check("reloading #/outline shows the outline from the saved copy", (await p.locator("#outline-results .task").count()) > 5);
+await p.tap("#fab");
+await p.waitForSelector("#qa-title");
+await p.fill("#qa-title", "Changer le filtre");
+await p.tap("#qa button[type=submit]");
+await settle(400);
+await p.fill("#outline-q", "FILTRE");
+await settle(150);
+await p.screenshot({ path: `${out}/23-outline-offline.png` });
+check("offline, the search finds a task added on the phone", (await p.locator("#outline-results .task .pending").count()) === 1);
+check("the search bar sits below the offline banner", await p.evaluate(() => {
+  window.scrollTo(0, 400);
+  const bar = document.querySelector(".outline-search").getBoundingClientRect();
+  const banner = document.querySelector("#banner").getBoundingClientRect();
+  return banner.height > 0 && bar.top >= banner.bottom - 1;
+}));
+await p.request.get(base + "/__up");
+await p.tap(".back-link");
+await settle(300);
+check("Back leaves the outline for the tab it was opened from", (await p.evaluate(() => location.hash)) === "#/today" && (await p.locator('[data-view=today][aria-current="page"]').count()) === 1);
 console.log(results.join("\n"));
 console.log("errors:", errors.length ? errors : "none");
 await b.close();

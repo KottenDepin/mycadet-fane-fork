@@ -2,11 +2,30 @@
 
 A phone-first Tasks app for Fane, used over Tailscale, that keeps working
 offline. Fane's own web app stays the place for chat and for the full Tasks
-screens (outline, calendars, board editing); this one is for the phone: Today,
+screens (outline editing, calendars, board editing); this one is for the phone: Today,
 Next 7 days, Inbox, Someday, Boards (one board at a time, ‹ › or a menu to
 change; inside a column ASAP, NEXT, NORM, then no priority; press and hold a
 card to drag it within or across bands and columns), quick add, ticking, and a task card that edits dates,
 priority, duration, project and notes.
+
+**Outline and search.** The magnifier in the top bar (on every screen, not a
+tab; address `#/outline`) opens every open card under its project, sub-tasks
+stepped in under their parent, each row with its card number. The field at
+the top filters as you type, on the title or the card number, whatever the
+accents and capitals:
+
+- several words must all match, in any order;
+- `142` or `#142` shows that card first, then the titles holding `142`;
+- a sub-task that matches comes with its parents, greyed, to place it;
+  projects with no match are hidden;
+- × empties the field; the text is kept while a card is open and when you
+  come back to the screen. "Back to …" or any tab leaves it.
+
+It reads the copy kept on the phone, so it works offline; tasks added or
+edited offline are searched too. It is read-and-tick only: no reordering or
+nesting from the phone. A task with open sub-tasks has no tick here (Fane
+refuses to close it). Done cards are not listed. Fane sends at most 500
+cards for a view; past that the screen says how many are missing.
 
 It lives outside Cadet's code on purpose: no Cadet file is changed, it is not
 a workspace of the repo (no `bun.lock` change), and it has no dependencies.
@@ -21,7 +40,7 @@ iPhone ──Tailscale──▶ https://<mac>.ts.net:8443 ──▶ server.ts (1
 ```
 
 - **server.ts** serves `web/` and forwards only the calls the app makes
-  (views, projects, boards, priority levels, read/update a task, create, and
+  (the views today, upcoming, inbox, someday and outline, projects, boards, priority levels, read/update a task, create, and
   the batch ops complete/reopen/update/move, a move limited to a board column,
   and board drops: column, priority and position only). Everything else is refused before Fane.
 - It only listens on 127.0.0.1, and only answers a request whose
@@ -35,7 +54,8 @@ iPhone ──Tailscale──▶ https://<mac>.ts.net:8443 ──▶ server.ts (1
 - A create carries an `Idempotency-Key`; the server remembers the answer for 7
   days, so a create replayed from the phone's queue makes one task. A replayed
   tick is harmless (completing a done task does nothing in the Tasks plugin).
-- **web/** is plain HTML/CSS/JS. The last views from Fane are kept in
+- **web/** is plain HTML/CSS/JS (`app.js`, and `search.js` for the outline's
+  search, which has no page code so it can be tested). The last views from Fane, the outline included, are kept in
   IndexedDB and shown at once; changes go into an outbox sent in order when Fane
   answers. The service worker keeps the app's own files only. It polls every
   30 s while open, and syncs on opening and on reconnecting.
@@ -76,11 +96,17 @@ Home Screen.
 
 ```sh
 bun test fane-tasks-phone/server.test.ts     # server: access, allowlist, idempotency, refresh
+bun test fane-tasks-phone/search.test.ts     # the outline's search: accents, card numbers, several words, parents
 bun fane-tasks-phone/dev/preview.ts          # http://127.0.0.1:7898 with invented tasks
 PW=node_modules/.bun/playwright@1.65.0/node_modules/playwright/index.js \
-  bun fane-tasks-phone/dev/phone-checks.mjs /tmp/shots   # 46 phone-size checks, incl. touch drags against the preview
+  bun fane-tasks-phone/dev/phone-checks.mjs /tmp/shots   # 102 phone-size checks, incl. touch drags and the outline's search, against the preview
 ```
 
 The preview runs the real server in front of `dev/fake-gateway.ts` (never
 Fane). `/__down` and `/__up` switch the fake off and on to try offline mode,
 `/__reset` restores the invented tasks.
+
+A new script file in `web/` must be added to `SHELL` in `web/sw.js` (a test
+checks it), and the server must be restarted when `ROUTES` changes:
+`fane-deploy.sh` does it. A page newer than its server still works, and the
+Outline screen then says the server must be restarted.

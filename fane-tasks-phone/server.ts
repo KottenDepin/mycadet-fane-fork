@@ -68,7 +68,8 @@ const ID = "[A-Za-z0-9_-]{1,80}";
  * Anything else is refused before it reaches Fane.
  */
 const ROUTES: { method: string; path: RegExp; to: (m: RegExpMatchArray) => string }[] = [
-  { method: "GET", path: /^\/api\/views\/(today|upcoming|inbox|someday)$/, to: (m) => `views/${m[1]}` },
+  // "outline": every project with its open cards as a tree (the Outline screen and its search).
+  { method: "GET", path: /^\/api\/views\/(today|upcoming|inbox|someday|outline)$/, to: (m) => `views/${m[1]}` },
   { method: "GET", path: /^\/api\/projects$/, to: () => "projects" },
   { method: "GET", path: new RegExp(`^/api/projects/(${ID})/board$`), to: (m) => `projects/${m[1]}/board` },
   { method: "GET", path: /^\/api\/priority-levels$/, to: () => "priority-levels" },

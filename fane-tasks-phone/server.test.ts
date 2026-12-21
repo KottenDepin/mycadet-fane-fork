@@ -151,7 +151,9 @@ describe("forwarding", () => {
 
   test("refuses calls outside the allowed list", async () => {
     for (const path of [
-      "/api/views/outline",
+      "/api/views/search",
+      "/api/views/completed",
+      "/api/views/outline/x",
       "/api/settings",
       "/api/../conversations",
       "/api/tasks/x/restore",
@@ -161,6 +163,31 @@ describe("forwarding", () => {
     }
     expect((await call("/api/tasks/t_renew", { method: "DELETE", body: "{}" })).status).toBe(404);
     expect(fake.calls.length).toBe(0);
+  });
+
+  test("forwards the outline: every project with its open cards as a tree", async () => {
+    const res = await call("/api/views/outline?limit=500&query=x&project=secret");
+    expect(res.status).toBe(200);
+    expect(fake.calls[0]!.path).toBe("/v1/assistants/Fane-Cadet/todo/views/outline?limit=500");
+    const body = (await res.json()) as {
+      view: string;
+      truncated: number;
+      groups: { key: string; title: string; items: { depth: number; task: { id: string; number: number; status: string; parentId: string | null } }[] }[];
+    };
+    expect(body.view).toBe("outline");
+    expect(body.truncated).toBe(0);
+    // The tasks with no project first, then the projects in their order.
+    expect(body.groups.map((g) => g.key).slice(0, 2)).toEqual(["prj_inbox", "prj_home"]);
+    const items = body.groups.flatMap((g) => g.items);
+    expect(items.every((i) => i.task.status !== "done" && i.task.status !== "cancelled")).toBe(true);
+    expect(items.every((i) => typeof i.task.number === "number")).toBe(true);
+    // A sub-task follows its parent, one level deeper.
+    const work = body.groups.find((g) => g.key === "prj_work")!.items;
+    const parent = work.findIndex((i) => i.task.id === "t_deck");
+    expect(work[parent]!.depth).toBe(0);
+    expect(work[parent + 1]!.task.parentId).toBe("t_deck");
+    expect(work[parent + 1]!.depth).toBe(1);
+    expect(Math.max(...items.map((i) => i.depth))).toBeGreaterThanOrEqual(2);
   });
 
   test("passes only known query parameters", async () => {
@@ -339,6 +366,8 @@ test("the version shown in the app is the one in the cache name", async () => {
   const app = await Bun.file(new URL("app.js", web)).text();
   const sw = await Bun.file(new URL("sw.js", web)).text();
   const shown = /const APP_VERSION = "(\d+)";/.exec(app)?.[1];
+  // Every script the app loads is kept on the phone, or it would not open offline.
+  for (const m of app.matchAll(/from "\.(\/[\w.-]+\.js)"/g)) expect(sw).toContain(`"${m[1]}"`);
   const cached = /fane-tasks-phone-v(\d+)/.exec(sw)?.[1];
   expect(shown).toBeDefined();
   expect(shown).toBe(cached);

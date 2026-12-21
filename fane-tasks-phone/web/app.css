@@ -37,7 +37,18 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
   gap: 10px; padding: calc(var(--safe-top) + 8px) 14px 8px; min-height: calc(var(--safe-top) + 54px);
   background: var(--ink); color: var(--paper);
 }
-.brand { display: flex; align-items: center; gap: 9px; }
+.brand { display: flex; min-width: 0; align-items: center; gap: 7px; }
+.brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.top-actions { display: flex; flex: none; align-items: center; gap: 6px; }
+@media (max-width: 380px) { .brand-version { display: none; } }
+/* Opens the Outline and its search, from any view. */
+.top-btn {
+  display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid rgba(255,255,255,.16);
+  border-radius: 50%; background: var(--side2); color: rgba(246,241,231,.9);
+}
+.top-btn:active { transform: scale(.94); }
+.top-btn[aria-current="page"] { border-color: var(--gold); color: var(--gold); }
+.top :focus-visible { outline-color: var(--gold); }
 .brand-version { font-size: 12px; opacity: .6; align-self: flex-end; padding-bottom: 2px; }
 .brand-icon {
   display: grid; width: 30px; height: 30px; place-items: center; border-radius: 9px;
@@ -336,3 +347,42 @@ a.link-chip svg { flex: none; width: 16px; height: 16px; }
 .status { font-weight: 600; }
 .status.st-in_progress { color: var(--coral); }
 .status.st-waiting { color: var(--gold); }
+
+/* Outline: every open card under its project, with a search on top. */
+.back-link { display: inline-flex; min-height: 32px; align-items: center; gap: 2px; margin-left: -5px; }
+.back-link svg.i { width: 16px; height: 16px; stroke-width: 2.6; }
+/* The search bar stays in sight while the results scroll: below the top bar
+   and the offline banner (--banner-h, set in app.js), and inside the visible
+   part of the screen when the iPhone keyboard has moved it (--vv-top). */
+.outline-search {
+  position: sticky; top: calc(var(--vv-top, 0px) + var(--safe-top) + 54px + var(--banner-h, 0px)); z-index: 18;
+  display: flex; align-items: center; gap: 8px; margin: 0 -14px 12px; padding: 8px 14px;
+  border-bottom: 1px solid var(--line); background: var(--paper);
+}
+.search-box {
+  display: flex; flex: 1; min-width: 0; min-height: 44px; align-items: center; gap: 8px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: #fff; color: var(--muted); box-shadow: var(--shadow-sm);
+}
+.search-box:focus-within { border-color: var(--ink); outline: 2px solid rgba(33,70,65,.18); }
+.search-box input {
+  flex: 1; min-width: 0; height: 42px; padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--ink); font-size: 16px; outline: none; -webkit-appearance: none; appearance: none;
+}
+.search-box input::placeholder { color: var(--muted); opacity: .8; }
+.search-box input::-webkit-search-cancel-button, .search-box input::-webkit-search-decoration { -webkit-appearance: none; display: none; }
+.search-clear {
+  display: grid; flex: none; width: 44px; height: 44px; place-items: center; border: 1px solid var(--line);
+  border-radius: 50%; background: var(--card); color: var(--muted);
+}
+.search-clear:active { background: var(--paper); transform: scale(.94); }
+/* Sub-tasks step in under their parent. */
+#outline-results .task { padding-left: calc(var(--depth, 0) * 18px); }
+#outline-results .task.child { background: linear-gradient(var(--line), var(--line)) no-repeat calc(var(--depth, 0) * 18px + 3px) 0 / 1px 100%; }
+/* A parent shown only to place a sub-task that matches the search. */
+.task.context .task-title { color: var(--muted); font-weight: 450; }
+.task.context .task-meta { opacity: .75; }
+.row-no { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
+/* A task with open sub-tasks cannot be ticked. */
+.check:disabled { cursor: default; }
+.check:disabled .ring { border-style: dashed; opacity: .55; }
+.outline-hint { margin: 10px 4px 0; text-align: center; }
