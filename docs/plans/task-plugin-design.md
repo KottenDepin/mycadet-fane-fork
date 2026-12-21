@@ -1700,4 +1700,6 @@ Asked for by the guardian, not started.
 - **Foldable sections.** In the Outline, a project and a task with sub-tasks can be folded and unfolded, as in an outliner. The data model already has a `collapsed` field on tasks, kept on the server so the state is the same on every device (§4.1); the phone Outline added on 2026-12-21 shows every level open.
 - **Adding sub-tasks from the Outline.** To be done at the same time, so the outline is coherent: add a sub-task under a card, and a card under a project, in place, without opening the card first.
 - **To decide when it is taken up:** whether the fold state is shared between the Mac view and the phone or kept per device; what a search does with folded sections (the phone search opens what matches today); offline behaviour of a fold on the phone (outbox or local only); how deep sub-tasks may be added from the phone.
-- **Scope:** the phone Outline first, then the Mac Outline if it lacks the same gestures.
+- **Known defect, to fix with this rework (reported 2026-12-21):** in the Outline of the web app, clicking a sub-task does not open that sub-task. Left as is for now: the fix belongs with the sub-task handling above.
+- **Rethink the workflow first.** Before building: decide how the Outline is meant to be used end to end (open a card, open a sub-task, add, fold, reorder), then design the gestures from that, instead of patching the current screen.
+- **Scope:** both the web app's Outline and the phone Outline; check which one the defect was seen on when the work starts.
