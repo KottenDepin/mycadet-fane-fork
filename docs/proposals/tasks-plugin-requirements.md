@@ -300,6 +300,16 @@ Status is our reading of the current Extensibility documentation on `main`; plea
 | 7 | A durable SQLite store | `data/` | Available, with a question (R4) |
 | 8 | Scheduled jobs (daily backup, purge) | Plugin schedules | Recently added on `main` |
 | 9 | Guardian approval for some tools | Pending interactions for plugins | Recently added on `main` |
+| 10 | Shortcuts typed in any conversation | `commands/` (plugin slash commands) | Recently added on `main` |
+
+Row 10 is a wish rather than a need: Tasks would ship a few slash commands, each a short prompt that loads the `tasks` skill and calls the right tool, so the guardian reaches the common actions from any channel without phrasing a request:
+
+- `/today`: list today's cards, overdue first, in the guardian's order.
+- `/task <text>`: capture a card from the text, into the Inbox unless a project is named.
+- `/inbox`: walk through the Inbox, one missing field at a time.
+- `/plan-day`: propose a plan for the day around the calendar (read-only, as `todo_plan_day`).
+
+They add no code and no tool, and a built-in command of the same name wins, so they carry no risk for Cadet.
 
 ### 7.3 Requirements on Cadet
 
