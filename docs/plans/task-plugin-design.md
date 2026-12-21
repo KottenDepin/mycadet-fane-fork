@@ -1690,3 +1690,14 @@ mycadet@latest`; replace it with "ask the owner".
       `scripts/fane-wake.sh` would.
 
 Details: `docs/plans/try-tasks.md` §4 and §6.
+
+## 15. Roadmap: later work (added 2026-12-21)
+
+Asked for by the guardian, not started.
+
+### 15.1 A real outline in the Tasks web app: foldable sections and adding sub-tasks
+
+- **Foldable sections.** In the Outline, a project and a task with sub-tasks can be folded and unfolded, as in an outliner. The data model already has a `collapsed` field on tasks, kept on the server so the state is the same on every device (§4.1); the phone Outline added on 2026-12-21 shows every level open.
+- **Adding sub-tasks from the Outline.** To be done at the same time, so the outline is coherent: add a sub-task under a card, and a card under a project, in place, without opening the card first.
+- **To decide when it is taken up:** whether the fold state is shared between the Mac view and the phone or kept per device; what a search does with folded sections (the phone search opens what matches today); offline behaviour of a fold on the phone (outbox or local only); how deep sub-tasks may be added from the phone.
+- **Scope:** the phone Outline first, then the Mac Outline if it lacks the same gestures.
