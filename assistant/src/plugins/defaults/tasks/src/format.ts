@@ -79,7 +79,9 @@ export function formatSummaryLine(
   if (t.someday) {
     parts.push("someday");
   }
-  if (item.hasEmailLink) {
+  if (item.mailIds?.length) {
+    parts.push(`✉ ${item.mailIds.join(", ")}`);
+  } else if (item.hasEmailLink) {
     parts.push("✉");
   }
   for (const l of item.labels) {

@@ -70,6 +70,8 @@ export interface TaskSummary {
   previewOn: string | null;
   parentTitle: string | null;
   hasEmailLink: boolean;
+  /** The ids of the mails the card is linked to; given in search results only. */
+  mailIds?: string[];
   /** The task has subtasks (a summary task): no tick-off from lists. */
   hasChildren: boolean;
   /** Open subtasks anywhere below it. */
@@ -133,6 +135,8 @@ interface Snapshot {
   emailTaskIds: Set<string>;
   /** Mail ids by task id, or by `series:<id>` for a repeating task's links. */
   emailRefs: Map<string, string[]>;
+  /** The linked mails' own ids (provider id, Message-ID), as written. */
+  emailIds: Map<string, string[]>;
   emailSeriesIds: Set<string>;
 }
 
@@ -162,6 +166,7 @@ function snapshot(opts: TodoStoreOptions): Snapshot {
     .all();
   // The mail ids of a card (provider id, thread id, Message-ID), for search.
   const emailRefs = new Map<string, string[]>();
+  const emailIds = new Map<string, string[]>();
   for (const l of emailLinks) {
     const owner = l.taskId ?? (l.seriesId ? `series:${l.seriesId}` : null);
     if (!owner) {
@@ -171,11 +176,15 @@ function snapshot(opts: TodoStoreOptions): Snapshot {
       .filter((x): x is string => !!x)
       .map((x) => x.toLowerCase());
     emailRefs.set(owner, [...(emailRefs.get(owner) ?? []), ...refs]);
+    if (l.externalId) {
+      emailIds.set(owner, [...(emailIds.get(owner) ?? []), l.externalId]);
+    }
   }
   return {
     today: ctx.clock.today,
     now: ctx.clock.now,
     emailRefs,
+    emailIds,
     tasks,
     byId,
     children,
@@ -672,6 +681,12 @@ export function listView(
       // A mail id (provider id, thread id or Message-ID, with or without
       // its angle brackets) finds the cards linked to that mail.
       const mailRef = q.replace(/^<|>$/g, "");
+      const mailIdsOf = (t: TaskRow) => [
+        ...(s.emailIds.get(t.id) ?? []),
+        ...(t.seriesId ? (s.emailIds.get(`series:${t.seriesId}`) ?? []) : []),
+      ];
+      // "has:mail" lists every card made from a mail.
+      const anyMail = q === "has:mail";
       const linkedToMail = (t: TaskRow) =>
         mailRef.length >= 8 &&
         [
@@ -685,7 +700,8 @@ export function listView(
             ? t.number === Number(cardNumber)
             : (params.includeDone || isOpenStatus(t.status)) &&
               keepDepth(t) &&
-              (linkedToMail(t) ||
+              ((anyMail && mailIdsOf(t).length > 0) ||
+                linkedToMail(t) ||
                 t.title.toLowerCase().includes(q) ||
                 (t.notes ?? "").toLowerCase().includes(q) ||
                 (t.seriesId ? (s.series.get(t.seriesId)?.notes ?? "") : "")
@@ -698,7 +714,12 @@ export function listView(
         {
           key: "results",
           title: `Matching "${params.query}"`,
-          items: items.map((t) => summarize(s, t)),
+          items: items.map((t) => {
+            const mailIds = mailIdsOf(t);
+            return mailIds.length
+              ? { ...summarize(s, t), mailIds }
+              : summarize(s, t);
+          }),
         },
       ];
       break;
