@@ -131,6 +131,8 @@ interface Snapshot {
   labels: Map<string, string[]>;
   series: Map<string, SeriesRow>;
   emailTaskIds: Set<string>;
+  /** Mail ids by task id, or by `series:<id>` for a repeating task's links. */
+  emailRefs: Map<string, string[]>;
   emailSeriesIds: Set<string>;
 }
 
@@ -149,13 +151,31 @@ function snapshot(opts: TodoStoreOptions): Snapshot {
     list.sort(bySortKey);
   }
   const emailLinks = ctx.db
-    .select({ taskId: todoTaskLinks.taskId, seriesId: todoTaskLinks.seriesId })
+    .select({
+      taskId: todoTaskLinks.taskId,
+      seriesId: todoTaskLinks.seriesId,
+      externalId: todoTaskLinks.externalId,
+      threadId: todoTaskLinks.threadId,
+    })
     .from(todoTaskLinks)
     .where(eq(todoTaskLinks.kind, "email"))
     .all();
+  // The mail ids of a card (provider id, thread id, Message-ID), for search.
+  const emailRefs = new Map<string, string[]>();
+  for (const l of emailLinks) {
+    const owner = l.taskId ?? (l.seriesId ? `series:${l.seriesId}` : null);
+    if (!owner) {
+      continue;
+    }
+    const refs = [l.externalId, l.threadId]
+      .filter((x): x is string => !!x)
+      .map((x) => x.toLowerCase());
+    emailRefs.set(owner, [...(emailRefs.get(owner) ?? []), ...refs]);
+  }
   return {
     today: ctx.clock.today,
     now: ctx.clock.now,
+    emailRefs,
     tasks,
     byId,
     children,
@@ -649,6 +669,15 @@ export function listView(
       }
       // "#142" finds that card, whatever its status.
       const cardNumber = /^#(\d{1,9})$/.exec(q)?.[1];
+      // A mail id (provider id, thread id or Message-ID, with or without
+      // its angle brackets) finds the cards linked to that mail.
+      const mailRef = q.replace(/^<|>$/g, "");
+      const linkedToMail = (t: TaskRow) =>
+        mailRef.length >= 8 &&
+        [
+          ...(s.emailRefs.get(t.id) ?? []),
+          ...(t.seriesId ? (s.emailRefs.get(`series:${t.seriesId}`) ?? []) : []),
+        ].includes(mailRef);
       const items = applyFilters(
         s,
         s.tasks.filter((t) =>
@@ -656,7 +685,8 @@ export function listView(
             ? t.number === Number(cardNumber)
             : (params.includeDone || isOpenStatus(t.status)) &&
               keepDepth(t) &&
-              (t.title.toLowerCase().includes(q) ||
+              (linkedToMail(t) ||
+                t.title.toLowerCase().includes(q) ||
                 (t.notes ?? "").toLowerCase().includes(q) ||
                 (t.seriesId ? (s.series.get(t.seriesId)?.notes ?? "") : "")
                   .toLowerCase()

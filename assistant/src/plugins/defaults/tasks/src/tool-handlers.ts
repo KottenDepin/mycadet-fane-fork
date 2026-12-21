@@ -175,7 +175,7 @@ export const todoListInputSchema = z.object({
     "Project name or id (required for view=project; filters other views).",
   ),
   query: optString.describe(
-    "Text to search in titles and notes (view=search).",
+    "Text to search in titles and notes (view=search). A mail id (the provider's id, the thread id or the Message-ID) finds the cards linked to that mail; \"#142\" finds that card.",
   ),
   labels: nullAsOmitted(z.array(z.string())).describe(
     "Only tasks with any of these labels.",

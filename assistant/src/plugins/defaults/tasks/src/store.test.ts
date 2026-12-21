@@ -1130,6 +1130,35 @@ describe("no project", () => {
     ).toEqual(["Third"]);
   });
 
+  test("search finds a card by the mail it is linked to", () => {
+    const opts = setup();
+    const assistant: TodoActor = { kind: "assistant", source: "tool" };
+    createTasks(
+      {
+        tasks: [
+          {
+            title: "Pay the invoice",
+            links: [
+              { kind: "email", provider: "gmail", externalId: "18f0aa11bb22cc33", threadId: "18f0aa11bb22cc00" },
+              { kind: "email", provider: "apple_mail", externalId: "Invoice-77@Billing.example" },
+            ],
+          },
+          { title: "Unrelated" },
+        ],
+      },
+      assistant,
+      opts,
+    );
+    const titles = (query: string) =>
+      listView({ view: "search", query }, opts)
+        .groups.flatMap((g) => g.items)
+        .map((i) => i.task.title);
+    expect(titles("18f0aa11bb22cc33")).toEqual(["Pay the invoice"]);
+    expect(titles("18f0aa11bb22cc00")).toEqual(["Pay the invoice"]);
+    expect(titles("<invoice-77@billing.example>")).toEqual(["Pay the invoice"]);
+    expect(titles("18f0aa11")).toEqual([]);
+  });
+
   test("only the guardian creates labels on the fly", () => {
     const opts = setup();
     const guardian: TodoActor = { kind: "guardian", source: "ui" };
