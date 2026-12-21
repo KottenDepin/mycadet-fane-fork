@@ -52,6 +52,7 @@ What we ask from maintainers: a read of sections 6 and 7, and an answer on the p
 - **Dates are local dates.** "Do on" and "due on" are stored as `YYYY-MM-DD` in the guardian's timezone; a task due Friday does not move when the guardian travels.
 - **The assistant's tools are named `todo_*`,** so the model does not confuse the guardian's tasks with its own progress cards.
 - **Tools load on demand.** They ship as a skill, loaded when the conversation is about tasks, so they do not sit in every prompt.
+- **One order of open cards, everywhere** (decided, being built, see 3.6). The guardian's hand-set order is the same in every list and board.
 - **Structure needs approval.** Status changes, moves and reordering are free; new projects and new labels are approval-gated.
 - **Stored text is treated as data.** Task titles and notes can come from mail, so tool results are fenced as external content.
 
@@ -90,7 +91,7 @@ One SQLite file owned by the plugin (`plugins-data/default-tasks/tasks.sqlite`, 
 
 Design choices worth noting:
 
-- **Ordering** uses fractional sort keys, so moving one task rewrites one row.
+- **Ordering** uses fractional sort keys, so moving one task rewrites one row. Besides the order of a task among its siblings (Outline), one ranking of all open cards across projects is kept; 3.6 makes it the order of every list.
 - **Deletes are soft** and can be undone for 30 days.
 - **Schema upgrades** are numbered steps applied with `PRAGMA user_version`. Before an upgrade the plugin keeps a copy of the file. A store written by a newer version is refused and left untouched.
 - **Daily backups** of the store, last seven kept, and a full JSON export.
@@ -124,6 +125,17 @@ Twenty-eight routes under `todo/…`, used by both web surfaces: views (`todo/vi
 
 A change through any route or tool emits a `tasks_changed` event; open screens refresh from it.
 
+### 3.6 One global order of open cards (decided, being built)
+
+The guardian sets the order of their open cards once, by hand, and every list uses it. This is where Tasks is going; it is not built yet, and the packaged plugin must have it.
+
+- **One ranking for every open card**, across all projects. It already exists in the store (the board order, since December 2026) and needs no schema change.
+- **It is the main sort everywhere:** Today, Next 7 days, the boards and the phone app list cards in this order inside each of their sections (Overdue, Today, Waiting; one day; one column).
+- **A drag in any list writes the same order.** Reordering two cards in Today reorders them on the boards too, and the other way round. Today, only the boards can be reordered, and every list sorts by priority and due date first.
+- **Priority places, it does not sort.** A new card, or a card whose priority changes, is placed after the last card of its priority level. After that, the guardian's drag wins.
+- **A drag does not change dates, status or priority.** It reorders inside a section. On a board by priority, a drag to another column still changes the priority, as today.
+- **The assistant sees the same order:** `todo_list` returns cards in it, and the day planner follows it.
+
 ## 4. The Tasks view on the Mac, screen by screen
 
 The Tasks view is a full-width page of the Cadet web app (`/assistant/tasks`), opened from a shortcut at the top of the conversation list. It has six sections and two utilities.
@@ -133,7 +145,7 @@ The Tasks view is a full-width page of the Cadet web app (`/assistant/tasks`), o
 ![Today](tasks-plugin-assets/mac-today.png)
 
 - **Left:** the section menu.
-- **Centre:** today's tasks, overdue first. Each row shows the title, project, priority, do date, deadline, and subtask progress for a summary task. A waiting task sits in its own group.
+- **Centre:** today's tasks, overdue first, each group in the global order of 3.6 (once built). Each row shows the title, project, priority, do date, deadline, and subtask progress for a summary task. A waiting task sits in its own group.
 - **Top:** a quick-add field (type and press Enter) and search.
 - **Right:** today's calendar, read from the calendars the guardian ticked, so tasks are seen next to meetings.
 
@@ -170,7 +182,7 @@ Every project as a first-level node, tasks nested below. Tasks can be dragged to
 
 ![Boards](tasks-plugin-assets/mac-boards.png)
 
-One board across all projects, or one per project. Columns are either the priority scale or the status (To do, Doing, Waiting, Done); a project can also define its own columns. Cards are dragged between columns and ordered by hand; that order is one ranking across all projects and is what the day planner uses to break ties. Filters limit the board to the next 7 days, this week, or unplanned tasks.
+One board across all projects, or one per project. Columns are either the priority scale or the status (To do, Doing, Waiting, Done); a project can also define its own columns. Cards are dragged between columns and ordered by hand; that order is one ranking across all projects. Today it breaks ties after priority and due date; with 3.6 it becomes the order of every list. Filters limit the board to the next 7 days, this week, or unplanned tasks.
 
 ### 4.7 Someday
 
@@ -362,6 +374,7 @@ The packaged plugin is done when, on a stock Cadet release with no fork:
 5. A change made in chat appears in an open Tasks screen within a few seconds.
 6. A Cadet upgrade does not require any change to Tasks within the supported plugin API range.
 7. The Tasks test suite passes against the plugin API alone, with no import of Cadet internals.
+8. The global order of 3.6 holds: cards dragged in Today keep that order on the boards, in Next 7 days, on the phone and in `todo_list`, and the reverse.
 
 ## Appendix A. Code extracts
 
