@@ -1,6 +1,12 @@
 import { getWorkspaceDirDisplay } from "../../util/layout.js";
 
-/** Preserve nested fields and alternatives when disclosing a skill's input. */
+/**
+ * Preserve nested fields and alternatives when disclosing a skill's input.
+ *
+ * Fork change: the schema is printed on one line. Indented, a skill with a
+ * dozen tools spent about half of its loaded text on line breaks and leading
+ * spaces, paid again on every later call of the turn.
+ */
 export function formatSkillInputSchema(schema: object): string {
   const workspaceDir = getWorkspaceDirDisplay();
   const json = JSON.stringify(
@@ -9,7 +15,6 @@ export function formatSkillInputSchema(schema: object): string {
       typeof value === "string"
         ? value.replaceAll("{workspaceDir}", workspaceDir)
         : value,
-    2,
   );
   return `Input schema for \`skill_execute.input\`:\n\`\`\`json\n${json}\n\`\`\``;
 }
