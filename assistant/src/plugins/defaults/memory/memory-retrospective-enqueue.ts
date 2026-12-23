@@ -199,6 +199,10 @@ function isLowYieldRetrospectiveSource(conversationId: string): boolean {
   }
   return (
     conversation.conversationType === "scheduled" ||
+    // Fork addition: a schedule run on demand ("run now", which is how a
+    // script schedule starts another one) gets a `standard` conversation
+    // whose source is still "schedule". It is the same low-yield thread.
+    conversation.source === "schedule" ||
     conversation.source === MEMORY_V2_CONSOLIDATION_SOURCE
   );
 }
