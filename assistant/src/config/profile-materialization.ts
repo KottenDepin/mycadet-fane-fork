@@ -69,6 +69,9 @@ export function completeCustomProfile(
   if (profile.disableCache === undefined && dflt.disableCache !== undefined) {
     completed.disableCache = dflt.disableCache;
   }
+  if (profile.cacheTtl === undefined && dflt.cacheTtl !== undefined) {
+    completed.cacheTtl = dflt.cacheTtl;
+  }
   if (profile.temperature === undefined && dflt.temperature != null) {
     completed.temperature = dflt.temperature;
   }

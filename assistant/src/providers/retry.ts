@@ -806,6 +806,10 @@ function normalizeSendMessageOptions(
     ) {
       nextConfig.disableCache = resolved.disableCache;
     }
+    // Fork addition: the cache lifetime a profile or call site asks for.
+    if (nextConfig.cacheTtl === undefined && resolved.cacheTtl !== undefined) {
+      nextConfig.cacheTtl = resolved.cacheTtl;
+    }
     // Forward OpenRouter-only routing preferences so `OpenRouterProvider` can
     // translate `openrouter.only` into the wire-format `provider: { only: [...] }`
     // body field on both the OpenAI-compat and Anthropic-compat endpoints.

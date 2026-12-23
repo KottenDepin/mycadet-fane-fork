@@ -2036,6 +2036,25 @@ describe("shipped call-site tuning", () => {
     expect(resolved.disableCache).toBe(true);
   });
 
+  test("a profile's cache lifetime reaches the call sites that use it (fork)", () => {
+    const llm = LLMSchema.parse({
+      profiles: { mine: { ...completeCustom, cacheTtl: "5m" } },
+      callSites: { mainAgent: { profile: "mine" } },
+      ...anthropicDp,
+    });
+    expect(resolveCallSiteConfig("mainAgent", llm).cacheTtl).toBe("5m");
+    // Asked for by name, as a schedule pinned to the profile does.
+    expect(
+      resolveCallSiteConfig("heartbeatAgent", llm, { overrideProfile: "mine" })
+        .cacheTtl,
+    ).toBe("5m");
+    // Nothing set: the field stays absent and the client keeps its default.
+    expect(
+      resolveCallSiteConfig("mainAgent", LLMSchema.parse({ ...anthropicDp }))
+        .cacheTtl,
+    ).toBeUndefined();
+  });
+
   test("a call site with no shipped tuning is unaffected", () => {
     const resolved = resolveCallSiteConfig(
       "conversationSummarization",

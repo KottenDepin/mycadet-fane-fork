@@ -543,6 +543,15 @@ export const LLMConfigBase = z.object({
    * resolved configs when a layer sets it.
    */
   disableCache: z.boolean().optional(),
+  /**
+   * Fork addition. Lifetime of the Anthropic prompt-cache entries this config
+   * writes. A one-hour entry costs 2x the input price to write, a
+   * five-minute one 1.25x. The client default stays one hour, which suits a
+   * conversation the user comes back to; a scheduled run that ends within
+   * minutes and is never continued should use "5m". Optional, so it only
+   * appears in resolved configs when a layer sets it.
+   */
+  cacheTtl: z.enum(["5m", "1h"]).optional(),
 });
 export type LLMConfigBase = z.infer<typeof LLMConfigBase>;
 
@@ -567,6 +576,7 @@ export const LLMConfigFragment = z
     openrouter: OpenRouterDeepPartialSchema.optional(),
     logitBias: LogitBiasPresetSchema.optional(),
     disableCache: z.boolean().optional(),
+    cacheTtl: z.enum(["5m", "1h"]).optional(),
   })
   .meta({ id: "LLMConfigFragment" });
 export type LLMConfigFragment = z.infer<typeof LLMConfigFragment>;
