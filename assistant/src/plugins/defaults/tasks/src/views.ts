@@ -691,7 +691,9 @@ export function listView(
         mailRef.length >= 8 &&
         [
           ...(s.emailRefs.get(t.id) ?? []),
-          ...(t.seriesId ? (s.emailRefs.get(`series:${t.seriesId}`) ?? []) : []),
+          ...(t.seriesId
+            ? (s.emailRefs.get(`series:${t.seriesId}`) ?? [])
+            : []),
         ].includes(mailRef);
       const items = applyFilters(
         s,

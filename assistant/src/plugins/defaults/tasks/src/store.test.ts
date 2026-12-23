@@ -1132,15 +1132,24 @@ describe("no project", () => {
 
   test("search finds a card by the mail it is linked to", () => {
     const opts = setup();
-    const assistant: TodoActor = { kind: "assistant", source: "tool" };
+    const assistant: TodoActor = { kind: "assistant", source: "chat" };
     createTasks(
       {
         tasks: [
           {
             title: "Pay the invoice",
             links: [
-              { kind: "email", provider: "gmail", externalId: "18f0aa11bb22cc33", threadId: "18f0aa11bb22cc00" },
-              { kind: "email", provider: "apple_mail", externalId: "Invoice-77@Billing.example" },
+              {
+                kind: "email",
+                provider: "gmail",
+                externalId: "18f0aa11bb22cc33",
+                threadId: "18f0aa11bb22cc00",
+              },
+              {
+                kind: "email",
+                provider: "apple_mail",
+                externalId: "Invoice-77@Billing.example",
+              },
             ],
           },
           { title: "Unrelated" },
@@ -1158,9 +1167,17 @@ describe("no project", () => {
     expect(titles("<invoice-77@billing.example>")).toEqual(["Pay the invoice"]);
     expect(titles("18f0aa11")).toEqual([]);
     expect(titles("has:mail")).toEqual(["Pay the invoice"]);
-    const item = listView({ view: "search", query: "has:mail" }, opts).groups[0]!.items[0]!;
-    expect(item.mailIds).toEqual(["18f0aa11bb22cc33", "Invoice-77@Billing.example"]);
-    expect(listView({ view: "today" }, opts).groups.flatMap((g) => g.items).every((i) => i.mailIds === undefined)).toBe(true);
+    const item = listView({ view: "search", query: "has:mail" }, opts)
+      .groups[0]!.items[0]!;
+    expect(item.mailIds).toEqual([
+      "18f0aa11bb22cc33",
+      "Invoice-77@Billing.example",
+    ]);
+    expect(
+      listView({ view: "today" }, opts)
+        .groups.flatMap((g) => g.items)
+        .every((i) => i.mailIds === undefined),
+    ).toBe(true);
   });
 
   test("only the guardian creates labels on the fly", () => {
