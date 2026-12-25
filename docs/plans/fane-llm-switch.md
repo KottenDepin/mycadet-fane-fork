@@ -18,7 +18,7 @@ Every call site, every schedule and every pinned conversation names one of four 
 | Profile | Used by | `anthropic` preset | `mistral` preset |
 | --- | --- | --- | --- |
 | `balanced` | conversations, main agent, anything unpinned | Sonnet 4.6, 86k cap | Mistral Large 4, medium effort, 86k cap |
-| `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral 5 Flash, medium effort, 200k |
+| `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral 5 Flash, high effort, 200k |
 | `quality-optimized` | advisor, "Quality" in the chat menu | Opus 5.5 | Mistral Large 4, high effort |
 | `cost-optimized` | 22 simple call sites (titles, greetings, labels, yes/no decisions) | built-in default (Haiku) | Mistral Small 4, no reasoning |
 | `deepseek-background` (call-site pins) | 11 memory call sites: recall, memoryV3SelectL2, memoryRetrospective, memoryRetrieval, memoryRouter, memoryV2Sweep, memoryV2Migration, patternScan, narrativeRefinement, conversationSummarization, preferenceExtraction | pinned to `cost-optimized` (Haiku) | DeepSeek V4.1 Flash, no reasoning |
@@ -56,6 +56,20 @@ Tool test of 25 December 2026 (one schedule run that loads the Tasks skill and r
 Light call sites, test of 25 December 2026 (13 short tasks with a known right answer, three runs each, two tasks dropped because both models failed them; scripts not kept). Small 4: right on titles, yes/no, a notification decision, greetings and a summary; on memory tasks it missed a memory that mattered every time (the household is vegetarian, for a recipe change), wrapped JSON in a code fence when told not to, and once found nothing to remember in a conversation holding two facts. About 19 of 33 strict, 24 if fences are forgiven. DeepSeek V4.1 Flash: 29 of 33; its misses were picking one memory too few or too many. Mistral 5 Nano: empty answers on 15 of 18, as it reasons before answering. Both Small 4 and DeepSeek answer in about half a second. Hence Small 4 for the simple sites and DeepSeek for the memory sites, at twice the input price ($0.30 against $0.15).
 
 Retiring on 30 April 2027: `mistral-large-2512` (Large 3) and `mistral-medium-latest` (Medium 3.5). The older custom profiles `mistral-large` and `mistral-medium` still point at them.
+
+## Reasoning effort per model (Mistral's own documents, 25 December 2026)
+
+The one request field is `reasoning_effort`; a Cadet profile sets it through `effort`, and `thinking` off asks for `none`. Each model accepts its own set of values:
+
+| Model | Accepted values | Off possible | Source |
+| --- | --- | --- | --- |
+| Mistral Small 4 | none, high | yes | docs.mistral.ai, reasoning page |
+| Mistral Large 4 | low, medium, high (high when left out) | no: `none` is an HTTP 400 since 29 October 2026 | reasoning page and release note |
+| Mistral 5 Flash, Mistral 5 Nano | low, high, max (high by default) | no | the models' Hugging Face cards; the hosted API pages say nothing |
+| GLM 5.3, GLM 5.3 Flash | low, high, max | no | reasoning page |
+| DeepSeek V4.1 Flash | not documented | in practice yes: with thinking off it answers directly | measured |
+
+Mistral 5 also recommends temperature 1.0 and top_p 1.0 on those cards. Measured through Fane on 25 December: on Mistral 5 Flash and Nano every effort value, `none` and `medium` included, was accepted and gave about the same 80 to 160 answer tokens on a one-line sum, so the value could not be shown to change anything; a 6-word title cost Nano about 150 tokens whatever the setting, and came back empty with a 60-token budget.
 
 ## What to know about Mistral models in Cadet
 

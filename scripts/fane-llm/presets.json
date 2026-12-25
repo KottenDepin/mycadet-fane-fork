@@ -161,7 +161,7 @@
         "provider": "openai-compatible",
         "model": "mistral-5-flash",
         "maxTokens": 16000,
-        "effort": "medium",
+        "effort": "high",
         "speed": "standard",
         "verbosity": "medium",
         "thinking": {
