@@ -38,6 +38,42 @@ function call(operationId: string, args: RouteHandlerArgs = {}): unknown {
 }
 
 describe("tasks routes", () => {
+  test("a cancel may carry a reason; an unknown reason is refused", () => {
+    const { ids } = callAs(
+      z.object({ ids: z.array(z.string()) }),
+      "createTodoTasks",
+      { body: { source: "ui", tasks: [{ title: "A" }, { title: "B" }] } },
+    );
+    const done = callAs(
+      z.object({ changed: z.array(z.object({ status: z.string() })) }),
+      "completeTodoTasks",
+      {
+        body: {
+          source: "ui",
+          ids: [ids[0]],
+          action: "cancel",
+          reason: "not_important",
+        },
+      },
+    );
+    expect(done.changed[0]!.status).toBe("cancelled");
+    const batch = callAs(
+      z.object({ results: z.array(z.record(z.string(), z.unknown())) }),
+      "batchTodoTasks",
+      {
+        body: {
+          source: "ui",
+          ops: [{ op: "cancel", ids: [ids[1]], reason: "wont_do" }],
+        },
+      },
+    );
+    expect(batch.results.length).toBe(1);
+    expect(() =>
+      call("completeTodoTasks", {
+        body: { source: "ui", ids: [ids[1]], action: "cancel", reason: "x" },
+      }),
+    ).toThrow();
+  });
   test("create, view, update, batch-complete and widget snapshot", () => {
     const created = callAs(
       z.object({ ids: z.array(z.string()) }),

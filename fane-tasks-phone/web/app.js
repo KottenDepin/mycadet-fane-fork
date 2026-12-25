@@ -253,7 +253,8 @@ async function sendOp(op) {
   if (op.kind === "complete" || op.kind === "reopen" || op.kind === "cancel") {
     return api("/tasks/batch", {
       method: "POST",
-      body: JSON.stringify({ ops: [{ op: op.kind, ids: [op.taskId] }], skip_missing: true }),
+      // A cancelled card made from a mail says why (see cancelTask).
+      body: JSON.stringify({ ops: [{ op: op.kind, ids: [op.taskId], ...(op.kind === "cancel" && op.reason ? { reason: op.reason } : {}) }], skip_missing: true }),
     });
   }
   if (op.kind === "move") {
@@ -434,8 +435,12 @@ async function tick(taskId) {
   syncSoon(UNDO_MS);
 }
 
-/** "Not doing this": the task is cancelled in Fane (kept, not deleted) and leaves the lists. */
-async function cancelTask(taskId) {
+/**
+ * "Not doing this": the task is cancelled in Fane (kept, not deleted) and leaves the lists.
+ * A card made from a mail carries a reason: "wont_do" (the mail mattered) or
+ * "not_important" (it did not, after all). The mail plugin reads it.
+ */
+async function cancelTask(taskId, reason) {
   const pendingCreate = state.outbox.find((o) => o.kind === "create" && o.id === taskId);
   if (pendingCreate) return tick(taskId);
   for (const o of state.outbox.filter((x) => x.taskId === taskId && (x.kind === "complete" || x.kind === "reopen"))) {
@@ -443,7 +448,7 @@ async function cancelTask(taskId) {
   }
   await loadOutbox();
   state.marks.set(taskId, "done");
-  await enqueue({ kind: "cancel", taskId, label: findTask(taskId)?.title });
+  await enqueue({ kind: "cancel", taskId, label: findTask(taskId)?.title, ...(reason ? { reason } : {}) });
   render();
   toast("Cancelled", { undo: () => reopen(taskId) });
   syncSoon(UNDO_MS);
@@ -1312,7 +1317,14 @@ async function openTask(taskId) {
       <button class="btn" type="button" id="t-done">${icon("check")}${isDone(taskId) ? "Mark not done" : "Mark done"}</button>
       <button class="btn secondary" type="button" data-action="close-sheet">Close</button>
     </div>
-    ${isDone(taskId) ? "" : `<button class="btn quiet" type="button" id="t-cancel">Cancel task (not doing it)</button>`}`,
+    ${
+      isDone(taskId)
+        ? ""
+        : findSummary(taskId)?.hasEmailLink
+          ? `<button class="btn quiet" type="button" data-cancel="wont_do">Cancel: will not do, the mail was important</button>
+    <button class="btn quiet" type="button" data-cancel="not_important">Cancel: the mail was not important</button>`
+          : `<button class="btn quiet" type="button" id="t-cancel">Cancel task (not doing it)</button>`
+    }`,
     async () => {
       draft.title = sheet.querySelector("#t-title").value.replace(/\s*\n\s*/g, " ").trim() || initial.title;
       draft.notes = sheet.querySelector("#t-notes").value;
@@ -1420,6 +1432,12 @@ async function openTask(taskId) {
     await closeSheet();
     await tick(taskId);
   };
+  for (const b of sheet.querySelectorAll("[data-cancel]")) {
+    b.onclick = async () => {
+      await closeSheet();
+      await cancelTask(taskId, b.dataset.cancel);
+    };
+  }
   const cancelBtn = sheet.querySelector("#t-cancel");
   if (cancelBtn) {
     cancelBtn.onclick = async () => {

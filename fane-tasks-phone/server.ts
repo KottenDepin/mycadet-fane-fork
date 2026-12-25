@@ -87,7 +87,8 @@ const BATCH_OPS: Record<string, Set<string>> = {
   complete: new Set(["op", "ids"]),
   reopen: new Set(["op", "ids"]),
   // "Not doing this": the task is kept, struck out, and can be reopened.
-  cancel: new Set(["op", "ids"]),
+  // A card made from a mail may say why: "wont_do" or "not_important".
+  cancel: new Set(["op", "ids", "reason"]),
   update: new Set(["op", "ids", "set"]),
   // Board column changes only: no reparenting or project moves from the phone.
   move: new Set(["op", "ids", "column"]),

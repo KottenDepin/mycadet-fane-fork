@@ -204,6 +204,21 @@ describe("forwarding", () => {
     expect(fake.calls.length).toBe(1);
   });
 
+  test("forwards the reason of a cancel, and refuses a field it does not know", async () => {
+    const res = await call("/api/tasks/batch", {
+      method: "POST",
+      body: JSON.stringify({ ops: [{ op: "cancel", ids: ["t_renew"], reason: "not_important" }], skip_missing: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(fake.calls.length).toBe(1);
+    const bad = await call("/api/tasks/batch", {
+      method: "POST",
+      body: JSON.stringify({ ops: [{ op: "cancel", ids: ["t_renew"], cascade: true }], skip_missing: true }),
+    });
+    expect(bad.status).toBe(400);
+    expect(fake.calls.length).toBe(1);
+  });
+
   test("refuses batch operations other than complete, reopen, cancel, update and move", async () => {
     const res = await call("/api/tasks/batch", {
       method: "POST",

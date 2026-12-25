@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
 import { createTasksDb } from "./db.js";
+import { todoEvents } from "./schema.js";
 import {
   clearOriginConversation,
   completeTasks,
@@ -890,6 +891,41 @@ describe("no project", () => {
       moveTasks({ ids: [created[0]!.id], project: ref }, assistant, opts);
       expect(getTaskDetail(created[0]!.id, opts).project.isInbox).toBe(1);
     }
+  });
+  test("a cancelled card keeps the reason it was given, in its event", () => {
+    const opts = setup();
+    const { created } = createTasks(
+      { tasks: [{ title: "From a mail" }, { title: "Plain" }, { title: "Done" }] },
+      assistant,
+      opts,
+    );
+    const ids = created.map((t) => t.id);
+    completeTasks(
+      { ids: [ids[0]!], action: "cancel", reason: "not_important" },
+      assistant,
+      opts,
+    );
+    completeTasks({ ids: [ids[1]!], action: "cancel" }, assistant, opts);
+    // A reason only means something on a cancel.
+    completeTasks(
+      { ids: [ids[2]!], action: "complete", reason: "not_important" },
+      assistant,
+      opts,
+    );
+    const data = (id: string, kind: string) =>
+      JSON.parse(
+        opts
+          .db!.select()
+          .from(todoEvents)
+          .all()
+          .find((e) => e.taskId === id && e.kind === kind)!.data!,
+      );
+    expect(data(ids[0]!, "cancelled")).toEqual({
+      source: "chat",
+      reason: "not_important",
+    });
+    expect(data(ids[1]!, "cancelled")).toEqual({ source: "chat" });
+    expect(data(ids[2]!, "completed")).toEqual({ source: "chat" });
   });
   test("cancelling a repeating task with its subtasks keeps them on the next occurrence", () => {
     const opts = setup();

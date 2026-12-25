@@ -1563,6 +1563,13 @@ export type CompleteAction =
   | "cancel"
   | "skip_occurrence";
 
+/**
+ * Why a card made from a mail is cancelled: "wont_do" (it will not be done,
+ * but the mail mattered) or "not_important" (the mail did not matter after
+ * all). Kept in the "cancelled" event; a mail plugin reads it there.
+ */
+export type CancelReason = "wont_do" | "not_important";
+
 export interface CompleteTasksResult {
   changed: TaskRow[];
   createdInstances: TaskRow[];
@@ -1744,7 +1751,12 @@ function nextSiblingKey(ctx: Ctx, task: TaskRow): string | null {
 }
 
 export function completeTasks(
-  input: { ids: string[]; action?: CompleteAction; cascade?: boolean },
+  input: {
+    ids: string[];
+    action?: CompleteAction;
+    cascade?: boolean;
+    reason?: CancelReason;
+  },
   actor: TodoActor,
   opts: TodoStoreOptions = {},
 ): CompleteTasksResult {
@@ -1834,10 +1846,15 @@ export function completeTasks(
         .set({ status, completedAt: ctx.clock.now, updatedAt: ctx.clock.now })
         .where(eq(todoTasks.id, task.id))
         .run();
-      recordEvent(ctx, actor, status === "done" ? "completed" : "cancelled", {
-        taskId: task.id,
-        seriesId: task.seriesId,
-      });
+      recordEvent(
+        ctx,
+        actor,
+        status === "done" ? "completed" : "cancelled",
+        { taskId: task.id, seriesId: task.seriesId },
+        status === "cancelled" && input.reason
+          ? { reason: input.reason }
+          : undefined,
+      );
       if (cascade) {
         const open = subtreeOf(ctx, task.id)
           .map((d) => d.task)

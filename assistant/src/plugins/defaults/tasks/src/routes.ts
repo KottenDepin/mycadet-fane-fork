@@ -245,6 +245,13 @@ const boardMoveSchema = todoMoveInputSchema.extend({
     ),
 });
 
+/** Why a card made from a mail is cancelled; kept in its "cancelled" event. */
+const CancelReasonSchema = z.enum(["wont_do", "not_important"]).optional();
+const CompleteBodySchema = todoCompleteInputSchema.extend({
+  source: SourceSchema,
+  reason: CancelReasonSchema,
+});
+
 const BatchOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("complete"),
@@ -256,6 +263,7 @@ const BatchOpSchema = z.discriminatedUnion("op", [
     op: z.literal("cancel"),
     ids: z.array(z.string()).min(1),
     cascade: z.boolean().optional(),
+    reason: CancelReasonSchema,
   }),
   z.object({
     op: z.literal("skip_occurrence"),
@@ -560,16 +568,21 @@ export const ROUTES: RouteDefinition[] = [
     summary: "Complete, reopen, cancel or skip (same body as todo_complete)",
     tags: ["tasks"],
     requestBody: jsonBody(
-      todoCompleteInputSchema.extend({ source: SourceSchema }),
+      CompleteBodySchema,
     ),
     responseBody: Loose,
     handler: guarded((args) => {
       const body = parseBody(
-        todoCompleteInputSchema.extend({ source: SourceSchema }),
+        CompleteBodySchema,
         args.body,
       );
       const result = completeTasks(
-        { ids: body.ids, action: body.action, cascade: body.cascade },
+        {
+          ids: body.ids,
+          action: body.action,
+          cascade: body.cascade,
+          reason: body.action === "cancel" ? body.reason : undefined,
+        },
         actorFor(body.source),
       );
       notifyTasksChanged({
@@ -607,6 +620,7 @@ export const ROUTES: RouteDefinition[] = [
                   ids: op.ids,
                   action: op.op,
                   cascade: "cascade" in op ? op.cascade : undefined,
+                  reason: op.op === "cancel" ? op.reason : undefined,
                 },
                 actor,
               );

@@ -1715,3 +1715,10 @@ Asked for by the guardian, not started.
   - On a board by priority, dragging to another column still changes the priority; inside a column it changes the order only.
 - **To decide when it is taken up:** whether a card dragged above a higher priority keeps its priority (proposed: yes, the label stays, the order is the guardian's); the order `todo_plan_day` uses (proposed: the same global order, with due today or overdue first); how sub-tasks fit (proposed: ordered under their parent, not in the global ranking).
 - **Related:** the read-only day plan (`todo_plan_day`, §8b) orders the day by its own rules; a manual order in Today should feed it.
+
+## Reason of a cancel, for a card made from a mail (25 December 2026)
+
+- `todo/tasks/complete` and the `cancel` operation of `todo/tasks/batch` take an optional `reason`: `wont_do` (the card will not be done, but the mail mattered) or `not_important` (the mail did not matter after all).
+- The reason is kept in the data of the card's `cancelled` event (`todo_events`). No column was added. A plugin that follows mail reads it there.
+- The phone app asks it when the card has a mail link: two cancel buttons instead of one. A card with no mail link keeps the single button and sends no reason.
+- Not done: the desktop Tasks screen still cancels without a reason, and the `todo_complete` tool has no `reason` field (it would add to every conversation that loads the Tasks skill).
