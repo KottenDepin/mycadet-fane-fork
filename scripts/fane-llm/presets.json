@@ -9,7 +9,7 @@
         "provider": "anthropic",
         "model": "claude-sonnet-4-6",
         "maxTokens": 16000,
-        "effort": "high",
+        "effort": "medium",
         "speed": "standard",
         "verbosity": "medium",
         "thinking": {

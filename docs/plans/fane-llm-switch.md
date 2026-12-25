@@ -17,11 +17,13 @@ Every call site, every schedule and every pinned conversation names one of four 
 
 | Profile | Used by | `anthropic` preset | `mistral` preset |
 | --- | --- | --- | --- |
-| `balanced` | conversations, main agent, anything unpinned | Sonnet 4.6, 86k cap | Mistral Large 4, medium effort, 86k cap |
+| `balanced` | conversations, main agent, anything unpinned | Sonnet 4.6, medium effort, 86k cap | Mistral Large 4, medium effort, 86k cap |
 | `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral 5 Flash, high effort, 200k |
 | `quality-optimized` | advisor, "Quality" in the chat menu | Opus 5.5 | Mistral Large 4, high effort |
 | `cost-optimized` | 22 simple call sites (titles, greetings, labels, yes/no decisions) | built-in default (Haiku) | Mistral Small 4, no reasoning |
 | `deepseek-background` (call-site pins) | 11 memory call sites: recall, memoryV3SelectL2, memoryRetrospective, memoryRetrieval, memoryRouter, memoryV2Sweep, memoryV2Migration, patternScan, narrativeRefinement, conversationSummarization, preferenceExtraction | pinned to `cost-optimized` (Haiku) | DeepSeek V4.1 Flash, no reasoning |
+
+On Anthropic, `balanced` runs at medium effort since 25 December 2026 (owner: not sure high is needed for everyday conversations; it was high before). `sonnet-long` and `quality-optimized` stay at high. It takes effect the next time the `anthropic` preset is applied.
 
 The presets are in `scripts/fane-llm/presets.json`, as full profile entries. To change a model, edit that file, commit, push, `scripts/fane-deploy.sh HEAD --go` (scripts only: Fane keeps running), then run the switch again with `--go`. The `claude-fable` profile is not part of a preset: it stays on Anthropic and fails while there is no Anthropic credit.
 
