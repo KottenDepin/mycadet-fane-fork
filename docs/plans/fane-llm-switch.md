@@ -1,0 +1,61 @@
+# Switching Fane between model providers
+
+Fane can run on Anthropic or on the Mistral API. Moving from one to the other is one command, because only four profiles carry a model.
+
+```
+scripts/fane-llm.sh                    # which preset Fane is on
+scripts/fane-llm.sh mistral            # what would change
+scripts/fane-llm.sh mistral --go       # switch (Fane sleeps and wakes, about 30 seconds)
+scripts/fane-llm.sh anthropic --go     # and back
+```
+
+Run it from your own terminal, not through Fane. Each `--go` first copies `config.json` to `~/.local/share/cadet/backups/config-before-llm-<preset>-<time>.json`.
+
+## How it works
+
+Every call site, every schedule and every pinned conversation names one of four profiles. A preset says which model sits behind each profile and which connection is the default. Nothing else in the config is touched: call-site pins, schedules, the other profiles and the memory settings stay as they are.
+
+| Profile | Used by | `anthropic` preset | `mistral` preset |
+| --- | --- | --- | --- |
+| `balanced` | conversations, main agent, anything unpinned | Sonnet 4.6, 86k cap | Mistral Large 4, medium effort, 86k cap |
+| `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral Large 4, medium effort, 200k |
+| `quality-optimized` | advisor, "Quality" in the chat menu | Opus 5.5 | Mistral Large 4, high effort |
+| `cost-optimized` | 33 light call sites (titles, greetings, recall, memory routing) | built-in default (Haiku) | Mistral Small 4, no reasoning |
+
+The presets are in `scripts/fane-llm/presets.json`, as full profile entries. To change a model, edit that file, commit, push, `scripts/fane-deploy.sh HEAD --go` (scripts only: Fane keeps running), then run the switch again with `--go`. The `claude-fable` profile is not part of a preset: it stays on Anthropic and fails while there is no Anthropic credit.
+
+After a switch, check a real tool call with a one-off schedule (about $0.03 on Large 4):
+
+```
+cd ~/.local/share/cadet/assistants/Fane-Cadet
+assistant schedules create "llm test" -e "0 0 1 1 *" -d "one-off" --profile sonnet-long --no-enabled --json \
+  -m "Call todo_list once with view=brief and say how many tasks it returned. Send nothing, change nothing."
+assistant schedules execute <id> && assistant schedules runs <id> --json
+assistant schedules delete <id> --force
+```
+
+## Models on the Mistral connection (read from docs.mistral.ai on 25 December 2026)
+
+One key and one connection (`openai-compatible-personal`, `https://api.mistral.ai/v1`) reach all of these, third-party models included. Prices are US dollars per million tokens, standard tier.
+
+| Model | Id for the `model` field | In / cached / out | Context | Reasoning | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Mistral Large 4 | `mistral-large-latest` (= `mistral-large-4`) | 0.70 / 0.07 / 2.10 | 1M | always on: low, medium, high; high when left out | The flagship. Tool calls checked through Fane on 25 December |
+| Mistral Small 4 | `mistral-small-latest` (= `mistral-small-2603`) | 0.15 / – / 0.60 | 256k | high or none | With none the answer is plain text: right for call sites with a tiny answer budget |
+| Mistral 5 Flash (preview) | `mistral-5-flash` | 0.21 / 0.025 / 0.60 | 1M | not documented | Answers a plain question through Fane; tool calls not tested |
+| Mistral 5 Nano (preview) | `mistral-5-nano` | 0.105 / 0.0125 / 0.30 | 1M | not documented | Same |
+| Ministral 3 8B | `ministral-8b-latest` | 0.15 / – / 0.15 | 256k | not documented | |
+| DeepSeek V4.1 Flash (preview, hosted) | `deepseek-v4-1-flash-1017` | 0.30 / 0.007 / 1.20 | 1M | not documented | Very cheap cached input |
+| GLM 5.4 (hosted) | `zai-glm-5-4` | 1.40 / 0.18 / 4.40 | 1M | not documented | Twice the price of Large 4 |
+| GLM 5.3 (hosted) | `zai-glm-latest` | 1.40 / 0.14 / 4.40 | 1M | low, high, max | |
+| GLM 5.3 Flash (hosted) | `zai-glm-5-3-flash` | 0.15 / 0.03 / 0.50 | 1M | low, high, max; cannot be off | |
+
+Retiring on 30 April 2027: `mistral-large-2512` (Large 3) and `mistral-medium-latest` (Medium 3.5). The older custom profiles `mistral-large` and `mistral-medium` still point at them.
+
+## What to know about Mistral models in Cadet
+
+- Large 4 cannot have reasoning switched off. A profile with thinking disabled sends no effort at all, and Large 4 then reasons at high. The preset therefore enables thinking and sets the effort.
+- A model that always reasons spends answer tokens on thinking. On a call site with a very small answer budget (a title is 60 tokens) the answer can come back empty. Keep those sites on Small 4 with effort `none`.
+- Reasoning models return the answer as typed blocks. Cadet reads them since 0.14.1 (upstream fix #1130); before that the answer was "[object Object]".
+- `cacheTtl` and the fork's Anthropic fixes do nothing on this connection.
+- A price line (`llm.pricingOverrides`) is needed per model id for the daily cost report; the preset adds them.
