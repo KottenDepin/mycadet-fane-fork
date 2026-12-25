@@ -2,6 +2,8 @@
 
 Fane can run on Anthropic or on the Mistral API. Moving from one to the other is one command, because only four profiles carry a model.
 
+Personal details (people's names, household facts, calendar names, where earlier notes are kept) are not in this public repository. They are in the owner's private plugins repository, `fane-plugins`, in `docs/FORK-PRIVATE-NOTES.md`.
+
 ```
 scripts/fane-llm.sh                    # which preset Fane is on
 scripts/fane-llm.sh mistral            # what would change
@@ -55,7 +57,7 @@ One key and one connection (`openai-compatible-personal`, `https://api.mistral.a
 
 Tool test of 25 December 2026 (one schedule run that loads the Tasks skill and reads the board, about 31k tokens of context, run twice per model): Large 4 $0.045 and 11 s, Mistral 5 Flash $0.017 and 13 s, DeepSeek V4.1 Flash $0.015 and 7 s, GLM 5.3 Flash $0.013 and 7 s. All four called the tools correctly. The owner chose to take schedules and background agents off Large 4 that day.
 
-Light call sites, test of 25 December 2026 (13 short tasks with a known right answer, three runs each, two tasks dropped because both models failed them; scripts not kept). Small 4: right on titles, yes/no, a notification decision, greetings and a summary; on memory tasks it missed a memory that mattered every time (the household is vegetarian, for a recipe change), wrapped JSON in a code fence when told not to, and once found nothing to remember in a conversation holding two facts. About 19 of 33 strict, 24 if fences are forgiven. DeepSeek V4.1 Flash: 29 of 33; its misses were picking one memory too few or too many. Mistral 5 Nano: empty answers on 15 of 18, as it reasons before answering. Both Small 4 and DeepSeek answer in about half a second. Hence Small 4 for the simple sites and DeepSeek for the memory sites, at twice the input price ($0.30 against $0.15).
+Light call sites, test of 25 December 2026 (13 short tasks with a known right answer, three runs each, two tasks dropped because both models failed them; scripts not kept). Small 4: right on titles, yes/no, a notification decision, greetings and a summary; on memory tasks it missed a memory that mattered every time (a household preference, for a recipe change; which one is in the private notes), wrapped JSON in a code fence when told not to, and once found nothing to remember in a conversation holding two facts. About 19 of 33 strict, 24 if fences are forgiven. DeepSeek V4.1 Flash: 29 of 33; its misses were picking one memory too few or too many. Mistral 5 Nano: empty answers on 15 of 18, as it reasons before answering. Both Small 4 and DeepSeek answer in about half a second. Hence Small 4 for the simple sites and DeepSeek for the memory sites, at twice the input price ($0.30 against $0.15).
 
 Retiring on 30 April 2027: `mistral-large-2512` (Large 3) and `mistral-medium-latest` (Medium 3.5). The older custom profiles `mistral-large` and `mistral-medium` still point at them.
 

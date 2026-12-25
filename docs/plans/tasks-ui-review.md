@@ -147,7 +147,7 @@ The v0 is good enough to run as is. Items to review next:
     - Today: projects already store a `color` (the assistant's tools can set it), but the web has no way to choose it, and the outline doesn't use it.
     - Where to set it: a color dot next to the project name in the Outline. Clicking it opens a small palette, like SkedPal's color box on board columns.
     - Where to show it: the project dot in rows and board cards, the Outline header, and the board selector.
-    - The user's colors, taken from their calendars: **Appartement & Famille = pink**, **Personnel = yellow**, **Work = red**. Set these on their projects when we build it. Later, suggesting a color from the matching calendar could be nice.
+    - The user's colors, taken from their calendars: pink, yellow and red, one per calendar (which calendar has which color is in the owner's private plugins repository, `fane-plugins`, `docs/FORK-PRIVATE-NOTES.md`). Set these on their projects when we build it. Later, suggesting a color from the matching calendar could be nice.
 
 ## Reference: SkedPal scheduling status (https://docs.skedpal.com/planning/scheduling-status)
 

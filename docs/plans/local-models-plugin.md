@@ -3,6 +3,8 @@
 Status: proposal, 2026-12-07 · Nothing built from this doc yet.
 Updated 2026-12-10: mail follow-up of closed tasks (§3 Mail, §4, §6, §7).
 
+Personal details (people's names, household facts, calendar names, where earlier notes are kept) are not in this public repository. They are in the owner's private plugins repository, `fane-plugins`, in `docs/FORK-PRIVATE-NOTES.md`.
+
 ## 1. Principle
 
 The local model does the cheap, frequent, bounded jobs: classify, extract,
@@ -85,7 +87,7 @@ not on this Mac and is not needed: the JSON file is the contract.
   and is linked to a closed task; a mail linked to several tasks waits
   until all of them are closed; reopening a task does not move the mail
   back. Dry-run first, like every watch.
-- **Replaces** two brief rules once live: "mention expired ones so Jérémy
+- **Replaces** two brief rules once live: "mention expired ones so the owner
   can archive them" for task-linked mail, and nothing changes for the
   opposite direction (you archive the mail → Fane completes the task).
 
@@ -163,18 +165,16 @@ plugin around one case.
 
 ## 5. Fridge e-paper display (recovered)
 
-Recovered from the previous assistant's memory
-(`~/.local/share/vellum/assistants/vellum-lucid-hen-yrf8wh/.vellum/workspace/memory/concepts/fridge-display.md`,
-conversation "E-Paper Display Power Modes", 2026-10-29 and 11-01) and from
-Fane's copy (`Fane-Cadet/workspace/memory/concepts/fridge-e-paper-display.md`,
-2026-11-26).
+Recovered from the previous assistant's memory (conversations of
+2026-10-29 and 11-01) and from Fane's copy (2026-11-26). Where those notes
+are kept: see the private notes.
 
 **Decided**
 
 - Panel: 7.5 inch, black and white, 800×480, SPI.
 - Three buttons: refresh, next day, mode. No automatic cycling; the chosen
   view survives sleep.
-- Three views: Today (date, weather, agenda), Alix's week (7 rows),
+- Three views: Today (date, weather, agenda), a household member's week (7 rows),
   Combined.
 - Battery and Wi-Fi, no cable in use; a USB-C opening stays for flashing.
 - The Mac serves a small JSON payload (`/fridge-display/today`, `/week`);
@@ -192,7 +192,7 @@ Fane's copy (`Fane-Cadet/workspace/memory/concepts/fridge-e-paper-display.md`,
 - Battery: chosen for low weight. That means the 1,000 mAh pouch (about
   5 mm thick), which also keeps the 20 to 22 mm depth. To make it last,
   refresh every 30 minutes, not 15, and at once on a button press.
-- Alix's schedule: sent to Fane on Discord. Fane turns the message into
+- The household member's schedule: sent to Fane on Discord. Fane turns the message into
   the week's rows and saves them; the feed serves the saved week. No
   calendar sharing is needed.
 - This Mac is the always-on host for the feed and the watches. A Raspberry
@@ -201,7 +201,7 @@ Fane's copy (`Fane-Cadet/workspace/memory/concepts/fridge-e-paper-display.md`,
 
 **Still open**
 
-- How Fane stores Alix's week: a small file the feed reads, or events in a
+- How Fane stores that week: a small file the feed reads, or events in a
   calendar of its own. A file is simpler and is the suggestion.
 - Button position (side or bottom); enclosure files not generated.
 - Exact board and panel dimensions, needed for the enclosure.
@@ -236,7 +236,7 @@ Fane's copy (`Fane-Cadet/workspace/memory/concepts/fridge-e-paper-display.md`,
 ## 7. Decisions
 
 Taken 2026-12-07: Waveshare hardware; light 1,000 mAh battery with a
-30-minute refresh; Alix's schedule through Discord to Fane; this Mac as the
+30-minute refresh; the household member's schedule through Discord to Fane; this Mac as the
 always-on host (§5).
 
 Taken 2026-12-10: a cancelled task sends its mail back to the Inbox; a
