@@ -103,6 +103,19 @@
         "provider_connection": "anthropic-personal"
       },
       "cost-optimized": null
+    },
+    "callSites": {
+      "recall": "cost-optimized",
+      "memoryV3SelectL2": "cost-optimized",
+      "memoryRetrospective": "cost-optimized",
+      "memoryRetrieval": "cost-optimized",
+      "memoryRouter": "cost-optimized",
+      "memoryV2Sweep": "cost-optimized",
+      "memoryV2Migration": "cost-optimized",
+      "patternScan": "cost-optimized",
+      "narrativeRefinement": "cost-optimized",
+      "conversationSummarization": "cost-optimized",
+      "preferenceExtraction": "cost-optimized"
     }
   },
   "mistral": {
@@ -287,6 +300,19 @@
         "outputPer1M": 4.4,
         "cacheReadPer1M": 0.18
       }
-    ]
+    ],
+    "callSites": {
+      "recall": "deepseek-background",
+      "memoryV3SelectL2": "deepseek-background",
+      "memoryRetrospective": "deepseek-background",
+      "memoryRetrieval": "deepseek-background",
+      "memoryRouter": "deepseek-background",
+      "memoryV2Sweep": "deepseek-background",
+      "memoryV2Migration": "deepseek-background",
+      "patternScan": "deepseek-background",
+      "narrativeRefinement": "deepseek-background",
+      "conversationSummarization": "deepseek-background",
+      "preferenceExtraction": "deepseek-background"
+    }
   }
 }

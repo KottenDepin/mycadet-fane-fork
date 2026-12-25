@@ -12,7 +12,8 @@
 # Every call site, schedule and pinned conversation names one of four
 # profiles (balanced, sonnet-long, quality-optimized, cost-optimized). A
 # preset (scripts/fane-llm/presets.json) says which model sits behind each
-# of them, and the default connection. Nothing else in the config is touched.
+# of them, the default connection, and the few call sites that change
+# profile between providers. Nothing else in the config is touched.
 # --go: copies config.json to the backups folder, puts Fane to sleep, writes
 # the preset, wakes Fane.
 set -euo pipefail
@@ -53,6 +54,13 @@ def diff(preset):
     for price in preset.get("pricing", []):
         if price not in llm.get("pricingOverrides", []):
             out.append(f"price line added: {price['modelPattern']}")
+    moved = {}
+    for site, prof in preset.get("callSites", {}).items():
+        have = llm.get("callSites", {}).get(site, {}).get("profile")
+        if have != prof:
+            moved.setdefault(f"{have} -> {prof}", []).append(site)
+    for change, sites in moved.items():
+        out.append(f"{len(sites)} call sites {change}: {', '.join(sites)}")
     return out
 
 if mode == "status":
@@ -81,6 +89,10 @@ if mode == "apply":
     for price in preset.get("pricing", []):
         if price not in llm.setdefault("pricingOverrides", []):
             llm["pricingOverrides"].append(price)
+    for site, prof in preset.get("callSites", {}).items():
+        if prof not in llm["profiles"] and prof != "cost-optimized":
+            sys.exit(f"Profile '{prof}' (for {site}) is not in the config.")
+        llm.setdefault("callSites", {})[site] = {"profile": prof}
     with open(config_path, "w") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
         f.write("\n")
