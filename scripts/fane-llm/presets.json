@@ -146,7 +146,7 @@
       },
       "sonnet-long": {
         "provider": "openai-compatible",
-        "model": "mistral-large-latest",
+        "model": "mistral-5-flash",
         "maxTokens": 16000,
         "effort": "medium",
         "speed": "standard",
@@ -172,8 +172,8 @@
         "openrouter": {
           "only": []
         },
-        "label": "Long context (Mistral Large)",
-        "description": "Schedules and background jobs, on Mistral Large while Anthropic is off",
+        "label": "Long context (Mistral 5 Flash)",
+        "description": "Schedules and background jobs, on Mistral 5 Flash while Anthropic is off",
         "provider_connection": "openai-compatible-personal",
         "allowUnlisted": true
       },

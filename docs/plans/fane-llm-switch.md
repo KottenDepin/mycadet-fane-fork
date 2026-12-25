@@ -18,7 +18,7 @@ Every call site, every schedule and every pinned conversation names one of four 
 | Profile | Used by | `anthropic` preset | `mistral` preset |
 | --- | --- | --- | --- |
 | `balanced` | conversations, main agent, anything unpinned | Sonnet 4.6, 86k cap | Mistral Large 4, medium effort, 86k cap |
-| `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral Large 4, medium effort, 200k |
+| `sonnet-long` | 7 background agents, the schedules | Sonnet 4.6, 200k, 5-minute cache | Mistral 5 Flash, medium effort, 200k |
 | `quality-optimized` | advisor, "Quality" in the chat menu | Opus 5.5 | Mistral Large 4, high effort |
 | `cost-optimized` | 33 light call sites (titles, greetings, recall, memory routing) | built-in default (Haiku) | Mistral Small 4, no reasoning |
 
@@ -42,13 +42,15 @@ One key and one connection (`openai-compatible-personal`, `https://api.mistral.a
 | --- | --- | --- | --- | --- | --- |
 | Mistral Large 4 | `mistral-large-latest` (= `mistral-large-4`) | 0.70 / 0.07 / 2.10 | 1M | always on: low, medium, high; high when left out | The flagship. Tool calls checked through Fane on 25 December |
 | Mistral Small 4 | `mistral-small-latest` (= `mistral-small-2603`) | 0.15 / – / 0.60 | 256k | high or none | With none the answer is plain text: right for call sites with a tiny answer budget |
-| Mistral 5 Flash (preview) | `mistral-5-flash` | 0.21 / 0.025 / 0.60 | 1M | not documented | Answers a plain question through Fane; tool calls not tested |
+| Mistral 5 Flash (preview) | `mistral-5-flash` | 0.21 / 0.025 / 0.60 | 1M | not documented | Tool calls checked through Fane on 25 December |
 | Mistral 5 Nano (preview) | `mistral-5-nano` | 0.105 / 0.0125 / 0.30 | 1M | not documented | Same |
 | Ministral 3 8B | `ministral-8b-latest` | 0.15 / – / 0.15 | 256k | not documented | |
-| DeepSeek V4.1 Flash (preview, hosted) | `deepseek-v4-1-flash-1017` | 0.30 / 0.007 / 1.20 | 1M | not documented | Very cheap cached input |
+| DeepSeek V4.1 Flash (preview, hosted) | `deepseek-v4-1-flash-1017` | 0.30 / 0.007 / 1.20 | 1M | not documented | Very cheap cached input. Tool calls checked on 25 December |
 | GLM 5.4 (hosted) | `zai-glm-5-4` | 1.40 / 0.18 / 4.40 | 1M | not documented | Twice the price of Large 4 |
 | GLM 5.3 (hosted) | `zai-glm-latest` | 1.40 / 0.14 / 4.40 | 1M | low, high, max | |
-| GLM 5.3 Flash (hosted) | `zai-glm-5-3-flash` | 0.15 / 0.03 / 0.50 | 1M | low, high, max; cannot be off | |
+| GLM 5.3 Flash (hosted) | `zai-glm-5-3-flash` | 0.15 / 0.03 / 0.50 | 1M | low, high, max; cannot be off | Tool calls checked on 25 December |
+
+Tool test of 25 December 2026 (one schedule run that loads the Tasks skill and reads the board, about 31k tokens of context, run twice per model): Large 4 $0.045 and 11 s, Mistral 5 Flash $0.017 and 13 s, DeepSeek V4.1 Flash $0.015 and 7 s, GLM 5.3 Flash $0.013 and 7 s. All four called the tools correctly. The owner chose to take schedules and background agents off Large 4 that day.
 
 Retiring on 30 April 2027: `mistral-large-2512` (Large 3) and `mistral-medium-latest` (Medium 3.5). The older custom profiles `mistral-large` and `mistral-medium` still point at them.
 
