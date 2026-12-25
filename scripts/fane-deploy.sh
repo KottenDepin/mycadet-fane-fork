@@ -80,11 +80,12 @@ if [ -f "$STORE" ]; then
 fi
 
 # What changed decides what restarts. A deploy that only touches the phone
-# app, the scripts or the docs leaves Fane and the web app running.
+# app, the scripts, the docs or the root AGENTS.md (instructions for a
+# session, not code) leaves Fane and the web app running.
 changed="$(git -C "$PROD_DIR" diff --name-only "$current" "$target")"
 light=1
 while IFS= read -r f; do
-  case "$f" in ""|fane-tasks-phone/*|scripts/*|docs/*|.github/*) ;; *) light=0 ;; esac
+  case "$f" in ""|AGENTS.md|fane-tasks-phone/*|scripts/*|docs/*|.github/*) ;; *) light=0 ;; esac
 done <<<"$changed"
 
 git -C "$PROD_DIR" checkout --quiet --detach "$target"
