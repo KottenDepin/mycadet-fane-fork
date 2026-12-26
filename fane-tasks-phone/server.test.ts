@@ -55,6 +55,13 @@ beforeEach(() => {
   setup();
 });
 
+test("the app's version and the name of its cache on the phone are the same number", () => {
+  const app = readFileSync(join(import.meta.dir, "web", "app.js"), "utf8").match(/const APP_VERSION = "(\d+)"/)?.[1];
+  const cache = readFileSync(join(import.meta.dir, "web", "sw.js"), "utf8").match(/fane-tasks-phone-v(\d+)/)?.[1];
+  expect(app).toBeDefined();
+  expect(cache).toBe(app);
+});
+
 describe("access", () => {
   test("refuses a request without a Tailscale login", async () => {
     expect((await call("/api/views/today", { login: null })).status).toBe(403);

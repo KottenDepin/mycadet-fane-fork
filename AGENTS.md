@@ -20,6 +20,26 @@ Owner's decision, 25 December 2026: the fork stays public. So:
 - Screenshots and test data use made-up content, as the existing ones do.
 - Write "the owner", not his name.
 
+## Working on Tasks and on the phone app
+
+What they are: the Tasks plugin (`assistant/src/plugins/defaults/tasks/`) is the task store, its routes and the tools the assistant uses in chat. The phone app (`fane-tasks-phone/`) is a separate web app for the phone, used over Tailscale, that keeps working offline.
+
+Design:
+
+- **One store, no sync** with another task app. The assistant and the screens read and write the same store through the same routes.
+- **Tools for the assistant stay few and short.** Every definition and the Tasks skill are paid for in each conversation that loads them: a new need of a screen is a route, not a tool field.
+- **Other plugins read what Tasks records.** The owner's mail plugins read task links and the event log (`todo_task_links`, `todo_events`). A change to those tables, or to what an event carries, is said in the design document and to the private repository's sessions before it is merged.
+- **The phone app is the phone's screen.** It works offline from a copy kept on the phone, sends changes when the connection returns, and asks the gateway for nothing it does not list in `server.ts`. A new field sent to the gateway is added to that list, with a test.
+- **The owner sees before it happens and can put it back**: a confirmation for what cannot be undone, an Undo for the rest.
+- Screens use made-up tasks in tests, screenshots and examples.
+
+Before merging into `tasks-next`:
+
+1. Tests: `bun test src/plugins/defaults/tasks/src/` in `assistant/`, and `bun test` in `fane-tasks-phone/`.
+2. **Versions.** The phone app has two numbers that must change together with every change to its files: `APP_VERSION` in `web/app.js` (shown in the app) and the cache name in `web/sw.js` (what makes a phone drop the old files). A test fails when they differ. The Tasks plugin's `version` in its `package.json` is raised when its routes, tools or stored data change.
+3. The change is written in `docs/plans/task-plugin-design.md`, dated, with what was not done.
+4. What must be deployed, and what to check after, is asked in the private repository's `docs/AUDIT-CHECKS.md`.
+
 ## Where things are written down
 
 - Plans and decisions: `docs/plans/` (Tasks design, trying Tasks, the local models proposal, the model switch).
