@@ -61,7 +61,7 @@ export const TODO_TOOL_SPECS: TodoToolSpec[] = [
   {
     name: "todo_complete",
     description:
-      "Complete, reopen or cancel tasks, or skip a repeating task's current occurrence. A task with open subtasks is refused unless cascade is true, which closes them all: confirm with the guardian first. Completing a repeating task creates its next occurrence.",
+      "Complete, reopen or cancel tasks, or skip a repeating task's current occurrence. A task with open subtasks is refused unless cascade is true, which closes them all: confirm with the guardian first. Completing a repeating task creates its next occurrence. Cancelling a card made from a mail: reason not_important when the mail did not matter after all.",
     risk: "low",
     schema: todoCompleteInputSchema,
   },

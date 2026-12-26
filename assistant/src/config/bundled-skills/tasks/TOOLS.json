@@ -175,7 +175,7 @@
             "type": "string"
           },
           "query": {
-            "description": "Text to search in titles and notes (view=search).",
+            "description": "Text to search in titles and notes (view=search). A mail id (the provider's id, the thread id or the Message-ID) finds the cards linked to that mail; \"has:mail\" lists every card made from a mail; \"#142\" finds that card. Search results show each card's mail ids after ✉.",
             "type": "string"
           },
           "labels": {
@@ -438,7 +438,7 @@
     },
     {
       "name": "todo_complete",
-      "description": "Complete, reopen or cancel tasks, or skip a repeating task's current occurrence. A task with open subtasks is refused unless cascade is true, which closes them all: confirm with the guardian first. Completing a repeating task creates its next occurrence.",
+      "description": "Complete, reopen or cancel tasks, or skip a repeating task's current occurrence. A task with open subtasks is refused unless cascade is true, which closes them all: confirm with the guardian first. Completing a repeating task creates its next occurrence. Cancelling a card made from a mail: reason not_important when the mail did not matter after all.",
       "category": "tasks",
       "risk": "low",
       "input_schema": {
@@ -460,6 +460,11 @@
           "cascade": {
             "description": "Required to close a task that still has open subtasks: closes them all. Ask the guardian first.",
             "type": "boolean"
+          },
+          "reason": {
+            "description": "Only with action=cancel, for a card made from a mail: not_important when the mail did not matter after all; wont_do (default) when it mattered but will not be done.",
+            "type": "string",
+            "enum": ["wont_do", "not_important"]
           }
         },
         "required": ["ids"]

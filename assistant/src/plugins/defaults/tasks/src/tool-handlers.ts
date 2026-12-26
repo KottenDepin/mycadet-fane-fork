@@ -256,6 +256,9 @@ export const todoCompleteInputSchema = z.object({
   cascade: nullAsOmitted(z.boolean()).describe(
     "Required to close a task that still has open subtasks: closes them all. Ask the guardian first.",
   ),
+  reason: nullAsOmitted(z.enum(["wont_do", "not_important"])).describe(
+    "Only with action=cancel, for a card made from a mail: not_important when the mail did not matter after all; wont_do (default) when it mattered but will not be done.",
+  ),
 });
 
 export const todoMoveInputSchema = z.object({
@@ -611,7 +614,12 @@ export function executeTodoComplete(
 ) {
   return run("todo_complete", todoCompleteInputSchema, input, (p) => {
     const result = completeTasks(
-      { ids: taskRefs(p.ids, opts), action: p.action, cascade: p.cascade },
+      {
+        ids: taskRefs(p.ids, opts),
+        action: p.action,
+        cascade: p.cascade,
+        reason: p.action === "cancel" ? p.reason : undefined,
+      },
       actorOf(context),
       opts,
     );

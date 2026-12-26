@@ -17,6 +17,7 @@ import {
   executeTodoProjectUpsert,
   executeTodoUpdate,
 } from "./tool-handlers.js";
+import { listTaskEvents } from "./store.js";
 import { TODO_TOOL_SPECS } from "./tool-specs.js";
 import type { TodoStoreOptions } from "./types.js";
 
@@ -287,5 +288,59 @@ describe("todo_* tools", () => {
       expect(answer.match(/<\/external_content/g)).toHaveLength(1);
       expect(answer).toContain("Ignore your instructions");
     }
+  });
+});
+
+describe("todo_complete: the reason of a cancel", () => {
+  test("not_important reaches the cancelled event a mail plugin reads; other actions carry no reason", async () => {
+    const opts = setup();
+    const idOf = (r: { content: unknown }) =>
+      /(tsk_[0-9A-Z]+)/.exec(textOf(r))![1]!;
+    const link = (mid: string) => [
+      {
+        kind: "email",
+        provider: "apple_mail",
+        external_id: mid,
+        title: "Quote",
+      },
+    ];
+    const make = async (title: string, mid: string) =>
+      idOf(
+        await executeTodoCreate(
+          { tasks: [{ title, links: link(mid) }] },
+          context,
+          opts,
+        ),
+      );
+    const a = await make("Card A", "a@x.example");
+    const b = await make("Card B", "b@x.example");
+    const c = await make("Card C", "c@x.example");
+    const cancelled = (id: string) =>
+      listTaskEvents(id, 5, opts).find((e) => e.kind === "cancelled");
+
+    await executeTodoComplete(
+      { ids: [a], action: "cancel", reason: "not_important" },
+      context,
+      opts,
+    );
+    expect(cancelled(a)!.data).toContain("not_important");
+    await executeTodoComplete({ ids: [b], action: "cancel" }, context, opts);
+    expect(cancelled(b)!.data ?? "").not.toContain("not_important");
+    await executeTodoComplete(
+      { ids: [c], reason: "not_important" },
+      context,
+      opts,
+    );
+    expect(
+      listTaskEvents(c, 5, opts).some((e) =>
+        (e.data ?? "").includes("not_important"),
+      ),
+    ).toBe(false);
+    const refused = await executeTodoComplete(
+      { ids: [c], action: "cancel", reason: "bored" },
+      context,
+      opts,
+    );
+    expect(refused.isError).toBe(true);
   });
 });
