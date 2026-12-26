@@ -107,7 +107,7 @@
                       "type": "string"
                     },
                     "external_id": {
-                      "description": "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+                      "description": "Provider id. Mail: a Gmail message id under gmail; a Message-ID (rfc822msgid:) under apple_mail only, once. For kind=conversation, omit to link the current conversation.",
                       "type": "string"
                     },
                     "thread_id": {
@@ -393,7 +393,7 @@
                   "type": "string"
                 },
                 "external_id": {
-                  "description": "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+                  "description": "Provider id. Mail: a Gmail message id under gmail; a Message-ID (rfc822msgid:) under apple_mail only, once. For kind=conversation, omit to link the current conversation.",
                   "type": "string"
                 },
                 "thread_id": {

@@ -240,8 +240,8 @@ schema change)
 | task_id       | text? fk     | set for a link that belongs to one task or one instance                                                                                                          |
 | series_id     | text? fk     | set instead of `task_id` for a link kept across every instance of a recurring series (exactly one of the two is set)                                             |
 | kind          | text         | `email` · `calendar_event` · `conversation` · `url` · `document` · `attachment`                                                                                  |
-| provider      | text?        | `gmail`, `outlook`, `google_calendar`, …                                                                                                                         |
-| external_id   | text?        | e.g. Gmail message id                                                                                                                                            |
+| provider      | text?        | `gmail`, `apple_mail`, `outlook`, `google_calendar`, …                                                                                                           |
+| external_id   | text?        | a Gmail message id under `gmail`; a mail's Message-ID under `apple_mail` (see "A mail link and its two ids")                                                     |
 | thread_id     | text?        | e.g. Gmail thread id. T6 automations act on the thread                                                                                                           |
 | account       | text?        | which connected account (more than one Gmail account is possible)                                                                                                |
 | url           | text?        | deep link that opens the item                                                                                                                                    |
@@ -1722,3 +1722,17 @@ Asked for by the guardian, not started.
 - The reason is kept in the data of the card's `cancelled` event (`todo_events`). No column was added. A plugin that follows mail reads it there.
 - The phone app asks it when the card has a mail link: two cancel buttons instead of one. A card with no mail link keeps the single button and sends no reason.
 - Not done: the desktop Tasks screen still cancels without a reason, and the `todo_complete` tool has no `reason` field (it would add to every conversation that loads the Tasks skill).
+
+## A mail link and its two ids (26 December 2026)
+
+A mail is linked to a card in one of two ways: by its Gmail message id (`provider` `gmail`, with the thread id) or by its Message-ID (`provider` `apple_mail`, the id the phone app opens in Mail). Plugins that follow mail read both.
+
+- The assistant once wrote a `gmail` link whose id was a Message-ID, copied from a list that printed mails as `rfc822msgid:<id>`, beside the right `apple_mail` link. Gmail answers an error to such an id, and a job of the mail plugins failed on it until the link was repaired by hand. Details: see the private notes.
+- **Where links are written** (the rule is `mail-links.ts`, applied by `insertLink` in `store.ts`, so tools and routes alike): an `email` link with provider `gmail` whose id, once `rfc822msgid:` and angle brackets are taken off, holds an `@` or is not a Gmail id (hex, 10 to 20 characters) is stored as `apple_mail`, with the bare Message-ID and no thread id. It is not refused: a refusal in a background conversation would lose the other changes of the same call.
+- **No double.** A Message-ID the card, or its series, already has as an `apple_mail` link is not stored again, whichever link comes first in the call. The same holds for a right `apple_mail` link given twice.
+- An `apple_mail` link given as `rfc822msgid:<id>` is stored as the bare Message-ID.
+- **The tool says it** in one line: "A gmail link held a Message-ID: filed as apple_mail." or "A mail link was already on the card: not added twice." `todo_create` carries such lines too. The update route answers them in `messages`; the create route's answer is unchanged.
+- **The link's description in the tools** (`external_id`) gains one sentence: a Gmail message id under `gmail`; a Message-ID (`rfc822msgid:`) under `apple_mail` only, once. About 15 words more in `todo_create` and in `todo_update`.
+- **No change to the tables.** `todo_task_links` keeps its columns; existing rows are not rewritten. `scripts/fane-status.sh` counts the `gmail` links that hold an `@` (expected: none).
+- Plugin version 1.1.0.
+- Not done: the same rule for other providers; a refusal with a plain message instead of re-filing (left to the owner).

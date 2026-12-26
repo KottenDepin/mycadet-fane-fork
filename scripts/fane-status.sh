@@ -62,6 +62,15 @@ if [ -f "$STORE" ] && command -v sqlite3 >/dev/null; then
   if [ "$store_schema" != "?" ] && [ "$store_schema" -gt "$code_schema" ]; then
     problem "the Tasks store is newer (v$store_schema) than the code (v$code_schema): Tasks refuses to open it. Move Fane forward, or restore tasks.sqlite.before-v$store_schema.bak with Fane asleep."
   fi
+  # A mail is linked by its Gmail id (provider gmail) or by its Message-ID (provider apple_mail).
+  # Tasks files a gmail link that holds a Message-ID as apple_mail; one found here was written
+  # before that, and Gmail answers an error to it.
+  wrong_links="$(sqlite3 -readonly "$STORE" "SELECT count(*) FROM todo_task_links WHERE kind = 'email' AND provider = 'gmail' AND external_id LIKE '%@%'" 2>/dev/null || echo '?')"
+  if [ "$wrong_links" = 0 ]; then
+    echo "Mail links:      no gmail link holds a Message-ID"
+  elif [ "$wrong_links" != "?" ]; then
+    problem "$wrong_links gmail mail link(s) hold a Message-ID, not a Gmail id: they should be apple_mail links (docs/plans/task-plugin-design.md)"
+  fi
   last_backup="$(ls -t "$(dirname "$STORE")/backups" 2>/dev/null | head -1)"
   echo "Last backup:     ${last_backup:-none}"
 else

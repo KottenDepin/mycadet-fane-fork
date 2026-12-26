@@ -23,6 +23,12 @@ import {
 import { getTasksDb, type TasksDb } from "./db.js";
 import { newTodoId } from "./ids.js";
 import {
+  bareMessageId,
+  MAIL_LINK_KNOWN,
+  MAIL_LINK_REFILED,
+  mailLinkAs,
+} from "./mail-links.js";
+import {
   firstOccurrenceFrom,
   nextOccurrence,
   type ParsedRrule,
@@ -979,12 +985,21 @@ export function isSafeLinkUrl(url: string): boolean {
   return /^(https?:\/\/|mailto:|cadet:)/i.test(url.trim());
 }
 
+/**
+ * Stores one link. A mail is linked in one of two ways: by its Gmail message
+ * id (provider `gmail`) or by its Message-ID (provider `apple_mail`). A
+ * `gmail` link whose id is a Message-ID is filed as `apple_mail`, with the
+ * bare Message-ID and no thread id, rather than refused: a refusal would
+ * lose the other changes of the same call, and Gmail answers an error to
+ * such an id. A Message-ID the card already has is not stored twice.
+ * Returns a few words when the link was not stored as given.
+ */
 function insertLink(
   ctx: Ctx,
   link: LinkInput,
   owner: { taskId?: string; seriesId?: string },
   actor: TodoActor,
-): void {
+): string | undefined {
   const kind = link.kind;
   if (!isOneOf(LINK_KINDS, kind)) {
     throw new TodoInputError(
@@ -1000,6 +1015,35 @@ function insertLink(
   if (kind === "conversation" && !externalId) {
     externalId = actor.conversationId ?? null;
   }
+  let provider = link.provider ?? null;
+  let threadId = link.threadId ?? null;
+  let said: string | undefined;
+  if (kind === "email" && externalId) {
+    const mail = mailLinkAs({ provider, externalId, threadId });
+    ({ provider, externalId, threadId } = mail);
+    if (mail.refiled) {
+      said = MAIL_LINK_REFILED;
+    }
+    if (provider === "apple_mail") {
+      const known = ctx.db
+        .select({ externalId: todoTaskLinks.externalId })
+        .from(todoTaskLinks)
+        .where(
+          and(
+            owner.seriesId
+              ? eq(todoTaskLinks.seriesId, owner.seriesId)
+              : eq(todoTaskLinks.taskId, owner.taskId ?? ""),
+            eq(todoTaskLinks.kind, "email"),
+            eq(todoTaskLinks.provider, "apple_mail"),
+          ),
+        )
+        .all()
+        .some((l) => bareMessageId(l.externalId ?? "") === externalId);
+      if (known) {
+        return said ?? MAIL_LINK_KNOWN;
+      }
+    }
+  }
   ctx.db
     .insert(todoTaskLinks)
     .values({
@@ -1007,9 +1051,9 @@ function insertLink(
       taskId: owner.seriesId ? null : (owner.taskId ?? null),
       seriesId: owner.seriesId ?? null,
       kind,
-      provider: link.provider ?? null,
+      provider,
       externalId,
-      threadId: link.threadId ?? null,
+      threadId,
       account: link.account ?? null,
       url: link.url ?? null,
       title: link.title ?? null,
@@ -1018,6 +1062,7 @@ function insertLink(
       createdAt: ctx.clock.now,
     })
     .run();
+  return said;
 }
 
 function computeDueAt(
@@ -1077,9 +1122,10 @@ export function createTasks(
   input: CreateTasksInput,
   actor: TodoActor,
   opts: TodoStoreOptions = {},
-): { created: TaskRow[]; allIds: string[] } {
+): { created: TaskRow[]; allIds: string[]; messages: string[] } {
   const ctx = ctxOf(opts);
   return ctx.db.transaction(() => {
+    const messages: string[] = [];
     let projectId: string;
     let parentId: string | null = null;
     if (input.parentId) {
@@ -1186,12 +1232,15 @@ export function createTasks(
         addLabels(ctx, row.id, t.labels, actor);
       }
       for (const link of t.links ?? []) {
-        insertLink(
+        const said = insertLink(
           ctx,
           link,
           seriesId ? { seriesId } : { taskId: row.id },
           actor,
         );
+        if (said && !messages.includes(said)) {
+          messages.push(said);
+        }
       }
       recordEvent(
         ctx,
@@ -1208,7 +1257,7 @@ export function createTasks(
     for (const t of input.tasks) {
       created.push(insertOne(t, parentId, false));
     }
-    return { created, allIds };
+    return { created, allIds, messages };
   });
 }
 
@@ -1459,12 +1508,15 @@ export function updateTasks(
           s.endedAt === null &&
           (input.linksScope ?? "series") === "series";
         for (const link of input.addLinks) {
-          insertLink(
+          const said = insertLink(
             ctx,
             link,
             linkToSeries ? { seriesId: s.id } : { taskId: task.id },
             actor,
           );
+          if (said && !messages.includes(said)) {
+            messages.push(said);
+          }
         }
         changed.push(linkToSeries ? "series_links" : "links");
       }

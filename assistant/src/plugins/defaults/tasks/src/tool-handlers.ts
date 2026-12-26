@@ -75,7 +75,7 @@ const linkSchema = z.object({
   kind: z.enum(LINK_KINDS).describe("What the link points at."),
   provider: optString.describe("gmail, outlook, google_calendar, …"),
   external_id: optString.describe(
-    "Provider id, e.g. the Gmail message id. For kind=conversation, omit to link the current conversation.",
+    "Provider id. Mail: a Gmail message id under gmail; a Message-ID (rfc822msgid:) under apple_mail only, once. For kind=conversation, omit to link the current conversation.",
   ),
   thread_id: optString.describe(
     "Thread id (email), used by later automations.",
@@ -467,8 +467,9 @@ export function executeTodoCreate(
 ) {
   return run("todo_create", todoCreateInputSchema, input, (p) => {
     let allIds: string[];
+    let messages: string[];
     try {
-      ({ allIds } = createTasks(
+      ({ allIds, messages } = createTasks(
         {
           tasks: p.tasks.map(toNewTask),
           parentId: p.parent_id
@@ -491,7 +492,11 @@ export function executeTodoCreate(
       throw err;
     }
     notifyTasksChanged({ taskIds: allIds });
-    return `Created ${allIds.length} task(s) (today is ${todayOf(opts).today}):\n${lines(allIds, opts)}`;
+    return [
+      `Created ${allIds.length} task(s) (today is ${todayOf(opts).today}):`,
+      lines(allIds, opts),
+      ...messages,
+    ].join("\n");
   });
 }
 
