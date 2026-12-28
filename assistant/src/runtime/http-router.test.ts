@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { IpcConnectError } from "@mycadet/gateway-client/ipc-client";
 import { z } from "zod";
 
+import { captureLogs } from "../__tests__/helpers/capture-logs.js";
 import { useCompletedMigrations } from "../__tests__/helpers/completed-migrations.js";
 import { useGatewayRequests } from "../__tests__/requests-mock.js";
 import { ConfigError, ProviderNotConfiguredError } from "../util/errors.js";
@@ -63,6 +64,14 @@ const GUARDIAN_ROUTES = ROUTES.filter(
 const { resolveScopeProfile } = await import("./auth/scopes.js");
 const { dispatchRoute, matchRoute } = await import("./http-router.js");
 import type { AuthContext } from "./auth/types.js";
+
+async function dispatchHttp(...args: Parameters<typeof dispatchRoute>) {
+  const response = await dispatchRoute(...args);
+  if (!response) {
+    throw new Error("Expected an HTTP response");
+  }
+  return response;
+}
 
 function context(
   subject: string,
@@ -158,7 +167,7 @@ async function dispatch(
   if (!match) {
     throw new Error(`no route matched ${method} ${endpoint}`);
   }
-  return dispatchRoute({ ...match, route: stub(match.route) }, req, url);
+  return dispatchHttp({ ...match, route: stub(match.route) }, req, url);
 }
 
 describe("route matching", () => {
@@ -180,8 +189,8 @@ describe("route matching", () => {
 
   test("an unmatched request requires identity before returning 404", async () => {
     const url = new URL("http://localhost/v1/missing");
-    expect((await dispatchRoute(null, new Request(url), url)).status).toBe(401);
-    const response = await dispatchRoute(
+    expect((await dispatchHttp(null, new Request(url), url)).status).toBe(401);
+    const response = await dispatchHttp(
       null,
       new Request(url, { headers: identityHeaders(GUARDIAN) }),
       url,
@@ -216,7 +225,7 @@ describe("route matching", () => {
     if (!match) {
       throw new Error("Missing app asset route");
     }
-    const response = await dispatchRoute(
+    const response = await dispatchHttp(
       {
         ...match,
         route: { ...match.route, handler: ({ pathParams }) => pathParams },
@@ -466,7 +475,7 @@ async function invokeEcho(params: {
     { method: "POST", headers, body: params.body },
   );
 
-  const response = await dispatchRoute(
+  const response = await dispatchHttp(
     { route: echoRoute(params.rawRequestBody), captures: {} },
     req,
     new URL(req.url),
@@ -554,7 +563,7 @@ describe("dispatchRoute subject header", () => {
       method: route.method,
       headers: { ...identityHeaders(LOCAL), "x-cadet-principal-type": "actor" },
     });
-    const response = await dispatchRoute({ route, captures: {} }, req, url);
+    const response = await dispatchHttp({ route, captures: {} }, req, url);
     expect(response.status).toBe(401);
   });
 
@@ -578,7 +587,7 @@ describe("dispatchRoute identity headers", () => {
       { ...PROBE, isPublic: true },
       { ...echoRoute(), isPublic: true, requireGuardian: true },
     ]) {
-      const response = await dispatchRoute({ route, captures: {} }, req, url);
+      const response = await dispatchHttp({ route, captures: {} }, req, url);
       expect(response.status).toBe(401);
     }
   });
@@ -594,7 +603,7 @@ describe("dispatchRoute identity headers", () => {
         "x-cadet-subject": "actor:self:spoofed",
       },
     });
-    const response = await dispatchRoute({ route, captures: {} }, req, url);
+    const response = await dispatchHttp({ route, captures: {} }, req, url);
     expect(await response.json()).toMatchObject({
       actorPrincipalId: null,
       principalType: null,
@@ -639,7 +648,7 @@ describe("dispatchRoute errors", () => {
   function errorResponse(error: unknown) {
     const route = echoRoute();
     const url = new URL(`http://localhost/v1/${route.endpoint}`);
-    return dispatchRoute(
+    return dispatchHttp(
       {
         route: {
           ...route,
@@ -721,5 +730,111 @@ describe("dispatchRoute errors", () => {
         message: error?.message ?? "Internal server error",
       });
     }
+  });
+});
+
+describe("dispatchRoute request logging", () => {
+  const logs: { level: string; data: unknown }[] = [];
+  captureLogs((level, [data], moduleName) => {
+    if (moduleName === "http-request") {
+      logs.push({ level, data });
+    }
+  });
+  beforeEach(() => {
+    logs.length = 0;
+  });
+
+  function send(
+    operationId: string,
+    limit?: number,
+    status = 200,
+    path = "/v1/test",
+  ) {
+    const url = new URL(path, "http://localhost");
+    const req = new Request(url, {
+      headers: {
+        ...identityHeaders(GUARDIAN),
+        "x-cadet-interface-id": "chat",
+        "user-agent": "test-client",
+      },
+    });
+    const route: RouteDefinition = {
+      operationId,
+      method: "GET",
+      endpoint: "test",
+      policy: null,
+      logging: limit === undefined ? undefined : { silenceSuccessAfter: limit },
+      responseStatus: String(status),
+      handler: () => ({ ok: true }),
+    };
+    return dispatchHttp({ route, captures: {} }, req, url);
+  }
+
+  test("records request fields without the query string", async () => {
+    await send("fields", undefined, 200, "/v1/test?private=value");
+    expect(logs).toEqual([
+      {
+        level: "info",
+        data: {
+          method: "GET",
+          path: "/v1/test",
+          status: 200,
+          latencyMs: expect.any(Number),
+          interfaceId: "chat",
+          contentType: "unknown",
+          userAgent: "test-client",
+        },
+      },
+    ]);
+  });
+
+  test("logs every success by default, for zero limits and outside /v1", async () => {
+    for (let i = 0; i < 3; i++) {
+      await send("default");
+      await send("disabled", 0);
+      await send("unversioned", 1, 200, "/test");
+    }
+    expect(logs).toHaveLength(9);
+  });
+
+  test("limits successes by operation across paths and always logs failures", async () => {
+    await send("limited", 2, 200, "/v1/test/a");
+    await send("limited", 2, 404);
+    await send("limited", 2, 200, "/v1/test/b");
+    const suppressed = await send("limited", 2);
+    expect(suppressed.status).toBe(200);
+    await send("limited", 2, 404);
+    await send("limited", 2, 500);
+    await send("limited", 2);
+    await send("independent", 2);
+    expect(logs.map(({ level }) => level)).toEqual([
+      "info",
+      "warn",
+      "info",
+      "warn",
+      "error",
+      "info",
+    ]);
+  });
+
+  test("logs early authentication failures exactly once", async () => {
+    const url = new URL("http://localhost/v1/missing");
+    await dispatchHttp(null, new Request(url), url);
+    expect(logs).toMatchObject([{ level: "warn", data: { status: 401 } }]);
+  });
+
+  test("logs and propagates unexpected dispatch failures", async () => {
+    const url = new URL("http://localhost/v1/test");
+    const req = new Request(url, { headers: identityHeaders(GUARDIAN) });
+    const error = new Error("failed to read headers");
+    const match = { route: echoRoute(), captures: {} };
+    // A failure before route handling must reach the caller.
+    Object.defineProperty(req, "headers", {
+      get() {
+        throw error;
+      },
+    });
+    await expect(dispatchHttp(match, req, url)).rejects.toThrow(error);
+    expect(logs).toMatchObject([{ level: "error", data: { err: error } }]);
   });
 });

@@ -1,5 +1,4 @@
 import { tokenMayReachRoute } from "@mycadet/gateway-client";
-import type { Server } from "bun";
 
 import { isDbMigrationGateBypassed } from "../daemon/daemon-readiness.js";
 import { mapGatewayIpcConnectError } from "../ipc/gateway-ipc-errors.js";
@@ -18,6 +17,12 @@ import {
   isPrivateNetworkOrigin,
   isPrivateNetworkPeer,
 } from "./middleware/auth.js";
+import {
+  composeMiddleware,
+  type HttpHandler,
+  type HttpMiddleware,
+} from "./middleware/compose.js";
+import { withRequestLogging } from "./middleware/request-logger.js";
 import { RouteError } from "./routes/errors.js";
 import { dbMigrationUnavailableResponse } from "./routes/identity-routes.js";
 import { ROUTES } from "./routes/index.js";
@@ -27,7 +32,6 @@ import {
   RouteResponse,
 } from "./routes/types.js";
 import {
-  type AllWebSocketData,
   ROUTES as WEBSOCKET_ROUTES,
   type WebSocketRoute,
 } from "./routes/websocket-routes.js";
@@ -71,7 +75,7 @@ function pathPattern(route: RouteDefinition): RegExp {
 }
 
 type RouteMatch = { route: RouteDefinition; captures: Record<string, string> };
-type HttpMatch = RouteMatch | { upgrade: WebSocketRoute } | null;
+export type HttpMatch = RouteMatch | { upgrade: WebSocketRoute } | null;
 
 export function matchRoute(method: string, endpoint: string): RouteMatch | null;
 export function matchRoute(
@@ -112,12 +116,9 @@ export function matchRoute(
   return null;
 }
 
-export async function dispatchRoute(
-  match: HttpMatch,
-  req: Request,
-  url: URL,
-  server?: Server<AllWebSocketData> | null,
-): Promise<Response> {
+const middleware: readonly HttpMiddleware[] = [withRequestLogging];
+
+const handleRoute: HttpHandler = async (match, req, url, server) => {
   const path = url.pathname;
   const versioned = path.startsWith("/v1/");
   if (
@@ -157,7 +158,7 @@ export async function dispatchRoute(
       return new Response("WebSocket upgrade failed", { status: 500 });
     }
     // Bun consumes the request on a successful upgrade.
-    return undefined!;
+    return undefined;
   }
 
   // Only the canonical versioned path can skip forwarded identity checks.
@@ -322,7 +323,9 @@ export async function dispatchRoute(
       mapped instanceof Error ? mapped.message : "Internal server error";
     return httpError("INTERNAL_ERROR", message, 500);
   }
-}
+};
+
+export const dispatchRoute = composeMiddleware(middleware, handleRoute);
 
 async function enforceTrustClass(
   endpoint: string,
