@@ -8,6 +8,7 @@ This is the owner's fork of Cadet. His assistant, Fane, runs from it. The fork a
 
 - `Fane-Work-tasks` is what is deployed to Fane. A working session never pushes to it: it moves only at a deployment, to the commit that went live.
 - `tasks-next` is what is built: work is merged there when its tests pass. Short work branches are cut from it and deleted once merged.
+- **Read what came in before merging or pushing** (owner, 30 December 2026). The work is done from several places. Before a merge into `tasks-next` or a push on top of it, fetch and read the commits that arrived since your last look (`git log` and `git diff --stat` from your last known commit to `origin/tasks-next`): who, when, which files. Where one touches the files you change, or a rule of this page, read the change itself. Say in your report what came in. Never pull and push over commits you have not read.
 - `main` follows Cadet and is not worked on.
 - Tasks is to move to the owner's private plugins repository as a plugin, without the Tasks screens of Cadet's own client; the plan is kept there. Until then Tasks is maintained here.
 
