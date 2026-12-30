@@ -1,4 +1,4 @@
-import type { HatchProvider } from "@mycadet/operator/contract";
+import type { HatchProvider } from "@mycadet/operator/hatch-contract";
 // Direct import — bun embeds this at compile time so it works in compiled binaries.
 import cliPkg from "../../package.json";
 
@@ -242,7 +242,7 @@ export const hatch = Object.assign(
       const picked = await promptProviderChoice();
       if (picked) {
         provider = {
-          provider: picked,
+          name: picked,
           key: await collectProviderApiKey(picked),
         };
 

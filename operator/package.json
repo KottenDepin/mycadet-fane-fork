@@ -7,13 +7,14 @@
   "exports": {
     ".": "./src/index.ts",
     "./cloud": "./src/cloud.ts",
+    "./hatch-contract": "./src/hatch-contract.ts",
     "./contract": "./src/lockfile-contract.ts",
     "./environment": "./src/environment.ts",
     "./teleport-backup-policy": "./src/teleport-backup-policy.ts",
     "./guardian-contract": "./src/guardian-contract.ts"
   },
   "scripts": {
-    "lint": "eslint . --max-warnings 356",
+    "lint": "eslint . --max-warnings 344",
     "test": "bun scripts/run-tests.ts",
     "typecheck": "bunx tsc --noEmit"
   },
