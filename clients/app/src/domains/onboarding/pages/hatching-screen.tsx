@@ -199,8 +199,7 @@ export function HatchingScreen() {
         const pendingProvider = peekPendingProviderKey();
         const result = await hatchAssistant({
           remote,
-          provider: pendingProvider?.provider,
-          precollectedApiKey: pendingProvider?.key,
+          provider: pendingProvider,
         });
         if (cancelled) {
           return;

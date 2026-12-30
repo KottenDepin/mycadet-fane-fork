@@ -27,6 +27,7 @@ import {
   leaseGuardianToken,
   getGuardianTokenAsCookies,
 } from "../../guardian-token";
+import type { HatchProvider } from "../../hatch-contract";
 import { configureHatchProviderApiKey } from "../../provider-credentials";
 import { readCloudToken } from "../../cloud-auth";
 import {
@@ -86,12 +87,12 @@ export async function hatchLocal(params: {
   /** The caller's release version — stamped into the daemon's env. */
   version?: string;
   /** The caller's provider choice; undefined = skip provider credential setup. */
-  provider?: string | null;
-  precollectedApiKey?: string;
+  provider?: HatchProvider | null;
   /** The narration sink (defaults to the console reporter). */
   reporter?: LifecycleReporter;
 }): Promise<HatchAssistantResult> {
-  const { name, watch = false, provider, precollectedApiKey } = params;
+  const { name, watch = false } = params;
+  const provider = params.provider?.provider;
   const reporter = params.reporter ?? consoleLifecycleReporter;
   const log = (msg: string) => reporter.log(msg);
   setStartupLogging(params.verbose ?? false);
@@ -219,7 +220,7 @@ export async function hatchLocal(params: {
   await applyHatchConfig({
     gatewayUrl: getGatewayUrl(entry),
     bearerToken: guardianAccessToken,
-    provider,
+    provider: params.provider,
   });
 
   if (provider !== undefined && provider !== null && !guardianAccessToken) {
@@ -233,7 +234,7 @@ export async function hatchLocal(params: {
       provider,
       bearerToken: guardianAccessToken,
       env: process.env,
-      precollectedKey: precollectedApiKey,
+      precollectedKey: params.provider?.key,
     });
   }
 

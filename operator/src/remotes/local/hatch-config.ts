@@ -1,48 +1,28 @@
-/**
- * Hatch-time config values and their delivery to the assistant.
- *
- * Hatch seeds the onboarding provider and the client's detected timezone,
- * and applies them through the assistant's public config API
- * (`POST /v1/config/set`) after the assistant is up — the same API the web
- * client and `assistant config set` use. There is no side channel: a remote
- * hatch and a local hatch speak the same route.
- */
-
+import type { HatchProvider } from "../../hatch-contract";
 import {
   formatProviderName,
   isSupportedLlmProvider,
 } from "../../provider-credentials";
 
 export interface ApplyHatchConfigOptions {
-  /** The assistant's gateway base URL. */
   gatewayUrl: string;
-  /** Guardian bearer token leased for this hatch (settings.write scope). */
   bearerToken?: string;
-  provider: string | null | undefined;
+  provider?: HatchProvider | null;
   log?: (message: string) => void;
 }
 
-/**
- * Apply hatch config values through the assistant's config API after it
- * wakes. One `POST /v1/config/set` per dotted path — the same route the web
- * client and `assistant config set` use — so local and remote hatches behave
- * identically and every value rides the daemon's validated, hot-applied
- * config write.
- *
- * Best-effort: a failed key logs a warning and the remaining keys still try,
- * mirroring the provider-credential step that follows it. The assistant is
- * still hatched; the values can be re-applied with `assistant config set`.
- */
+/** Select the assistant's managed defaults through the new gateway. */
 export async function applyHatchConfig(
   options: ApplyHatchConfigOptions,
 ): Promise<void> {
   const log = options.log ?? console.log;
-  const { provider } = options;
-  if (!provider) {
-    return;
-  }
-
+  if (!options.provider) return;
+  const { provider, model, baseUrl, key } = options.provider;
   if (!options.bearerToken) {
+    if (model)
+      throw new Error(
+        "Cannot configure the chat model without a guardian token.",
+      );
     log(
       "⚠️  Initial config skipped because the guardian token was not leased.\n" +
         "   The assistant is still hatched. Re-apply with `assistant config set <path> <value>`.",
@@ -51,8 +31,8 @@ export async function applyHatchConfig(
   }
 
   const base = options.gatewayUrl.replace(/\/+$/, "");
-  const post = (endpoint: string, body: unknown) =>
-    fetch(`${base}/v1/${endpoint}`, {
+  async function post(endpoint: string, body: unknown) {
+    const response = await fetch(`${base}/v1/${endpoint}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -61,52 +41,65 @@ export async function applyHatchConfig(
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     });
+    if (response.ok) return;
+    // Existing personal connections survive retries. Never silently adopt a
+    // different endpoint when the user supplied one.
+    if (
+      response.status === 409 &&
+      endpoint === "inference/provider-connections" &&
+      !baseUrl
+    )
+      return;
+    throw new Error(
+      `Failed to configure ${provider} at ${endpoint} (HTTP ${response.status}).`,
+    );
+  }
 
-  // The Assistant's connection backfill already ran before hatch. The
-  // catalog resolves BYOK defaults through this name on the very first turn.
-  if (isSupportedLlmProvider(provider)) {
-    const name = `${provider}-personal`;
+  const name = `${provider}-personal`;
+  const catalogKey = isSupportedLlmProvider(provider);
+  if (catalogKey || model) {
+    // Endpoint keys belong to this connection. Catalog keys are provisioned
+    // through the normal provider credential flow after config is applied.
+    const endpointKey = provider === "openai-compatible" && key;
+    if (endpointKey) {
+      await post("secrets", {
+        type: "credential",
+        name: `${name}:api_key`,
+        value: endpointKey,
+      });
+    }
     try {
-      const response = await post("inference/provider-connections", {
+      await post("inference/provider-connections", {
         name,
         provider,
-        label: `${formatProviderName(provider)} (Personal)`,
-        credential: `credential/${provider}/api_key`,
+        ...(catalogKey && {
+          label: `${formatProviderName(provider)} (Personal)`,
+          credential: `credential/${provider}/api_key`,
+        }),
+        ...(baseUrl && { base_url: baseUrl, models: [{ id: model }] }),
+        ...(endpointKey && { credential: `credential/${name}/api_key` }),
       });
-      // A retry or a restored workspace may already own this connection.
-      if (!response.ok && response.status !== 409) {
-        throw new Error(`HTTP ${response.status}`);
-      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      if (model) throw error;
       log(
-        `⚠️  Failed to create ${name}: ${message}. Check the provider connection in Settings before sending a message.`,
+        `⚠️  Failed to create ${name}: ${error}. Check the provider connection in Settings before sending a message.`,
       );
     }
   }
 
-  async function setConfig(path: string, value: string) {
+  async function setConfig(path: string, value: unknown) {
     try {
-      const response = await post("config/set", {
-        path,
-        value,
-      });
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw new Error(`HTTP ${response.status}${body ? `: ${body}` : ""}`);
-      }
+      await post("config/set", { path, value });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      if (model && path === "llm.default") throw error;
       log(
-        `⚠️  Failed to apply ${path}: ${message}\n` +
+        `⚠️  Failed to apply ${path}: ${error}\n` +
           "   The assistant is still hatched. Re-apply with `assistant config set`.",
       );
     }
   }
 
-  await setConfig("llm.default.provider", provider);
-  // Anchor recurring schedules to the hatching client's timezone, even if
-  // the assistant runs in a UTC container.
+  await setConfig("llm.default", { provider, model });
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (zone) await setConfig("ui.detectedTimezone", zone);
 }
