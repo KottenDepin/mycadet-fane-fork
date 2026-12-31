@@ -16,7 +16,9 @@ const CADET_COMMAND_PATTERN =
   /cadet-daemon|cadet-cli|cadet-gateway|credential-executor|@mycadet|[\\/]\.?cadet[\\/]|[\\/]daemon[\\/]main|[\\/]\.cadet[\\/].*qdrant[\\/]bin[\\/]qdrant/;
 
 export const isCadetCommandLine = (command: string): boolean =>
-  CADET_COMMAND_PATTERN.test(command);
+  CADET_COMMAND_PATTERN.test(command) ||
+  command === "cadet-assistant" ||
+  /[\\/]assistant[\\/]src[\\/]main\.ts --cadet-assistant$/.test(command);
 
 export interface TasklistProcess {
   imageName: string;
@@ -133,6 +135,25 @@ export function isCadetProcess(
   }
 }
 
+function isPidRunning(pid: number, hostPlatform = platform()): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+
+  // Linux keeps exited children visible to signal 0 until their parent waits.
+  if (hostPlatform === "linux") {
+    try {
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      return !/^State:\s+Z/m.test(status);
+    } catch {
+      // Keep the signal probe's result when procfs is unavailable.
+    }
+  }
+  return true;
+}
+
 /** Discriminated union: when `alive` is true, `pid` is guaranteed non-null. */
 export type ProcessAliveResult =
   | { alive: true; pid: number }
@@ -149,11 +170,10 @@ export function isProcessAlive(pidFile: string): ProcessAliveResult {
   try {
     const pidStr = readFileSync(pidFile, "utf-8").trim();
     const pid = parseInt(pidStr, 10);
-    if (isNaN(pid)) {
+    if (isNaN(pid) || !isPidRunning(pid)) {
       return { alive: false, pid: null };
     }
 
-    process.kill(pid, 0);
     return { alive: true, pid };
   } catch {
     return { alive: false, pid: null };
@@ -192,11 +212,7 @@ export async function stopProcess(
   readIdentity: (pid: number) => string | null = readPosixCommandLine,
   gracefulOnly = false,
 ): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
+  if (!isPidRunning(pid, hostPlatform)) return false;
 
   // Snapshot who this PID is before any waiting, so the group escalation below
   // can prove it is still the same process rather than a recycled PID.
@@ -222,19 +238,11 @@ export async function stopProcess(
 
   const deadline = Date.now() + timeoutMs;
   while (waitForGracefulExit && Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-      await new Promise((r) => setTimeout(r, 100));
-    } catch {
-      break;
-    }
+    if (!isPidRunning(pid, hostPlatform)) return true;
+    await new Promise((r) => setTimeout(r, 100));
   }
 
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return true;
-  }
+  if (!isPidRunning(pid, hostPlatform)) return true;
   if (gracefulOnly) return false;
   if (hostPlatform === "win32") {
     console.log(`${label} did not exit, terminating its process tree...`);
@@ -243,12 +251,7 @@ export async function stopProcess(
     } catch {
       return false;
     }
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch {
-      return true;
-    }
+    return !isPidRunning(pid, hostPlatform);
   }
   console.log(`${label} did not exit after SIGTERM, sending SIGKILL...`);
   // Kill the process group, not just the process. Daemons are spawned
