@@ -1,5 +1,7 @@
 # Cadet Tasks — design (Track A, phase T0)
 
+> **History.** Tasks left this fork in January 2027: it is a plugin in the owner's private plugins repository. This document is kept as it was; the code and scripts it names are no longer here.
+
 Status: draft for review · Branch: `Fane-Work-tasks` · Scope: T0 only (no code yet)
 
 Cadet keeps its own task store. The assistant reads and writes it from chat.

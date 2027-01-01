@@ -34,7 +34,6 @@
  * Reference: https://vite.dev/guide/features#dynamic-import
  */
 import enAssistantInbox from "@/i18n/locales/en/assistant-inbox.json";
-import enTasks from "@/i18n/locales/en/tasks.json";
 import enChannels from "@/i18n/locales/en/channels.json";
 import enContacts from "@/i18n/locales/en/contacts.json";
 import enCredentialRequests from "@/i18n/locales/en/credential-requests.json";
@@ -82,7 +81,6 @@ export const FALLBACK_CATALOGS: LocaleCatalogs = {
   contacts: enContacts,
   intelligence: enIntelligence,
   "assistant-inbox": enAssistantInbox,
-  tasks: enTasks,
 };
 
 /** Loaders for the locales that are not bundled into the entry chunk. */
@@ -106,7 +104,6 @@ const CATALOG_LOADERS: Record<
     contacts: () => import("@/i18n/locales/es/contacts.json"),
     intelligence: () => import("@/i18n/locales/es/intelligence.json"),
     "assistant-inbox": () => import("@/i18n/locales/es/assistant-inbox.json"),
-    tasks: () => import("@/i18n/locales/es/tasks.json"),
   },
   ru: {
     common: () => import("@/i18n/locales/ru/common.json"),
@@ -124,7 +121,6 @@ const CATALOG_LOADERS: Record<
     contacts: () => import("@/i18n/locales/ru/contacts.json"),
     intelligence: () => import("@/i18n/locales/ru/intelligence.json"),
     "assistant-inbox": () => import("@/i18n/locales/ru/assistant-inbox.json"),
-    tasks: () => import("@/i18n/locales/ru/tasks.json"),
   },
   zh: {
     common: () => import("@/i18n/locales/zh/common.json"),
@@ -142,7 +138,6 @@ const CATALOG_LOADERS: Record<
     contacts: () => import("@/i18n/locales/zh/contacts.json"),
     intelligence: () => import("@/i18n/locales/zh/intelligence.json"),
     "assistant-inbox": () => import("@/i18n/locales/zh/assistant-inbox.json"),
-    tasks: () => import("@/i18n/locales/zh/tasks.json"),
   },
   "zh-TW": {
     common: () => import("@/i18n/locales/zh-TW/common.json"),
@@ -161,7 +156,6 @@ const CATALOG_LOADERS: Record<
     intelligence: () => import("@/i18n/locales/zh-TW/intelligence.json"),
     "assistant-inbox": () =>
       import("@/i18n/locales/zh-TW/assistant-inbox.json"),
-    tasks: () => import("@/i18n/locales/zh-TW/tasks.json"),
   },
 };
 

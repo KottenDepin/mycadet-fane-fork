@@ -85,12 +85,6 @@ import taskProgressNudgePostToolUse, {
   resetTaskProgressNudgeStateForTests,
 } from "./task-progress-nudge/hooks/post-tool-use.js";
 import taskProgressNudgePkg from "./task-progress-nudge/package.json" with { type: "json" };
-import tasksConversationDeleted from "./tasks/hooks/conversation-deleted.js";
-import tasksInit from "./tasks/hooks/init.js";
-import tasksPostToolUse from "./tasks/hooks/post-tool-use.js";
-import tasksShutdown from "./tasks/hooks/shutdown.js";
-import tasksUserPromptSubmit from "./tasks/hooks/user-prompt-submit.js";
-import tasksPkg from "./tasks/package.json" with { type: "json" };
 import titleGenerateStop from "./title-generate/hooks/stop.js";
 import titleGenerateUserPromptSubmit from "./title-generate/hooks/user-prompt-submit.js";
 import titleGeneratePkg from "./title-generate/package.json" with { type: "json" };
@@ -451,30 +445,6 @@ export const defaultToolResultTruncatePlugin: Plugin = {
 };
 
 /**
- * `tasks` — the guardian's task store (Tasks). The store, views, chat-tool
- * executors and REST routes live in `tasks/src/`; the `todo_*` tools reach the
- * model through the bundled `tasks` skill and the routes through
- * `runtime/routes/index.ts`. Data lives in the plugin-owned `tasks.sqlite`.
- * Hooks: `init` opens it and purges tasks deleted more than 30 days ago;
- * `shutdown` closes it; `conversation-deleted` clears tasks' link to the
- * deleted conversation; `post-tool-use` tells the model to load the `tasks`
- * skill when it calls a `todo_*` tool too early.
- */
-const defaultTasksPlugin: Plugin = {
-  manifest: {
-    name: tasksPkg.name,
-    version: tasksPkg.version,
-  },
-  hooks: {
-    init: tasksInit,
-    shutdown: tasksShutdown,
-    "conversation-deleted": tasksConversationDeleted,
-    "user-prompt-submit": tasksUserPromptSubmit,
-    "post-tool-use": tasksPostToolUse,
-  },
-};
-
-/**
  * Full set of first-party default plugins. Used by
  * {@link registerDefaultPlugins} to drive the registration loop; the array
  * order is the registration order, which fixes hook-chain order (defaults run
@@ -502,7 +472,6 @@ export function getAllDefaultPlugins(): readonly Plugin[] {
     defaultImageRecoveryPlugin,
     defaultCompactionPlugin,
     defaultTitleGeneratePlugin,
-    defaultTasksPlugin,
   ];
 }
 

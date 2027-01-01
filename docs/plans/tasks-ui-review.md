@@ -1,5 +1,7 @@
 # Tasks UI review notes
 
+> **History.** Tasks left this fork in January 2027: it is a plugin in the owner's private plugins repository. This document is kept as it was; the code and scripts it names are no longer here.
+
 Review of the Tasks screens on the `tasks-test` sandbox assistant
 (http://127.0.0.1:7841, branch `Fane-Work-tasks`). Notes are logged as they
 come; nothing here is changed until the review is done.

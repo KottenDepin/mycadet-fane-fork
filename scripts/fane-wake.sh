@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Starts Fane (production) and its web app from the pinned checkout.
 # Use it after a reboot, in place of `cadet wake`: the installed `cadet` can be
-# older than the checkout and then cannot start it (0.14.1 cannot start 0.14.2),
-# and its `app start` serves the stock web app without the Tasks screen.
+# older than the checkout and then cannot start it (0.14.1 cannot start 0.14.2).
 #
 #   scripts/fane-wake.sh
 set -euo pipefail

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Takes a Cadet release into the Tasks fork, checks it and tries it on the
+# Takes a Cadet release into the fork, checks it and tries it on the
 # test assistant. It changes this working copy only: nothing is pushed and
 # Fane is not touched.
 #
@@ -11,10 +11,10 @@
 #   2. merges the tag into Fane-Work-tasks. A conflict in a file the fork
 #      never changed (version numbers, files Cadet deleted) takes Cadet's
 #      side; a conflict in a file the fork changed stops here, for a person.
-#   3. bun install, then scripts/check-tasks-plugin.sh (must end "OK")
+#   3. bun install, then scripts/check-fork.sh (must end "OK")
 #   4. restarts the test assistant on the new code and checks its version
 # Then it prints the two commands that put it on Fane.
-# See docs/plans/try-tasks.md §4.
+# See AGENTS.md.
 set -euo pipefail
 
 TAG="${1:-}"
@@ -70,8 +70,8 @@ fi
 step "3. Install and check"
 bun install >/dev/null 2>&1 || die "bun install failed"
 git checkout --quiet -- bun.lock   # bun install prunes packages and rewrites it
-BASE_REF="$TAG" scripts/check-tasks-plugin.sh > $LOG 2>&1 \
-  || { tail -30 $LOG; die "the Tasks check failed (full log: $LOG)"; }
+BASE_REF="$TAG" scripts/check-fork.sh > $LOG 2>&1 \
+  || { tail -30 $LOG; die "the fork check failed (full log: $LOG)"; }
 tail -1 $LOG
 
 step "4. Test assistant"
@@ -85,12 +85,24 @@ if [ -f "$SANDBOX/config/cadet/lockfile.json" ]; then
   sandbox_cli wake >/dev/null 2>&1 || die "the test assistant did not start on the new code"
   running="$(curl -s -m 10 "http://127.0.0.1:$port/healthz" | python3 -c "import json,sys;print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo '?')"
   [ "v${running%%-*}" = "${TAG%%-*}" ] || die "the test assistant reports version $running, expected $TAG"
-  echo "The test assistant runs $running."
+  # The gateway answering with the new version is not enough: a daemon left
+  # over from an older run keeps its port and its old code (seen with 0.15.0).
+  dport="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['assistants'][0].get('daemonPort',''))" "$SANDBOX/config/cadet/lockfile.json")"
+  dver() { curl -s -m 10 "http://127.0.0.1:$dport/healthz" | python3 -c "import json,sys;print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo '?'; }
+  if [ -n "$dport" ] && [ "v$(dver | sed 's/-.*//')" != "${TAG%%-*}" ]; then
+    old="$(lsof -nP -tiTCP:"$dport" -sTCP:LISTEN 2>/dev/null | head -1)"
+    sandbox_cli sleep >/dev/null 2>&1 || true
+    [ -z "$old" ] || kill "$old" 2>/dev/null || true
+    sleep 2
+    sandbox_cli wake >/dev/null 2>&1 || die "the test assistant did not start on the new code"
+    [ "v$(dver | sed 's/-.*//')" = "${TAG%%-*}" ] || die "the test assistant's daemon reports version $(dver), expected $TAG"
+  fi
+  echo "The test assistant runs $running (gateway and daemon)."
 else
   echo "No test assistant at $SANDBOX: skipped."
 fi
 
 echo
 echo "Ready. To put it on Fane:"
-echo "  git push origin Fane-Work-tasks"
+echo "  git push origin $BRANCH"
 echo "  scripts/fane-deploy.sh $(git rev-parse --short=10 HEAD) --go"

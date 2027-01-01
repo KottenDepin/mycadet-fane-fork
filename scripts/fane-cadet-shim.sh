@@ -10,7 +10,7 @@ PROD_DIR="${FANE_PROD_DIR:-$HOME/Developer/VSCode/cadet-fane-prod}"
 BUN="${BUN:-$HOME/.bun/bin/bun}"
 case "${1:-}" in
   upgrade|update)
-    echo "Not on this Mac: Fane runs the Tasks fork, and a stock upgrade would" >&2
+    echo "Not on this Mac: Fane runs the owner's fork, and a stock upgrade would" >&2
     echo "silently replace it. Cadet releases come in through the fork:" >&2
     echo "  scripts/fane-upgrade.sh vX.Y.Z   (in ~/Developer/VSCode/mycadet-fane-fork)" >&2
     exit 1 ;;

@@ -1,5 +1,7 @@
 # Tasks × assistant × calendar: how they work together (proposal)
 
+> **History.** Tasks left this fork in January 2027: it is a plugin in the owner's private plugins repository. This document is kept as it was; the code and scripts it names are no longer here.
+
 Status: proposal for discussion · Builds on `task-plugin-design.md`
 
 Goal: the task board is not a list the assistant can edit on request; it is

@@ -1,5 +1,7 @@
 # Tasks for Cadet: requirements for a packaged Tasks plugin
 
+> **History.** Tasks left this fork in January 2027: it is a plugin in the owner's private plugins repository. This document is kept as it was; the code and scripts it names are no longer here.
+
 Status: proposal for discussion, 20 December 2026.
 Source: branch `Fane-Work-tasks` of `KottenDepin/mycadet-fane-fork` (Cadet 0.14.2).
 All screenshots use invented data.

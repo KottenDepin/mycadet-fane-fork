@@ -1,5 +1,7 @@
 # Trying Tasks without touching your assistant
 
+> **History.** Tasks left this fork in January 2027: it is a plugin in the owner's private plugins repository. This document is kept as it was; the code and scripts it names are no longer here.
+
 A second assistant, built from the `Fane-Work-tasks` branch, runs next to
 your usual one under its own name, with its own data
 (`~/.local/share/cadet/assistants/tasks-test`). Your usual assistant is not

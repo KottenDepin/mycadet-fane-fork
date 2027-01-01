@@ -87,9 +87,6 @@ const GLOBAL_STREAM_EVENT_TYPE_NAMES = [
   "bookmark.created",
   "bookmark.deleted",
   "contacts_changed",
-  // Task-store invalidation broadcast — carries no `conversationId`; the Tasks
-  // view refetches on receipt.
-  "tasks_changed",
   "skills_state_changed",
   "host_ui_snapshot_request",
   "host_ui_snapshot_cancel",

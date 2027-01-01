@@ -124,7 +124,6 @@ import { SubagentEventEventSchema } from "./events/subagent-event.js";
 import { SubagentSpawnedEventSchema } from "./events/subagent-spawned.js";
 import { SubagentStatusChangedEventSchema } from "./events/subagent-status-changed.js";
 import { SyncChangedEventSchema } from "./events/sync-changed.js";
-import { TasksChangedEventSchema } from "./events/tasks-changed.js";
 import { ToolInputDeltaEventSchema } from "./events/tool-input-delta.js";
 import { ToolOutputChunkEventSchema } from "./events/tool-output-chunk.js";
 import { ToolResultEventSchema } from "./events/tool-result.js";
@@ -632,10 +631,6 @@ export {
   SyncChangedEventSchema,
 } from "./events/sync-changed.js";
 export {
-  type TasksChangedEvent,
-  TasksChangedEventSchema,
-} from "./events/tasks-changed.js";
-export {
   type ToolInputDeltaEvent,
   ToolInputDeltaEventSchema,
 } from "./events/tool-input-delta.js";
@@ -1060,7 +1055,6 @@ export const AssistantEventSchema = z.discriminatedUnion("type", [
   SubagentSpawnedEventSchema,
   SubagentStatusChangedEventSchema,
   SyncChangedEventSchema,
-  TasksChangedEventSchema,
   ToolInputDeltaEventSchema,
   ToolOutputChunkEventSchema,
   ToolResultEventSchema,
