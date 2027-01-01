@@ -596,7 +596,7 @@ export function TaskDetailPanel({
                 ? formatDuration(task.estimateMinutes)
                 : t("detail.estimate")
             }
-            label={`${t("detail.estimate")}: ${task.estimateMinutes ? formatDuration(task.estimateMinutes) : "—"}`}
+            label={`${t("detail.estimate")}: ${task.estimateMinutes ? formatDuration(task.estimateMinutes) : "-"}`}
             empty={!task.estimateMinutes}
             missing={missing.has("duration")}
             contentClassName="w-56"

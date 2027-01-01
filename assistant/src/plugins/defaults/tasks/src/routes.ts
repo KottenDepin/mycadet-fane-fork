@@ -567,15 +567,10 @@ export const ROUTES: RouteDefinition[] = [
     policy: WRITE,
     summary: "Complete, reopen, cancel or skip (same body as todo_complete)",
     tags: ["tasks"],
-    requestBody: jsonBody(
-      CompleteBodySchema,
-    ),
+    requestBody: jsonBody(CompleteBodySchema),
     responseBody: Loose,
     handler: guarded((args) => {
-      const body = parseBody(
-        CompleteBodySchema,
-        args.body,
-      );
+      const body = parseBody(CompleteBodySchema, args.body);
       const result = completeTasks(
         {
           ids: body.ids,

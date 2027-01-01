@@ -895,7 +895,13 @@ describe("no project", () => {
   test("a cancelled card keeps the reason it was given, in its event", () => {
     const opts = setup();
     const { created } = createTasks(
-      { tasks: [{ title: "From a mail" }, { title: "Plain" }, { title: "Done" }] },
+      {
+        tasks: [
+          { title: "From a mail" },
+          { title: "Plain" },
+          { title: "Done" },
+        ],
+      },
       assistant,
       opts,
     );

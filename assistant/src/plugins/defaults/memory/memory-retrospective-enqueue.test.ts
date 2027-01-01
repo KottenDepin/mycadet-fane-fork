@@ -211,13 +211,12 @@ describe("enqueueMemoryRetrospectiveIfEnabled", () => {
   });
 
   test("a schedule run on demand — skips enqueue (fork)", () => {
-    convType = "standard";
-    convSource = "schedule";
+    source("schedule", "standard");
     enqueueMemoryRetrospectiveIfEnabled({
       conversationId: "c1",
       trigger: "interval",
     });
-    expect(upsertCalls).toHaveLength(0);
+    expect(pendingJobs()).toHaveLength(0);
   });
 
   test("memory_v2_consolidation source — skips enqueue", () => {
