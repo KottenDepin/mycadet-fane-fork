@@ -338,6 +338,15 @@ describe("tryIpcProxy", () => {
     }));
   });
 
+  test.each(["/acp/session-1/steer", "/v1/acp/session-1/steer"])(
+    "dispatches POST %s to the same IPC operation",
+    async (path) => {
+      const response = await tryIpcProxy(makeRequest(path, { method: "POST" }));
+      expect(response?.status).toBe(200);
+      expect(ipcCallAssistantMock.mock.calls[0]?.[0]).toBe("acp_steer");
+    },
+  );
+
   test("returns null when X-Cadet-Proxy-Server header is missing", async () => {
     const req = new Request("http://localhost:8080/v1/health");
     const result = await tryIpcProxy(req);

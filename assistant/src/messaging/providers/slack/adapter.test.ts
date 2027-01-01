@@ -1,43 +1,40 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
+import { useMemorySecureKeys } from "../../../__tests__/helpers/secure-keys.js";
+import { seedSlackOAuth } from "../../../__tests__/helpers/slack-oauth.js";
+import {
+  deleteContact,
+  upsertContact,
+} from "../../../contacts/contact-store.js";
 import type { OAuthConnection } from "../../../oauth/connection.js";
+import {
+  ensureManualTokenConnection,
+  removeManualTokenConnection,
+} from "../../../oauth/manual-token-connection.js";
+import {
+  deleteConnection,
+  getActiveConnections,
+} from "../../../oauth/oauth-store.js";
+import { initializeDb } from "../../../persistence/db-init.js";
 import { credentialKey } from "../../../security/credential-key.js";
+import { setSecureKeyBackendForTesting } from "../../../security/secure-keys.js";
+import {
+  __resetSlackMentionCachesForTests,
+  resolveSlackBotUserId,
+  slackProvider,
+  withSlackBotToken,
+} from "./adapter.js";
+
+await initializeDb();
+
+afterEach(() => {
+  for (const connection of getActiveConnections("slack")) {
+    deleteConnection(connection.id);
+  }
+  setSecureKeyBackendForTesting(undefined);
+});
 
 const BOT_TOKEN = "xoxb-BOT";
-
-const getSecureKeyAsyncMock = mock(
-  async (_key: string): Promise<string | null> => null,
-);
-mock.module("../../../security/secure-keys.js", () => ({
-  getSecureKeyAsync: getSecureKeyAsyncMock,
-}));
-
-mock.module("../../../oauth/connection-resolver.js", () => ({
-  resolveOAuthConnection: async (): Promise<OAuthConnection> => {
-    throw new Error("OAuth fallback was not expected");
-  },
-}));
-// Spread rather than list: a partial factory silently drops whatever the
-// module under test imports next, and `resolveSlackAuth` reaching
-// `getConnectionByProvider` is what surfaced that here as a real query
-// against a database this suite never built.
-const actualOauthStore = await import("../../../oauth/oauth-store.js");
-mock.module("../../../oauth/oauth-store.js", () => ({
-  ...actualOauthStore,
-  getConnectionByProvider: () => undefined,
-  isProviderConnected: async () => false,
-}));
-
-const findContactChannelMock = mock((): unknown => undefined);
-const upsertContactChannelMock = mock(() => {});
-mock.module("../../../contacts/contact-store.js", () => ({
-  findContactChannel: findContactChannelMock,
-}));
-mock.module("../../../contacts/contacts-write.js", () => ({
-  upsertContactChannel: upsertContactChannelMock,
-}));
-
-import { __resetSlackMentionCachesForTests, slackProvider } from "./adapter.js";
 
 const originalFetch = globalThis.fetch;
 let userInfoCalls: string[] = [];
@@ -440,15 +437,12 @@ describe("Slack adapter mention rendering", () => {
     userInfoCalls = [];
     channelInfoCalls = [];
     botsInfoCalls = [];
-    getSecureKeyAsyncMock.mockReset();
-    getSecureKeyAsyncMock.mockImplementation(async (key: string) => {
-      if (key === credentialKey("slack_channel", "bot_token")) {
-        return BOT_TOKEN;
-      }
-      return null;
+
+    useMemorySecureKeys({
+      [credentialKey("slack_channel", "bot_token")]: BOT_TOKEN,
     });
-    findContactChannelMock.mockClear();
-    upsertContactChannelMock.mockClear();
+    deleteContact("saved-sender");
+
     installFetchStub();
     await slackProvider.resolveConnection!();
   });
@@ -555,9 +549,11 @@ describe("Slack adapter mention rendering", () => {
   });
 
   test("getHistory prefers contact display names while still fetching Slack timezone facts", async () => {
-    findContactChannelMock.mockImplementationOnce(() => ({
-      contact: { displayName: "Saved Sender" },
-    }));
+    upsertContact({
+      id: "saved-sender",
+      displayName: "Saved Sender",
+      channels: [{ type: "slack", address: "USENDER" }],
+    });
 
     const messages = await slackProvider.getHistory(
       undefined,
@@ -753,5 +749,263 @@ describe("Slack adapter mention rendering", () => {
         "https://example.slack.com/archives/C_HISTORY/p1700000002000300",
       channelName: "history",
     });
+  });
+});
+
+type CapturedRequest = {
+  url: string;
+  method: string;
+  authorization: string | null;
+};
+
+const captured: CapturedRequest[] = [];
+
+function installTokenFetchStub() {
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers ?? {});
+      captured.push({
+        url,
+        method,
+        authorization: headers.get("authorization"),
+      });
+
+      // Craft a minimal OK Slack API envelope per endpoint so the adapter's
+      // post-call mapping doesn't throw.
+      const body = tokenRoutingResponse(url);
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    { preconnect: fetch.preconnect },
+  );
+}
+
+function tokenRoutingResponse(url: string): Record<string, unknown> {
+  if (url.includes("/conversations.list")) {
+    return { ok: true, channels: [], response_metadata: { next_cursor: "" } };
+  }
+  if (url.includes("/conversations.history")) {
+    return { ok: true, messages: [], has_more: false };
+  }
+  if (url.includes("/conversations.mark")) {
+    return { ok: true };
+  }
+  if (url.includes("/chat.postMessage")) {
+    return { ok: true, ts: "1700000000.000100", channel: "C123" };
+  }
+  if (url.includes("/bots.info")) {
+    const botId = new URL(url).searchParams.get("bot");
+    return {
+      ok: true,
+      bot: {
+        id: botId,
+        user_id: botId === "B_ASSISTANT" ? "U_BOT" : "U_OTHER_BOT",
+      },
+    };
+  }
+  // Default envelope for any other method the adapter might call.
+  return { ok: true };
+}
+
+// ── Test setup ──────────────────────────────────────────────────────────────
+
+const USER_TOKEN = "xoxp-USER";
+
+describe("Slack adapter token routing", () => {
+  beforeEach(async () => {
+    await ensureManualTokenConnection("slack");
+    captured.length = 0;
+
+    useMemorySecureKeys({
+      [credentialKey("slack_channel", "bot_token")]: BOT_TOKEN,
+    });
+    installTokenFetchStub();
+  });
+
+  afterEach(() => {
+    removeManualTokenConnection("slack");
+    globalThis.fetch = originalFetch;
+  });
+
+  test("bot-token only: reads authenticate with the bot token (regression guard for pre-user-token behavior)", async () => {
+    // With only a bot token stored, reads must fall back to the bot token
+    // so the adapter keeps working for installs that haven't re-consented
+    // the user scope. Writes are not the adapter's: they go through the
+    // channel transport's senders, which always post as the bot.
+    const resolved = await slackProvider.resolveConnection!();
+    expect(resolved).toBeUndefined();
+
+    // Read path: listConversations → /conversations.list must use bot token.
+    await slackProvider.listConversations(undefined);
+    const readCall = captured.find((c) =>
+      c.url.includes("/conversations.list"),
+    );
+    expect(readCall).toBeDefined();
+    expect(readCall!.authorization).toBe(`Bearer ${BOT_TOKEN}`);
+  });
+
+  test("bot + user tokens: reads authenticate with the user token", async () => {
+    // With both tokens stored, reads MUST flip to the user token so the
+    // adapter can see channels the user is in but the bot isn't. Posts are
+    // the transport's and come from the bot identity there.
+    useMemorySecureKeys({
+      [credentialKey("slack_channel", "bot_token")]: BOT_TOKEN,
+      [credentialKey("slack_channel", "user_token")]: USER_TOKEN,
+    });
+
+    const resolved = await slackProvider.resolveConnection!();
+    expect(resolved).toBeUndefined();
+
+    // Reads: listConversations → user token.
+    await slackProvider.listConversations(undefined);
+    const listCall = captured.find((c) =>
+      c.url.includes("/conversations.list"),
+    );
+    expect(listCall).toBeDefined();
+    expect(listCall!.authorization).toBe(`Bearer ${USER_TOKEN}`);
+
+    // Reads: getHistory → user token.
+    await slackProvider.getHistory(undefined, "C123");
+    const historyCall = captured.find((c) =>
+      c.url.includes("/conversations.history"),
+    );
+    expect(historyCall).toBeDefined();
+    expect(historyCall!.authorization).toBe(`Bearer ${USER_TOKEN}`);
+
+    // markRead → user token. conversations.mark sets the read cursor for
+    // the authenticated identity, so it must use the same token whose unread
+    // counts the adapter exposes.
+    await slackProvider.markRead!(undefined, "C123", "1700000000.000100");
+    const markCall = captured.find((c) =>
+      c.url.includes("/conversations.mark"),
+    );
+    expect(markCall).toBeDefined();
+    expect(markCall!.authorization).toBe(`Bearer ${USER_TOKEN}`);
+  });
+
+  test("user token rejected: read calls fall back to bot token and stay on it", async () => {
+    // If the cached user token is revoked/expired, the next read returns
+    // invalid_auth (HTTP 200 with ok:false). The adapter must retry the call
+    // with the bot token and reset the read cache so subsequent reads in the
+    // same session don't re-hit the failure path.
+    useMemorySecureKeys({
+      [credentialKey("slack_channel", "bot_token")]: BOT_TOKEN,
+      [credentialKey("slack_channel", "user_token")]: USER_TOKEN,
+    });
+
+    // Replace the default fetch stub: first user-token call to history fails
+    // with invalid_auth; everything else succeeds.
+    let userTokenHistoryCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(init?.headers ?? {});
+        const auth = headers.get("authorization");
+        captured.push({
+          url,
+          method: (init?.method ?? "GET").toUpperCase(),
+          authorization: auth,
+        });
+        if (
+          url.includes("/conversations.history") &&
+          auth === `Bearer ${USER_TOKEN}`
+        ) {
+          userTokenHistoryCalls += 1;
+          return new Response(
+            JSON.stringify({ ok: false, error: "invalid_auth" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify(tokenRoutingResponse(url)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      { preconnect: fetch.preconnect },
+    );
+
+    const resolved = await slackProvider.resolveConnection!();
+    expect(resolved).toBeUndefined();
+
+    // First read: tries user token, fails, retries with bot token.
+    await slackProvider.getHistory(undefined, "C123");
+    expect(userTokenHistoryCalls).toBe(1);
+    const historyCalls = captured.filter((c) =>
+      c.url.includes("/conversations.history"),
+    );
+    expect(historyCalls).toHaveLength(2);
+    expect(historyCalls[0].authorization).toBe(`Bearer ${USER_TOKEN}`);
+    expect(historyCalls[1].authorization).toBe(`Bearer ${BOT_TOKEN}`);
+
+    // Subsequent read: cache reset, only bot token is used (no retry needed).
+    captured.length = 0;
+    await slackProvider.getHistory(undefined, "C456");
+    const next = captured.filter((c) =>
+      c.url.includes("/conversations.history"),
+    );
+    expect(next).toHaveLength(1);
+    expect(next[0].authorization).toBe(`Bearer ${BOT_TOKEN}`);
+  });
+
+  test("user-token only (no bot token): falls through to the OAuth path", async () => {
+    removeManualTokenConnection("slack");
+    useMemorySecureKeys({
+      [credentialKey("slack_channel", "user_token")]: USER_TOKEN,
+    });
+
+    await expect(slackProvider.resolveConnection!()).rejects.toThrow(
+      "No OAuth connection found",
+    );
+  });
+
+  test("raw bot token helper resolves the requested OAuth account even when cache is warm", async () => {
+    useMemorySecureKeys();
+    removeManualTokenConnection("slack");
+    await seedSlackOAuth("workspace-a", "token-workspace-a");
+    await seedSlackOAuth("workspace-b", "token-workspace-b");
+
+    await slackProvider.resolveConnection!("workspace-a");
+
+    const result = await withSlackBotToken("workspace-b", async (token) => {
+      return token;
+    });
+
+    expect(result).toBe("token-workspace-b");
+  });
+
+  test("bot id resolver maps Slack bot ids through the bot token", async () => {
+    const resolved = await slackProvider.resolveConnection!();
+    expect(resolved).toBeUndefined();
+
+    const userId = await resolveSlackBotUserId(undefined, "B_ASSISTANT");
+    const repeatedUserId = await resolveSlackBotUserId(
+      undefined,
+      "B_ASSISTANT",
+    );
+
+    expect(userId).toBe("U_BOT");
+    expect(repeatedUserId).toBe("U_BOT");
+    const botsInfoCalls = captured.filter((c) => c.url.includes("/bots.info"));
+    expect(botsInfoCalls).toHaveLength(2);
+    for (const call of botsInfoCalls) {
+      expect(call.authorization).toBe(`Bearer ${BOT_TOKEN}`);
+    }
   });
 });

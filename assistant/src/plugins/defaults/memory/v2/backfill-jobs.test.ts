@@ -1,9 +1,16 @@
+import { readFileSync, writeFileSync } from "node:fs";
+
+import { useAnthropicRequests } from "../../../../__tests__/helpers/anthropic-requests.js";
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { MIGRATION_SENTINEL_RELATIVE } from "./migration.js";
+useEmbeddingRequests();
 /**
  * Tests for `assistant/src/plugins/defaults/memory/v2/backfill-jobs.ts`.
  *
- * Each handler is exercised with the heavy collaborators (migration runner,
- * embedding backend, Qdrant client, activation pipeline) mocked at the
- * module level so the suite never starts a real Qdrant/embedding backend.
+ * Activation runs against HTTP fixtures.
  *
  * Coverage matrix:
  *   - migrate: wraps `runMemoryV2Migration`; force flag propagates;
@@ -23,69 +30,20 @@ import {
   beforeEach,
   describe,
   expect,
-  mock,
   test,
 } from "bun:test";
 
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
 import { setConfig } from "../../../../__tests__/helpers/set-config.js";
 import { AssistantConfigSchema } from "../../../../config/schema.js";
 import type { MessageRole } from "../../../../persistence/conversation-crud.js";
-
-// ---------------------------------------------------------------------------
-// Module-level mocks (registered before importing the module under test).
-// ---------------------------------------------------------------------------
-
-// Migration runner — `migrate` job wraps this. The stub records call args
-// and lets each test choose the resolution shape (success, sentinel error).
-const migrationCalls: Array<{
-  workspaceDir: string;
-  force: boolean;
-}> = [];
-let migrationOutcome:
-  | { type: "ok" }
-  | { type: "sentinel" }
-  | { type: "throw"; error: Error } = { type: "ok" };
-
-class MigrationAlreadyAppliedError extends Error {
-  constructor() {
-    super("sentinel exists");
-    this.name = "MigrationAlreadyAppliedError";
-  }
-}
-
-mock.module("./migration.js", () => ({
-  MigrationAlreadyAppliedError,
-  runMemoryV2Migration: async (params: {
-    workspaceDir: string;
-    force?: boolean;
-  }) => {
-    migrationCalls.push({
-      workspaceDir: params.workspaceDir,
-      force: params.force === true,
-    });
-    if (migrationOutcome.type === "sentinel") {
-      throw new MigrationAlreadyAppliedError();
-    }
-    if (migrationOutcome.type === "throw") {
-      throw migrationOutcome.error;
-    }
-    return {
-      pagesCreated: 1,
-      edgesWritten: 0,
-      essentialsLines: 0,
-      threadsLines: 0,
-      archiveLines: 0,
-      embedsEnqueued: 1,
-      sentinelWritten: true,
-    };
-  },
-}));
 
 // `qdrant.ts#ensureConceptPageCollection` reads its vector size via
 // `getConfig().memory.qdrant.vectorSize`, and the activation pipeline reads the
 // `memory.v2` tuning knobs. Seed the exact block below into the test workspace
 // (in `beforeAll`, after `CADET_WORKSPACE_DIR` is overridden).
 const SEEDED_MEMORY_CONFIG = {
+  ...embeddingConfig,
   qdrant: {
     url: "http://127.0.0.1:6333",
     vectorSize: 3,
@@ -108,37 +66,11 @@ const SEEDED_MEMORY_CONFIG = {
   },
 };
 
-// Embedding backend — `activation` calls `embedWithBackend` and
-// `generateSparseEmbedding` to build the ANN candidate query. Stub both so
-// the suite runs without an embedding backend.
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  isEmbeddingDimensionAvailable: async () => true,
-  embedWithBackend: async () => ({
-    provider: "local",
-    model: "test-model",
-    vectors: [[0.1, 0.2, 0.3]],
-  }),
-  generateSparseEmbedding: () => ({
-    indices: [1, 2, 3],
-    values: [0.5, 0.5, 0.5],
-  }),
-  getMemoryBackendStatus: async () => ({
-    enabled: true,
-    degraded: false,
-    provider: "local",
-    model: "test-model",
-    reason: null,
-  }),
-  selectedBackendSupportsMultimodal: async () => false,
-  durableEmbeddingCacheExtras: () => [],
-}));
-
 // Qdrant client — `activation.selectCandidates` runs an ANN query, and
 // `simBatch` runs per-channel queries. Returning empty hit lists keeps the
 // candidate set bounded by prior state, which is enough to verify that
 // `activation-recompute` exercises the pipeline end-to-end.
-class StubQdrantClient {
-  constructor(_opts: unknown) {}
+class QdrantResponses {
   async collectionExists(_name: string) {
     return { exists: true };
   }
@@ -153,16 +85,7 @@ class StubQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: StubQdrantClient,
-}));
-
-const realQdrantClient =
-  await import("../../../../persistence/embeddings/qdrant-client.js");
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  ...realQdrantClient,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
+useQdrantRequests(new QdrantResponses());
 
 // ---------------------------------------------------------------------------
 // Workspace + DB setup. Imports are deferred to after env is set so any
@@ -263,8 +186,7 @@ beforeEach(async () => {
     }
   }
 
-  migrationCalls.length = 0;
-  migrationOutcome = { type: "ok" };
+  rmSync(join(tmpWorkspace, MIGRATION_SENTINEL_RELATIVE), { force: true });
 }, 30_000);
 
 // ---------------------------------------------------------------------------
@@ -272,35 +194,31 @@ beforeEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("memoryV2MigrateJob", () => {
-  test("invokes runMemoryV2Migration with workspace + database", async () => {
+  const serve = useAnthropicRequests("memoryV2Migration");
+  const sentinel = () => join(tmpWorkspace, MIGRATION_SENTINEL_RELATIVE);
+  test("writes the sentinel on success", async () => {
+    serve(() => []);
     await memoryV2MigrateJob(makeJob("memory_v2_migrate"), TEST_CONFIG);
-    expect(migrationCalls).toHaveLength(1);
-    expect(migrationCalls[0].workspaceDir).toBe(tmpWorkspace);
-    expect(migrationCalls[0].force).toBe(false);
+    expect(existsSync(sentinel())).toBe(true);
   });
-
-  test("propagates force=true from the payload", async () => {
+  test("force reruns an applied migration", async () => {
+    serve(() => []);
+    writeFileSync(sentinel(), "prior");
     await memoryV2MigrateJob(
       makeJob("memory_v2_migrate", { force: true }),
       TEST_CONFIG,
     );
-    expect(migrationCalls[0].force).toBe(true);
+    expect(readFileSync(sentinel(), "utf8")).not.toBe("prior");
   });
-
-  test("treats MigrationAlreadyAppliedError as a successful no-op", async () => {
-    migrationOutcome = { type: "sentinel" };
-
-    // Should not throw — handler swallows the sentinel error.
+  test("an applied migration succeeds without a provider", async () => {
+    writeFileSync(sentinel(), "prior");
     await memoryV2MigrateJob(makeJob("memory_v2_migrate"), TEST_CONFIG);
-    expect(migrationCalls).toHaveLength(1);
+    expect(readFileSync(sentinel(), "utf8")).toBe("prior");
   });
-
-  test("rethrows other errors so the worker can apply retry logic", async () => {
-    migrationOutcome = { type: "throw", error: new Error("boom") };
-
+  test("propagates provider errors for retry", async () => {
     await expect(
       memoryV2MigrateJob(makeJob("memory_v2_migrate"), TEST_CONFIG),
-    ).rejects.toThrow("boom");
+    ).rejects.toThrow("provider unavailable");
   });
 });
 

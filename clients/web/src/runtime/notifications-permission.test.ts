@@ -1,13 +1,3 @@
-/**
- * `ensureNotificationPermission` concurrency, on the desktop-browser branch.
- *
- * The prompt is answered by a human who is — by construction — in another
- * app when the first notification intent lands, so intents keep arriving
- * while it sits open. They must queue behind that one prompt and post once
- * it resolves, rather than each resolving to `"prompt"` and dropping its
- * banner.
- */
-
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 
 // Force the desktop-browser branch: both guards must report false or
@@ -50,6 +40,8 @@ mock.module("@/generated/daemon/sdk.gen", () => ({
 const {
   postLocalNotification,
   requestBrowserNotificationPermission,
+  refreshNotificationPermission,
+  requestDesktopNotificationPermission,
   __resetNotificationsStateForTests,
 } = await import("@/runtime/notifications");
 
@@ -125,7 +117,6 @@ describe("ensureNotificationPermission single-flight", () => {
 
     await reachPrompt();
 
-    // Nothing can post yet — the prompt is still open.
     expect(posted).toEqual([]);
 
     // The user returns and clicks Allow.
@@ -199,4 +190,45 @@ test("an explicit gesture retries an unanswered browser permission prompt", asyn
   expect(promptCallCount).toBe(2);
   settlePrompt?.("granted");
   expect(await second).toBe("granted");
+});
+
+test("a desktop assistant frame delivers through its parent preload even if browser permission is denied", async () => {
+  permission = "denied";
+  const show = mock(async () => ({ success: true }));
+  const request = mock(async () => ({ status: "granted" }));
+  const parent = Object.getOwnPropertyDescriptor(window, "parent");
+  Object.defineProperty(window, "parent", {
+    configurable: true,
+    value: {
+      location: window.location,
+      cadet: {
+        platform: "electron",
+        notifications: { show },
+        permissions: {
+          getState: async () => ({ notifications: { status: "unknown" } }),
+          request,
+        },
+      },
+    },
+  });
+  try {
+    expect(await refreshNotificationPermission()).toBe("prompt");
+    expect(await requestDesktopNotificationPermission()).toBe("granted");
+    expect(request).toHaveBeenCalledWith("notifications");
+    await postLocalNotification(intent("desktop-1", "Native alert"));
+    expect(show).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Native alert" }),
+    );
+    expect(posted).toEqual([]);
+    expect(ackArgs[0]?.body).toEqual({
+      deliveryId: "desktop-1",
+      success: true,
+    });
+  } finally {
+    if (parent) {
+      Object.defineProperty(window, "parent", parent);
+    } else {
+      Reflect.deleteProperty(window, "parent");
+    }
+  }
 });

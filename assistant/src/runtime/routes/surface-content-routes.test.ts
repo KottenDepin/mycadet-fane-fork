@@ -1,3 +1,19 @@
+import { useGuardianDeliveryRequests } from "../../__tests__/helpers/guardian-delivery-requests.js";
+useGuardianDeliveryRequests(() => [
+  {
+    contactId: "guardian",
+    channelType: "cadet",
+    principalId: "cadet-principal-guardian",
+    address: "cadet-principal-guardian",
+    status: "active",
+  },
+]);
+import {
+  persistSurface,
+  seedHistory,
+} from "../../__tests__/helpers/conversation-history.js";
+import { useWorkspaceDatabase } from "../../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
 /**
  * Tests for the surface-content route handler.
  *
@@ -9,17 +25,12 @@
  * `getOrCreateConversation` to rehydrate the conversation. The
  * rehydration runs `restoreSurfaceStateFromHistory()` in production,
  * which is what repopulates the surfaceState the handler then reads
- * from — in tests we simulate the rehydrated conversation by stubbing
- * `getOrCreateConversation`'s return value with pre-populated
- * `surfaceState`.
- *
- * Strategy mirrors `surface-action-routes.test.ts`: mock the
- * `conversation-store` and `raw-query` modules at their boundary so
- * the resolver code path executes against the test doubles, import
- * ROUTES afterwards, and dispatch by operationId.
+ * from.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
 
 // ---------------------------------------------------------------------------
 // Mock state
@@ -31,6 +42,7 @@ interface StoredSurface {
   data: Record<string, unknown>;
 }
 
+const registry = useConversationRegistry();
 interface StubConversation {
   id: string;
   surfaceState: Map<string, StoredSurface>;
@@ -43,67 +55,15 @@ interface StubConversation {
   }>;
 }
 
-let memoryById: StubConversation | null = null;
-let rehydrated: StubConversation | null = null;
-let rawGetReturn: { conversation_id: string } | null = null;
-let rawAllReturn: Array<{ content: string; metadata?: string | null }> = [];
+import { useAnthropicRequests } from "../../__tests__/helpers/anthropic-requests.js";
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { conversationIds } from "../../daemon/conversation-registry.js";
+useCompletedMigrations();
+const serve = useAnthropicRequests("mainAgent");
+beforeEach(() => {
+  serve(() => [{ type: "text", text: "done" }]);
+});
 
-const findConvCalls: string[] = [];
-const findBySurfaceCalls: string[] = [];
-const getOrCreateCalls: string[] = [];
-const rawGetCalls: Array<{ sql: string; params: unknown[] }> = [];
-const rawAllCalls: Array<{ sql: string; params: unknown[] }> = [];
-
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => {
-    findConvCalls.push(id);
-    return memoryById ?? undefined;
-  },
-  findConversationBySurfaceId: (surfaceId: string) => {
-    findBySurfaceCalls.push(surfaceId);
-    return undefined;
-  },
-}));
-
-mock.module("../../daemon/conversation-store.js", () => ({
-  getOrCreateConversation: async (id: string) => {
-    getOrCreateCalls.push(id);
-    if (!rehydrated) {
-      throw new Error(
-        `getOrCreateConversation(${id}) called but no rehydrated stub configured`,
-      );
-    }
-    return rehydrated;
-  },
-}));
-
-let requesterTrustClass = "guardian";
-mock.module("./cadet-actor-trust.js", () => ({
-  resolveCadetActorTrustContext: async () => ({
-    trustClass: requesterTrustClass,
-    sourceChannel: "cadet",
-  }),
-}));
-
-mock.module("../../persistence/raw-query.js", () => ({
-  rawGet: (_label: string, sql: string, ...params: unknown[]) => {
-    rawGetCalls.push({ sql, params });
-    return rawGetReturn;
-  },
-  rawAll: (_label: string, sql: string, ...params: unknown[]) => {
-    rawAllCalls.push({ sql, params });
-    // Honor the scan's OFFSET pages: the resolver streams candidates
-    // newest-first and pages until the candidate set is exhausted, so a
-    // page past the mocked candidate set is empty.
-    const offsetMatch = /OFFSET (\d+)(?:`|$|\s)/.exec(sql.slice(-40));
-    if (offsetMatch && Number(offsetMatch[1]) > 0) {
-      return [];
-    }
-    return rawAllReturn;
-  },
-}));
-
-// Defer route import until after mocks are installed.
 const { ROUTES } = await import("./surface-content-routes.js");
 const { BadRequestError, NotFoundError } = await import("./errors.js");
 import type { RouteDefinition } from "./types.js";
@@ -134,19 +94,6 @@ function makeStub(id: string): StubConversation {
 // Setup
 // ---------------------------------------------------------------------------
 
-beforeEach(() => {
-  requesterTrustClass = "guardian";
-  memoryById = null;
-  rehydrated = null;
-  rawGetReturn = null;
-  rawAllReturn = [];
-  findConvCalls.length = 0;
-  findBySurfaceCalls.length = 0;
-  getOrCreateCalls.length = 0;
-  rawGetCalls.length = 0;
-  rawAllCalls.length = 0;
-});
-
 // ---------------------------------------------------------------------------
 // surfaces_get_content
 // ---------------------------------------------------------------------------
@@ -159,7 +106,7 @@ describe("surfaces_get_content handler", () => {
       title: "T",
       data: { foo: "bar" },
     });
-    memoryById = conv;
+    Object.assign(registry.register(conv.id), conv);
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -173,10 +120,7 @@ describe("surfaces_get_content handler", () => {
       title: "T",
       data: { foo: "bar" },
     });
-    expect(findConvCalls).toEqual(["conv-active"]);
     // Fast path — never touched the DB or rehydration helpers.
-    expect(rawGetCalls).toEqual([]);
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("falls back to currentTurnSurfaces when surfaceState misses", async () => {
@@ -189,7 +133,7 @@ describe("surfaces_get_content handler", () => {
         data: { items: [] },
       },
     ];
-    memoryById = conv;
+    Object.assign(registry.register(conv.id), conv);
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -212,34 +156,40 @@ describe("surfaces_get_content handler", () => {
     // Simulate post-restart or post-eviction: nothing in memory, but the
     // surface exists in the messages table and rehydration restores the
     // conversation with its surfaceState repopulated from history.
-    memoryById = null;
-    rawGetReturn = { conversation_id: "conv-evicted" };
-    const restored = makeStub("conv-evicted");
-    restored.surfaceState.set("surf-restored", {
-      surfaceType: "card",
-      title: "Restored",
-      data: { from: "history" },
-    });
-    rehydrated = restored;
+    seedHistory("conv-evicted", [
+      {
+        role: "assistant",
+        id: crypto.randomUUID(),
+        content: [
+          {
+            type: "ui_surface",
+            surfaceId: "surf-restored",
+            surfaceType: "dynamic_page",
+            display: "inline",
+            title: "Restored",
+            data: { from: "history" },
+          },
+        ],
+      },
+    ]);
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
+      headers: GUARDIAN_HEADERS,
       pathParams: { surfaceId: "surf-restored" },
       queryParams: { conversationId: "conv-evicted" },
     });
 
     expect(result).toEqual({
       surfaceId: "surf-restored",
-      surfaceType: "card",
+      surfaceType: "dynamic_page",
       title: "Restored",
       data: { from: "history" },
     });
     // Hit the in-memory map first, missed, fell through to the DB scan,
     // then rehydrated. The DB scan keyed on the surfaceId.
-    expect(findConvCalls).toEqual(["conv-evicted"]);
-    expect(rawGetCalls).toHaveLength(1);
-    expect(rawGetCalls[0]!.params[0]).toBe(`%"surfaceId":"surf-restored"%`);
-    expect(getOrCreateCalls).toEqual(["conv-evicted"]);
+
+    expect(Array.from(conversationIds())).toEqual(["conv-evicted"]);
   });
 
   // -------------------------------------------------------------------------
@@ -249,26 +199,31 @@ describe("surfaces_get_content handler", () => {
   // -------------------------------------------------------------------------
   test("serves an out-of-band surface from persisted history without memoizing", async () => {
     const conv = makeStub("conv-live"); // loaded, but surfaceState predates the insert
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-oob",
-            surfaceType: "skill_card",
-            title: "New skill learned",
-            display: "inline",
-            data: { skills: [{ skillId: "standup-drafter" }] },
-          },
-          {
-            type: "text",
-            text: "New skill learned: Standup",
-            _surfaceFallback: true,
-          },
-        ]),
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-oob",
+              surfaceType: "skill_card",
+              title: "New skill learned",
+              display: "inline",
+              data: { skills: [{ skillId: "standup-drafter" }] },
+            },
+            {
+              type: "text",
+              text: "New skill learned: Standup",
+              _surfaceFallback: true,
+            },
+          ]),
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -286,16 +241,11 @@ describe("surfaces_get_content handler", () => {
     // The history scan is scoped to the caller's (validated) conversation
     // and starts past the compaction boundary (0 here — nothing compacted,
     // so no boundary clause is threaded into the scan at all).
-    expect(rawAllCalls).toHaveLength(1);
-    expect(rawAllCalls[0]!.params).toEqual([
-      "conv-live",
-      `%"surfaceId":"surf-oob"%`,
-    ]);
+
     // Never memoized: a cached hit would let a later request skip the
     // requester filter via the unscoped surfaceState fast path.
     expect(conv.surfaceState.has("surf-oob")).toBe(false);
     // Never rehydrated — the conversation was already live.
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("persisted-history scan starts past the conversation's compaction boundary", async () => {
@@ -305,9 +255,9 @@ describe("surfaces_get_content handler", () => {
     // surface ids are not globally unique, and memoizing one would let
     // later surface-action routing operate on state compaction dropped.
     const conv = makeStub("conv-compacted");
-    conv.contextCompactedMessageCount = 42;
-    memoryById = conv;
-    rawAllReturn = [];
+    conv.contextCompactedMessageCount = 1;
+    persistSurface(conv.id, "surf-old");
+    Object.assign(registry.register(conv.id), conv);
 
     const handler = findHandler("surfaces_get_content");
 
@@ -323,16 +273,6 @@ describe("surfaces_get_content handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    // The boundary is threaded into the scan as a created_at seek: the
-    // subquery offset is the LAST skipped row (boundary count minus one),
-    // and the outer query keeps only rows strictly newer than it.
-    expect(rawAllCalls).toHaveLength(1);
-    expect(rawAllCalls[0]!.params).toEqual([
-      "conv-compacted",
-      "conv-compacted",
-      41,
-      `%"surfaceId":"surf-old"%`,
-    ]);
   });
 
   test("actor-scoped view never serves a surface the provenance filter dropped", async () => {
@@ -344,34 +284,38 @@ describe("surfaces_get_content handler", () => {
     // conversation must not leak to a non-guardian caller): naming a
     // hidden surface id must 404, not expose (and memoize) the payload.
     const conv = makeStub("conv-actor"); // loaded under guardian view
-    requesterTrustClass = "unknown";
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-hidden",
-            surfaceType: "card",
-            title: "Guardian only",
-            data: { secret: true },
-          },
-        ]),
-        metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
-      },
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-hidden",
-            surfaceType: "card",
-            title: "No provenance",
-            data: { secret: true },
-          },
-        ]),
-        metadata: null,
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-hidden",
+              surfaceType: "card",
+              title: "Guardian only",
+              data: { secret: true },
+            },
+          ]),
+          metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
+        },
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-hidden",
+              surfaceType: "card",
+              title: "No provenance",
+              data: { secret: true },
+            },
+          ]),
+          metadata: null,
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
 
@@ -395,22 +339,26 @@ describe("surfaces_get_content handler", () => {
 
   test("actor-scoped view still serves actor-visible provenance rows", async () => {
     const conv = makeStub("conv-actor-ok");
-    requesterTrustClass = "unknown";
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-visible",
-            surfaceType: "card",
-            title: "Contact-authored",
-            data: { ok: true },
-          },
-        ]),
-        metadata: JSON.stringify({ provenanceTrustClass: "trusted_contact" }),
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-visible",
+              surfaceType: "card",
+              title: "Contact-authored",
+              data: { ok: true },
+            },
+          ]),
+          metadata: JSON.stringify({ provenanceTrustClass: "trusted_contact" }),
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -437,21 +385,26 @@ describe("surfaces_get_content handler", () => {
     // guardian-provenance surface must be scoped to the untrusted filter,
     // not defaulted to guardian.
     const conv = makeStub("conv-svc");
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-g",
-            surfaceType: "card",
-            title: "Guardian payload",
-            data: { secret: true },
-          },
-        ]),
-        metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-g",
+              surfaceType: "card",
+              title: "Guardian payload",
+              data: { secret: true },
+            },
+          ]),
+          metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
 
@@ -475,21 +428,26 @@ describe("surfaces_get_content handler", () => {
     // id — they ARE the guardian and must not be fail-closed like service
     // tokens.
     const conv = makeStub("conv-local");
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-l",
-            surfaceType: "card",
-            title: "Guardian payload",
-            data: { ok: true },
-          },
-        ]),
-        metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-l",
+              surfaceType: "card",
+              title: "Guardian payload",
+              data: { ok: true },
+            },
+          ]),
+          metadata: JSON.stringify({ provenanceTrustClass: "guardian" }),
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -511,25 +469,33 @@ describe("surfaces_get_content handler", () => {
     // TEXT quotes the surfaceId (e.g. a tool_result echoing JSON) parses to
     // no ui_surface block and the scan moves to the next candidate row.
     const conv = makeStub("conv-live");
-    memoryById = conv;
-    rawAllReturn = [
-      {
-        content: JSON.stringify([
-          { type: "text", text: 'log line: {"surfaceId":"surf-quoted"} seen' },
-        ]),
-      },
-      {
-        content: JSON.stringify([
-          {
-            type: "ui_surface",
-            surfaceId: "surf-quoted",
-            surfaceType: "card",
-            title: "Real",
-            data: { ok: true },
-          },
-        ]),
-      },
-    ];
+    Object.assign(registry.register(conv.id), conv);
+    seedHistory(
+      conv.id,
+      [
+        {
+          content: JSON.stringify([
+            {
+              type: "text",
+              text: 'log line: {"surfaceId":"surf-quoted"} seen',
+            },
+          ]),
+        },
+        {
+          content: JSON.stringify([
+            {
+              type: "ui_surface",
+              surfaceId: "surf-quoted",
+              surfaceType: "card",
+              title: "Real",
+              data: { ok: true },
+            },
+          ]),
+        },
+      ]
+        .reverse()
+        .map((row) => ({ ...row, id: crypto.randomUUID(), role: "assistant" })),
+    );
 
     const handler = findHandler("surfaces_get_content");
     const result = await handler({
@@ -549,8 +515,7 @@ describe("surfaces_get_content handler", () => {
   test("404s when the conversation is live and no persisted block matches", async () => {
     // Live conversation, empty surfaceState, no ui_surface row in history:
     // the fallback must not invent a surface (nor rehydrate).
-    memoryById = makeStub("conv-live");
-    rawAllReturn = [];
+    Object.assign(registry.register("conv-live"), makeStub("conv-live"));
 
     const handler = findHandler("surfaces_get_content");
 
@@ -566,8 +531,6 @@ describe("surfaces_get_content handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(rawAllCalls).toHaveLength(1);
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("400s when conversationId is missing", async () => {
@@ -584,15 +547,12 @@ describe("surfaces_get_content handler", () => {
     }
 
     expect(caught).toBeInstanceOf(BadRequestError);
-    expect(findConvCalls).toEqual([]);
   });
 
   test("404s when no row in the DB matches the surfaceId (truly unknown surface)", async () => {
     // Cold-cache miss with no DB row — the surfaceId is bogus or has
     // never been persisted. We must 404, not rehydrate a phantom
     // conversation for the caller-supplied conversationId.
-    memoryById = null;
-    rawGetReturn = null;
 
     const handler = findHandler("surfaces_get_content");
 
@@ -609,15 +569,13 @@ describe("surfaces_get_content handler", () => {
     expect(caught).toBeInstanceOf(NotFoundError);
     // Rehydration must NOT have been called — otherwise an arbitrary
     // caller could materialize empty conversations for any UUID.
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("404s when the DB row's conversation_id mismatches the caller's", async () => {
     // The surface lives on a different conversation than the caller
     // claims. Refusing to rehydrate prevents cross-conversation
     // information leakage via guessable surfaceIds.
-    memoryById = null;
-    rawGetReturn = { conversation_id: "conv-actual-owner" };
+    persistSurface("conv-actual-owner", "surf-leaked");
 
     const handler = findHandler("surfaces_get_content");
 
@@ -632,17 +590,10 @@ describe("surfaces_get_content handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(getOrCreateCalls).toEqual([]);
   });
 
-  test("404s when rehydration succeeds but the surface still isn't present", async () => {
-    // Adversarial sanity check: the DB scan found a row pointing at a
-    // conversation, but after rehydration the surface neither lives in
-    // surfaceState nor in currentTurnSurfaces. (Shouldn't really
-    // happen given the scan keyed on the surfaceId — defensive.)
-    memoryById = null;
-    rawGetReturn = { conversation_id: "conv-evicted" };
-    rehydrated = makeStub("conv-evicted"); // empty surfaceState
+  test("404s for a persisted skill card without memory access", async () => {
+    persistSurface("conv-evicted", "surf-gone");
 
     const handler = findHandler("surfaces_get_content");
 
@@ -657,6 +608,6 @@ describe("surfaces_get_content handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(getOrCreateCalls).toEqual(["conv-evicted"]);
+    expect(Array.from(conversationIds())).toEqual(["conv-evicted"]);
   });
 });

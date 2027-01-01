@@ -11,113 +11,36 @@
  * - Rate limiting, missing/invalid destination, already_bound, and
  *   no_active_session error paths all produce the expected error codes.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 
 import { z } from "zod";
 
-import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
+import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-
+import { setConfig } from "../__tests__/helpers/set-config.js";
 // ---------------------------------------------------------------------------
 // Test isolation: in-memory SQLite via temp directory
 // ---------------------------------------------------------------------------
-
-process.env.DISABLE_HTTP_AUTH = "true";
-
-// Telegram bot username mock — production code now reads from config via getTelegramBotUsername()
-let mockBotUsername: string | undefined = "test_bot";
-mock.module("../telegram/bot-username.js", () => ({
-  getTelegramBotUsername: () => mockBotUsername,
-}));
-
-// Voice call mock
-const voiceCallInitCalls: Array<{
-  phoneNumber: string;
-  verificationSessionId: string;
-  assistantId?: string;
-  originConversationId?: string;
-}> = [];
-mock.module("../calls/call-domain.js", () => ({
-  startVerificationCall: async (input: {
-    phoneNumber: string;
-    verificationSessionId: string;
-    assistantId?: string;
-    originConversationId?: string;
-  }) => {
-    voiceCallInitCalls.push(input);
-    return { ok: true, callSessionId: "mock-call-session", callSid: "CA-mock" };
-  },
-}));
-
-// Telegram delivery mock via fetch
-const telegramDeliverCalls: Array<{
-  chatId: string;
-  text: string;
-  assistantId?: string;
-}> = [];
-const originalFetch = globalThis.fetch;
-globalThis.fetch = fetchMock(
-  async (input: string | URL | Request, init?: RequestInit) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-    if (url.includes("/deliver/telegram") && init?.method === "POST") {
-      const body = z
-        .looseObject({
-          chatId: z.string(),
-          text: z.string(),
-          assistantId: z.string().optional(),
-        })
-        .parse(JSON.parse(z.string().parse(init.body)));
-      telegramDeliverCalls.push(body);
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    }
-    return originalFetch(input, init);
-  },
-);
-
-// Gateway IPC mock — session lifecycle now goes through the gateway session
-// client; delegate verification_sessions_* methods to the local-service sim
-// so the flows under test keep reading/writing the local test DB.
-mock.module("../ipc/gateway-client.js", () => ({
-  ipcCallPersistent: async (
-    method: string,
-    params?: Record<string, unknown>,
-  ) => {
-    const { handleVerificationSessionsIpc, isVerificationSessionsIpcMethod } =
-      await import("../__tests__/helpers/verification-sessions-ipc-sim.js");
-    if (isVerificationSessionsIpcMethod(method)) {
-      return handleVerificationSessionsIpc(method, params);
-    }
-    return { ok: true };
-  },
-  ipcCall: async () => null,
-}));
-
-// Guardian-delivery reader mock — the inbound challenge guard reads guardian
-// existence from the gateway. These tests seed no binding, so report an empty
-// list (not bound) rather than a null that would fail closed as already-bound.
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => [],
-  getGuardianDeliveryFresh: async () => [],
-  guardianForChannel: (
-    list: Array<{ channelType: string; status: string }>,
-    channelType: string,
-  ) => list.find((g) => g.channelType === channelType && g.status === "active"),
-}));
-
-// ---------------------------------------------------------------------------
-// Now import modules under test (after mocks are in place)
-// ---------------------------------------------------------------------------
-
-import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
+import { useTwilioCalls } from "../__tests__/helpers/twilio-calls.js";
+import { useVerificationSessionRequests } from "../__tests__/helpers/verification-sessions-ipc-sim.js";
 import {
   resetVerificationSessionsSim,
   updateSessionDelivery,
 } from "../__tests__/helpers/verification-sessions-ipc-sim.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import * as discordApi from "../messaging/providers/discord/api.js";
+import * as discord from "../messaging/providers/discord/send.js";
+import * as slack from "../messaging/providers/slack/send.js";
+import * as telegram from "../messaging/providers/telegram-bot/send.js";
 import { initializeDb } from "../persistence/db-init.js";
 import {
   handleCancelVerificationSession,
@@ -130,12 +53,15 @@ import {
   resendOutbound,
   startOutbound,
 } from "./verification-outbound-actions.js";
+const calls = useTwilioCalls();
+useVerificationSessionRequests();
+
+useGuardianDeliveryRequests(() => []);
 
 // Initialize the database (creates all tables)
 await initializeDb();
 
 afterAll(() => {
-  globalThis.fetch = originalFetch;
   resetDbForTesting();
 });
 
@@ -150,9 +76,8 @@ function resetTables(): void {
 // Reset mutable state between tests
 beforeEach(() => {
   resetTables();
-  telegramDeliverCalls.length = 0;
-  voiceCallInitCalls.length = 0;
-  mockBotUsername = "test_bot";
+
+  setConfig("telegram", { botUsername: "test_bot" });
 });
 
 // ===========================================================================
@@ -239,7 +164,7 @@ describe("startOutbound", () => {
   });
 
   test("Telegram: returns no_bot_username when bot not configured", async () => {
-    mockBotUsername = undefined;
+    setConfig("telegram", {});
     const result = await startOutbound({
       channel: "telegram",
       destination: "@someuser",
@@ -275,26 +200,41 @@ describe("startOutbound", () => {
   });
 
   test("voice: passes originConversationId to startVerificationCall", async () => {
-    voiceCallInitCalls.length = 0;
     const result = await startOutbound({
       channel: "phone",
       destination: "+15559876543",
       originConversationId: "conv-origin-linkage-test",
     });
     expect(result.success).toBe(true);
-    // The voice call mock should have been invoked with the origin conversation
-    expect(voiceCallInitCalls.length).toBe(1);
-    expect(voiceCallInitCalls[0].phoneNumber).toBe("+15559876543");
+    // The voice call should have been invoked with the origin conversation
+    await waitFor(() =>
+      calls().some(
+        (c) =>
+          c.verificationSessionId === result.verificationSessionId &&
+          !!c.providerCallSid,
+      ),
+    );
+    expect(calls()).toHaveLength(1);
+    expect(calls()[0]).toMatchObject({
+      toNumber: "+15559876543",
+      initiatedFromConversationId: "conv-origin-linkage-test",
+    });
   });
 
   test("voice: succeeds without originConversationId", async () => {
-    voiceCallInitCalls.length = 0;
     const result = await startOutbound({
       channel: "phone",
       destination: "+15551119999",
     });
     expect(result.success).toBe(true);
-    expect(voiceCallInitCalls.length).toBe(1);
+    await waitFor(() =>
+      calls().some(
+        (c) =>
+          c.verificationSessionId === result.verificationSessionId &&
+          !!c.providerCallSid,
+      ),
+    );
+    expect(calls()).toHaveLength(1);
   });
 
   test("email channel creates outbound session", async () => {
@@ -367,7 +307,6 @@ describe("resendOutbound", () => {
   });
 
   test("voice: preserves originConversationId on resend and passes it to call initiation", async () => {
-    voiceCallInitCalls.length = 0;
     const startResult = await startOutbound({
       channel: "phone",
       destination: "+15559991111",
@@ -391,14 +330,20 @@ describe("resendOutbound", () => {
     expect(resendResult.originConversationId).toBe("conv-resend-voice-origin");
 
     // Allow the fire-and-forget async call to flush
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(() =>
+      calls().some(
+        (c) =>
+          c.initiatedFromConversationId === "conv-resend-voice-origin" &&
+          !!c.providerCallSid,
+      ),
+    );
 
     // The resend voice call should carry the origin conversation ID
-    const resendCall = voiceCallInitCalls.find(
-      (c) => c.originConversationId === "conv-resend-voice-origin",
+    const resendCall = calls().find(
+      (c) => c.initiatedFromConversationId === "conv-resend-voice-origin",
     );
     expect(resendCall).toBeDefined();
-    expect(resendCall!.phoneNumber).toBe("+15559991111");
+    expect(resendCall!.toNumber).toBe("+15559991111");
   });
 });
 
@@ -603,18 +548,22 @@ describe("origin conversation linkage", () => {
     expect(result.success).toBe(true);
 
     // Allow the fire-and-forget async call to flush
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(() =>
+      calls().some(
+        (c) =>
+          c.initiatedFromConversationId === "conv-origin-voice-init" &&
+          !!c.providerCallSid,
+      ),
+    );
 
-    // The voice call mock should have been called with originConversationId
-    expect(voiceCallInitCalls.length).toBeGreaterThan(0);
-    const lastCall = voiceCallInitCalls[voiceCallInitCalls.length - 1];
-    expect(lastCall.phoneNumber).toBe("+15554443333");
-    expect(lastCall.originConversationId).toBe("conv-origin-voice-init");
+    // The voice call should have been called with originConversationId
+    expect(calls().length).toBeGreaterThan(0);
+    const lastCall = calls()[calls().length - 1];
+    expect(lastCall.toNumber).toBe("+15554443333");
+    expect(lastCall.initiatedFromConversationId).toBe("conv-origin-voice-init");
   });
 
   test("resendOutbound voice carries originConversationId to call initiation", async () => {
-    voiceCallInitCalls.length = 0;
-
     // Start a voice session (no origin initially)
     const startResult = await startOutbound({
       channel: "phone",
@@ -643,12 +592,136 @@ describe("origin conversation linkage", () => {
     );
 
     // Allow fire-and-forget async call to flush
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(() =>
+      calls().some(
+        (c) =>
+          c.initiatedFromConversationId === "conv-resend-origin-linkage" &&
+          !!c.providerCallSid,
+      ),
+    );
 
-    const resendCall = voiceCallInitCalls.find(
-      (c) => c.originConversationId === "conv-resend-origin-linkage",
+    const resendCall = calls().find(
+      (c) => c.initiatedFromConversationId === "conv-resend-origin-linkage",
     );
     expect(resendCall).toBeDefined();
-    expect(resendCall!.phoneNumber).toBe("+15552228888");
+    expect(resendCall!.toNumber).toBe("+15552228888");
+  });
+});
+
+/**
+ * A destination shaped the way each channel's own addresses are.
+ *
+ * Email is absent: its transport goes through the cloud client, which is a
+ * heavier boundary than this file's concern. It reaches delivery through the
+ * same shared path as the two spec-driven channels here, so that path is
+ * covered.
+ */
+const DESTINATIONS: Array<{
+  channel: Parameters<typeof startOutbound>[0]["channel"];
+  destination: string;
+}> = [
+  { channel: "slack", destination: "U0123456789" },
+  { channel: "discord", destination: "900000000000000042" },
+  { channel: "telegram", destination: "123456789" },
+];
+
+describe("startOutbound delivers from inside the action", () => {
+  const deliveries: Array<{ transport: string; to: string; text: string }> = [];
+  let restore: () => void;
+  beforeEach(() => {
+    deliveries.length = 0;
+    const slackSend = spyOn(slack, "sendSlackReply").mockImplementation(
+      async (chatId, text) => {
+        deliveries.push({ transport: "slack", to: chatId, text });
+        return { ok: true };
+      },
+    );
+    const telegramSend = spyOn(
+      telegram,
+      "sendTelegramReply",
+    ).mockImplementation(async (chatId, text) => {
+      deliveries.push({ transport: "telegram", to: chatId, text });
+      return { messageIds: [] };
+    });
+    const openDm = spyOn(discordApi, "openDiscordDmChannel").mockImplementation(
+      async (id) => "dm-for-" + id,
+    );
+    const discordSend = spyOn(discord, "sendDiscordReply").mockImplementation(
+      async (target, text) => {
+        deliveries.push({ transport: "discord", to: target.channelId, text });
+        return { messageIds: [] };
+      },
+    );
+    restore = () => {
+      slackSend.mockRestore();
+      telegramSend.mockRestore();
+      openDm.mockRestore();
+      discordSend.mockRestore();
+    };
+  });
+  afterEach(() => restore());
+  for (const { channel, destination } of DESTINATIONS) {
+    test(`${channel} sends exactly one message`, async () => {
+      const result = await startOutbound({
+        channel,
+        destination,
+      });
+
+      expect(result.success).toBe(true);
+      const sent = deliveries.filter((d) => d.transport === channel);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text.length).toBeGreaterThan(0);
+    });
+  }
+
+  test("resend delivers too, on every channel that starts", async () => {
+    // Start and resend run the same mint-and-send, so this is coverage of that
+    // shared path from its second entry point rather than of resend as a
+    // feature.
+    for (const { channel, destination } of DESTINATIONS) {
+      resetVerificationSessionsSim();
+      const start = await startOutbound({
+        channel,
+        destination,
+      });
+      expect(start.verificationSessionId).toBeDefined();
+
+      // A start stamps a 15-second resend cooldown. That cooldown is its own
+      // behaviour; clearing it here is what lets this reach the delivery.
+      updateSessionDelivery(start.verificationSessionId!, Date.now(), 1, null);
+      deliveries.length = 0;
+
+      const result = await resendOutbound({ channel });
+      expect(result.success).toBe(true);
+      expect(deliveries.filter((d) => d.transport === channel)).toHaveLength(1);
+    }
+  });
+
+  test("no channel returns a payload for the caller to send instead", async () => {
+    // A `_pending*` field means some channel is minting a session whose
+    // message it never sends, which no per-channel delivery assertion above
+    // would catch on its own: that channel simply would not appear.
+    for (const { channel, destination } of DESTINATIONS) {
+      const result = await startOutbound({
+        channel,
+        destination,
+      });
+      for (const key of Object.keys(result)) {
+        expect(key.startsWith("_pending")).toBe(false);
+      }
+    }
+  });
+
+  test("a Discord code is addressed to the opened DM, not the user id", async () => {
+    // The user snowflake has to be resolved to a channel before the send, and
+    // both are bare digits, so an unresolved delivery does not fail loudly.
+    await startOutbound({
+      channel: "discord",
+      destination: "900000000000000042",
+    });
+
+    const sent = deliveries.filter((d) => d.transport === "discord");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toBe("dm-for-900000000000000042");
   });
 });

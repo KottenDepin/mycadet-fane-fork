@@ -7,59 +7,37 @@
  * `...OrFalse` read variants log and degrade to the empty value.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type {
   GuardianRequestDeliveryWire,
   GuardianRequestWire,
 } from "@mycadet/gateway-client";
 
-type IpcCall = { method: string; params?: Record<string, unknown> };
+import { captureLogs } from "../__tests__/helpers/capture-logs.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 
-let ipcCalls: IpcCall[] = [];
 let ipcResponse: unknown;
 let ipcError: Error | null = null;
 
-const ipcCallPersistentMock = mock(
-  async (method: string, params?: Record<string, unknown>) => {
-    ipcCalls.push({ method, params });
-    if (ipcError) {
-      throw ipcError;
-    }
-    return ipcResponse;
-  },
-);
-const actualGatewayClient = await import("../ipc/gateway-client.js");
-mock.module("../ipc/gateway-client.js", () => ({
-  ...actualGatewayClient,
-  ipcCallPersistent: ipcCallPersistentMock,
-}));
+const gateway = useGatewayRequests();
+beforeEach(() => {
+  gateway.on(/^guardian_requests_/, () => {
+    return ipcError ?? ipcResponse;
+  });
+});
 
-// Delegating logger mock: only the client's own logger has its `warn`
-// captured; every other module keeps its real logger.
 let warnCalls: unknown[][] = [];
-const actualLoggerModule = await import("../util/logger.js");
-// Captured before mock.module: the namespace binding is live post-mock.
-const realGetLogger = actualLoggerModule.getLogger;
-mock.module("../util/logger.js", () => ({
-  ...actualLoggerModule,
-  getLogger: (name: string) => {
-    const logger = realGetLogger(name);
-    if (name !== "gateway-guardian-requests") {
-      return logger;
-    }
-    return new Proxy(logger, {
-      get(target, prop, receiver) {
-        if (prop === "warn") {
-          return (...args: unknown[]) => {
-            warnCalls.push(args);
-          };
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-  },
-}));
+
+captureLogs((level, args, moduleName) => {
+  if (level !== "warn") {
+    return;
+  }
+  if (moduleName !== "gateway-guardian-requests") {
+    return;
+  }
+  warnCalls.push(args);
+});
 
 const client = await import("./gateway-guardian-requests.js");
 
@@ -118,7 +96,6 @@ function makeWireDelivery(
 }
 
 beforeEach(() => {
-  ipcCalls = [];
   ipcResponse = undefined;
   ipcError = null;
   warnCalls = [];
@@ -139,7 +116,7 @@ describe("createGuardianRequest", () => {
       requestTrigger: "denied",
     });
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_create",
         params: {
@@ -203,7 +180,7 @@ describe("decideGuardianRequest", () => {
       },
     });
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_decide",
         params: {
@@ -258,7 +235,7 @@ describe("decideGuardianRequest", () => {
     if (result.applied) {
       expect(result.mintedSession).toEqual(mintedSession);
     }
-    expect(ipcCalls[0]?.params?.aclOutcome).toEqual({
+    expect(gateway.calls()[0]?.params?.aclOutcome).toEqual({
       type: "mint_outbound_session",
       channel: "phone",
       expectedPhoneE164: "+15555550123",
@@ -306,7 +283,7 @@ describe("request lookups", () => {
     const request = makeWireRequest();
     ipcResponse = request;
     expect(await client.getGuardianRequest("req-1")).toEqual(request);
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_get",
       params: { id: "req-1" },
     });
@@ -321,7 +298,7 @@ describe("request lookups", () => {
     expect(await client.getGuardianRequestByCodeOrNull("AB12")).toEqual(
       request,
     );
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_get_by_code",
       params: { code: "AB12" },
     });
@@ -333,14 +310,14 @@ describe("request lookups", () => {
     expect(await client.getPendingRequestByCallSession("call-1")).toEqual(
       request,
     );
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_get_by_call_session",
       params: { callSessionId: "call-1" },
     });
 
     ipcResponse = makeWireRequest({ pendingQuestionId: "pq-1" });
     await client.getRequestByPendingQuestionOrNull("pq-1");
-    expect(ipcCalls[1]).toEqual({
+    expect(gateway.calls()[1]).toEqual({
       method: "guardian_requests_get_by_pending_question",
       params: { pendingQuestionId: "pq-1" },
     });
@@ -389,7 +366,7 @@ describe("request lists", () => {
       sourceType: "channel",
     });
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_list",
         params: {
@@ -408,13 +385,13 @@ describe("request lists", () => {
       channel: "telegram",
       chatId: "chat-456",
     });
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_list_pending_by_destination",
       params: { channel: "telegram", chatId: "chat-456" },
     });
 
     await client.listPendingRequestsByScope("conv-1", "telegram");
-    expect(ipcCalls[1]).toEqual({
+    expect(gateway.calls()[1]).toEqual({
       method: "guardian_requests_list_pending_by_scope",
       params: { conversationId: "conv-1", channel: "telegram" },
     });
@@ -455,7 +432,7 @@ describe("mutations", () => {
       status: "cancelled",
       followupState: null,
     });
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_update",
         params: {
@@ -469,7 +446,7 @@ describe("mutations", () => {
   test("expireGuardianRequest maps params", async () => {
     ipcResponse = { ok: true };
     await client.expireGuardianRequest("req-1");
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_expire",
       params: { id: "req-1" },
     });
@@ -494,24 +471,19 @@ describe("mutations", () => {
 });
 
 describe("expiry lifecycle", () => {
-  test("expireInteractionBoundGuardianRequests returns the expired count", async () => {
-    ipcResponse = { expired: 3 };
-    expect(await client.expireInteractionBoundGuardianRequests()).toBe(3);
-    expect(ipcCalls).toEqual([
-      { method: "guardian_requests_expire_interaction_bound", params: {} },
-    ]);
-  });
-
   test("listExpiredPendingGuardianRequests passes the limit and returns pending rows", async () => {
     const staleRow = makeWireRequest({ status: "pending" });
     ipcResponse = [staleRow];
-    expect(await client.listExpiredPendingGuardianRequests(50)).toEqual([
+    expect(await client.listExpiredPendingGuardianRequests(50, 1234)).toEqual([
       staleRow,
     ]);
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_list_expired_pending",
-        params: { limit: 50 },
+        params: {
+          limit: 50,
+          assistantStartedAt: 1234,
+        },
       },
     ]);
   });
@@ -542,7 +514,7 @@ describe("deliveries", () => {
       status: "sent",
     });
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_create_delivery",
         params: {
@@ -572,7 +544,7 @@ describe("deliveries", () => {
       status: "delivered",
       destinationMessageId: "msg-2",
     });
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_update_delivery",
         params: {
@@ -589,7 +561,7 @@ describe("deliveries", () => {
     expect(await client.listGuardianRequestDeliveries("req-1")).toEqual(
       deliveries,
     );
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "guardian_requests_list_deliveries",
       params: { requestId: "req-1" },
     });
@@ -611,7 +583,7 @@ describe("isGuardianRequestInScopeOrFalse", () => {
     expect(
       await client.isGuardianRequestInScopeOrFalse("req-1", "conv-1"),
     ).toBe(true);
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "guardian_requests_in_scope",
         params: {

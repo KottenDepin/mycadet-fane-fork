@@ -1,59 +1,62 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { eq } from "drizzle-orm";
+import { z } from "zod";
+
+import { useClientPresence } from "../__tests__/helpers/client-presence.js";
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { useMessageTurns } from "../__tests__/helpers/message-turns.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+import type { TrustContext } from "../daemon/trust-context-types.js";
+import { getMessages } from "../persistence/conversation-crud.js";
+import { getSqlite } from "../persistence/db-connection.js";
+import { getDb } from "../persistence/db-connection.js";
+import { conversations } from "../persistence/schema/conversations.js";
+import type { TurnFailure } from "../persistence/turn-outcome.js";
+import { _resetPreFirstMessageGateCacheForTests } from "./pre-first-message-gate.js";
+
+const registerTurn = useMessageTurns();
+
+useMemorySecureKeys();
 /**
  * Tests for `runBackgroundJob()`.
  *
- * Strategy: stub `bootstrapConversation`, `processMessage`, and
- * `emitNotificationSignal` via `mock.module()` and inspect the recorded
- * calls. We do NOT exercise the real conversation runtime here — the unit
- * under test is the wrapper's contract:
+ * Exercise the wrapper with stubbed conversation execution and real notification storage.
  *  - bootstrap is called once
  *  - processMessage is awaited (or raced against a timeout)
  *  - failure paths emit `activity.failed` (unless suppressed)
  *  - the result is always a structured value, never a thrown error
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-import { z } from "zod";
-
-import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-import type { TrustContext } from "../daemon/trust-context-types.js";
 
 // ── Module mocks ─────────────────────────────────────────────────────
 
 const capturedStringSchema = z.string();
 
-let bootstrapCalls = 0;
-let bootstrapLastArgs: Record<string, unknown> | null = null;
-let bootstrapError: Error | null = null;
-const STUB_CONVERSATION_ID = "conv-test-1";
+function jobs() {
+  return getDb()
+    .select()
+    .from(conversations)
+    .where(eq(conversations.source, "test-source"))
+    .all();
+}
+function job() {
+  const rows = jobs();
+  expect(rows).toHaveLength(1);
+  return rows[0];
+}
+let focusJob = false;
 
-mock.module("../persistence/conversation-bootstrap.js", () => ({
-  bootstrapConversation: (opts: Record<string, unknown>) => {
-    bootstrapCalls += 1;
-    bootstrapLastArgs = opts;
-    if (bootstrapError) {
-      throw bootstrapError;
-    }
-    return { id: STUB_CONVERSATION_ID };
-  },
-}));
+useWorkspaceDatabase();
 
-const addMessageCalls: Array<{
-  conversationId: string;
-  role: string;
-  content: string;
-}> = [];
-let addMessageError: Error | null = null;
-
-mock.module("../persistence/conversation-crud.js", () => ({
-  addMessage: async (conversationId: string, role: string, content: string) => {
-    addMessageCalls.push({ conversationId, role, content });
-    if (addMessageError) {
-      throw addMessageError;
-    }
-    return { id: `msg-${addMessageCalls.length}` };
-  },
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
+function sandwichMessages() {
+  return getMessages(job().id);
+}
 
 let processMessageImpl: (
   conversationId: string,
@@ -61,7 +64,7 @@ let processMessageImpl: (
   options: Record<string, unknown> | undefined,
 ) => Promise<{
   messageId: string;
-  turnFailure?: { failureCode?: string };
+  turnFailure?: TurnFailure;
 }> = async () => ({ messageId: "msg-1" });
 const processMessageCalls: Array<{
   conversationId: string;
@@ -69,56 +72,16 @@ const processMessageCalls: Array<{
   options: Record<string, unknown> | undefined;
 }> = [];
 
-mock.module("../daemon/process-message.js", () => ({
-  processMessage: async (
-    conversationId: string,
-    content: string,
-    options: Record<string, unknown> | undefined,
-  ) => {
-    processMessageCalls.push({ conversationId, content, options });
-    return processMessageImpl(conversationId, content, options);
-  },
-}));
+function setReceived(value: boolean) {
+  _resetPreFirstMessageGateCacheForTests();
+  getSqlite().exec("DELETE FROM messages");
+  seedHistory(
+    "standard",
+    value ? [{ id: "first", role: "user", content: "hi" }] : [],
+  );
+}
 
-const emitCalls: Array<Record<string, unknown>> = [];
-let emitImpl: (
-  params: Record<string, unknown>,
-) => Promise<unknown> = async () => ({
-  signalId: "sig-1",
-  deduplicated: false,
-  dispatched: true,
-  reason: "ok",
-  deliveryResults: [],
-});
-
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: (params: Record<string, unknown>) => {
-    emitCalls.push(params);
-    return emitImpl(params);
-  },
-}));
-
-// Stub the pre-first-message gate. Default OPEN — every pre-existing
-// test assumes a fully-onboarded daemon. The dedicated "gate closed"
-// test flips this to false.
-let preFirstMessageGateOpen = true;
-mock.module("./pre-first-message-gate.js", () => ({
-  hasReceivedUserMessage: () => preFirstMessageGateOpen,
-}));
-
-// Web presence backs the `visibleInSourceNow` attention hint. Recording the
-// arguments lets the suppression tests assert not just the resolved hint but
-// whether presence was consulted at all.
-let webConversationFocused = false;
-const webPresenceArgs: unknown[][] = [];
-const realWebPresence = await import("./web-presence.js");
-mock.module("./web-presence.js", () => ({
-  ...realWebPresence,
-  isWebConversationFocused: (...args: unknown[]) => {
-    webPresenceArgs.push(args);
-    return webConversationFocused;
-  },
-}));
+const presence = useClientPresence();
 
 // Import after mocks are in place.
 const { runBackgroundJob } = await import("./background-job-runner.js");
@@ -130,7 +93,17 @@ const TRUST_CONTEXT: TrustContext = {
   trustClass: "guardian",
 };
 
-function baseOpts(overrides: Record<string, unknown> = {}) {
+function registerJob(id: string) {
+  registerTurn(id, async (id, content, options) => {
+    processMessageCalls.push({ conversationId: id, content, options });
+    return processMessageImpl(id, content, options);
+  });
+}
+function baseOpts(
+  overrides: Record<string, unknown> & {
+    onConversationCreated?: (id: string) => void;
+  } = {},
+) {
   return {
     jobName: "test-job",
     source: "test-source",
@@ -140,28 +113,29 @@ function baseOpts(overrides: Record<string, unknown> = {}) {
     timeoutMs: 5_000,
     origin: "heartbeat" as const,
     ...overrides,
+    onConversationCreated: (id: string) => {
+      registerJob(id);
+      if (focusJob) {
+        presence.focusedConversationId = id;
+      }
+      overrides.onConversationCreated?.(id);
+    },
   };
 }
 
 beforeEach(() => {
-  bootstrapCalls = 0;
-  bootstrapLastArgs = null;
-  bootstrapError = null;
+  focusJob = false;
+  getSqlite().exec("DROP TRIGGER IF EXISTS fail_bootstrap");
+  getDb()
+    .delete(conversations)
+    .where(eq(conversations.source, "test-source"))
+    .run();
   processMessageCalls.length = 0;
-  emitCalls.length = 0;
-  addMessageCalls.length = 0;
-  addMessageError = null;
-  preFirstMessageGateOpen = true;
-  webConversationFocused = false;
-  webPresenceArgs.length = 0;
+  clearSignals();
+  getSqlite().exec("DROP TRIGGER IF EXISTS fail_sandwich");
+  setReceived(true);
+
   processMessageImpl = async () => ({ messageId: "msg-1" });
-  emitImpl = async () => ({
-    signalId: "sig-1",
-    deduplicated: false,
-    dispatched: true,
-    reason: "ok",
-    deliveryResults: [],
-  });
 });
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -173,16 +147,18 @@ describe("runBackgroundJob", () => {
     const result = await runBackgroundJob(baseOpts());
 
     expect(result.ok).toBe(true);
-    expect(result.conversationId).toBe(STUB_CONVERSATION_ID);
+    expect(result.conversationId).toBe(job().id);
     expect(result.error).toBeUndefined();
     expect(result.errorKind).toBeUndefined();
-    expect(bootstrapCalls).toBe(1);
-    expect(bootstrapLastArgs).toMatchObject({
+    expect(jobs()).toHaveLength(1);
+    expect(
+      getSqlite()
+        .query("SELECT group_id FROM conversations WHERE id=?")
+        .get(result.conversationId),
+    ).toEqual({ group_id: "system:background" });
+    expect(job()).toMatchObject({
       conversationType: "background",
       source: "test-source",
-      origin: "heartbeat",
-      systemHint: "do the test",
-      groupId: "system:background",
     });
     expect(processMessageCalls).toHaveLength(1);
     expect(processMessageCalls[0].options).toMatchObject({
@@ -192,7 +168,7 @@ describe("runBackgroundJob", () => {
     // No requestOrigin set on baseOpts → none threaded to processMessage, so no
     // origin-scoped permission grant can fire for an ordinary background job.
     expect(processMessageCalls[0].options?.requestOrigin).toBeUndefined();
-    expect(emitCalls).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("threads requestOrigin into processMessage options when set", async () => {
@@ -230,21 +206,21 @@ describe("runBackgroundJob", () => {
     expect(opts?.toolGateMode).toBeUndefined();
   });
 
-  test("threads skipPromptIndexing as skipUserMessageIndexing when set", async () => {
+  test("threads skipPromptIndexing as skipIndexing when set", async () => {
     await runBackgroundJob(baseOpts({ skipPromptIndexing: true }));
 
     expect(processMessageCalls).toHaveLength(1);
     expect(processMessageCalls[0].options).toMatchObject({
-      skipUserMessageIndexing: true,
+      skipIndexing: true,
     });
   });
 
-  test("omits skipUserMessageIndexing when skipPromptIndexing is unset (prompts index by default)", async () => {
+  test("omits skipIndexing when skipPromptIndexing is unset (prompts index by default)", async () => {
     await runBackgroundJob(baseOpts());
 
     expect(processMessageCalls).toHaveLength(1);
     const opts = processMessageCalls[0].options;
-    expect(opts?.skipUserMessageIndexing).toBeUndefined();
+    expect(opts?.skipIndexing).toBeUndefined();
   });
 
   test("generic exception: returns ok=false with errorKind=exception and emits activity.failed with dedupeKey", async () => {
@@ -258,13 +234,13 @@ describe("runBackgroundJob", () => {
     expect(result.errorKind).toBe("exception");
     expect(result.error).toBeInstanceOf(Error);
     expect(result.error?.message).toBe("boom");
-    expect(result.conversationId).toBe(STUB_CONVERSATION_ID);
+    expect(result.conversationId).toBe(job().id);
 
-    expect(emitCalls).toHaveLength(1);
-    const emitted = emitCalls[0];
+    expect(recordedSignals()).toHaveLength(1);
+    const emitted = recordedSignals()[0];
     expect(emitted.sourceEventName).toBe("activity.failed");
     expect(emitted.sourceChannel).toBe("assistant_tool");
-    expect(emitted.sourceContextId).toBe(STUB_CONVERSATION_ID);
+    expect(emitted.sourceContextId).toBe(job().id);
     expect(emitted.contextPayload).toMatchObject({
       jobName: "test-job",
       errorMessage: "boom",
@@ -297,21 +273,21 @@ describe("runBackgroundJob", () => {
     expect(result.ok).toBe(false);
     expect(result.errorKind).toBe("model_provider");
     expect(result.error?.message).toContain("PROVIDER_BILLING");
-    expect(result.conversationId).toBe(STUB_CONVERSATION_ID);
+    expect(result.conversationId).toBe(job().id);
     // The stable classified code rides the result so callers can branch on
     // the failure class without parsing the error message.
     expect(result.turnFailure?.failureCode).toBe("PROVIDER_BILLING");
 
-    expect(emitCalls).toHaveLength(1);
-    expect(emitCalls[0].sourceEventName).toBe("activity.failed");
-    expect(jsonObjectSchema.parse(emitCalls[0].contextPayload).errorKind).toBe(
-      "model_provider",
-    );
+    expect(recordedSignals()).toHaveLength(1);
+    expect(recordedSignals()[0].sourceEventName).toBe("activity.failed");
+    expect(
+      jsonObjectSchema.parse(recordedSignals()[0].contextPayload).errorKind,
+    ).toBe("model_provider");
     // A provider-scoped failure code keys the notification on the cause and
     // the resolved provider scope, not the job. Unpinned call sites inherit
     // the balanced anchor, so every job failing on this code through that
     // route collapses into one notification per UTC day.
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:PROVIDER_BILLING:balanced:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -324,8 +300,8 @@ describe("runBackgroundJob", () => {
 
     await runBackgroundJob(baseOpts({ overrideProfile: "balanced" }));
 
-    expect(emitCalls).toHaveLength(1);
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(recordedSignals()).toHaveLength(1);
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:PROVIDER_BILLING:balanced:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -346,12 +322,12 @@ describe("runBackgroundJob", () => {
 
     expect(result.ok).toBe(false);
     expect(result.turnFailure?.userMessage).toBe("You're out of credits.");
-    expect(emitCalls).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
     // The carried connection outranks the call site's recomputed profile.
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:PROVIDER_BILLING:conn-a:\d{4}-\d{2}-\d{2}$/,
     );
-    expect(emitCalls[0].contextPayload).toMatchObject({
+    expect(recordedSignals()[0].contextPayload).toMatchObject({
       failureSummary: "You're out of credits.",
       errorCategory: "credits_exhausted",
       connectionName: "conn-a",
@@ -370,8 +346,8 @@ describe("runBackgroundJob", () => {
 
     expect(result.ok).toBe(false);
     expect(result.turnFailure?.failureCode).toBe("CONTEXT_TOO_LARGE");
-    expect(emitCalls).toHaveLength(1);
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(recordedSignals()).toHaveLength(1);
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:test-job:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -385,8 +361,8 @@ describe("runBackgroundJob", () => {
 
     expect(result.ok).toBe(false);
     expect(result.errorKind).toBe("model_provider");
-    expect(emitCalls).toHaveLength(1);
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(recordedSignals()).toHaveLength(1);
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:model_provider:balanced:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -400,13 +376,13 @@ describe("runBackgroundJob", () => {
     expect(result.ok).toBe(false);
     expect(result.errorKind).toBe("timeout");
     expect(result.error?.message).toContain("timed out after 50ms");
-    expect(emitCalls).toHaveLength(1);
-    expect(emitCalls[0].sourceEventName).toBe("activity.failed");
-    expect(jsonObjectSchema.parse(emitCalls[0].contextPayload).errorKind).toBe(
-      "timeout",
-    );
+    expect(recordedSignals()).toHaveLength(1);
+    expect(recordedSignals()[0].sourceEventName).toBe("activity.failed");
+    expect(
+      jsonObjectSchema.parse(recordedSignals()[0].contextPayload).errorKind,
+    ).toBe("timeout");
     // A timeout is job-specific, so it keeps the per-job dedupe key.
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:test-job:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -423,7 +399,7 @@ describe("runBackgroundJob", () => {
     expect(result.ok).toBe(false);
     expect(result.errorKind).toBe("exception");
     expect(result.error?.message).toBe("suppressed");
-    expect(emitCalls).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("onConversationCreated fires synchronously after bootstrap, BEFORE processMessage", async () => {
@@ -447,7 +423,7 @@ describe("runBackgroundJob", () => {
     const result = await runBackgroundJob(baseOpts({ onConversationCreated }));
 
     expect(result.ok).toBe(true);
-    expect(seenConversationIds).toEqual([STUB_CONVERSATION_ID]);
+    expect(seenConversationIds).toEqual([job().id]);
     expect(callbackFiredBeforeProcessMessage).toBe(true);
   });
 
@@ -472,7 +448,7 @@ describe("runBackgroundJob", () => {
       }),
     );
 
-    expect(bootstrapLastArgs).toMatchObject({
+    expect(job()).toMatchObject({
       conversationType: "scheduled",
       scheduleJobId: "job-abc",
     });
@@ -480,15 +456,15 @@ describe("runBackgroundJob", () => {
 
   test("default conversationType is 'background' when not specified", async () => {
     await runBackgroundJob(baseOpts());
-    expect(bootstrapLastArgs).toMatchObject({ conversationType: "background" });
+    expect(job()).toMatchObject({ conversationType: "background" });
     // No scheduleJobId by default.
-    expect(bootstrapLastArgs).not.toHaveProperty("scheduleJobId");
+    expect(job().scheduleJobId).toBeNull();
   });
 
   test("empty sandwich prompt uses the postamble as the processMessage kickoff", async () => {
     let addMessageCountAtProcessMessageStart = -1;
     processMessageImpl = async () => {
-      addMessageCountAtProcessMessageStart = addMessageCalls.length;
+      addMessageCountAtProcessMessageStart = sandwichMessages().length;
       return { messageId: "msg-final" };
     };
 
@@ -505,30 +481,30 @@ describe("runBackgroundJob", () => {
 
     // persistUserMessage rejects empty content, so the trusted postamble is
     // the kickoff rather than a third addMessage plus an empty prompt.
-    expect(addMessageCalls).toHaveLength(2);
-    expect(addMessageCalls[0]).toMatchObject({
-      conversationId: STUB_CONVERSATION_ID,
+    expect(sandwichMessages()).toHaveLength(2);
+    expect(sandwichMessages()[0]).toMatchObject({
+      conversationId: job().id,
       role: "user",
-      content: "TRUSTED_PRE",
+      content: [{ type: "text", text: "TRUSTED_PRE" }],
     });
-    expect(addMessageCalls[1]).toMatchObject({
-      conversationId: STUB_CONVERSATION_ID,
+    expect(sandwichMessages()[1]).toMatchObject({
+      conversationId: job().id,
       role: "assistant",
-      content: "UNTRUSTED_PAYLOAD",
+      content: [{ type: "text", text: "UNTRUSTED_PAYLOAD" }],
     });
     expect(processMessageCalls).toHaveLength(1);
     expect(processMessageCalls[0].content).toBe("TRUSTED_POST");
     expect(processMessageCalls[0].options).toMatchObject({
-      skipUserMessageIndexing: true,
+      skipIndexing: true,
     });
     expect(addMessageCountAtProcessMessageStart).toBe(2);
-    expect(emitCalls).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("non-empty sandwich prompt still seeds all three sandwich messages before processMessage", async () => {
     let addMessageCountAtProcessMessageStart = -1;
     processMessageImpl = async () => {
-      addMessageCountAtProcessMessageStart = addMessageCalls.length;
+      addMessageCountAtProcessMessageStart = sandwichMessages().length;
       return { messageId: "msg-final" };
     };
 
@@ -543,21 +519,21 @@ describe("runBackgroundJob", () => {
       }),
     );
 
-    expect(addMessageCalls).toHaveLength(3);
-    expect(addMessageCalls[0]).toMatchObject({
-      conversationId: STUB_CONVERSATION_ID,
+    expect(sandwichMessages()).toHaveLength(3);
+    expect(sandwichMessages()[0]).toMatchObject({
+      conversationId: job().id,
       role: "user",
-      content: "TRUSTED_PRE",
+      content: [{ type: "text", text: "TRUSTED_PRE" }],
     });
-    expect(addMessageCalls[1]).toMatchObject({
-      conversationId: STUB_CONVERSATION_ID,
+    expect(sandwichMessages()[1]).toMatchObject({
+      conversationId: job().id,
       role: "assistant",
-      content: "UNTRUSTED_PAYLOAD",
+      content: [{ type: "text", text: "UNTRUSTED_PAYLOAD" }],
     });
-    expect(addMessageCalls[2]).toMatchObject({
-      conversationId: STUB_CONVERSATION_ID,
+    expect(sandwichMessages()[2]).toMatchObject({
+      conversationId: job().id,
       role: "user",
-      content: "TRUSTED_POST",
+      content: [{ type: "text", text: "TRUSTED_POST" }],
     });
     expect(processMessageCalls).toHaveLength(1);
     expect(processMessageCalls[0].content).toBe("do the test");
@@ -566,20 +542,20 @@ describe("runBackgroundJob", () => {
 
   describe("pre-first-message gate", () => {
     test("gate closed: no bootstrap, no processMessage, no notification — result reports skipReason", async () => {
-      preFirstMessageGateOpen = false;
+      setReceived(false);
 
       const result = await runBackgroundJob(baseOpts());
 
       expect(result.ok).toBe(true);
       expect(result.skipReason).toBe("pre_first_user_message");
       expect(result.conversationId).toBe("");
-      expect(bootstrapCalls).toBe(0);
+      expect(jobs()).toHaveLength(0);
       expect(processMessageCalls).toHaveLength(0);
-      expect(emitCalls).toHaveLength(0);
+      expect(recordedSignals()).toHaveLength(0);
     });
 
     test("gate closed but allowPreFirstUserMessage=true: runs normally", async () => {
-      preFirstMessageGateOpen = false;
+      setReceived(false);
 
       const result = await runBackgroundJob(
         baseOpts({ allowPreFirstUserMessage: true }),
@@ -587,7 +563,7 @@ describe("runBackgroundJob", () => {
 
       expect(result.ok).toBe(true);
       expect(result.skipReason).toBeUndefined();
-      expect(bootstrapCalls).toBe(1);
+      expect(jobs()).toHaveLength(1);
       expect(processMessageCalls).toHaveLength(1);
     });
   });
@@ -595,12 +571,13 @@ describe("runBackgroundJob", () => {
 
 describe("runBackgroundJob presence suppression", () => {
   beforeEach(() => {
-    webConversationFocused = true;
+    focusJob = true;
+    presence.focusedConversationId = "standard";
   });
 
   function emittedHint(): Record<string, unknown> {
-    expect(emitCalls).toHaveLength(1);
-    return jsonObjectSchema.parse(emitCalls[0].attentionHints);
+    expect(recordedSignals()).toHaveLength(1);
+    return jsonObjectSchema.parse(recordedSignals()[0].attentionHints);
   }
 
   test("a carried turn failure lets a focused conversation suppress the alert", async () => {
@@ -615,7 +592,7 @@ describe("runBackgroundJob presence suppression", () => {
 
     expect(result.ok).toBe(false);
     expect(emittedHint()).toMatchObject({ visibleInSourceNow: true });
-    expect(webPresenceArgs).toEqual([[STUB_CONVERSATION_ID]]);
+    expect(presence.reads).toEqual(["web"]);
   });
 
   test("a timeout alerts even when the conversation is focused", async () => {
@@ -627,7 +604,7 @@ describe("runBackgroundJob presence suppression", () => {
 
     expect(result.errorKind).toBe("timeout");
     expect(emittedHint()).toMatchObject({ visibleInSourceNow: false });
-    expect(webPresenceArgs).toEqual([]);
+    expect(presence.reads).not.toContain("web");
   });
 
   test("a throw out of processMessage alerts even when the conversation is focused", async () => {
@@ -642,12 +619,14 @@ describe("runBackgroundJob presence suppression", () => {
     expect(result.errorKind).toBe("exception");
     expect(result.turnFailure).toBeUndefined();
     expect(emittedHint()).toMatchObject({ visibleInSourceNow: false });
-    expect(webPresenceArgs).toEqual([]);
+    expect(presence.reads).not.toContain("web");
   });
 
   test("a sandwich persistence failure alerts even when the conversation is focused", async () => {
     // The conversation exists and is focused, but nothing has run in it yet.
-    addMessageError = new Error("sandwich write failed");
+    getSqlite().exec(
+      "CREATE TEMP TRIGGER fail_sandwich BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'sandwich write failed'); END",
+    );
 
     const result = await runBackgroundJob(
       baseOpts({
@@ -660,20 +639,22 @@ describe("runBackgroundJob presence suppression", () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(result.conversationId).toBe(STUB_CONVERSATION_ID);
+    expect(result.conversationId).toBe(job().id);
     expect(processMessageCalls).toHaveLength(0);
     expect(emittedHint()).toMatchObject({ visibleInSourceNow: false });
-    expect(webPresenceArgs).toEqual([]);
+    expect(presence.reads).not.toContain("web");
   });
 
   test("a bootstrap failure alerts even when a conversation is focused", async () => {
-    bootstrapError = new Error("bootstrap boom");
+    getSqlite().exec(
+      "CREATE TEMP TRIGGER fail_bootstrap BEFORE INSERT ON conversations BEGIN SELECT RAISE(ABORT,'bootstrap boom'); END",
+    );
 
     const result = await runBackgroundJob(baseOpts());
 
     expect(result.ok).toBe(false);
     expect(result.conversationId).toBe("");
     expect(emittedHint()).toMatchObject({ visibleInSourceNow: false });
-    expect(webPresenceArgs).toEqual([]);
+    expect(presence.reads).not.toContain("web");
   });
 });

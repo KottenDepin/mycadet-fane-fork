@@ -1,3 +1,20 @@
+import {
+  routingDecision,
+  signalDeliveries,
+} from "../__tests__/helpers/notifications.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+useMemorySecureKeys({ "credential/telegram/bot_token": "test-token" });
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import type { GuardianDelivery } from "@mycadet/gateway-client";
+
+import { useChannelDeliveries } from "../__tests__/helpers/channel-deliveries.js";
 /**
  * Tests for the non-member access request notification flow.
  *
@@ -7,8 +24,7 @@
  * 3. Create a guardian approval request for the access request
  * 4. Deduplicate: don't create duplicate requests for repeated messages
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 import { getObjectProperty } from "../util/object.js";
 
@@ -16,65 +32,23 @@ import { getObjectProperty } from "../util/object.js";
 // Test isolation: in-memory SQLite via temp directory
 // ---------------------------------------------------------------------------
 
-process.env.DISABLE_HTTP_AUTH = "true";
-
-// Track emitNotificationSignal calls
-const emitSignalCalls: Array<Record<string, unknown>> = [];
-let mockEmitResult: {
-  signalId: string;
-  deduplicated: boolean;
-  dispatched: boolean;
-  reason: string;
-  deliveryResults: Array<Record<string, unknown>>;
-} = {
-  signalId: "mock-signal-id",
-  deduplicated: false,
-  dispatched: true,
-  reason: "mock",
-  deliveryResults: [],
-};
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: async (params: Record<string, unknown>) => {
-    emitSignalCalls.push(params);
-    return mockEmitResult;
-  },
-}));
-
 // Track deliverChannelReply calls
 const deliverReplyCalls: Array<{
   url: string;
   payload: Record<string, unknown>;
 }> = [];
-mock.module("./gateway-client.js", () => ({
-  deliverChannelReply: async (
-    url: string,
-    payload: Record<string, unknown>,
-  ) => {
-    deliverReplyCalls.push({ url, payload });
-  },
-}));
+useChannelDeliveries(async (url: string, payload: Record<string, unknown>) => {
+  deliverReplyCalls.push({ url, payload });
+});
 
 // Guardian identity for the access request resolves via the gateway delivery
 // reader, not the local contacts DB. Seed it per-test via seedGatewayGuardian.
-interface GatewayGuardian {
-  channelType: string;
-  contactId: string;
-  principalId?: string | null;
-  displayName?: string | null;
-  address: string;
-  externalChatId?: string | null;
-  status: string;
-  verifiedAt?: number | null;
-}
-let gatewayGuardians: GatewayGuardian[] = [];
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => gatewayGuardians,
-  guardianForChannel: (list: GatewayGuardian[], channelType: string) =>
-    list.find((g) => g.channelType === channelType && g.status === "active"),
-}));
+
+let gatewayGuardians: GuardianDelivery[] = [];
+useGuardianDeliveryRequests(() => gatewayGuardians);
 
 function seedGatewayGuardian(
-  g: Partial<GatewayGuardian> & {
+  g: Partial<GuardianDelivery> & {
     channelType: string;
     address: string;
   },
@@ -141,16 +115,12 @@ function resetState(): string {
   db.run("DELETE FROM notification_events");
   db.run("DELETE FROM contact_channels");
   db.run("DELETE FROM contacts");
-  emitSignalCalls.length = 0;
+  clearSignals();
   deliverReplyCalls.length = 0;
   gatewayGuardians = [];
-  mockEmitResult = {
-    signalId: "mock-signal-id",
-    deduplicated: false,
-    dispatched: true,
-    reason: "mock",
-    deliveryResults: [],
-  };
+  mockHttp().on("api.telegram.org", () =>
+    Response.json({ ok: true, result: { message_id: 123 } }),
+  );
   // Seed the cadet anchor binding in the gateway list (gateway does this at
   // startup in production). The DB write mirrors it for any local INFO reads.
   const principalId = `cadet-principal-${crypto.randomUUID()}`;
@@ -212,7 +182,7 @@ describe("non-member access request notification", () => {
 
   test("non-member message is denied with rejection reply", async () => {
     const req = buildInboundRequest();
-    const resp = await handleChannelInbound(req, undefined, TEST_BEARER_TOKEN);
+    const resp = await handleChannelInbound(req);
     const json = jsonObjectSchema.parse(await resp.json());
 
     expect(json.denied).toBe(true);
@@ -243,7 +213,7 @@ describe("non-member access request notification", () => {
     });
 
     const req = buildInboundRequest();
-    const resp = await handleChannelInbound(req, undefined, TEST_BEARER_TOKEN);
+    const resp = await handleChannelInbound(req);
     const json = jsonObjectSchema.parse(await resp.json());
 
     // Message is still denied
@@ -254,10 +224,10 @@ describe("non-member access request notification", () => {
     expect(deliverReplyCalls.length).toBe(1);
 
     // A notification signal was emitted
-    expect(emitSignalCalls.length).toBe(1);
-    expect(emitSignalCalls[0].sourceEventName).toBe("ingress.access_request");
-    expect(emitSignalCalls[0].sourceChannel).toBe("telegram");
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    expect(recordedSignals().length).toBe(1);
+    expect(recordedSignals()[0].sourceEventName).toBe("ingress.access_request");
+    expect(recordedSignals()[0].sourceChannel).toBe("telegram");
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.actorExternalId).toBe("user-unknown-456");
     expect(payload.actorDisplayName).toBe("Alice Unknown");
 
@@ -292,20 +262,20 @@ describe("non-member access request notification", () => {
 
     // First message
     const req1 = buildInboundRequest();
-    await handleChannelInbound(req1, undefined, TEST_BEARER_TOKEN);
+    await handleChannelInbound(req1);
 
     // Second message from the same user
     const req2 = buildInboundRequest({
       externalMessageId: `msg-second-${Date.now()}`,
       content: "Please let me in!",
     });
-    await handleChannelInbound(req2, undefined, TEST_BEARER_TOKEN);
+    await handleChannelInbound(req2);
 
     // Both messages should be denied with rejection replies
     expect(deliverReplyCalls.length).toBe(2);
 
     // Only one notification signal should be emitted (second is deduplicated)
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
     // Only one guardian request should exist
     const pending = listRequests({
@@ -324,9 +294,9 @@ describe("non-member access request notification", () => {
       externalMessageId: `msg-third-${Date.now()}`,
       content: "Still hoping to get access.",
     });
-    await handleChannelInbound(req3, undefined, TEST_BEARER_TOKEN);
+    await handleChannelInbound(req3);
 
-    expect(emitSignalCalls.length).toBe(2);
+    expect(recordedSignals().length).toBe(2);
   });
 
   // A bare guardian deny (a `denied` request with no durable contact seeded)
@@ -352,12 +322,8 @@ describe("non-member access request notification", () => {
     });
 
     // 1) First DM from the unknown sender → guardian is prompted once.
-    await handleChannelInbound(
-      buildInboundRequest(),
-      undefined,
-      TEST_BEARER_TOKEN,
-    );
-    expect(emitSignalCalls.length).toBe(1);
+    await handleChannelInbound(buildInboundRequest());
+    expect(recordedSignals().length).toBe(1);
 
     const created = listRequests({
       status: "pending",
@@ -369,7 +335,7 @@ describe("non-member access request notification", () => {
 
     // 2) Guardian denies — resolve the *real* request (same CAS transition the
     // deny primitive performs), preserving its conversationId.
-    const denied = await bridgeState.module.decideGuardianRequest({
+    const denied = await bridgeState.decideGuardianRequest({
       id: created[0].id,
       expectedStatus: "pending",
       status: "denied",
@@ -383,8 +349,6 @@ describe("non-member access request notification", () => {
       buildInboundRequest({
         externalMessageId: `msg-after-deny-${Date.now()}`,
       }),
-      undefined,
-      TEST_BEARER_TOKEN,
     );
     const json2 = jsonObjectSchema.parse(await resp2.json());
     // Still not a member, so the message itself is denied at the door...
@@ -392,7 +356,7 @@ describe("non-member access request notification", () => {
 
     // ...but the guardian IS re-prompted — the earlier deny seeded no durable
     // keep-out, so a second signal fires and a fresh pending request is minted.
-    expect(emitSignalCalls.length).toBe(2);
+    expect(recordedSignals().length).toBe(2);
 
     const pendingAfter = listRequests({
       status: "pending",
@@ -407,7 +371,7 @@ describe("non-member access request notification", () => {
     // No guardian binding on any channel — self-heal creates a cadet binding
     // so the access_request (now decisionable) has a guardianPrincipalId.
     const req = buildInboundRequest();
-    const resp = await handleChannelInbound(req, undefined, TEST_BEARER_TOKEN);
+    const resp = await handleChannelInbound(req);
     const json = jsonObjectSchema.parse(await resp.json());
 
     expect(json.denied).toBe(true);
@@ -420,8 +384,8 @@ describe("non-member access request notification", () => {
     );
 
     // Notification signal was emitted
-    expect(emitSignalCalls.length).toBe(1);
-    expect(emitSignalCalls[0].sourceEventName).toBe("ingress.access_request");
+    expect(recordedSignals().length).toBe(1);
+    expect(recordedSignals()[0].sourceEventName).toBe("ingress.access_request");
 
     // Guardian request was created with a self-healed principal
     const pending = listRequests({
@@ -455,15 +419,15 @@ describe("non-member access request notification", () => {
     });
 
     const req = buildInboundRequest();
-    const resp = await handleChannelInbound(req, undefined, TEST_BEARER_TOKEN);
+    const resp = await handleChannelInbound(req);
     const json = jsonObjectSchema.parse(await resp.json());
 
     expect(json.denied).toBe(true);
     expect(json.reason).toBe("not_a_member");
 
     // Notification signal emitted
-    expect(emitSignalCalls.length).toBe(1);
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    expect(recordedSignals().length).toBe(1);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     // Falls back to cadet anchor, not the phone binding
     expect(payload.guardianBindingChannel).toBe("cadet");
 
@@ -491,11 +455,11 @@ describe("non-member access request notification", () => {
     const req = buildInboundRequest({
       actorExternalId: undefined,
     });
-    const resp = await handleChannelInbound(req, undefined, TEST_BEARER_TOKEN);
+    const resp = await handleChannelInbound(req);
     expect(resp.status).toBe(400);
 
     // No access request notification should fire (no identity to notify about)
-    expect(emitSignalCalls.length).toBe(0);
+    expect(recordedSignals().length).toBe(0);
   });
 });
 
@@ -549,7 +513,7 @@ describe("access-request-helper unit tests", () => {
     expect(pending[0].guardianPrincipalId).toBeDefined();
 
     // Signal was emitted
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
   });
 
   test("notifyGuardianOfAccessRequest falls back to assistant-anchored cadet identity when source-channel binding is missing", async () => {
@@ -585,7 +549,7 @@ describe("access-request-helper unit tests", () => {
     expect(pending[0].guardianPrincipalId).toBeDefined();
 
     // Signal payload includes anchored fallback channel
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.guardianBindingChannel).toBe("cadet");
   });
 
@@ -597,8 +561,11 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
-    expect(emitSignalCalls[0].routingIntent).toBe("all_channels");
+    expect(recordedSignals().length).toBe(1);
+    await waitFor(() => signalDeliveries().length > 0);
+    expect(routingDecision().reasoningSummary).toContain(
+      "routing_intent=all_channels",
+    );
   });
 
   test("an admitted email sender's nudge keeps the default routing", async () => {
@@ -608,8 +575,9 @@ describe("access-request-helper unit tests", () => {
       actorExternalId: "admitted@example.com",
     });
 
-    expect(emitSignalCalls.length).toBe(1);
-    expect(emitSignalCalls[0].routingIntent).toBeUndefined();
+    expect(recordedSignals().length).toBe(1);
+    await waitFor(() => signalDeliveries().length > 0);
+    expect(routingDecision().reasoningSummary).not.toContain("routing_intent=");
   });
 
   test("a telegram access request with a telegram guardian stays on telegram", async () => {
@@ -633,8 +601,9 @@ describe("access-request-helper unit tests", () => {
       actorExternalId: "unknown-user",
     });
 
-    expect(emitSignalCalls.length).toBe(1);
-    expect(emitSignalCalls[0].routingIntent).toBe("single_channel");
+    expect(recordedSignals().length).toBe(1);
+    await waitFor(() => signalDeliveries().length > 0);
+    expect(routingDecision().reasoningSummary).toContain("capped to telegram");
   });
 
   test("notifyGuardianOfAccessRequest prefers source-channel binding over cadet anchor", async () => {
@@ -683,7 +652,7 @@ describe("access-request-helper unit tests", () => {
     // Should use the Telegram binding, not the cadet anchor
     expect(pending[0].guardianExternalUserId).toBe("guardian-tg");
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.guardianBindingChannel).toBe("telegram");
   });
 
@@ -721,7 +690,7 @@ describe("access-request-helper unit tests", () => {
     expect(pending[0].guardianPrincipalId).toBe(anchorPrincipalId);
     expect(pending[0].guardianExternalUserId).toBe("guardian-tg");
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.guardianBindingChannel).toBe("telegram");
   });
 
@@ -744,7 +713,7 @@ describe("access-request-helper unit tests", () => {
     // Decidable via the gateway-served cadet anchor principal.
     expect(pending[0].guardianPrincipalId).toBe(anchorPrincipalId);
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.guardianBindingChannel).toBe("cadet");
   });
 
@@ -781,9 +750,9 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.sourceChannel).toBe("phone");
     expect(payload.actorDisplayName).toBe("Alice Caller");
     expect(payload.actorExternalId).toBe("+15559998888");
@@ -808,9 +777,9 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.requestCode).toBeDefined();
     expect(typeof payload.requestCode).toBe("string");
     expect(payload.requestCode).toHaveProperty("length", 6);
@@ -829,33 +798,13 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
-    const payload = jsonObjectSchema.parse(emitSignalCalls[0].contextPayload);
+    const payload = jsonObjectSchema.parse(recordedSignals()[0].contextPayload);
     expect(payload.previousMemberStatus).toBe("pending");
   });
 
   test("notifyGuardianOfAccessRequest persists delivery rows from notification results", async () => {
-    mockEmitResult = {
-      signalId: "sig-deliveries",
-      deduplicated: false,
-      dispatched: true,
-      reason: "ok",
-      deliveryResults: [
-        {
-          channel: "cadet",
-          destination: "cadet",
-          status: "sent",
-          conversationId: "conv-guardian-access-request",
-        },
-        {
-          channel: "telegram",
-          destination: "guardian-chat-123",
-          status: "sent",
-        },
-      ],
-    };
-
     const result = await notifyGuardianOfAccessRequest({
       sourceChannel: "phone",
       conversationExternalId: "+15556667777",
@@ -870,6 +819,11 @@ describe("access-request-helper unit tests", () => {
 
     await flushAsyncAccessRequestBookkeeping();
 
+    await waitFor(() =>
+      listDeliveries(result.requestId).some(
+        (d) => d.destinationChannel === "cadet" && d.status === "sent",
+      ),
+    );
     const deliveries = listDeliveries(result.requestId);
     const cadet = deliveries.find((d) => d.destinationChannel === "cadet");
     const telegram = deliveries.find(
@@ -878,15 +832,13 @@ describe("access-request-helper unit tests", () => {
 
     expect(cadet).toBeDefined();
     expect(cadet!.destinationConversationId).toBe(
-      "conv-guardian-access-request",
+      signalDeliveries().find((d) => d.channel === "cadet")!.conversationId,
     );
     expect(cadet!.status).toBe("sent");
-    expect(telegram).toBeDefined();
-    expect(telegram!.destinationChatId).toBe("guardian-chat-123");
-    expect(telegram!.status).toBe("sent");
+    expect(telegram).toBeUndefined();
   });
 
-  test("notifyGuardianOfAccessRequest skips cadet fallback for same-channel-only routing (telegram)", async () => {
+  test("notifyGuardianOfAccessRequest keeps the decisionable Cadet card alongside Telegram", async () => {
     // Set up a telegram guardian binding with the anchor principal so
     // guardianResolutionSource resolves to "source-channel-contact" and
     // sameChannelOnly is true.
@@ -904,20 +856,6 @@ describe("access-request-helper unit tests", () => {
       verifiedVia: "test",
     });
 
-    mockEmitResult = {
-      signalId: "sig-no-cadet",
-      deduplicated: false,
-      dispatched: true,
-      reason: "telegram-only",
-      deliveryResults: [
-        {
-          channel: "telegram",
-          destination: "guardian-chat-456",
-          status: "sent",
-        },
-      ],
-    };
-
     const result = await notifyGuardianOfAccessRequest({
       sourceChannel: "telegram",
       conversationExternalId: "chat-123",
@@ -932,17 +870,26 @@ describe("access-request-helper unit tests", () => {
 
     await flushAsyncAccessRequestBookkeeping();
 
+    await waitFor(
+      () =>
+        listDeliveries(result.requestId).filter((d) => d.status === "sent")
+          .length >= 2,
+    );
     const deliveries = listDeliveries(result.requestId);
     const cadet = deliveries.find((d) => d.destinationChannel === "cadet");
     const telegram = deliveries.find(
       (d) => d.destinationChannel === "telegram",
     );
 
-    // Guardian IS verified on telegram → sameChannelOnly, no cadet fallback
-    expect(cadet).toBeUndefined();
+    expect(cadet?.status).toBe("sent");
     expect(telegram).toBeDefined();
     expect(telegram!.destinationChatId).toBe("guardian-chat-456");
     expect(telegram!.status).toBe("sent");
+    expect(
+      mockHttp()
+        .calls()
+        .find(({ url }) => url.endsWith("/sendMessage"))?.body,
+    ).toMatchObject({ chat_id: "guardian-chat-456" });
   });
 
   test("notifyGuardianOfAccessRequest is suppressed for a kept-out (revoked/blocked) contact", async () => {
@@ -962,7 +909,7 @@ describe("access-request-helper unit tests", () => {
     if (!result.notified) {
       expect(result.reason).toBe("contact_kept_out");
     }
-    expect(emitSignalCalls.length).toBe(0);
+    expect(recordedSignals().length).toBe(0);
 
     const pending = listRequests({
       status: "pending",
@@ -998,7 +945,7 @@ describe("access-request-helper unit tests", () => {
 
     // Re-fired: fresh signal + a new pending request.
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
     const pending = listRequests({
       status: "pending",
@@ -1035,7 +982,7 @@ describe("access-request-helper unit tests", () => {
     if (!result.notified) {
       expect(result.reason).toBe("approval_pending_verification");
     }
-    expect(emitSignalCalls.length).toBe(0);
+    expect(recordedSignals().length).toBe(0);
 
     const pending = listRequests({
       status: "pending",
@@ -1072,7 +1019,7 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
     const pending = listRequests({
       status: "pending",
@@ -1110,7 +1057,7 @@ describe("access-request-helper unit tests", () => {
     if (!result.notified) {
       expect(result.reason).toBe("contact_kept_out");
     }
-    expect(emitSignalCalls.length).toBe(0);
+    expect(recordedSignals().length).toBe(0);
   });
 
   test("a keep-out is per-sender — a different, non-kept-out sender still gets prompted", async () => {
@@ -1134,7 +1081,7 @@ describe("access-request-helper unit tests", () => {
     });
 
     expect(result.notified).toBe(true);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
 
     const pending = listRequests({
       status: "pending",
@@ -1176,8 +1123,8 @@ describe("maybeNotifyGuardianOfAdmittedContact", () => {
     expect(requests[0].questionText).toContain("was admitted");
     expect(requests[0].requesterChatId).toBe("chat-123");
 
-    expect(emitSignalCalls.length).toBe(1);
-    const signal = emitSignalCalls[0];
+    expect(recordedSignals().length).toBe(1);
+    const signal = recordedSignals()[0];
     expect(jsonObjectSchema.parse(signal.contextPayload).trigger).toBe(
       "admitted",
     );
@@ -1195,7 +1142,7 @@ describe("maybeNotifyGuardianOfAdmittedContact", () => {
       expect(second.reason).toBe("already_introduced");
     }
     expect(listRequests({ kind: "access_request" }).length).toBe(1);
-    expect(emitSignalCalls.length).toBe(1);
+    expect(recordedSignals().length).toBe(1);
   });
 
   test("a live pending card from another conversation dedupes instead of double-carding", async () => {
@@ -1275,8 +1222,8 @@ describe("maybeNotifyGuardianOfAdmittedContact", () => {
 
   test("deny-path requests keep high urgency and carry no trigger marker", async () => {
     await notifyGuardianOfAccessRequest(baseParams);
-    expect(emitSignalCalls.length).toBe(1);
-    const signal = emitSignalCalls[0];
+    expect(recordedSignals().length).toBe(1);
+    const signal = recordedSignals()[0];
     expect("trigger" in jsonObjectSchema.parse(signal.contextPayload)).toBe(
       false,
     );

@@ -9,26 +9,26 @@
  *    requester is notified through the wired-in notifier.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { useGuardianRequests } from "../__tests__/guardian-gateway-sim.js";
+import { useChannelDeliveries } from "../__tests__/helpers/channel-deliveries.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
+import { initializeDb } from "../persistence/db-init.js";
 
 // Capture requester channel deliveries; optionally fail to exercise the
 // best-effort path.
 const deliveredReplies: Array<{
   url: string;
-  payload: { chatId: string; text: string; assistantId?: string };
+  payload: { chatId: string; text?: string; assistantId?: string };
 }> = [];
 let deliveryError: Error | null = null;
-mock.module("../runtime/gateway-client.js", () => ({
-  deliverChannelReply: async (
-    url: string,
-    payload: { chatId: string; text: string; assistantId?: string },
-  ) => {
-    if (deliveryError) {
-      throw deliveryError;
-    }
-    deliveredReplies.push({ url, payload });
-  },
-}));
+useChannelDeliveries(async (url: string, payload) => {
+  if (deliveryError) {
+    throw deliveryError;
+  }
+  deliveredReplies.push({ url, payload });
+});
 
 // Capture hub broadcasts (interaction_resolved) emitted by pendingInteractions.
 const broadcasts: Array<Record<string, unknown>> = [];
@@ -36,58 +36,16 @@ setBroadcastOverrideForTesting((msg: Record<string, unknown>) => {
   broadcasts.push(msg);
 });
 
-// The sweep withdraws cards via this module; mocking it keeps the sweep
-// import light (no surface/slack transitive deps). The completeness result
-// gates the sweep's expire confirmation.
-let withdrawCalls = 0;
-let withdrawIncomplete = false;
-mock.module("./guardian-card-withdrawal.js", () => ({
-  withdrawGuardianRequestCards: async () => {
-    withdrawCalls++;
-    return { complete: !withdrawIncomplete };
-  },
-}));
-
-// Gateway guardian-request client, in-memory rows driven by tests. The
-// sweep lists past-deadline pending rows read-only and confirms each with
-// the per-request expire CAS after its side effects run.
-const gatewayRequests = new Map<string, GuardianRequestWire>();
-let expireCasFails = false;
-const actualGatewayGuardianRequests =
-  await import("../channels/gateway-guardian-requests.js");
-mock.module("../channels/gateway-guardian-requests.js", () => ({
-  ...actualGatewayGuardianRequests,
-  listExpiredPendingGuardianRequests: async () => {
-    const now = Date.now();
-    const stale: GuardianRequestWire[] = [];
-    for (const row of gatewayRequests.values()) {
-      if (
-        row.status === "pending" &&
-        row.expiresAt !== null &&
-        row.expiresAt <= now
-      ) {
-        stale.push(row);
-      }
-    }
-    return stale;
-  },
-  expireGuardianRequest: async (id: string) => {
-    if (expireCasFails) {
-      throw new Error("simulated IPC timeout");
-    }
-    const row = gatewayRequests.get(id);
-    if (row?.status === "pending") {
-      gatewayRequests.set(id, { ...row, status: "expired" as const });
-    }
-  },
-}));
-
+const { requests: gatewayRequests } = useGuardianRequests();
+const gateway = useGatewayRequests();
 import { GuardianRequestWire } from "@mycadet/gateway-client";
 
 import { setBroadcastOverrideForTesting } from "../runtime/assistant-event-hub.js";
 import * as pendingInteractions from "../runtime/pending-interactions.js";
 import { runGuardianExpirySweep } from "../runtime/routes/guardian-expiry-sweep.js";
 import { notifyExpiredGuardianRequest } from "./guardian-expiry-notifier.js";
+
+await initializeDb();
 
 /** Build a fully-populated wire request, overriding the interesting bits. */
 function makeRequest(
@@ -130,9 +88,6 @@ beforeEach(() => {
   deliveredReplies.length = 0;
   broadcasts.length = 0;
   deliveryError = null;
-  withdrawCalls = 0;
-  withdrawIncomplete = false;
-  expireCasFails = false;
   gatewayRequests.clear();
   pendingInteractions.clear();
 });
@@ -266,6 +221,31 @@ describe("sweep integration", () => {
     gatewayRequests.clear();
   });
 
+  test("withdraws orphaned cards before their deadline, leaving live and persistent requests pending", async () => {
+    const start = Math.floor(performance.timeOrigin);
+    for (const [id, kind, createdAt] of [
+      ["old", "tool_approval", start - 1],
+      ["live", "pending_question", start],
+      ["persistent", "access_request", start - 1],
+    ] as const) {
+      gatewayRequests.set(
+        id,
+        makeRequest({
+          id,
+          kind,
+          createdAt,
+          expiresAt: Date.now() + 60_000,
+          status: "pending",
+        }),
+      );
+    }
+    expect(await runGuardianExpirySweep()).toBe(1);
+    expect(gateway.callCount("guardian_requests_list_deliveries")).toBe(1);
+    expect(gatewayRequests.get("old")?.status).toBe("expired");
+    expect(gatewayRequests.get("live")?.status).toBe("pending");
+    expect(gatewayRequests.get("persistent")?.status).toBe("pending");
+  });
+
   test("expired access_request is transitioned and the requester is notified", async () => {
     gatewayRequests.set(
       "req-sweep",
@@ -283,7 +263,7 @@ describe("sweep integration", () => {
 
     expect(expiredCount).toBe(1);
     expect(gatewayRequests.get("req-sweep")?.status).toBe("expired");
-    expect(withdrawCalls).toBe(1);
+    expect(gateway.callCount("guardian_requests_list_deliveries")).toBe(1);
     expect(deliveredReplies).toHaveLength(1);
     expect(deliveredReplies[0].payload.text).toContain(
       "access request expired",
@@ -326,12 +306,13 @@ describe("sweep integration", () => {
       }),
     );
 
-    withdrawIncomplete = true;
+    gateway.on("guardian_requests_list_deliveries", [
+      new Error("delivery listing unavailable"),
+    ]);
     expect(await runGuardianExpirySweep()).toBe(0);
     expect(gatewayRequests.get("req-withdraw-fail")?.status).toBe("pending");
     expect(deliveredReplies).toHaveLength(0);
 
-    withdrawIncomplete = false;
     expect(await runGuardianExpirySweep()).toBe(1);
     expect(gatewayRequests.get("req-withdraw-fail")?.status).toBe("expired");
     expect(deliveredReplies).toHaveLength(1);
@@ -379,20 +360,21 @@ describe("sweep integration", () => {
       }),
     );
 
-    expireCasFails = true;
+    gateway.on("guardian_requests_expire", [
+      new Error("simulated IPC timeout"),
+    ]);
     expect(await runGuardianExpirySweep()).toBe(0);
     expect(gatewayRequests.get("req-lost")?.status).toBe("pending");
-    expect(withdrawCalls).toBe(1);
+    expect(gateway.callCount("guardian_requests_list_deliveries")).toBe(1);
     expect(deliveredReplies).toHaveLength(1);
 
-    expireCasFails = false;
     expect(await runGuardianExpirySweep()).toBe(1);
     expect(gatewayRequests.get("req-lost")?.status).toBe("expired");
     // The re-run repeats the side effects (at-least-once); the third round
     // finds nothing.
-    expect(withdrawCalls).toBe(2);
+    expect(gateway.callCount("guardian_requests_list_deliveries")).toBe(2);
     expect(deliveredReplies).toHaveLength(2);
     expect(await runGuardianExpirySweep()).toBe(0);
-    expect(withdrawCalls).toBe(2);
+    expect(gateway.callCount("guardian_requests_list_deliveries")).toBe(2);
   });
 });

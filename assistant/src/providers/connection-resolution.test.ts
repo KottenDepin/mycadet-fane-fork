@@ -1,43 +1,19 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-let connectionsByName: Record<string, unknown> = {};
-let secureKeys: Record<string, string | undefined> = {};
-let cesUnreachable = false;
-let platformLoggedIn = false;
-
-mock.module("../persistence/db-connection.js", () => ({
-  getDb: () => ({}),
-}));
-
-mock.module("./inference/connections.js", () => ({
-  getConnection: (_db: unknown, name: string) =>
-    connectionsByName[name] ?? null,
-  listConnections: () => [],
-}));
-
-mock.module("./provider-availability.js", () => ({
-  checkCredentialPresence: async (account: string) =>
-    cesUnreachable
-      ? "indeterminate"
-      : secureKeys[account] != null
-        ? "present"
-        : "absent",
-}));
-
-mock.module("./cloud-proxy/context.js", () => ({
-  hasCloudProxyPrereqs: async () => platformLoggedIn,
-  resolveCloudProxyContext: async () => ({
-    enabled: platformLoggedIn,
-    // Base URL configured: an unauthenticated result must come from the
-    // credential probe, so CES outages stay distinguishable.
-    cloudBaseUrl: "https://platform",
-    assistantApiKey: platformLoggedIn ? "key" : "",
-  }),
-}));
-
+import {
+  clearProviderConnections,
+  seedConnection,
+} from "../__tests__/helpers/provider-connections.js";
+import { useFaultableSecureKeyMap } from "../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+import { credentialKey } from "../security/credential-key.js";
 import { preflightResolvedConfig } from "./connection-resolution.js";
 import { ConnectionResolutionError } from "./routing-identity.js";
+
+const { store: secureKeys, setAllUnreachable } = useFaultableSecureKeyMap();
+const assistantKey = credentialKey("cadet", "assistant_api_key");
+useWorkspaceDatabase();
 
 const resolved = (overrides: Partial<Record<string, string>> = {}) => ({
   provider: "anthropic",
@@ -59,20 +35,18 @@ async function preflightError(
 }
 
 beforeEach(() => {
-  secureKeys = {};
-  connectionsByName = {
-    "anthropic-personal": {
-      name: "anthropic-personal",
-      provider: "anthropic",
-      auth: {
-        type: "api_key",
-        credential: "credential/anthropic/api_key",
-      },
+  secureKeys.clear();
+  clearProviderConnections();
+  seedConnection({
+    name: "anthropic-personal",
+    provider: "anthropic",
+    auth: {
+      type: "api_key",
+      credential: "credential/anthropic/api_key",
     },
-  };
-  secureKeys = { "credential/anthropic/api_key": "sk-ant" };
-  cesUnreachable = false;
-  platformLoggedIn = false;
+  });
+  secureKeys.set("credential/anthropic/api_key", "sk-ant");
+  setAllUnreachable(false);
   delete process.env.IS_CLOUD;
 });
 
@@ -93,7 +67,7 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("deleted connection throws not_found naming profile and model", async () => {
-    connectionsByName = {};
+    clearProviderConnections();
     const err = await preflightError(resolved());
     expect(err?.reason).toBe("not_found");
     expect(err?.profileName).toBe("custom-fast");
@@ -102,35 +76,30 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("missing credential throws missing_credential", async () => {
-    secureKeys = {};
+    secureKeys.clear();
     const err = await preflightError(resolved());
     expect(err?.reason).toBe("missing_credential");
     expect(err?.message).toContain("API key");
   });
 
   test("CES-unreachable passes silently — never misreported as a missing credential", async () => {
-    secureKeys = {};
-    cesUnreachable = true;
+    secureKeys.clear();
+    setAllUnreachable(true);
     expect(await preflightError(resolved())).toBeUndefined();
   });
 
   test("provider mismatch throws provider_mismatch", async () => {
-    connectionsByName["anthropic-personal"] = {
+    seedConnection({
       name: "anthropic-personal",
       provider: "openai",
       auth: { type: "api_key", credential: "credential/openai/api_key" },
-    };
+    });
     const err = await preflightError(resolved());
     expect(err?.reason).toBe("provider_mismatch");
   });
 
-  test("a cadet identity preflights through the sentinel row with the derived upstream", async () => {
-    connectionsByName["cadet"] = {
-      name: "cadet",
-      provider: "cadet",
-      auth: { type: "platform" },
-    };
-    platformLoggedIn = true;
+  test("a cadet identity preflights without a stored connection with the derived upstream", async () => {
+    secureKeys.set(assistantKey, "key");
     await expect(
       preflightResolvedConfig(
         resolved({ provider: "cadet", provider_connection: "" }),
@@ -140,12 +109,7 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("a cadet identity without a cloud login throws platform_unauthenticated", async () => {
-    connectionsByName["cadet"] = {
-      name: "cadet",
-      provider: "cadet",
-      auth: { type: "platform" },
-    };
-    platformLoggedIn = false;
+    secureKeys.delete(assistantKey);
     const err = await preflightError(
       resolved({ provider: "cadet", provider_connection: "" }),
     );
@@ -155,24 +119,24 @@ describe("preflightResolvedConfig", () => {
   test("a user-owned row claiming the cadet name preflights the cloud", async () => {
     // Dispatch ignores that row, so its credential is irrelevant to the
     // verdict: signed in passes, signed out is the cloud's own failure.
-    connectionsByName["cadet"] = {
+    seedConnection({
       name: "cadet",
       provider: "openai",
       auth: { type: "api_key", credential: "credential/openai/api_key" },
-    };
-    secureKeys["credential/openai/api_key"] = "sk-openai";
+    });
+    secureKeys.set("credential/openai/api_key", "sk-openai");
     const collided = resolved({
       provider: "cadet",
       provider_connection: "",
       model: "gpt-5.6-luna",
     });
 
-    platformLoggedIn = true;
+    secureKeys.set(assistantKey, "key");
     await expect(
       preflightResolvedConfig(collided, {}),
     ).resolves.toBeUndefined();
 
-    platformLoggedIn = false;
+    secureKeys.delete(assistantKey);
     const err = await preflightError(collided);
     expect(err?.reason).toBe("platform_unauthenticated");
   });
@@ -189,14 +153,14 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("a chatgpt identity preflights the subscription row's credential", async () => {
-    connectionsByName["chatgpt-subscription"] = {
+    seedConnection({
       name: "chatgpt-subscription",
       provider: "openai",
       auth: {
         type: "oauth_subscription",
         credential: "credential/chatgpt/access_token",
       },
-    };
+    });
     const missing = await preflightError(
       resolved({
         provider: "chatgpt",
@@ -206,7 +170,7 @@ describe("preflightResolvedConfig", () => {
     );
     expect(missing?.reason).toBe("missing_credential");
 
-    secureKeys["credential/chatgpt/access_token"] = "tok";
+    secureKeys.set("credential/chatgpt/access_token", "tok");
     await expect(
       preflightResolvedConfig(
         resolved({
@@ -221,15 +185,15 @@ describe("preflightResolvedConfig", () => {
 
   test("an explicit connection outranks an entry-name provider, matching dispatch", async () => {
     // A healthy entry row must not mask the row the request actually uses.
-    connectionsByName["anthropic-work"] = {
+    seedConnection({
       name: "anthropic-work",
       provider: "anthropic",
       auth: {
         type: "api_key",
         credential: "credential/anthropic-work/api_key",
       },
-    };
-    secureKeys["credential/anthropic-work/api_key"] = "healthy";
+    });
+    secureKeys.set("credential/anthropic-work/api_key", "healthy");
 
     const err = await preflightError(
       resolved({
@@ -246,14 +210,14 @@ describe("preflightResolvedConfig", () => {
     // Migration 366 stamps the row with provider "chatgpt"; preflight judges
     // its subscription credential, not a provider equality with the openai
     // upstream.
-    connectionsByName["chatgpt-subscription"] = {
+    seedConnection({
       name: "chatgpt-subscription",
       provider: "chatgpt",
       auth: {
         type: "oauth_subscription",
         credential: "credential/chatgpt/access_token",
       },
-    };
+    });
     const missing = await preflightError(
       resolved({
         provider: "chatgpt",
@@ -263,7 +227,7 @@ describe("preflightResolvedConfig", () => {
     );
     expect(missing?.reason).toBe("missing_credential");
 
-    secureKeys["credential/chatgpt/access_token"] = "tok";
+    secureKeys.set("credential/chatgpt/access_token", "tok");
     await expect(
       preflightResolvedConfig(
         resolved({
@@ -295,19 +259,12 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("the cadet cloud connection serves managed-routable providers when logged in", async () => {
-    connectionsByName = {
-      cadet: {
-        name: "cadet",
-        provider: "cadet",
-        auth: { type: "platform" },
-      },
-    };
-    platformLoggedIn = true;
+    secureKeys.set(assistantKey, "key");
     expect(
       await preflightError(resolved({ provider_connection: "cadet" })),
     ).toBeUndefined();
 
-    platformLoggedIn = false;
+    secureKeys.delete(assistantKey);
     const err = await preflightError(
       resolved({ provider_connection: "cadet" }),
     );
@@ -315,14 +272,7 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("the cadet cloud connection rejects non-managed-routable providers", async () => {
-    connectionsByName = {
-      cadet: {
-        name: "cadet",
-        provider: "cadet",
-        auth: { type: "platform" },
-      },
-    };
-    platformLoggedIn = true;
+    secureKeys.set(assistantKey, "key");
     const err = await preflightError(
       resolved({ provider: "openrouter", provider_connection: "cadet" }),
     );
@@ -330,54 +280,47 @@ describe("preflightResolvedConfig", () => {
   });
 
   test("cloud-auth connections require a cloud login", async () => {
-    connectionsByName["anthropic-personal"] = {
+    seedConnection({
       name: "anthropic-personal",
       provider: "anthropic",
       auth: { type: "platform" },
-    };
+    });
     const err = await preflightError(resolved());
     expect(err?.reason).toBe("platform_unauthenticated");
 
-    platformLoggedIn = true;
+    secureKeys.set(assistantKey, "key");
     expect(await preflightError(resolved())).toBeUndefined();
   });
 
   test("a credential-store outage on platform auth passes silently — never reported as logout", async () => {
-    connectionsByName["anthropic-personal"] = {
+    seedConnection({
       name: "anthropic-personal",
       provider: "anthropic",
       auth: { type: "platform" },
-    };
-    cesUnreachable = true;
+    });
+    setAllUnreachable(true);
     expect(await preflightError(resolved())).toBeUndefined();
   });
 
   test("keyless and unknown auth types pass through to dispatch", async () => {
-    connectionsByName["anthropic-personal"] = {
+    seedConnection({
       name: "anthropic-personal",
       provider: "anthropic",
       auth: { type: "none" },
-    };
+    });
     expect(await preflightError(resolved())).toBeUndefined();
   });
 });
 
 describe("preflightResolvedConfig cloud credential messaging", () => {
   const platformManaged = () => {
-    connectionsByName = {
-      cadet: {
-        name: "cadet",
-        provider: "cadet",
-        auth: { type: "platform" },
-      },
-    };
     process.env.IS_CLOUD = "true";
   };
   const managedRoute = () => resolved({ provider_connection: "cadet" });
 
   test("store unreachable surfaces a retriable message with no login text", async () => {
     platformManaged();
-    cesUnreachable = true;
+    setAllUnreachable(true);
     const err = await preflightError(managedRoute());
     expect(err?.reason).toBe("platform_unauthenticated");
     expect(err?.message).toContain("temporarily unavailable");
@@ -395,18 +338,11 @@ describe("preflightResolvedConfig cloud credential messaging", () => {
 
   test("a healthy platform login passes silently", async () => {
     platformManaged();
-    platformLoggedIn = true;
+    secureKeys.set(assistantKey, "key");
     expect(await preflightError(managedRoute())).toBeUndefined();
   });
 
   test("non-cloud install keeps the log-in-or-switch wording", async () => {
-    connectionsByName = {
-      cadet: {
-        name: "cadet",
-        provider: "cadet",
-        auth: { type: "platform" },
-      },
-    };
     // IS_CLOUD left unset covers both local and self-hosted Docker installs.
     const err = await preflightError(managedRoute());
     expect(err?.reason).toBe("platform_unauthenticated");

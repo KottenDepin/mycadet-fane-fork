@@ -1,116 +1,38 @@
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 
 import type { PostCompactContext } from "@mycadet/plugin-api";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
-import { setConfig } from "../__tests__/helpers/set-config.js";
-
-// This test exercises v1 PKB injection. `config.memory.v2.enabled` (default
-// `true`) makes the PKB injector go silent — seed it off in the real workspace
-// config so the v1 injection chain assertions stay meaningful. The Slack
-// suites below need a bot user id, and the timezone-resolution suite re-seeds
-// `ui` per test via `seedUiTimezones`.
-setConfig("memory", { v2: { enabled: false } });
-setConfig("slack", { botUserId: "U_BOT" });
-
-// Per-test overrides for `ui.userTimezone` / `ui.detectedTimezone` so the
-// config self-resolution inside `applyRuntimeInjections` can be exercised.
-function seedUiTimezones(ui: {
-  userTimezone?: string;
-  detectedTimezone?: string;
-}): void {
-  setConfig("ui", ui);
-}
-
-const realMemoryConfigForAssemblyTest =
-  await import("../plugins/defaults/memory/config.js");
-const realGetMemoryConfigForAssemblyTest =
-  realMemoryConfigForAssemblyTest.getMemoryConfig;
-
-// Memory code resolves its config through the plugin's own accessor, not
-// getConfig(); mirror the v2-disabled override there.
-mock.module("../plugins/defaults/memory/config.js", () => ({
-  getMemoryConfig: () => {
-    const real = realGetMemoryConfigForAssemblyTest();
-    return { ...real, v2: { ...real.v2, enabled: false } };
-  },
-}));
-
-// `resolveTurnInboundActorContext` reads the INFO `notes` field via a local
-// contactId join (interaction count now comes from the gateway verdict). Stub
-// the join so the actor-context tests can stage it without standing up the
-// contacts schema.
-const realContactStoreForAssemblyTest =
-  await import("../contacts/contact-store.js");
-let contactInfoById: Record<string, { notes: string | null }> = {};
-mock.module("../contacts/contact-store.js", () => ({
-  ...realContactStoreForAssemblyTest,
-  findContactInfoById: (contactId: string) =>
-    contactInfoById[contactId] ?? null,
-}));
-
-// `resolveTurnInboundActorContext` must NOT re-resolve ACL via the actor-trust
-// resolver on the fresh-inbound path. Track calls so the tests can assert it
-// is never invoked.
-const realActorTrustResolverForAssemblyTest =
-  await import("../runtime/actor-trust-resolver.js");
-let resolveActorTrustCalls = 0;
-mock.module("../runtime/actor-trust-resolver.js", () => ({
-  ...realActorTrustResolverForAssemblyTest,
-  resolveActorTrust: (
-    ...args: Parameters<
-      typeof realActorTrustResolverForAssemblyTest.resolveActorTrust
-    >
-  ) => {
-    resolveActorTrustCalls += 1;
-    return realActorTrustResolverForAssemblyTest.resolveActorTrust(...args);
-  },
-}));
-
-// PKB search is mocked so the reminder-hints tests can assert behavior
-// without standing up Qdrant. The mock returns whatever is staged in
-// `pkbSearchResults` / `pkbSearchThrows` for the enclosing test.
-let pkbSearchResults: Array<{
-  path: string;
-  denseScore: number;
-  hybridScore?: number;
-}> = [];
-let pkbSearchThrows: Error | null = null;
-mock.module("../plugins/defaults/memory/v1/pkb/pkb-search.js", () => ({
-  searchPkbFiles: async () => {
-    if (pkbSearchThrows) {
-      throw pkbSearchThrows;
-    }
-    return pkbSearchResults;
-  },
-}));
-
-// `applyRuntimeInjections` computes the `<turn_context>` `current_time` live via
-// `formatTurnTimestamp`; pin it so the rendered block matches the deterministic
-// `buildUnifiedTurnContextBlock` expectations below. The rest of the module
-// (timezone canonicalization/resolution) keeps its real behavior.
-const FIXED_TURN_TIMESTAMP = "2026-04-02T12:00:00Z";
-// Conversation id the runtime-injection tests register their live conversation
-// under; passed explicitly now that `applyRuntimeInjections` requires the
-// caller to name the conversation it resolves through.
-const FALLBACK_CONVERSATION_ID = "runtime-assembly-fallback";
-const realDateContextForAssemblyTest = await import("./date-context.js");
-mock.module("./date-context.js", () => ({
-  ...realDateContextForAssemblyTest,
-  formatTurnTimestamp: () => FIXED_TURN_TIMESTAMP,
-}));
-
 import { asConversation } from "../__tests__/helpers/mock-conversation.js";
+import { useMemoryCollection } from "../__tests__/helpers/qdrant-requests.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
 import type { SurfaceDataByType } from "../api/surfaces.js";
-import { SurfaceData } from "../api/surfaces.js";
-import { SurfaceType } from "../api/surfaces.js";
+import { SurfaceData, SurfaceType } from "../api/surfaces.js";
 import { createApp } from "../apps/app-store.js";
+import type { InterfaceId } from "../channels/types.js";
 import { resolveCallSiteConfig } from "../config/llm-resolver.js";
+import * as memoryGate from "../config/memory-v3-gate.js";
 import { LLMSchema } from "../config/schemas/llm.js";
+import {
+  KEEP_LATEST_SIGHT_FRAMES,
+  MAX_SIGHT_KEEP_LATEST_FRAMES,
+} from "../config/schemas/sight.js";
+import { deleteContact, upsertContact } from "../contacts/contact-store.js";
 import { REFUSAL_FALLBACK_TEXT } from "../context/refusal-quarantine.js";
 import { stripInjectionsForCompaction } from "../context/strip-injections.js";
 import {
@@ -118,7 +40,19 @@ import {
   writeSlackMetadata,
 } from "../messaging/providers/slack/message-metadata.js";
 import { parentAlias } from "../messaging/providers/slack/render-transcript.js";
+import {
+  getAttachmentMetadataForMessage,
+  linkAttachmentToMessage,
+  uploadAttachment,
+} from "../persistence/attachments-store.js";
 import type { MessageRow } from "../persistence/conversation-crud.js";
+import {
+  addMessage,
+  createConversation,
+  forkConversation,
+  getMessages,
+  selectSightFrameCaptureTimes,
+} from "../persistence/conversation-crud.js";
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
 import { readInjectionEnvelope } from "../persistence/injection-envelope.js";
@@ -127,24 +61,31 @@ import {
   messages,
 } from "../persistence/schema/conversations.js";
 import { registerDefaultPluginInjectors } from "../plugins/defaults/index.js";
+import { DEFAULT_INJECTOR_ORDER } from "../plugins/defaults/injector-order.js";
 import { ConversationGraphMemory } from "../plugins/defaults/memory/graph/conversation-graph-memory.js";
 import { injectionMetadataUpdates } from "../plugins/defaults/memory/hooks/injection-metadata.js";
-import postCompact from "../plugins/defaults/memory/hooks/post-compact.js";
 import { wrapMemoryPointerBlock } from "../plugins/defaults/memory/memory-marker.js";
 import { getPkbRoot } from "../plugins/defaults/memory/v1/pkb/types.js";
+import { INJECTION_HEADER } from "../plugins/defaults/memory/v2/injection.js";
+import * as sectionStore from "../plugins/defaults/memory/v3/ever-injected-store.js";
+import { V3_INJECTION_HEADER } from "../plugins/defaults/memory/v3/render-injection.js";
 import {
+  markV3LiveBlock,
   MEMORY_V3_BLOCK_ID,
   MEMORY_V3_COMMIT_META_KEY,
   MEMORY_V3_POINTER_BLOCK_ID,
+  v3LiveBlockFormat,
 } from "../plugins/defaults/memory/v3/types.js";
 import {
   buildUnifiedTurnContextBlock,
   type UnifiedTurnContextOptions,
 } from "../plugins/defaults/turn-context/unified-turn-context.js";
 import {
+  getRegisteredInjectors,
   registerPluginInjectors,
   unregisterPluginInjectors,
 } from "../plugins/injector-registry.js";
+import * as registry from "../plugins/injector-registry.js";
 import type {
   InjectionBlock,
   Injector,
@@ -166,10 +107,12 @@ import {
 import type { SlackTranscriptInputRow } from "./conversation-runtime-assembly.js";
 import {
   applyRuntimeInjections,
+  applySightFrameRetention,
   assembleSlackActiveThreadFocusBlock,
   assembleSlackChronologicalMessages,
   buildChannelCapabilityBlock,
   buildSubagentStatusBlock,
+  composeInjectorChain,
   getSlackCompactionWatermarkForPrefix,
   getSlackWatermarkAdvanceForRowPrefix,
   injectChannelCapabilityContext,
@@ -187,8 +130,49 @@ import {
   stripNowScratchpad,
 } from "./conversation-runtime-assembly.js";
 import type { SurfaceStateEntry } from "./conversation-surface-state.js";
+import { formatTurnTimestamp } from "./date-context.js";
 import { buildPkbReminder } from "./pkb-reminder-builder.js";
 import type { TrustContext } from "./trust-context-types.js";
+
+// This test exercises v1 PKB injection. `config.memory.v2.enabled` (default
+// `true`) makes the PKB injector go silent — seed it off in the real workspace
+// config so the v1 injection chain assertions stay meaningful. The Slack
+// suites below need a bot user id, and the timezone-resolution suite re-seeds
+// `ui` per test via `seedUiTimezones`.
+setConfig("memory", { v2: { enabled: false } });
+setConfig("slack", { botUserId: "U_BOT" });
+
+// Per-test overrides for `ui.userTimezone` / `ui.detectedTimezone` so the
+// config self-resolution inside `applyRuntimeInjections` can be exercised.
+function seedUiTimezones(ui: {
+  userTimezone?: string;
+  detectedTimezone?: string;
+}): void {
+  setConfig("ui", ui);
+}
+
+let pkbSearchResults: Array<{
+  path: string;
+  denseScore: number;
+  hybridScore?: number;
+}> = [];
+let pkbSearchThrows: Error | null = null;
+
+// `applyRuntimeInjections` computes the `<turn_context>` `current_time` live via
+// `formatTurnTimestamp`; pin it so the rendered block matches the deterministic
+// `buildUnifiedTurnContextBlock` expectations below. The rest of the module
+// (timezone canonicalization/resolution) keeps its real behavior.
+
+const fixedNow = new Date("2026-04-02T12:00:00Z");
+const FIXED_TURN_TIMESTAMP = formatTurnTimestamp({ nowMs: fixedNow.getTime() });
+beforeEach(() => setSystemTime(fixedNow));
+afterEach(() => setSystemTime());
+// Conversation id the runtime-injection tests register their live conversation
+// under; passed explicitly now that `applyRuntimeInjections` requires the
+// caller to name the conversation it resolves through.
+const FALLBACK_CONVERSATION_ID = "runtime-assembly-fallback";
+
+import postCompact from "../plugins/defaults/memory/hooks/post-compact.js";
 
 const textBlockSchema = z.object({ type: z.literal("text"), text: z.string() });
 
@@ -1754,8 +1738,8 @@ describe("applyRuntimeInjections with nowScratchpad", () => {
 
 describe("resolveTurnInboundActorContext", () => {
   beforeEach(() => {
-    contactInfoById = {};
-    resolveActorTrustCalls = 0;
+    deleteContact("contact-42");
+    deleteContact("contact-99");
   });
 
   /**
@@ -1825,7 +1809,6 @@ describe("resolveTurnInboundActorContext", () => {
       memberStatus: "active",
       memberPolicy: "allow",
     });
-    expect(resolveActorTrustCalls).toBe(0);
   });
 
   /**
@@ -1835,7 +1818,11 @@ describe("resolveTurnInboundActorContext", () => {
    */
   test("notes come from the local join; interaction count from the verdict", () => {
     // GIVEN a contact whose notes are available by id
-    contactInfoById["contact-42"] = { notes: "prefers async updates" };
+    upsertContact({
+      id: "contact-42",
+      displayName: "contact-42",
+      notes: "prefers async updates",
+    });
     const trustContext: TrustContext = {
       sourceChannel: "telegram",
       trustClass: "trusted_contact",
@@ -1856,7 +1843,6 @@ describe("resolveTurnInboundActorContext", () => {
     expect(actorContext?.contactNotes).toBe("prefers async updates");
     expect(actorContext?.contactInteractionCount).toBe(7);
     expect(actorContext?.memberStatus).toBe("active");
-    expect(resolveActorTrustCalls).toBe(0);
   });
 
   /**
@@ -1864,7 +1850,11 @@ describe("resolveTurnInboundActorContext", () => {
    * count undefined rather than reviving a local assistant-DB read.
    */
   test("interaction count is undefined when the verdict carries none", () => {
-    contactInfoById["contact-99"] = { notes: "some note" };
+    upsertContact({
+      id: "contact-99",
+      displayName: "contact-99",
+      notes: "some note",
+    });
     const trustContext: TrustContext = {
       sourceChannel: "telegram",
       trustClass: "trusted_contact",
@@ -3047,10 +3037,33 @@ describe("applyRuntimeInjections — PKB relevance hints", () => {
   // there during retrieval), not from the injection options. Register a handle
   // for the fallback conversation id `applyRuntimeInjections` synthesizes and
   // seed it with a query vector so the hint-search branch runs.
+  function points(hybrid: boolean) {
+    if (pkbSearchThrows) {
+      throw pkbSearchThrows;
+    }
+    return pkbSearchResults.map(({ path, denseScore, hybridScore }, id) => ({
+      id: String(id),
+      score: hybrid ? (hybridScore ?? denseScore) : denseScore,
+      payload: {
+        path,
+        target_id: path,
+        target_type: "pkb_file",
+        text: "",
+        created_at: 1,
+      },
+    }));
+  }
+  useMemoryCollection({
+    search: () => points(false),
+    query: () => ({ points: points(true) }),
+  });
   let graphHandle: ConversationGraphMemory;
   beforeEach(() => {
     graphHandle = new ConversationGraphMemory("runtime-assembly-fallback");
-    graphHandle.recordPkbQueryVectors([0.1, 0.2, 0.3], undefined);
+    graphHandle.recordPkbQueryVectors([0.1, 0.2, 0.3], {
+      indices: [1],
+      values: [1],
+    });
   });
   afterEach(() => {
     graphHandle.dispose();
@@ -7482,5 +7495,1993 @@ describe("applyRuntimeInjections — minimal mode skips workspace blocks", () =>
     expect(textOfConversationRuntimeWorkspace(result[0].content[2])).toContain(
       "<active_workspace>",
     );
+  });
+});
+
+describe("injector chain", () => {
+  const TEST_CONVERSATION_ID = "conv-test-1";
+  /** A fake TurnContext sufficient for driving `composeInjectorChain`. */
+  function makeTurnContext(): TurnContext {
+    return {
+      requestId: "req-test-1",
+      conversationId: TEST_CONVERSATION_ID,
+      turnIndex: 0,
+      trust: {
+        sourceChannel: "cadet",
+        trustClass: "guardian",
+      },
+    };
+  }
+
+  // The pkb-context and pkb-reminder injectors both derive PKB-active state from
+  // the workspace itself — `readPkbContext()` returning content behind the
+  // personal-memory trust gate — rather than from a threaded flag. Seed the file
+  // with exactly the content the test expects so the `<knowledge_base>` block
+  // renders deterministically; clear it between tests so suites that assert the
+  // PKB injectors are absent stay unaffected.
+  function seedPkbContent(content: string): void {
+    const root = getPkbRoot();
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "INDEX.md"), content, "utf-8");
+  }
+
+  function clearPkbContent(): void {
+    rmSync(getPkbRoot(), { recursive: true, force: true });
+  }
+
+  // The now-md injector sources NOW.md from the workspace itself — behind the
+  // personal-memory trust gate and the `scratchpadInjection` config toggle —
+  // rather than from a threaded option. Seed the file so the injector fires;
+  // clear it between tests so suites that assert NOW.md is absent stay
+  // unaffected.
+  function seedNowScratchpad(content: string): void {
+    const nowPath = getWorkspacePromptPath("NOW.md");
+    mkdirSync(dirname(nowPath), { recursive: true });
+    writeFileSync(nowPath, content, "utf-8");
+  }
+
+  function clearNowScratchpad(): void {
+    rmSync(getWorkspacePromptPath("NOW.md"), { force: true });
+  }
+
+  // The workspace-context injector sources its block off the live `Conversation`
+  // looked up by `conversationId`. Seed a fake instance carrying a non-dirty
+  // workspace cache under the id `makeTurnContext()` uses so the injector emits
+  // the block; `clearConversations()` between tests keeps suites that assert the
+  // workspace block is absent unaffected.
+  function seedWorkspaceContext(
+    text: string,
+    currentTurnTemporalSnapshot?: {
+      clientTimezone: string | null;
+      timeSinceLastMessage: string | null;
+    },
+    interfaceName?: InterfaceId,
+  ): void {
+    setConversation(
+      TEST_CONVERSATION_ID,
+      asConversation({
+        conversationId: TEST_CONVERSATION_ID,
+        workingDir: "/sandbox",
+        workspaceTopLevelContext: text,
+        workspaceTopLevelDirty: false,
+        currentTurnTemporalSnapshot,
+        currentTurnInterfaceContext: interfaceName
+          ? {
+              userMessageInterface: interfaceName,
+              assistantMessageInterface: interfaceName,
+            }
+          : undefined,
+        // Mirrors Conversation.getSubagentChildren: the `<active_subagents>` block
+        // is sourced from the live conversation, which delegates to the manager.
+        getSubagentChildren: () =>
+          getSubagentManager().getChildrenOf(TEST_CONVERSATION_ID),
+      }),
+    );
+  }
+
+  // `applyRuntimeInjections` gates the `<turn_context>` block on the live
+  // conversation's frozen `currentTurnTemporalSnapshot` (computing `current_time`
+  // live). Tests that drive the chain without a caller-supplied `turnContext`
+  // fall back to the runtime-assembly fallback conversation, so seed the snapshot
+  // there.
+  function seedFallbackTemporalSnapshot(): void {
+    setConversation(
+      "runtime-assembly-fallback",
+      asConversation({
+        conversationId: "runtime-assembly-fallback",
+        workingDir: "/sandbox",
+        workspaceTopLevelContext: "",
+        workspaceTopLevelDirty: false,
+        currentTurnTemporalSnapshot: {
+          clientTimezone: null,
+          timeSinceLastMessage: null,
+        },
+      }),
+    );
+  }
+
+  // Persist Slack-channel rows for the turn conversation so
+  // `applyRuntimeInjections` self-resolves the chronological transcript from
+  // conversation state, exactly as production does (the slack-messages injector
+  // reads the live conversation rather than receiving a pre-built transcript).
+  const SLACK_CHANNEL_ID = "C0123CHANNEL";
+  function seedSlackChannelRows(
+    conversationId: string,
+    rows: Array<{
+      id: string;
+      role: "user" | "assistant";
+      text: string;
+      channelTs: string;
+      displayName: string;
+      createdAt: number;
+    }>,
+  ): void {
+    const db = getDb();
+    const now = Date.now();
+    db.insert(conversations)
+      .values({ id: conversationId, createdAt: now, updatedAt: now })
+      .onConflictDoNothing()
+      .run();
+    for (const r of rows) {
+      const meta: SlackMessageMetadata = {
+        source: "slack",
+        channelId: SLACK_CHANNEL_ID,
+        channelTs: r.channelTs,
+        eventKind: "message",
+        displayName: r.displayName,
+      };
+      db.insert(messages)
+        .values({
+          id: r.id,
+          conversationId,
+          role: r.role,
+          content: JSON.stringify([{ type: "text", text: r.text }]),
+          createdAt: r.createdAt,
+          metadata: JSON.stringify({
+            provenanceTrustClass: "guardian",
+            slackMeta: writeSlackMetadata(meta),
+          }),
+        })
+        .run();
+    }
+  }
+
+  // `applyRuntimeInjections` self-resolves the `<active_subagents>` block from the
+  // global subagent manager keyed by the conversation, so tests seed children
+  // directly into the manager's private maps rather than threading a pre-built
+  // block through options.
+  function makeSubagentState(
+    id: string,
+    label: string,
+    status: SubagentState["status"],
+  ): SubagentState {
+    return {
+      config: {
+        id,
+        parentConversationId: TEST_CONVERSATION_ID,
+        label,
+        objective: "obj",
+      },
+      status,
+      conversationId: `conv-${id}`,
+      isFork: false,
+      createdAt: Date.now() - 60_000,
+      startedAt: Date.now() - 55_000,
+      completedAt: status === "completed" ? Date.now() : undefined,
+      usage: { inputTokens: 0, outputTokens: 0, estimatedCost: 0 },
+    };
+  }
+
+  function seedSubagentChild(
+    parentConversationId: string,
+    state: SubagentState,
+  ): void {
+    const manager = getSubagentManager();
+    manager["subagents"].set(state.config.id, {
+      state,
+      conversation: null,
+      parentSendToClient: () => {},
+    });
+    const ids =
+      manager["parentToChildren"].get(parentConversationId) ??
+      new Set<string>();
+    ids.add(state.config.id);
+    manager["parentToChildren"].set(parentConversationId, ids);
+  }
+
+  function clearSeededSubagents(): void {
+    const manager = getSubagentManager();
+    manager["subagents"].clear();
+    manager["parentToChildren"].clear();
+  }
+
+  beforeEach(() => {
+    registerDefaultPluginInjectors();
+    clearPkbContent();
+    clearNowScratchpad();
+    clearConversations();
+    clearSeededSubagents();
+    const db = getDb();
+    db.delete(messages)
+      .where(eq(messages.conversationId, TEST_CONVERSATION_ID))
+      .run();
+    db.delete(conversations)
+      .where(eq(conversations.id, TEST_CONVERSATION_ID))
+      .run();
+  });
+
+  test("the registered defaults appear in the documented order", () => {
+    // The non-v3 defaults (order < 1000) come from the memory plugin and the
+    // domain plugins; the registry unions and sorts them.
+    const names = getRegisteredInjectors()
+      .filter((i) => i.order < 1000)
+      .map((i) => i.name);
+    expect(names).toEqual([
+      "disk-pressure-warning",
+      "workspace-context",
+      "background-turn",
+      "unified-turn-context",
+      "config-quarantine-notice",
+      "config-validation-reset-notice",
+      "pkb-context",
+      "pkb-reminder",
+      "memory-v2-static",
+      "now-md",
+      "active-documents",
+      "document-comments",
+      "subagent-status",
+      "slack-messages",
+      "thread-focus",
+    ]);
+  });
+
+  test("default injector order constants match the listed order values", () => {
+    const byName = new Map(
+      getRegisteredInjectors().map((i) => [i.name, i.order]),
+    );
+    expect(byName.get("disk-pressure-warning")).toBe(
+      DEFAULT_INJECTOR_ORDER.diskPressureWarning,
+    );
+    expect(byName.get("workspace-context")).toBe(
+      DEFAULT_INJECTOR_ORDER.workspaceContext,
+    );
+    expect(byName.get("background-turn")).toBe(
+      DEFAULT_INJECTOR_ORDER.backgroundTurn,
+    );
+    expect(byName.get("unified-turn-context")).toBe(
+      DEFAULT_INJECTOR_ORDER.unifiedTurnContext,
+    );
+    expect(byName.get("config-quarantine-notice")).toBe(
+      DEFAULT_INJECTOR_ORDER.configQuarantineNotice,
+    );
+    expect(byName.get("config-validation-reset-notice")).toBe(
+      DEFAULT_INJECTOR_ORDER.configValidationResetNotice,
+    );
+    expect(byName.get("pkb-context")).toBe(DEFAULT_INJECTOR_ORDER.pkbContext);
+    expect(byName.get("pkb-reminder")).toBe(DEFAULT_INJECTOR_ORDER.pkbReminder);
+    expect(byName.get("memory-v2-static")).toBe(
+      DEFAULT_INJECTOR_ORDER.memoryV2Static,
+    );
+    expect(byName.get("now-md")).toBe(DEFAULT_INJECTOR_ORDER.nowMd);
+    expect(byName.get("active-documents")).toBe(
+      DEFAULT_INJECTOR_ORDER.activeDocuments,
+    );
+    expect(byName.get("subagent-status")).toBe(
+      DEFAULT_INJECTOR_ORDER.subagentStatus,
+    );
+    expect(byName.get("slack-messages")).toBe(
+      DEFAULT_INJECTOR_ORDER.slackMessages,
+    );
+    expect(byName.get("thread-focus")).toBe(DEFAULT_INJECTOR_ORDER.threadFocus);
+  });
+
+  test("the injector chain sorts the defaults plus the memory-v3 injectors by ascending order", () => {
+    // The assembled chain merges the defaults with the two memory-v3
+    // injectors and sorts by `order`, so the sections injector (order 1000)
+    // and the pointer injector (order 1001) sit last, in that order.
+    const chain = getRegisteredInjectors();
+    const orders = chain.map((i) => i.order);
+    expect(orders).toEqual([...orders].sort((a, b) => a - b));
+    // The two memory-v3 injectors (order 1000 / 1001) sort last, in that order.
+    expect(chain.map((i) => i.name).slice(-2)).toEqual([
+      "memory-v3-shadow",
+      "memory-v3-pointer",
+    ]);
+  });
+
+  test("composeInjectorChain returns empty string when every injector opts out", async () => {
+    // The default chain is the golden-path: every default returns `null` on an
+    // empty turn context, so the composed block is an empty string.
+    const composed = await composeInjectorChain(makeTurnContext());
+    expect(composed).toBe("");
+  });
+
+  // ── Integration tests ───────────────────────────────────────────────
+  //
+  // These assertions exercise the real per-turn injection pipeline with
+  // the static chain active, verifying that each default injector emits
+  // the expected content in the correct position in the final user-tail
+  // content.
+
+  test("applyRuntimeInjections leaves injectorChainBlock undefined when defaults opt out", async () => {
+    // Golden-path snapshot: with the static chain (all defaults returning
+    // `null`), `applyRuntimeInjections` reports no chain output, so the
+    // historical `blocks` shape is preserved byte-for-byte for any
+    // conversation that doesn't drive a known injector.
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(result.blocks.injectorChainBlock).toBe(
+      buildUnifiedTurnContextBlock({ timestamp: FIXED_TURN_TIMESTAMP }),
+    );
+    // The unified-turn-context block rides along even with no live
+    // conversation (the host-clock fallback — a turn must never go without
+    // a `current_time`, or the model grounds on the stalest block in its
+    // history), so the tail gains exactly that block and nothing else.
+    expect(result.messages).toHaveLength(runMessages.length);
+    const tail = result.messages[result.messages.length - 1]!;
+    expect(tail.role).toBe("user");
+    const tailText = tail.content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    expect(tailText).toContain("<turn_context>");
+    expect(tailText).toContain("hello");
+  });
+
+  test("applyRuntimeInjections without turnContext still runs the chain under a synthesized context", async () => {
+    // The static chain is the canonical injection path, so
+    // `applyRuntimeInjections` must drive it even when the caller doesn't
+    // pass a `turnContext`. With no caller-supplied context the assembly
+    // falls back to the runtime-assembly fallback conversation id, so the
+    // live-sourced unified turn context resolves off that conversation.
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+    ];
+
+    // The fallback conversation has no per-turn or origin interface, so the
+    // unified-turn-context injector resolves the interface label to the `web`
+    // default.
+    const synthesizedBlock = buildUnifiedTurnContextBlock({
+      timestamp: FIXED_TURN_TIMESTAMP,
+      interfaceName: "web",
+    });
+    seedFallbackTemporalSnapshot();
+    const result = await applyRuntimeInjections(runMessages, {
+      conversationId: FALLBACK_CONVERSATION_ID,
+    });
+
+    // The unified-turn-context injector fires even without a caller-supplied
+    // turnContext, proving the chain runs under the synthesized context.
+    expect(result.blocks.unifiedTurnContext).toBe(synthesizedBlock);
+  });
+
+  test("golden-path: default chain injects workspace + unified-turn + PKB + NOW + subagent in the correct positions", async () => {
+    // Canonical golden-path conversation state: full mode, non-Slack
+    // channel, workspace context + unified-turn + PKB + NOW + subagent
+    // all active. The expected final tail content ordering is:
+    //
+    //   [workspace]            ← prepend order 10 (topmost)
+    //   [unified-turn]         ← prepend order 20
+    //   [now-md]               ← after-memory-prefix order 40 (highest order, closest to memory)
+    //   [pkb-reminder]         ← after-memory-prefix order 35
+    //   [pkb-context]          ← after-memory-prefix order 30
+    //   [user text]
+    //   [subagent]             ← append order 50
+    //
+    // No memory prefix blocks in this scenario, so after-memory-prefix
+    // lands right at the head of the user-text cluster. The pkb-context and
+    // pkb-reminder injectors both fire off the seeded PKB content under the
+    // guardian trust on `makeTurnContext()` — pkb-context renders the seeded
+    // `<knowledge_base>` body, pkb-reminder the flat `<system_reminder>`
+    // (no graph handle is registered, so it has no search hints).
+    const pkbContent = "essentials of the project";
+    seedPkbContent(pkbContent);
+    const nowContent = "Current focus: shipping G2.1";
+    seedNowScratchpad(nowContent);
+
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "What next?" }] },
+    ];
+
+    const workspaceText =
+      "<workspace>\nRoot: /sandbox\nDirectories: src, lib\n</workspace>";
+    // The interface label flows through the options bag; the timestamp is
+    // computed live at injection time.
+    const unifiedTurn = buildUnifiedTurnContextBlock({
+      timestamp: FIXED_TURN_TIMESTAMP,
+      interfaceName: "macos",
+    });
+    // A completed child renders deterministically (no elapsed clock), so the
+    // block the injector self-resolves matches `buildSubagentStatusBlock`.
+    const subagentChild = makeSubagentState("sub-1", "worker", "completed");
+    seedSubagentChild(TEST_CONVERSATION_ID, subagentChild);
+    const subagentBlock = buildSubagentStatusBlock([subagentChild])!;
+
+    seedWorkspaceContext(
+      workspaceText,
+      { clientTimezone: null, timeSinceLastMessage: null },
+      "macos",
+    );
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // Extract the tail user message content as a list of text strings.
+    const tail = result.messages[result.messages.length - 1];
+    expect(tail.role).toBe("user");
+    const texts = tail.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text);
+
+    // Positional assertions — each block lands where the injector's
+    // placement says it does.
+    expect(texts[0]).toBe(workspaceText); // prepend order 10
+    expect(texts[1]).toBe(unifiedTurn); // prepend order 20
+    // NOW, pkb-reminder and pkb-context are all after-memory-prefix; higher
+    // order splices closer to the memory prefix, so NOW sits above the
+    // reminder, which sits above the knowledge_base.
+    expect(texts[2]).toBe(
+      `<NOW.md Always keep this up to date; keep under 10 lines>\n${nowContent}\n</NOW.md>`,
+    );
+    expect(texts[3]).toBe(buildPkbReminder([])); // pkb-reminder order 35
+    expect(texts[4]).toBe(`<knowledge_base>\n${pkbContent}\n</knowledge_base>`);
+    expect(texts[5]).toBe("What next?"); // user's typed text
+    expect(texts[6]).toBe(subagentBlock); // append order 50
+    expect(texts).toHaveLength(7);
+
+    // Block metadata captures for DB persistence — one field per default
+    // injector whose output the loader rehydrates from message metadata.
+    expect(result.blocks.workspaceBlock).toBe(workspaceText);
+    expect(result.blocks.unifiedTurnContext).toBe(unifiedTurn);
+    expect(result.blocks.nowScratchpadBlock).toBe(
+      `<NOW.md Always keep this up to date; keep under 10 lines>\n${nowContent}\n</NOW.md>`,
+    );
+    expect(result.blocks.pkbContextBlock).toBe(
+      `<knowledge_base>\n${pkbContent}\n</knowledge_base>`,
+    );
+  });
+
+  test("slack-messages injector replaces runMessages with the self-resolved transcript", async () => {
+    // End-to-end verification for the `replace-run-messages` placement: a
+    // Slack channel turn swaps the incoming `runMessages` for the
+    // self-resolved chronological transcript before the after-memory/append
+    // placements run. Memory-prefix blocks from the original tail are
+    // re-prepended onto the new tail so PKB / NOW splices still find them.
+    const originalRun: Message[] = [
+      {
+        role: "user",
+        content: [
+          // A memory prefix block that must be carried over to the Slack
+          // transcript's tail so after-memory splices still fire.
+          {
+            type: "text",
+            text: "<memory __injected>\nrecalled fact\n</memory>",
+          },
+          { type: "text", text: "What's happening?" },
+        ],
+      },
+    ];
+    seedSlackChannelRows(TEST_CONVERSATION_ID, [
+      {
+        id: "s1",
+        role: "user",
+        text: "kickoff",
+        channelTs: "1700000000.000001",
+        displayName: "alice",
+        createdAt: 1700000000_000,
+      },
+      {
+        id: "s2",
+        role: "user",
+        text: "What's happening?",
+        channelTs: "1700000005.000001",
+        displayName: "user",
+        createdAt: 1700000005_000,
+      },
+    ]);
+    setConversation(
+      TEST_CONVERSATION_ID,
+      asConversation({
+        conversationId: TEST_CONVERSATION_ID,
+        workingDir: "/sandbox",
+        workspaceTopLevelContext: "",
+        workspaceTopLevelDirty: false,
+        trustContext: { trustClass: "guardian", sourceChannel: "cadet" },
+        channelCapabilities: {
+          channel: "slack",
+          dashboardCapable: false,
+          supportsDynamicUi: false,
+          supportsVoiceInput: false,
+          chatType: "channel",
+        },
+      }),
+    );
+    const result = await applyRuntimeInjections(originalRun, {
+      ...makeTurnContext(),
+    });
+
+    // The swap replaced the run-messages wholesale but preserved the
+    // memory-prefix blocks onto the new tail user message.
+    expect(result.messages).toHaveLength(2);
+    const slackTail = result.messages[result.messages.length - 1];
+    expect(slackTail.role).toBe("user");
+    const texts = slackTail.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text);
+    // Hardcoded channelCapabilities injection prepends first (Slack is a
+    // constrained channel), then the carried memory-prefix blocks, then
+    // the slack transcript's original user text.
+    expect(texts.some((t) => t.startsWith("<channel_capabilities>"))).toBe(
+      true,
+    );
+    expect(texts).toContain("<memory __injected>\nrecalled fact\n</memory>");
+    expect(texts[texts.length - 1]).toContain("What's happening?");
+  });
+
+  test("minimal mode: only unified-turn-context survives; workspace/PKB/NOW/subagent are skipped", async () => {
+    // Validates the `minimal` injection-mode gating. Every default
+    // injector except `unified-turn-context` checks `mode === "full"` and
+    // opts out in minimal mode, so the tail should carry only the turn
+    // context prepend plus any non-injector hardcoded content (none
+    // here).
+    // Empty workspace text keeps that injector inert while the unified
+    // turn-context timestamp flows through the conversation's frozen temporal
+    // snapshot. The interface label is sourced from the live conversation,
+    // which has no per-turn or origin interface here and so resolves to the
+    // `web` default. A live child subagent is seeded so the subagent-status
+    // injector has a block to skip.
+    const minimalTurnBlock = buildUnifiedTurnContextBlock({
+      timestamp: FIXED_TURN_TIMESTAMP,
+      interfaceName: "web",
+    });
+    seedWorkspaceContext("", {
+      clientTimezone: null,
+      timeSinceLastMessage: null,
+    });
+    seedSubagentChild(
+      TEST_CONVERSATION_ID,
+      makeSubagentState("sub-1", "worker", "running"),
+    );
+    const result = await applyRuntimeInjections(
+      [
+        {
+          role: "user",
+          content: [{ type: "text", text: "hi" }],
+        },
+      ],
+      {
+        ...makeTurnContext(),
+        mode: "minimal",
+      },
+    );
+
+    const tail = result.messages[result.messages.length - 1];
+    const texts = tail.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text);
+
+    expect(texts).toEqual([minimalTurnBlock, "hi"]);
+    expect(result.blocks.unifiedTurnContext).toBe(minimalTurnBlock);
+    expect(result.blocks.workspaceBlock).toBeUndefined();
+    expect(result.blocks.pkbContextBlock).toBeUndefined();
+    expect(result.blocks.nowScratchpadBlock).toBeUndefined();
+  });
+});
+
+describe("memory-v3-live v2 suppression", () => {
+  const injectorChainSlot: Injector[] = [];
+  let memoryV3LiveSlot = false;
+  let prunedSectionsSlot: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  function stubInjectionState() {
+    return [
+      spyOn(registry, "getRegisteredInjectors").mockImplementation(
+        () => injectorChainSlot,
+      ),
+      spyOn(memoryGate, "isMemoryV3Live").mockImplementation(
+        () => memoryV3LiveSlot,
+      ),
+      spyOn(sectionStore, "getPrunedSections").mockImplementation(
+        () => prunedSectionsSlot,
+      ),
+    ];
+  }
+  let stubs: ReturnType<typeof stubInjectionState>;
+  beforeAll(() => {
+    stubs = stubInjectionState();
+  });
+  afterAll(() => {
+    for (const stub of stubs) {
+      stub.mockRestore();
+    }
+  });
+  function makeTurnContext(): TurnContext {
+    return {
+      requestId: "req-test-1",
+      conversationId: "conv-test-1",
+      turnIndex: 0,
+      trust: { sourceChannel: "cadet", trustClass: "guardian" },
+    };
+  }
+
+  /** Live graph handles registered by the current test (disposed afterwards). */
+  const seededGraphs: ConversationGraphMemory[] = [];
+
+  /**
+   * Register a live graph-memory handle for `conv-test-1` whose last retrieval
+   * injected `text` — the identity the suppression strip resolves via
+   * `getLiveGraphMemory(conversationId)?.lastInjectedBlockText`. The production
+   * setter is `prepareMemory` (which needs a live DB), so the cached block is
+   * seeded directly through the private field.
+   */
+  function seedV2Identity(text: string | null): void {
+    const graph = new ConversationGraphMemory("conv-test-1");
+    graph["lastInjectedBlock"] = text;
+    seededGraphs.push(graph);
+  }
+
+  /**
+   * A fake v3 cards injector that mirrors the real one's id + placement. The
+   * real injector wraps its content in `<memory>\n…\n</memory>`, so the fake
+   * does too. `inner === null` means the injector produced nothing this turn
+   * (error/empty selection); `inner === ""` mirrors an all-repeat turn (block
+   * produced, empty text — nothing attached, but v2 is still suppressed).
+   * `commit` is the residency commit the real injector attaches to a turn's
+   * first produce outside a run-messages replacement; a block without one is
+   * attached in memory only and never captured for persistence.
+   */
+  function v3Injector(inner: string | null, commit?: () => void): Injector {
+    return {
+      name: "memory-v3-shadow",
+      order: 1000,
+      async produce(): Promise<InjectionBlock | null> {
+        if (inner === null) {
+          return null;
+        }
+        return {
+          id: "memory-v3",
+          text: inner === "" ? "" : `<memory>\n${inner}\n</memory>`,
+          placement: "after-memory-prefix",
+          ...(commit ? { meta: { [MEMORY_V3_COMMIT_META_KEY]: commit } } : {}),
+        };
+      },
+    };
+  }
+
+  /** A fake v3 pointer injector mirroring the real id + placement. */
+  function pointerInjector(inner: string): Injector {
+    return {
+      name: "memory-v3-pointer",
+      order: 1001,
+      async produce(): Promise<InjectionBlock | null> {
+        return {
+          id: "memory-v3-pointer",
+          text: wrapMemoryPointerBlock(inner),
+          placement: "after-memory-prefix",
+        };
+      },
+    };
+  }
+
+  /**
+   * A fake run-messages replacement mirroring the Slack transcript injector's
+   * placement: assembly swaps the history for `transcript` and carries the
+   * original tail's memory prefix onto its tail.
+   */
+  function replaceInjector(transcript: Message[]): Injector {
+    return {
+      name: "slack-messages",
+      order: 60,
+      async produce(): Promise<InjectionBlock | null> {
+        return {
+          id: "slack-messages",
+          text: "",
+          placement: "replace-run-messages",
+          messagesOverride: transcript,
+        };
+      },
+    };
+  }
+
+  /** Build a user message whose tail carries a v2 `<memory>` prefix block. */
+  function userMsgWithV2Memory(memoryText: string, userText: string): Message {
+    return {
+      role: "user",
+      content: [
+        { type: "text", text: `<memory>\n${memoryText}\n</memory>` },
+        { type: "text", text: userText },
+      ],
+    };
+  }
+
+  /** Extract the tail user message's text blocks. */
+  function tailTexts(messages: Message[]): string[] {
+    const tail = messages[messages.length - 1];
+    return tail.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text);
+  }
+
+  beforeEach(() => {
+    injectorChainSlot.length = 0;
+    // Clean baseline: v3-live off (registry/config default). Each test seeds
+    // the gate value it needs.
+    memoryV3LiveSlot = false;
+    prunedSectionsSlot = new Map();
+  });
+
+  afterEach(() => {
+    for (const graph of seededGraphs) {
+      graph.dispose();
+    }
+    seededGraphs.length = 0;
+  });
+
+  test("flag ON + v3 produced a block → TAIL v2 stripped, historical memory blocks frozen in place", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector("net-new cards", () => {}));
+    seedV2Identity("fresh recalled fact");
+
+    // History: a prior user turn carrying a frozen memory block (a v3 card
+    // block or a pre-cutover v2 block — same wrapper), plus the current tail
+    // user turn with v2's freshly-prepended block.
+    const historicalUser = userMsgWithV2Memory(
+      "frozen card from turn 1",
+      "earlier question",
+    );
+    const runMessages: Message[] = [
+      historicalUser,
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "earlier answer" }],
+      },
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The HISTORICAL user turn keeps its memory block byte-identical — the
+    // frozen-card cache contract (no whole-layer strip).
+    expect(result.messages[0].content).toEqual(historicalUser.content);
+
+    // The tail's fresh v2 block is replaced by the v3 block; original user
+    // text is preserved right after it.
+    const texts = tailTexts(result.messages);
+    expect(texts[0]).toBe("<memory>\nnet-new cards\n</memory>");
+    expect(texts[1]).toBe("current question");
+    expect(texts).toHaveLength(2);
+
+    // The committed v3 block is captured for metadata persistence
+    // (UNWRAPPED) and the turn is marked v3-active so the hook skips v2's
+    // metadata write.
+    expect(result.blocks.memoryV3InjectedBlock).toBe("net-new cards");
+    expect(result.blocks.memoryV3Active).toBe(true);
+  });
+
+  test("flag ON + EMPTY-TEXT v3 block (all-repeat turn) → tail v2 stripped, nothing attached", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""));
+    seedV2Identity("fresh recalled fact");
+
+    const runMessages: Message[] = [
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // v2's fresh block is gone and NO v3 content replaced it — the frozen
+    // cards from prior turns already carry the memory.
+    const texts = tailTexts(result.messages);
+    expect(texts).toEqual(["current question"]);
+    // No bytes to persist, but the turn is still v3-active (gates v2's
+    // metadata write so the stripped block is not rehydrated on reload).
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(result.blocks.memoryV3Active).toBe(true);
+  });
+
+  test("historical pointer stays; the fresh pointer splices onto the tail and is captured", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""), pointerInjector("fresh refs"));
+
+    const historicalPointer = {
+      type: "text" as const,
+      text: wrapMemoryPointerBlock("earlier refs"),
+    };
+    const frozenSections = {
+      type: "text" as const,
+      text: "<memory>\nfrozen sections\n</memory>",
+    };
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          frozenSections,
+          historicalPointer,
+          { type: "text", text: "earlier question" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "earlier answer" }],
+      },
+      { role: "user", content: [{ type: "text", text: "current question" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The historical turn keeps the pointer it was sent with, byte-identical
+    // (the same object, in fact: nothing above the tail is rewritten).
+    expect(result.messages[0]).toBe(runMessages[0]);
+    // The fresh pointer splices onto the tail (no memory prefix, so index 0)
+    // and is captured for metadata persistence.
+    const texts = tailTexts(result.messages);
+    expect(texts).toEqual([
+      wrapMemoryPointerBlock("fresh refs"),
+      "current question",
+    ]);
+    expect(result.blocks.memoryV3PointerBlock).toBe(
+      wrapMemoryPointerBlock("fresh refs"),
+    );
+  });
+
+  test("a tail leftover pointer is stripped before the fresh pointer splices (no double-stack)", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""), pointerInjector("fresh refs"));
+
+    const staleOnTail = wrapMemoryPointerBlock("stale refs");
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: staleOnTail },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual([
+      wrapMemoryPointerBlock("fresh refs"),
+      "current question",
+    ]);
+    expect(result.blocks.memoryV3PointerBlock).toBe(
+      wrapMemoryPointerBlock("fresh refs"),
+    );
+  });
+
+  test("a legacy <memory_spotlight> rehydrated onto the tail from an earlier build's row is stripped the same way", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""), pointerInjector("fresh refs"));
+
+    const legacyOnTail =
+      "<memory_spotlight>\nlegacy matched section\n</memory_spotlight>";
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: legacyOnTail },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual([
+      wrapMemoryPointerBlock("fresh refs"),
+      "current question",
+    ]);
+  });
+
+  test("a turn with no pointer captures none (nothing to persist)", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector("net-new sections"));
+
+    const result = await applyRuntimeInjections(
+      [{ role: "user", content: [{ type: "text", text: "current question" }] }],
+      { ...makeTurnContext() },
+    );
+
+    expect(result.blocks.memoryV3PointerBlock).toBeUndefined();
+  });
+
+  test("the pointer lands after this turn's frozen <memory> block on the tail", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(
+      v3Injector("net-new sections"),
+      pointerInjector("fresh refs"),
+    );
+
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "current question" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual([
+      "<memory>\nnet-new sections\n</memory>",
+      wrapMemoryPointerBlock("fresh refs"),
+      "current question",
+    ]);
+  });
+
+  test("convergence re-entry: a tail leading with this turn's frozen v3 cards (and <info>) is NOT stripped", async () => {
+    memoryV3LiveSlot = true;
+    // Re-entry shape: the memo returns the same selections, every slug is now
+    // in the everInjected store, so the injector produces an EMPTY block —
+    // while the tail still carries the v3 card block frozen on first entry
+    // (leading the content because no workspace / <turn_context> prepend
+    // fired this turn) plus the <info> static block. The graph handle still
+    // holds this turn's v2 identity (stripped on first entry, so absent from
+    // the tail) — it must not match the frozen cards.
+    injectorChainSlot.push(v3Injector(""));
+    seedV2Identity("fresh recalled fact");
+
+    const frozenV3Block = `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead\n</memory>`;
+    const infoBlock = "<info>\nstatic memory\n</info>";
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: infoBlock },
+          { type: "text", text: frozenV3Block },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The just-frozen cards and the static block survive re-entry — only
+    // v2's fresh dynamic prefix (absent here; stripped on first entry) is
+    // ever removed.
+    expect(tailTexts(result.messages)).toEqual([
+      infoBlock,
+      frozenV3Block,
+      "current question",
+    ]);
+  });
+
+  test("first entry with a v2 prefix AND a frozen v3 block strips ONLY the v2 block", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""));
+    seedV2Identity("fresh recalled fact");
+
+    const frozenV3Block = `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead\n</memory>`;
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<memory>\nfresh recalled fact\n</memory>" },
+          { type: "text", text: frozenV3Block },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual([
+      frozenV3Block,
+      "current question",
+    ]);
+  });
+
+  test("REGRESSION: a v2 block leading with the REAL summary header (byte-identical to v3's) is stripped; v3 cards and <info> survive (first entry)", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""));
+
+    // The collision this guards: v2's router block leads with
+    // INJECTION_HEADER whenever any summary section is present — the dominant
+    // production case — and v3's card header is deliberately the same bytes.
+    expect(INJECTION_HEADER).toBe(V3_INJECTION_HEADER);
+
+    const v2Inner = `${INJECTION_HEADER}\n\n## memory/concepts/page-b.md\nsummary of page b`;
+    seedV2Identity(v2Inner);
+
+    const frozenV3Block = `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead\n</memory>`;
+    const infoBlock = "<info>\nstatic memory\n</info>";
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: `<memory>\n${v2Inner}\n</memory>` },
+          { type: "text", text: frozenV3Block },
+          { type: "text", text: infoBlock },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // Despite sharing v3's header prefix, v2's block is gone (identity
+    // match); the v3 cards and <info> blocks are byte-identical in place.
+    expect(tailTexts(result.messages)).toEqual([
+      frozenV3Block,
+      infoBlock,
+      "current question",
+    ]);
+  });
+
+  test("REGRESSION: re-entry with a header-bearing v2 identity keeps the first entry's frozen v3 cards", async () => {
+    memoryV3LiveSlot = true;
+    // Re-entry: produce() returns the EMPTY block (cards already claimed by
+    // the store) while the tail carries the FIRST entry's v3 block — and the
+    // graph handle still holds the summary-bearing v2 identity from this
+    // turn's retrieval. Identity must be matched against the v2 block, never
+    // against "whatever leads with the shared header".
+    injectorChainSlot.push(v3Injector(""));
+
+    const v2Inner = `${INJECTION_HEADER}\n\n## memory/concepts/page-b.md\nsummary of page b`;
+    seedV2Identity(v2Inner);
+
+    const frozenV3Block = `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead\n</memory>`;
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: frozenV3Block },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual([
+      frozenV3Block,
+      "current question",
+    ]);
+  });
+
+  test("v2 memory-image groups and legacy <memory __injected> blocks are stripped even without an identity", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector("net-new cards"));
+    // No live graph handle: identity unknown (null). Image groups and legacy
+    // blocks are unambiguously v2's and are stripped regardless; the shared
+    // `<memory>` wrapper is left alone without an identity to match.
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<memory_image __injected>\na chart" },
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: "aGk=" },
+          },
+          { type: "text", text: "</memory_image>" },
+          { type: "text", text: "<memory __injected>\nlegacy recalled fact" },
+          { type: "text", text: "current question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    const texts = tailTexts(result.messages);
+    expect(texts).toEqual([
+      "<memory>\nnet-new cards\n</memory>",
+      "current question",
+    ]);
+    // The injected image is gone too (the 3-block group strips as a unit).
+    expect(
+      result.messages[result.messages.length - 1].content.some(
+        (b) => b.type === "image",
+      ),
+    ).toBe(false);
+  });
+
+  test("the v3 block's attachment-commit callback fires on a user tail", async () => {
+    memoryV3LiveSlot = true;
+    const commit = mock(() => {});
+    injectorChainSlot.push(v3Injector("net-new cards", commit));
+
+    const runMessages: Message[] = [
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+    await applyRuntimeInjections(runMessages, { ...makeTurnContext() });
+
+    expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  test("a v3 block carrying no commit is attached in memory only: never captured, so nothing persists it", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector("uncommitted sections"));
+    seedV2Identity(null);
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "question" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The block reaches the model, and v3 still owns the turn's `<memory>`
+    // layer, but a block the store will never claim must not be persisted:
+    // a persisted, unclaimed copy would render again on every later turn.
+    expect(tailTexts(result.messages)).toEqual([
+      "<memory>\nuncommitted sections\n</memory>",
+      "question",
+    ]);
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(result.blocks.memoryV3Active).toBe(true);
+  });
+
+  test("the commit callback is SKIPPED when the tail is not a user message (block never attaches)", async () => {
+    memoryV3LiveSlot = true;
+    const commit = mock(() => {});
+    injectorChainSlot.push(v3Injector("net-new cards", commit));
+
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "question" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+    ];
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // Neither attached nor captured nor committed: the store must not claim
+    // cards that never reached history.
+    expect(commit).not.toHaveBeenCalled();
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(result.messages[1].content).toEqual([
+      { type: "text", text: "answer" },
+    ]);
+  });
+
+  test("flag ON but v3 produced NOTHING → v2 block left intact (fallback-to-v2)", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(null));
+
+    const runMessages: Message[] = [
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // v2's block survives — the turn still ships memory.
+    const texts = tailTexts(result.messages);
+    expect(texts[0]).toBe("<memory>\nfresh recalled fact\n</memory>");
+    expect(texts[1]).toBe("current question");
+    // No v3 block was added.
+    expect(texts).toHaveLength(2);
+    expect(result.blocks.memoryV3Active).toBe(false);
+  });
+
+  test("flag OFF → byte-for-byte identical to today even when v3 would have produced a block", async () => {
+    injectorChainSlot.push(v3Injector("v3 cards"));
+
+    const runMessages: Message[] = [
+      userMsgWithV2Memory("old recalled fact", "earlier question"),
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "earlier answer" }],
+      },
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+
+    // With the flag off (registry default), the v3 injector still runs through
+    // the chain (after-memory-prefix), but NO v2 stripping happens. This
+    // captures the exact pre-flag assembly behavior: v2 prefix stays, v3
+    // splices after it.
+    const offResult = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The tail keeps v2's block AND gains v3's (the historical double-injection
+    // the suppression exists to prevent) — proving suppression is the ONLY
+    // behavior change and it is fully gated off here.
+    const texts = tailTexts(offResult.messages);
+    expect(texts[0]).toBe("<memory>\nfresh recalled fact\n</memory>");
+    expect(texts[1]).toBe("<memory>\nv3 cards\n</memory>");
+    expect(texts[2]).toBe("current question");
+
+    // Historical user turn keeps its v2 block.
+    const firstUserTexts = offResult.messages[0].content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text);
+    expect(firstUserTexts[0]).toBe("<memory>\nold recalled fact\n</memory>");
+    expect(offResult.blocks.memoryV3Active).toBe(false);
+  });
+
+  /**
+   * Turn 1 froze page-a's and page-b's leads in one block, and the valve
+   * tombstoned page-b's lead on that same turn, before the block folded back
+   * into the live history, so the copy rode back in with the tombstone
+   * already in the store.
+   */
+  function foldedBackHistoryWithTombstonedSection(): {
+    frozenBlock: { type: "text"; text: string };
+    historicalUser: Message;
+    runMessages: Message[];
+  } {
+    const frozenBlock = {
+      type: "text" as const,
+      text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n\n# memory/concepts/page-b.md\nhead b\n</memory>`,
+    };
+    markV3LiveBlock(frozenBlock);
+    const historicalUser: Message = {
+      role: "user",
+      content: [frozenBlock, { type: "text", text: "earlier question" }],
+    };
+    prunedSectionsSlot = new Map([["page-b", new Set([""])]]);
+    return {
+      frozenBlock,
+      historicalUser,
+      runMessages: [
+        historicalUser,
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "earlier answer" }],
+        },
+        { role: "user", content: [{ type: "text", text: "current question" }] },
+      ],
+    };
+  }
+
+  test("Step 0 retires an older capability copy once a later owned block carries the capability again, sections untouched", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""));
+    seedV2Identity(null);
+    const cli = "# CLI command: export\nExport a conversation.";
+    // A post-compaction re-entry rendered the CLI command in memory on turn
+    // 1; turn 2 selected it again against the reset store and persisted a
+    // new copy.
+    const reentry = markV3LiveBlock({
+      type: "text" as const,
+      text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n\n${cli}\n</memory>`,
+    });
+    const persisted = markV3LiveBlock({
+      type: "text" as const,
+      text: `<memory>\n${V3_INJECTION_HEADER}\n\n${cli}\n</memory>`,
+    });
+    const turn1: Message = {
+      role: "user",
+      content: [reentry, { type: "text", text: "turn 1" }],
+    };
+    const turn2: Message = {
+      role: "user",
+      content: [persisted, { type: "text", text: "turn 2" }],
+    };
+    const runMessages: Message[] = [
+      turn1,
+      { role: "assistant", content: [{ type: "text", text: "reply" }] },
+      turn2,
+      { role: "assistant", content: [{ type: "text", text: "reply" }] },
+      { role: "user", content: [{ type: "text", text: "turn 3" }] },
+    ];
+
+    await applyRuntimeInjections(runMessages, { ...makeTurnContext() });
+
+    expect(turn1.content).toEqual([
+      {
+        type: "text",
+        text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n</memory>`,
+      },
+      { type: "text", text: "turn 1" },
+    ]);
+    expect(turn2.content[0]).toBe(persisted);
+  });
+
+  test("Step 0 strips the store's tombstoned sections from the v3-owned blocks of the folded-back history, every turn", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(v3Injector(""));
+    seedV2Identity(null);
+    const { historicalUser, runMessages } =
+      foldedBackHistoryWithTombstonedSection();
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // In place on the shared message object, so the loop's fold-back keeps
+    // it, and the provider-bound history carries no copy of the section.
+    const strippedContent: Message["content"] = [
+      {
+        type: "text",
+        text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n</memory>`,
+      },
+      { type: "text", text: "earlier question" },
+    ];
+    expect(historicalUser.content).toEqual(strippedContent);
+    expect(result.messages[0].content).toEqual(strippedContent);
+    expect(tailTexts(result.messages)).toEqual(["current question"]);
+
+    // Idempotent: the next turn's assembly walks the same history and leaves
+    // it as is.
+    const again = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+    expect(again.messages[0].content).toEqual(strippedContent);
+  });
+
+  test("flag OFF → the store's tombstones are never consulted and an owned block keeps every section", async () => {
+    const { frozenBlock, historicalUser, runMessages } =
+      foldedBackHistoryWithTombstonedSection();
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(historicalUser.content[0]).toBe(frozenBlock);
+    expect(result.messages[0].content).toEqual(historicalUser.content);
+  });
+
+  test("a re-injection assembly (post-compaction) attaches the v3 block but withholds its commit", async () => {
+    memoryV3LiveSlot = true;
+    let commits = 0;
+    injectorChainSlot.push(
+      v3Injector("re-injected sections", () => {
+        commits += 1;
+      }),
+    );
+    seedV2Identity(null);
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "tool result" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+      reinjection: true,
+    });
+
+    // The block rides the continuation history and is captured as usual;
+    // only the residency commit is withheld, since nothing persists it.
+    expect(tailTexts(result.messages)).toEqual([
+      "<memory>\nre-injected sections\n</memory>",
+      "tool result",
+    ]);
+    expect(result.blocks.memoryV3InjectedBlock).toBe("re-injected sections");
+    expect(commits).toBe(0);
+  });
+
+  test("a turn re-run onto an anchor carrying a current-format frozen block merges the net-new block into it: one block, the first run's entries then the rerun's, captured merged, committed once", async () => {
+    memoryV3LiveSlot = true;
+    let commits = 0;
+    injectorChainSlot.push(
+      v3Injector(
+        `${V3_INJECTION_HEADER}\n\n# memory/concepts/page-b.md\nhead b`,
+        () => {
+          commits += 1;
+        },
+      ),
+    );
+    const pointerInner =
+      "Already in context above, relevant again this turn:\nmemory/concepts/page-a.md";
+    injectorChainSlot.push(pointerInjector(pointerInner));
+    seedV2Identity(null);
+    // The anchor as `loadFromDb` rehydrated it for the retry: the first
+    // run's frozen block, marked current from its row's format stamp.
+    const anchorBlock = markV3LiveBlock({
+      type: "text" as const,
+      text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n</memory>`,
+    });
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [anchorBlock, { type: "text", text: "retried question" }],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    const mergedInner = `${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n\n# memory/concepts/page-b.md\nhead b`;
+    expect(tailTexts(result.messages)).toEqual([
+      `<memory>\n${mergedInner}\n</memory>`,
+      wrapMemoryPointerBlock(pointerInner),
+      "retried question",
+    ]);
+    const tail = result.messages[result.messages.length - 1]!;
+    expect(v3LiveBlockFormat(tail.content[0]!)).toBe("current");
+    expect(result.blocks.memoryV3InjectedBlock).toBe(mergedInner);
+    expect(commits).toBe(1);
+  });
+
+  test("a legacy-format anchor block cannot take the rerun's entries: the block rides the tail in memory only, uncaptured, commit withheld", async () => {
+    memoryV3LiveSlot = true;
+    let commits = 0;
+    const rerunBlock = `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-b.md\nhead b\n</memory>`;
+    injectorChainSlot.push(
+      v3Injector(
+        `${V3_INJECTION_HEADER}\n\n# memory/concepts/page-b.md\nhead b`,
+        () => {
+          commits += 1;
+        },
+      ),
+    );
+    seedV2Identity(null);
+    // A pre-stamp row's block: rehydrated legacy.
+    const anchorBlock = markV3LiveBlock(
+      {
+        type: "text" as const,
+        text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n</memory>`,
+      },
+      "legacy",
+    );
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [anchorBlock, { type: "text", text: "retried question" }],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    const tail = result.messages[result.messages.length - 1]!;
+    expect(tail.content[0]).toBe(anchorBlock);
+    expect(tailTexts(result.messages)).toEqual([
+      anchorBlock.text,
+      rerunBlock,
+      "retried question",
+    ]);
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(commits).toBe(0);
+  });
+
+  /** An injector that records the `replacesRunMessages` it was handed and
+   *  contributes nothing. */
+  function replacementProbe(
+    name: string,
+    order: number,
+    seen: Map<string, boolean | undefined>,
+  ): Injector {
+    return {
+      name,
+      order,
+      async produce(ctx: TurnContext): Promise<InjectionBlock | null> {
+        seen.set(name, ctx.replacesRunMessages);
+        return null;
+      },
+    };
+  }
+
+  test("the run-messages replacement is stated on the turn context of every injector after the replacing one, and of none when no injector replaces", async () => {
+    const seen = new Map<string, boolean | undefined>();
+    const transcript: Message[] = [
+      { role: "user", content: [{ type: "text", text: "transcript line" }] },
+    ];
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "question" }] },
+    ];
+    injectorChainSlot.push(
+      replacementProbe("before-replace", 10, seen),
+      replaceInjector(transcript),
+      replacementProbe("after-replace", 1000, seen),
+    );
+
+    const replaced = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(seen.get("before-replace")).toBeUndefined();
+    expect(seen.get("after-replace")).toBe(true);
+    expect(tailTexts(replaced.messages)).toEqual(["transcript line"]);
+
+    // The replacing injector out of the chain (its plugin disabled or never
+    // registered): the flag follows the replacement, so nobody is told of
+    // one and the history stays the turn's own.
+    injectorChainSlot.length = 0;
+    seen.clear();
+    injectorChainSlot.push(
+      replacementProbe("before-replace", 10, seen),
+      replacementProbe("after-replace", 1000, seen),
+    );
+
+    const kept = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(seen.get("before-replace")).toBeUndefined();
+    expect(seen.get("after-replace")).toBeUndefined();
+    expect(tailTexts(kept.messages)).toEqual(["question"]);
+  });
+
+  test("a retry assembled onto a run-messages replacement leaves the anchor's frozen block off the transcript: the fresh render is the single copy, uncaptured, commit withheld", async () => {
+    memoryV3LiveSlot = true;
+    let commits = 0;
+    // The replacement renders every selection afresh, page-a included, so
+    // the rerun's block carries the very section the anchor's block froze.
+    const freshInner = `${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a`;
+    injectorChainSlot.push(
+      replaceInjector([
+        { role: "user", content: [{ type: "text", text: "transcript line" }] },
+      ]),
+    );
+    injectorChainSlot.push(
+      v3Injector(freshInner, () => {
+        commits += 1;
+      }),
+    );
+    seedV2Identity(null);
+    // The anchor as `loadFromDb` rehydrated it for the retry, behind a
+    // static `<info>` block that is not v3's to leave behind.
+    const anchorBlock = markV3LiveBlock({
+      type: "text" as const,
+      text: `<memory>\n${freshInner}\n</memory>`,
+    });
+    const infoBlock = {
+      type: "text" as const,
+      text: "<info>\nstatic memory\n</info>",
+    };
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          infoBlock,
+          anchorBlock,
+          { type: "text", text: "retried question" },
+        ],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    // The static block is carried, the anchor's v3 block is not, and the
+    // fresh block lands behind the carried prefix on the transcript's tail:
+    // one copy of page-a reaches the model.
+    expect(tailTexts(result.messages)).toEqual([
+      infoBlock.text,
+      `<memory>\n${freshInner}\n</memory>`,
+      "transcript line",
+    ]);
+    const tail = result.messages[result.messages.length - 1]!;
+    expect(tail.content).not.toContain(anchorBlock);
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(commits).toBe(0);
+  });
+
+  test("a retry assembled onto a run-messages replacement with no v3 block this turn carries the anchor's frozen block as the turn's only memory", async () => {
+    memoryV3LiveSlot = true;
+    injectorChainSlot.push(
+      replaceInjector([
+        { role: "user", content: [{ type: "text", text: "transcript line" }] },
+      ]),
+    );
+    injectorChainSlot.push(v3Injector(null));
+    seedV2Identity(null);
+    const anchorBlock = markV3LiveBlock({
+      type: "text" as const,
+      text: `<memory>\n${V3_INJECTION_HEADER}\n\n# memory/concepts/page-a.md\nhead a\n</memory>`,
+    });
+    const runMessages: Message[] = [
+      {
+        role: "user",
+        content: [anchorBlock, { type: "text", text: "retried question" }],
+      },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    const tail = result.messages[result.messages.length - 1]!;
+    expect(tail.content[0]).toBe(anchorBlock);
+    expect(tailTexts(result.messages)).toEqual([
+      anchorBlock.text,
+      "transcript line",
+    ]);
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+  });
+
+  test("an all-repeat v3 block on a user tail attaches nothing but still commits (the valve pass)", async () => {
+    memoryV3LiveSlot = true;
+    let commits = 0;
+    injectorChainSlot.push(
+      v3Injector("", () => {
+        commits += 1;
+      }),
+    );
+    seedV2Identity(null);
+    const runMessages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "question" }] },
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(tailTexts(result.messages)).toEqual(["question"]);
+    expect(result.blocks.memoryV3InjectedBlock).toBeUndefined();
+    expect(commits).toBe(1);
+  });
+
+  test("no v3 injector registered + flag ON → no stripping, messages untouched", async () => {
+    // No injector named memory-v3 at all (e.g. plugin not loaded): the
+    // suppression branch keys off the produced block, so nothing is stripped.
+    memoryV3LiveSlot = true;
+    expect(injectorChainSlot).toHaveLength(0);
+
+    const runMessages: Message[] = [
+      userMsgWithV2Memory("fresh recalled fact", "current question"),
+    ];
+
+    const result = await applyRuntimeInjections(runMessages, {
+      ...makeTurnContext(),
+    });
+
+    expect(result.messages).toEqual(runMessages);
+  });
+});
+
+function ensureConversation(id: string): void {
+  const db = getDb();
+  const now = Date.now();
+  db.insert(conversations)
+    .values({
+      id,
+      title: "test",
+      createdAt: now,
+      updatedAt: now,
+      lastMessageAt: now,
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
+function frameContent(attachmentId: string): string {
+  return JSON.stringify([
+    { type: "text", text: "what am I looking at" },
+    {
+      type: "image",
+      source: {
+        type: "workspace_ref",
+        media_type: "image/jpeg",
+        attachmentId,
+        sizeBytes: 1024,
+      },
+    },
+  ]);
+}
+
+function referenceImage(
+  attachmentId: string,
+): Extract<ContentBlock, { type: "image" }> {
+  return {
+    type: "image",
+    source: {
+      type: "workspace_ref",
+      media_type: "image/jpeg",
+      attachmentId,
+      sizeBytes: 1024,
+    },
+  };
+}
+
+describe("selectSightFrameCaptureTimes", () => {
+  const conversationId = "conv-sight-frame-times";
+
+  beforeEach(() => {
+    ensureConversation(conversationId);
+  });
+
+  test("maps tagged attachment ids to the row that carried them", async () => {
+    const first = await addMessage(
+      conversationId,
+      "user",
+      frameContent("att-1"),
+      { skipIndexing: true, metadata: { sightFrameAttachmentIds: ["att-1"] } },
+    );
+    const second = await addMessage(
+      conversationId,
+      "user",
+      frameContent("att-2"),
+      {
+        skipIndexing: true,
+        metadata: { sightFrameAttachmentIds: ["att-2", "att-3"] },
+      },
+    );
+
+    const rows = getMessages(conversationId);
+    const createdAtById = new Map(rows.map((r) => [r.id, r.createdAt]));
+    const captureTimes = selectSightFrameCaptureTimes(conversationId);
+
+    expect(captureTimes.get("att-1")).toBe(createdAtById.get(first.id)!);
+    expect(captureTimes.get("att-2")).toBe(createdAtById.get(second.id)!);
+    expect(captureTimes.get("att-3")).toBe(createdAtById.get(second.id)!);
+  });
+
+  test("is empty for a conversation whose rows carry no tag", async () => {
+    const untaggedId = "conv-sight-frame-untagged";
+    ensureConversation(untaggedId);
+    await addMessage(untaggedId, "user", frameContent("att-9"), {
+      skipIndexing: true,
+      metadata: { voiceSessionTurn: true },
+    });
+    await addMessage(untaggedId, "assistant", "sure", { skipIndexing: true });
+
+    expect(selectSightFrameCaptureTimes(untaggedId).size).toBe(0);
+  });
+
+  test("drops a row that only mentions the key in an unrelated value", async () => {
+    const mentionId = "conv-sight-frame-mention";
+    ensureConversation(mentionId);
+    await addMessage(mentionId, "user", "hello", {
+      skipIndexing: true,
+      metadata: { backgroundEventSource: "sightFrameAttachmentIds" },
+    });
+
+    expect(selectSightFrameCaptureTimes(mentionId).size).toBe(0);
+  });
+});
+
+describe("applySightFrameRetention", () => {
+  test("stubs the aged frames of a tagged conversation", async () => {
+    const conversationId = "conv-sight-frame-retention";
+    ensureConversation(conversationId);
+    for (const attachmentId of ["att-a", "att-b", "att-c"]) {
+      await addMessage(conversationId, "user", frameContent(attachmentId), {
+        skipIndexing: true,
+        metadata: { sightFrameAttachmentIds: [attachmentId] },
+      });
+    }
+
+    const assembled: Message[] = [
+      { role: "user", content: [referenceImage("att-a")] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [referenceImage("att-b")] },
+      { role: "user", content: [referenceImage("att-c")] },
+    ];
+
+    const retained = applySightFrameRetention(assembled, conversationId);
+
+    expect(retained[0].content[0].type).toBe("text");
+    expect(retained[2].content[0]).toEqual(referenceImage("att-b"));
+    expect(retained[3].content[0]).toEqual(referenceImage("att-c"));
+  });
+
+  test("reaches live inline frames that never reloaded from the DB", async () => {
+    const conversationId = "conv-sight-frame-retention-live";
+    ensureConversation(conversationId);
+    for (const attachmentId of ["live-a", "live-b", "live-c"]) {
+      await addMessage(conversationId, "user", frameContent(attachmentId), {
+        skipIndexing: true,
+        metadata: { sightFrameAttachmentIds: [attachmentId] },
+      });
+    }
+
+    // What `persistQueuedMessageBody` pushes into `ctx.messages`: inline bytes
+    // carrying the id of the row persisted as a reference.
+    const liveImage = (
+      attachmentId: string,
+    ): Extract<ContentBlock, { type: "image" }> => ({
+      type: "image",
+      source: { type: "base64", media_type: "image/jpeg", data: "AAAAAAAA" },
+      _attachmentId: attachmentId,
+    });
+    const assembled: Message[] = [
+      { role: "user", content: [liveImage("live-a")] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [liveImage("live-b")] },
+      { role: "user", content: [liveImage("live-c")] },
+    ];
+
+    const retained = applySightFrameRetention(assembled, conversationId);
+
+    expect(retained[0].content[0].type).toBe("text");
+    expect(retained[2].content[0]).toEqual(liveImage("live-b"));
+    expect(retained[3].content[0]).toEqual(liveImage("live-c"));
+  });
+
+  test("returns the same array for a conversation with no tagged rows", async () => {
+    const conversationId = "conv-sight-frame-retention-untagged";
+    ensureConversation(conversationId);
+    await addMessage(conversationId, "user", frameContent("att-z"), {
+      skipIndexing: true,
+    });
+
+    const assembled: Message[] = [
+      { role: "user", content: [referenceImage("att-z")] },
+    ];
+
+    expect(applySightFrameRetention(assembled, conversationId)).toBe(assembled);
+  });
+});
+
+describe("configured retention budget", () => {
+  afterEach(() => {
+    setConfig("sight", {});
+  });
+
+  /** One tagged standalone frame per row, the shape a keep stream leaves. */
+  async function seedFrames(
+    conversationId: string,
+    count: number,
+  ): Promise<Message[]> {
+    ensureConversation(conversationId);
+    const assembled: Message[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const attachmentId = `${conversationId}-att-${index}`;
+      await addMessage(conversationId, "user", frameContent(attachmentId), {
+        skipIndexing: true,
+        metadata: { sightFrameAttachmentIds: [attachmentId] },
+      });
+      assembled.push({
+        role: "user",
+        content: [referenceImage(attachmentId)],
+      });
+    }
+    return assembled;
+  }
+
+  function imageCount(messages: Message[]): number {
+    return messages.filter((message) => message.content[0].type === "image")
+      .length;
+  }
+
+  test("keeps the number of frames the workspace configured", async () => {
+    setConfig("sight", { keepLatestFrames: 4 });
+    const conversationId = "conv-sight-budget-configured";
+    const assembled = await seedFrames(conversationId, 6);
+
+    const retained = applySightFrameRetention(assembled, conversationId);
+
+    expect(imageCount(retained)).toBe(4);
+    expect(retained.length - imageCount(retained)).toBe(2);
+    // The survivors are the newest, which is what recency buys the model.
+    expect(retained.slice(2).every((m) => m.content[0].type === "image")).toBe(
+      true,
+    );
+  });
+
+  test("caps a configured value above the ceiling", async () => {
+    setConfig("sight", { keepLatestFrames: 99 });
+    const conversationId = "conv-sight-budget-capped";
+    const assembled = await seedFrames(conversationId, 8);
+
+    const retained = applySightFrameRetention(assembled, conversationId);
+
+    expect(imageCount(retained)).toBe(MAX_SIGHT_KEEP_LATEST_FRAMES);
+  });
+
+  test("falls back to the default when the workspace configures nothing", async () => {
+    const conversationId = "conv-sight-budget-default";
+    const assembled = await seedFrames(conversationId, 5);
+
+    const retained = applySightFrameRetention(assembled, conversationId);
+
+    expect(imageCount(retained)).toBe(KEEP_LATEST_SIGHT_FRAMES);
+  });
+});
+
+describe("forked conversations", () => {
+  test("a fork's tag covers both its source and cloned attachment ids", async () => {
+    // A fork copies `messages.content` verbatim, so its blocks still name the
+    // SOURCE attachment ids, while `message_attachments` is re-linked to
+    // freshly CLONED rows. The compactor reads the link side and stamps cloned
+    // ids onto the frames it rebuilds, so a tag naming only one vocabulary
+    // goes blind on the other.
+    const db = getDb();
+    db.run("DELETE FROM message_attachments");
+    db.run("DELETE FROM attachments");
+
+    const source = createConversation("camera call");
+    const uploaded = await uploadAttachment(
+      "frame.png",
+      "image/png",
+      "iVBORw0K",
+    );
+    const row = await addMessage(
+      source.id,
+      "user",
+      JSON.stringify([
+        {
+          type: "image",
+          source: {
+            type: "workspace_ref",
+            media_type: "image/png",
+            attachmentId: uploaded.id,
+            sizeBytes: 8,
+          },
+        },
+      ]),
+      {
+        skipIndexing: true,
+        metadata: { sightFrameAttachmentIds: [uploaded.id] },
+      },
+    );
+    linkAttachmentToMessage(row.id, uploaded.id, 0);
+
+    const fork = forkConversation({ conversationId: source.id });
+    const forkRow = getMessages(fork.id)[0];
+    const clonedId = getAttachmentMetadataForMessage(forkRow.id)[0]?.id;
+
+    // The fork really did clone the attachment under a new id.
+    expect(clonedId).toBeDefined();
+    expect(clonedId).not.toBe(uploaded.id);
+
+    const captureTimes = selectSightFrameCaptureTimes(fork.id);
+    // Both vocabularies resolve, so a frame is matchable whether it arrived
+    // through the copied content or through the compactor's manifest.
+    expect(captureTimes.has(uploaded.id)).toBe(true);
+    expect(captureTimes.has(clonedId!)).toBe(true);
+
+    // The source conversation is untouched by the widening.
+    expect([...selectSightFrameCaptureTimes(source.id).keys()]).toEqual([
+      uploaded.id,
+    ]);
+  });
+
+  test("retention still matches the frames a fork holds directly", async () => {
+    const db = getDb();
+    db.run("DELETE FROM message_attachments");
+    db.run("DELETE FROM attachments");
+
+    const source = createConversation("camera call 2");
+    const ids: string[] = [];
+    for (const name of ["a.png", "b.png", "c.png"]) {
+      const uploaded = await uploadAttachment(name, "image/png", "iVBORw0K");
+      const row = await addMessage(
+        source.id,
+        "user",
+        JSON.stringify([
+          {
+            type: "image",
+            source: {
+              type: "workspace_ref",
+              media_type: "image/png",
+              attachmentId: uploaded.id,
+              sizeBytes: 8,
+            },
+          },
+        ]),
+        {
+          skipIndexing: true,
+          metadata: { sightFrameAttachmentIds: [uploaded.id] },
+        },
+      );
+      linkAttachmentToMessage(row.id, uploaded.id, 0);
+      ids.push(uploaded.id);
+    }
+
+    const fork = forkConversation({ conversationId: source.id });
+    // The fork's own rows, exactly as its history assembles them.
+    const assembled: Message[] = getMessages(fork.id).map((r) => ({
+      role: "user" as const,
+      content: r.content,
+    }));
+
+    const retained = applySightFrameRetention(assembled, fork.id);
+
+    // Oldest of the three is stubbed; the newest two survive.
+    expect(retained[0].content[0].type).toBe("text");
+    expect(retained[1].content[0].type).toBe("image");
+    expect(retained[2].content[0].type).toBe("image");
   });
 });

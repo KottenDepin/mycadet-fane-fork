@@ -1,58 +1,19 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
+import { ChannelId } from "@mycadet/service-contracts/channels";
+
+import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
 import {
   reseedMemorySecureKeys,
   useMemorySecureKeys,
 } from "../__tests__/helpers/secure-keys.js";
 import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useTestEnv } from "../__tests__/helpers/test-env.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
+import { setCloudAssistantId } from "../config/env.js";
 import { credentialKey } from "../security/credential-key.js";
-
-const mockSecureKeys = useMemorySecureKeys();
-let mockHasTwilioCredentials: boolean;
-let mockGetIsPlatform: boolean;
-/** Platform credentials present: base URL + assistant ID + assistant API key. */
-let mockPlatformConnected: boolean;
-
-mock.module("../calls/twilio-rest.js", () => ({
-  getPhoneNumberSid: async () => null,
-  getTwilioCredentials: () => ({
-    accountSid: "AC_test",
-    authToken: "test-auth-token",
-  }),
-  hasTwilioCredentials: () => mockHasTwilioCredentials,
-}));
-
-mock.module("../config/env-registry.js", () => ({
-  getIsCloud: () => mockGetIsPlatform,
-}));
-
-// Spread the real module: replacing it wholesale drops the exports peer test
-// files import from it, which breaks their named-import validation whenever
-// this mock wins evaluation in a combined run.
-const actualRegistration =
-  await import("../inbound/cloud-callback-registration.js");
-mock.module("../inbound/cloud-callback-registration.js", () => ({
-  ...actualRegistration,
-  resolveCloudCallbackRegistrationContext: async () => ({
-    isPlatform: mockGetIsPlatform,
-    cloudBaseUrl: "https://cloud.mycadet.ai",
-    assistantId: mockPlatformConnected ? "assistant-123" : "",
-    hasAssistantApiKey: mockPlatformConnected,
-    authHeader: mockPlatformConnected ? "Api-Key secret" : null,
-    enabled: mockPlatformConnected,
-  }),
-}));
-
-mock.module("./channel-invite-transports/whatsapp.js", () => ({
-  resolveWhatsAppDisplayNumber: () => "",
-}));
-
-import { afterEach } from "bun:test";
-
-import { ChannelId } from "@mycadet/service-contracts/channels";
-
-import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
-import type { TelegramWebhookHealthResult } from "../telegram/webhook-health.js";
 import {
   ChannelReadinessService,
   createReadinessService,
@@ -62,6 +23,12 @@ import type {
   ChannelProbe,
   ReadinessCheckResult,
 } from "./channel-readiness-types.js";
+
+const mockSecureKeys = useMemorySecureKeys();
+function configureTwilio() {
+  mockSecureKeys[credentialKey("twilio", "auth_token")] = "test-auth-token";
+  setConfig("twilio", { accountSid: "AC_test", phoneNumber: "+15550123" });
+}
 
 // ── Test helpers ────────────────────────────────────────────────────────────
 
@@ -92,6 +59,23 @@ function makeProbe(
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
+const gateway = useGatewayRequests();
+beforeEach(() =>
+  gateway.on("channel_socket_health", () => {
+    if (socketHealth instanceof Error) {
+      throw socketHealth;
+    }
+    return socketHealth;
+  }),
+);
+useTestEnv("IS_CLOUD", "ASSISTANT_API_KEY");
+afterEach(() => setCloudAssistantId(undefined));
+
+function connectToPlatform() {
+  setCloudAssistantId("assistant-123");
+  process.env.ASSISTANT_API_KEY = "secret";
+}
+
 describe("ChannelReadinessService", () => {
   let service: ChannelReadinessService;
 
@@ -101,9 +85,6 @@ describe("ChannelReadinessService", () => {
     setConfig("twilio", {});
     setConfig("ingress", {});
     reseedMemorySecureKeys(mockSecureKeys);
-    mockHasTwilioCredentials = false;
-    mockGetIsPlatform = false;
-    mockPlatformConnected = false;
   });
 
   test("local checks run on every call (no caching of local results)", async () => {
@@ -259,7 +240,7 @@ describe("ChannelReadinessService", () => {
   });
 
   test("telegram readiness accepts managed callback routing when ingress is absent", async () => {
-    mockGetIsPlatform = true;
+    process.env.IS_CLOUD = "true";
     mockSecureKeys[credentialKey("telegram", "bot_token")] = "123:abc";
     mockSecureKeys[credentialKey("telegram", "webhook_secret")] = "secret";
 
@@ -275,9 +256,8 @@ describe("ChannelReadinessService", () => {
   });
 
   test("phone readiness accepts managed callback routing when ingress is absent", async () => {
-    mockGetIsPlatform = true;
-    mockHasTwilioCredentials = true;
-    setConfig("twilio", { phoneNumber: "+15550123" });
+    process.env.IS_CLOUD = "true";
+    configureTwilio();
 
     const readiness = createReadinessService();
     const [snapshot] = await readiness.getReadiness("phone");
@@ -294,7 +274,7 @@ describe("ChannelReadinessService", () => {
     // LUM-2882: `webhooks register telegram` resolves a cloud callback URL
     // in this configuration, so reporting missing ingress here would hide a
     // registration that is really in place (or really broken).
-    mockPlatformConnected = true;
+    connectToPlatform();
     mockSecureKeys[credentialKey("telegram", "bot_token")] = "123:abc";
     mockSecureKeys[credentialKey("telegram", "webhook_secret")] = "secret";
 
@@ -310,9 +290,8 @@ describe("ChannelReadinessService", () => {
   });
 
   test("phone readiness accepts a cloud-connected assistant with no ingress", async () => {
-    mockPlatformConnected = true;
-    mockHasTwilioCredentials = true;
-    setConfig("twilio", { phoneNumber: "+15550123" });
+    connectToPlatform();
+    configureTwilio();
 
     const readiness = createReadinessService();
     const [snapshot] = await readiness.getReadiness("phone");
@@ -329,7 +308,7 @@ describe("ChannelReadinessService", () => {
     // Any logged-in local assistant holds cloud credentials for the LLM
     // proxy. Reporting managed routing here would mislabel a webhook that
     // `webhooks register` resolves to the self-hosted URL.
-    mockPlatformConnected = true;
+    connectToPlatform();
     mockSecureKeys[credentialKey("telegram", "bot_token")] = "123:abc";
     mockSecureKeys[credentialKey("telegram", "webhook_secret")] = "secret";
     setConfig("ingress", { publicBaseUrl: "https://tunnel.example.com" });
@@ -348,7 +327,7 @@ describe("ChannelReadinessService", () => {
   test("explicit ingress opt-out blocks the cloud-connected fallback", async () => {
     // Switching ingress off is a decision not to accept inbound webhooks, not
     // an invitation to route them through the cloud instead.
-    mockPlatformConnected = true;
+    connectToPlatform();
     mockSecureKeys[credentialKey("telegram", "bot_token")] = "123:abc";
     mockSecureKeys[credentialKey("telegram", "webhook_secret")] = "secret";
     setConfig("ingress", { enabled: false });
@@ -368,7 +347,7 @@ describe("ChannelReadinessService", () => {
     // registers (`registerEmailCallbackRoute`, the same pattern as Telegram),
     // so a cloud-connected assistant with no public ingress URL still
     // receives email and must not report missing ingress.
-    mockPlatformConnected = true;
+    connectToPlatform();
 
     const readiness = createReadinessService();
     const [snapshot] = await readiness.getReadiness("email");
@@ -381,8 +360,6 @@ describe("ChannelReadinessService", () => {
   });
 
   test("email readiness reports missing ingress when nothing can route inbound", async () => {
-    mockPlatformConnected = false;
-
     const readiness = createReadinessService();
     const [snapshot] = await readiness.getReadiness("email");
 
@@ -394,8 +371,7 @@ describe("ChannelReadinessService", () => {
   });
 
   test("phone readiness accepts configured public ingress", async () => {
-    mockHasTwilioCredentials = true;
-    setConfig("twilio", { phoneNumber: "+15550123" });
+    configureTwilio();
     setConfig("ingress", { publicBaseUrl: "https://twilio.example.com" });
 
     const readiness = createReadinessService();
@@ -410,8 +386,7 @@ describe("ChannelReadinessService", () => {
   });
 
   test("phone readiness fails when publicBaseUrl is whitespace only", async () => {
-    mockHasTwilioCredentials = true;
-    setConfig("twilio", { phoneNumber: "+15550123" });
+    configureTwilio();
     // Schema-invalid on purpose: the ingress probe reads the RAW config file
     // (loadRawConfig), which is exactly where a hand-edited whitespace URL
     // would live. The validated getConfig() view strips it back to "".
@@ -718,7 +693,6 @@ beforeEach(() => {
   reseedMemorySecureKeys(mockSecureKeys);
   // Reset the seeded slack section to its empty (all-defaults) state.
   setConfig("slack", {});
-  mockHasTwilioCredentials = false;
   fetchCalls = [];
   fetchHandler = () => ({ ok: true, body: { ok: true } });
   socketHealth = { channel: "slack", status: "connected" };
@@ -1103,15 +1077,6 @@ describe("slack inbound delivery", () => {
   });
 });
 
-mock.module("../channels/gateway-channel-socket-health.js", () => ({
-  readChannelSocketHealth: async () => {
-    if (socketHealth instanceof Error) {
-      throw socketHealth;
-    }
-    return socketHealth;
-  },
-}));
-
 /**
  * The Telegram probe's remote check.
  *
@@ -1128,7 +1093,28 @@ mock.module("../channels/gateway-channel-socket-health.js", () => ({
  * must not be counted as proof either.
  */
 
-let health: TelegramWebhookHealthResult;
+function serveWebhook(url: string, error?: string) {
+  mockSecureKeys[credentialKey("telegram", "bot_token")] = "123:test";
+  mockSecureKeys[credentialKey("telegram", "webhook_secret")] = "secret";
+  setConfig("ingress", { publicBaseUrl: "https://current.example" });
+  setConfig("telegram", { registeredWebhookUrl: currentWebhook });
+  fetchHandler = () => ({
+    ok: true,
+    body: {
+      ok: true,
+      result: {
+        url,
+        ...(error
+          ? {
+              last_error_date: Math.floor(Date.now() / 1000),
+              last_error_message: error,
+            }
+          : {}),
+      },
+    },
+  });
+}
+const currentWebhook = "https://current.example/webhooks/telegram";
 
 async function runTelegramRemoteProbe() {
   const { createReadinessService } =
@@ -1149,59 +1135,44 @@ async function deliveryCheck() {
   return result;
 }
 
-beforeEach(() => {
-  health = { status: "healthy", detail: "ok" };
-});
-
-afterEach(() => {
-  mock.restore();
-});
-
 describe("telegram remote probe (webhook delivery)", () => {
+  beforeEach(() => {
+    setConfig("ingress", {});
+    setConfig("telegram", {});
+  });
   test("passes when Telegram reports a healthy webhook", async () => {
-    health = { status: "healthy", detail: "delivering" };
+    serveWebhook(currentWebhook);
 
     expect((await deliveryCheck()).passed).toBe(true);
   });
 
   test("fails when no webhook is registered, carrying the recovery text", async () => {
-    health = {
-      status: "not_registered",
-      detail: "Telegram has no webhook registered. Contact support.",
-    };
+    serveWebhook("");
 
     const result = await deliveryCheck();
     expect(result.passed).toBe(false);
     // The detail carries fixPath()'s managed-versus-self-hosted guidance, so
     // the probe relays it rather than substituting wording of its own.
-    expect(result.message).toBe(health.detail);
+    expect(result.message).toContain("has no webhook registered");
   });
 
   test("fails when Telegram reports a recent delivery error", async () => {
-    health = {
-      status: "delivery_failing",
-      detail: 'Telegram reported "Connection refused"',
-    };
+    serveWebhook(currentWebhook, "Connection refused");
 
     const result = await deliveryCheck();
     expect(result.passed).toBe(false);
-    expect(result.message).toBe(health.detail);
+    expect(result.message).toContain("Connection refused");
   });
 
   test("fails when Telegram holds a webhook this deployment did not register", async () => {
     // The case last_error_date cannot see: on a quiet channel a stale tunnel
     // address or another deployment's callback never produces a delivery
     // error, so before the URL comparison this read as healthy.
-    health = {
-      status: "url_mismatch",
-      detail: "Telegram is registered at a different address",
-      registeredUrl: "https://stale.example/webhooks/telegram",
-      expectedUrl: "https://current.example/webhooks/telegram",
-    };
+    serveWebhook("https://stale.example/webhooks/telegram");
 
     const result = await deliveryCheck();
     expect(result.passed).toBe(false);
-    expect(result.message).toBe(health.detail);
+    expect(result.message).toContain("different address");
   });
 
   // The three indeterminate statuses. Each must satisfy BOTH halves: no fault
@@ -1210,15 +1181,17 @@ describe("telegram remote probe (webhook delivery)", () => {
   // never established it). Asserting only `passed` would let a regression that
   // drops `indeterminate` through, which is exactly the false-success this
   // contract exists to prevent.
-  const indeterminateCases = [
-    ["skipped", "no bot token stored"],
-    ["unknown", "could not reach Telegram"],
-    ["unverified", "no record of registering this webhook"],
-  ] as const;
-
-  for (const [status, detail] of indeterminateCases) {
-    test(`${status} is indeterminate: no fault reported, but not proof of delivery`, async () => {
-      health = { status, detail };
+  for (const status of ["skipped", "unknown", "unverified"]) {
+    test(status + " is indeterminate", async () => {
+      if (status !== "skipped") {
+        serveWebhook(currentWebhook);
+      }
+      if (status === "unknown") {
+        fetchHandler = () => ({ ok: false, body: {} });
+      }
+      if (status === "unverified") {
+        setConfig("telegram", {});
+      }
 
       const result = await deliveryCheck();
       expect(result.passed).toBe(true);
@@ -1232,7 +1205,6 @@ describe("telegram remote probe (webhook delivery)", () => {
     // workspace with no Telegram credentials at all as half-finished, which is
     // what routes the Channels UI to the "finish setup" prompt instead of the
     // normal setup flow.
-    health = { status: "skipped", detail: "no bot token stored" };
 
     const [snapshot] = await runTelegramRemoteProbe();
     expect(snapshot.setupStatus).toBe("not_configured");
@@ -1242,7 +1214,7 @@ describe("telegram remote probe (webhook delivery)", () => {
   test("a verified healthy result is not marked indeterminate", async () => {
     // Sensitivity check for the cases above: if `indeterminate` were set
     // unconditionally they would pass while proving nothing.
-    health = { status: "healthy", detail: "registered where we set it" };
+    serveWebhook(currentWebhook);
 
     const result = await deliveryCheck();
     expect(result.passed).toBe(true);
@@ -1250,6 +1222,80 @@ describe("telegram remote probe (webhook delivery)", () => {
   });
 });
 
-mock.module("../telegram/webhook-health.js", () => ({
-  checkTelegramWebhookHealth: async () => health,
-}));
+/**
+ * The required-scope list in `channel-readiness-service.ts` is a third copy of
+ * data owned by the Slack manifest — the web helper and the skill script hold
+ * the other two. Copies drift silently, and a stale list here would either miss
+ * a real gap or flag a scope the manifest stopped asking for, so pin it to the
+ * canonical source rather than trusting a comment to hold the line.
+ */
+const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+
+const MANIFEST_SOURCE = readFileSync(
+  join(REPO_ROOT, "skills/slack-app-setup/scripts/build-manifest.ts"),
+  "utf-8",
+);
+const READINESS_SOURCE = readFileSync(
+  join(import.meta.dir, "channel-readiness-service.ts"),
+  "utf-8",
+);
+const WEB_HELPER_SOURCE = readFileSync(
+  join(REPO_ROOT, "clients/web/src/utils/slack-manifest.ts"),
+  "utf-8",
+);
+
+/** Pull the quoted strings out of the array introduced by `opener`. */
+function scopeArrayAfter(source: string, opener: string): string[] {
+  const start = source.indexOf(opener);
+  if (start === -1) {
+    throw new Error(`Not found: ${opener}`);
+  }
+  const from = start + opener.length;
+  const end = source.indexOf("]", from);
+  if (end === -1) {
+    throw new Error(`Unterminated array after: ${opener}`);
+  }
+  return [...source.slice(from, end).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+const bot = scopeArrayAfter(MANIFEST_SOURCE, "bot: [");
+const botOptional = scopeArrayAfter(MANIFEST_SOURCE, "bot_optional: [");
+const required = scopeArrayAfter(
+  READINESS_SOURCE,
+  "const SLACK_REQUIRED_BOT_SCOPES = [",
+);
+const webBot = scopeArrayAfter(
+  WEB_HELPER_SOURCE,
+  "export const SLACK_MANIFEST_BOT_SCOPES = [",
+);
+const webBotOptional = scopeArrayAfter(
+  WEB_HELPER_SOURCE,
+  "const SLACK_MANIFEST_BOT_SCOPES_OPTIONAL = [",
+);
+
+describe("required Slack scopes stay in sync with the manifest", () => {
+  test("the manifest source parses into usable scope arrays", () => {
+    expect(bot.length).toBeGreaterThan(0);
+    expect(botOptional.length).toBeGreaterThan(0);
+    // Guards the extraction itself, and the manifest's own subset contract.
+    expect(botOptional.every((scope) => bot.includes(scope))).toBe(true);
+  });
+
+  test("readiness requires exactly the non-declinable bot scopes", () => {
+    const expected = bot.filter((scope) => !botOptional.includes(scope)).sort();
+
+    expect([...required].sort()).toEqual(expected);
+  });
+
+  test("readiness never demands a scope the workspace may decline", () => {
+    expect(required.filter((scope) => botOptional.includes(scope))).toEqual([]);
+  });
+
+  // The web helper is the third copy. Both mirrors are asserted to emit
+  // identical manifest JSON elsewhere, but that check lives in the web package
+  // and cannot see this one, so pin the scope arrays here too.
+  test("the web helper requests the same bot scopes as the skill script", () => {
+    expect([...webBot].sort()).toEqual([...bot].sort());
+    expect([...webBotOptional].sort()).toEqual([...botOptional].sort());
+  });
+});

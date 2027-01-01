@@ -8,7 +8,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { mockIpc } from "../__tests__/requests-mock.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 import {
   ipcCall,
   ipcClassifyRisk,
@@ -26,32 +26,34 @@ afterEach(() => {
 
 describe("ipcCall", () => {
   test("delegates to package ipcCall and returns result", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.setDefaults({ test_method: { key: "value" } });
 
     const result = await ipcCall("test_method");
     expect(result).toEqual({ key: "value" });
   });
 
-  test("returns undefined when mock simulates error", async () => {
-    const gateway = await mockIpc("gateway");
-    gateway.failConnect();
+  test("returns undefined when the gateway drops the connection", async () => {
+    const gateway = useGatewayRequests();
+    gateway.failFirstN(3);
 
     const result = await ipcCall("test_method");
     expect(result).toBeUndefined();
   });
 
   test("returns undefined for unconfigured methods", async () => {
-    await mockIpc("gateway");
-
-    const result = await ipcCall("unconfigured_method");
+    const gateway = useGatewayRequests();
+    const result = await ipcCall("unconfigured_method", { id: 42 }, 500);
+    expect(gateway.calls()).toEqual([
+      { method: "unconfigured_method", params: { id: 42 } },
+    ]);
     expect(result).toBeUndefined();
   });
 });
 
 describe("ipcGetTunnelStatus", () => {
   test("parses the shared Tunnel status response", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.setDefaults({
       get_tunnel_status: {
         connected: true,
@@ -66,7 +68,7 @@ describe("ipcGetTunnelStatus", () => {
   });
 
   test("keeps connected status when publicUrl is malformed", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.setDefaults({
       get_tunnel_status: { connected: false, publicUrl: 42 },
     });
@@ -78,7 +80,7 @@ describe("ipcGetTunnelStatus", () => {
   });
 
   test("returns null when connected is missing or malformed", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.setDefaults({ get_tunnel_status: { connected: "yes" } });
 
     expect(await ipcGetTunnelStatus()).toBeNull();
@@ -99,37 +101,37 @@ describe("ipcClassifyRisk retry", () => {
   const params = { tool: "test_tool" };
 
   test("retries a transient failure and then succeeds", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.failFirstN(1);
     gateway.setDefaults({ classify_risk: CLASSIFY_OK });
 
     const result = await ipcClassifyRisk(params);
     expect(result?.risk).toBe("low");
-    expect(gateway.persistentCallCount("classify_risk")).toBe(2);
+    expect(gateway.callCount("classify_risk")).toBe(2);
   });
 
   test("returns undefined after exhausting retries (3 attempts)", async () => {
-    const gateway = await mockIpc("gateway");
-    gateway.failConnect();
+    const gateway = useGatewayRequests();
+    gateway.failFirstN(3);
 
     const result = await ipcClassifyRisk(params);
     expect(result).toBeUndefined();
-    expect(gateway.persistentCallCount("classify_risk")).toBe(3);
+    expect(gateway.callCount("classify_risk")).toBe(3);
   });
 
   test("does NOT retry a structured IpcCallError (fails after 1 attempt)", async () => {
-    const gateway = await mockIpc("gateway");
+    const gateway = useGatewayRequests();
     gateway.failFirstN(3, { ipcCallError: true });
     gateway.setDefaults({ classify_risk: CLASSIFY_OK });
 
     const result = await ipcClassifyRisk(params);
     expect(result).toBeUndefined();
-    expect(gateway.persistentCallCount("classify_risk")).toBe(1);
+    expect(gateway.callCount("classify_risk")).toBe(1);
   });
 
   test("stops retrying once the signal is aborted", async () => {
-    const gateway = await mockIpc("gateway");
-    gateway.failConnect();
+    const gateway = useGatewayRequests();
+    gateway.failFirstN(3);
     const controller = new AbortController();
     controller.abort();
 
@@ -137,6 +139,6 @@ describe("ipcClassifyRisk retry", () => {
     expect(result).toBeUndefined();
     // An already-aborted signal short-circuits the retry loop after the first
     // failed attempt rather than exhausting all three.
-    expect(gateway.persistentCallCount("classify_risk")).toBe(1);
+    expect(gateway.callCount("classify_risk")).toBe(1);
   });
 });

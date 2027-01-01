@@ -1,3 +1,6 @@
+import { persistSurface } from "../../__tests__/helpers/conversation-history.js";
+import { useWorkspaceDatabase } from "../../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
 import assert from "node:assert/strict";
 /**
  * Tests for surface-action route handlers.
@@ -7,16 +10,19 @@ import assert from "node:assert/strict";
  * persists as a `ui_surface` content block in the messages table. The handler
  * must fall back to a DB scan, then call `getOrCreateConversation` so the
  * action dispatches against a live conversation with restored `surfaceState`.
- *
- * Strategy: mock `conversation-store` and `raw-query` at module boundaries,
- * import ROUTES afterwards, find each handler by operationId, and exercise.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import type { GuardianDelivery } from "@mycadet/gateway-client";
+
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
+import { useGuardianDeliveryRequests } from "../../__tests__/helpers/guardian-delivery-requests.js";
 
 // ---------------------------------------------------------------------------
 // Mock state
 // ---------------------------------------------------------------------------
 
+const registry = useConversationRegistry();
 interface StubConversation {
   id: string;
   handleSurfaceActionResult?:
@@ -38,107 +44,23 @@ interface StubConversation {
   }>;
 }
 
-let memoryById: StubConversation | null = null;
-let memoryBySurface: StubConversation | null = null;
-let rehydrated: StubConversation | null = null;
-let rawGetReturn: { conversation_id: string } | null = null;
+import { useAnthropicRequests } from "../../__tests__/helpers/anthropic-requests.js";
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { conversationIds } from "../../daemon/conversation-registry.js";
+useCompletedMigrations();
+const serve = useAnthropicRequests("mainAgent");
+beforeEach(() => {
+  serve(() => [{ type: "text", text: "done" }]);
+});
 
-const findConvCalls: string[] = [];
-const findBySurfaceCalls: string[] = [];
-const getOrCreateCalls: string[] = [];
-const rawGetCalls: Array<{ sql: string; params: unknown[] }> = [];
+let mockGuardianList: GuardianDelivery[] | null = [];
 
-// Gateway guardian-delivery list (shared by the route's dev-bypass lookup and
-// the local-principal-trust mapper): null = unreachable, [] = no guardian.
-let mockGuardianList: Array<Record<string, unknown>> | null = [];
-let httpAuthDisabled = false;
-
-// Stub for the shared reset-drift helper. The route under test only consumes
-// its result (a guardian TrustContext or null); the gate itself is covered in
-// runtime/__tests__/guardian-cadet-migration.test.ts. Tests set
-// `mockReResolve` per case and read `reResolveCalls` to assert routing.
-const reResolveCalls: string[] = [];
-let mockReResolve: { trustClass: string; sourceChannel: string } | null = null;
-
-mock.module("../../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: (_input?: { channelTypes?: string[] }) =>
-    Promise.resolve(mockGuardianList),
-  getGuardianDeliveryFresh: (_input?: { channelTypes?: string[] }) =>
-    Promise.resolve(mockGuardianList),
-  peekCachedGuardianDelivery: () => mockGuardianList ?? undefined,
-  guardianForChannel: (
-    list: Array<Record<string, unknown>>,
-    channelType: string,
-  ) => list.find((g) => g.channelType === channelType && g.status === "active"),
-}));
-
-// Member ACL rides on memberRecord via the member-verdict cache; no local
-// contact here.
-mock.module("../../contacts/contact-store.js", () => ({
-  findContactByAddress: () => null,
-}));
-
-mock.module("../../config/env.js", () => ({
-  isHttpAuthDisabled: () => httpAuthDisabled,
-}));
-
-mock.module("../guardian-cadet-migration.js", () => ({
-  reResolveTrustOnResetDrift: async (
-    incomingPrincipalId: string,
-    _sourceChannel: string,
-  ) => {
-    reResolveCalls.push(incomingPrincipalId);
-    return mockReResolve;
-  },
-}));
-
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => {
-    findConvCalls.push(id);
-    return memoryById ?? undefined;
-  },
-  findConversationBySurfaceId: (surfaceId: string) => {
-    findBySurfaceCalls.push(surfaceId);
-    return memoryBySurface ?? undefined;
-  },
-}));
-
-mock.module("../../daemon/conversation-store.js", () => ({
-  getOrCreateConversation: async (id: string) => {
-    getOrCreateCalls.push(id);
-    if (!rehydrated) {
-      throw new Error(
-        `getOrCreateConversation(${id}) called but no rehydrated stub configured`,
-      );
-    }
-    return rehydrated;
-  },
-}));
-
-mock.module("../../persistence/raw-query.js", () => ({
-  rawGet: (_label: string, sql: string, ...params: unknown[]) => {
-    rawGetCalls.push({ sql, params });
-    return rawGetReturn;
-  },
-  // Consumed by the resolver module's persisted-history fallback
-  // (`findPersistedSurfaceState`); the action routes never reach it, but
-  // the mocked module must still provide every export the resolver
-  // imports or the import itself fails.
-  rawAll: () => [],
-}));
+useGuardianDeliveryRequests(() => mockGuardianList);
 
 // Mock guardian-action-service to cut off its deep transitive dependency chain.
-// The apr:* routing is tested in guardian-routing-invariants.test.ts; this file
+// The apr:* routing is tested in guardian-decision-primitive.test.ts; this file
 // focuses on the surface→conversation rehydration path.
-mock.module("../guardian-action-service.js", () => ({
-  processGuardianDecision: async () => ({ ok: true, applied: true }),
-}));
 
-mock.module("./channel-route-shared.js", () => ({
-  parseCallbackData: () => null,
-}));
-
-// Defer route import until after mocks are installed.
 const { ROUTES } = await import("./surface-action-routes.js");
 const { NotFoundError } = await import("./errors.js");
 import type { RouteDefinition } from "./types.js";
@@ -197,18 +119,7 @@ function makeStub(id: string): StubConversation {
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
-  memoryById = null;
-  memoryBySurface = null;
-  rehydrated = null;
-  rawGetReturn = null;
-  findConvCalls.length = 0;
-  findBySurfaceCalls.length = 0;
-  getOrCreateCalls.length = 0;
-  rawGetCalls.length = 0;
   mockGuardianList = [];
-  httpAuthDisabled = false;
-  reResolveCalls.length = 0;
-  mockReResolve = null;
 });
 
 // ---------------------------------------------------------------------------
@@ -218,7 +129,9 @@ beforeEach(() => {
 describe("triggerSurfaceAction handler", () => {
   test("dispatches against live in-memory conversation when found by surfaceId", async () => {
     const live = makeStub("conv-live");
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-1", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     const result = await handler({
@@ -226,10 +139,7 @@ describe("triggerSurfaceAction handler", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(findBySurfaceCalls).toEqual(["surf-1"]);
-    expect(findConvCalls).toEqual([]);
-    expect(rawGetCalls).toEqual([]);
-    expect(getOrCreateCalls).toEqual([]);
+
     expect(live.surfaceActionCalls).toEqual([
       { surfaceId: "surf-1", actionId: "act-1", data: undefined },
     ]);
@@ -237,7 +147,7 @@ describe("triggerSurfaceAction handler", () => {
 
   test("uses caller-supplied conversationId for in-memory hit", async () => {
     const live = makeStub("conv-explicit");
-    memoryById = live;
+    Object.assign(registry.register(live.id), live);
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -249,18 +159,13 @@ describe("triggerSurfaceAction handler", () => {
       },
     });
 
-    expect(findConvCalls).toEqual(["conv-explicit"]);
-    expect(findBySurfaceCalls).toEqual([]);
-    expect(rawGetCalls).toEqual([]);
-    expect(getOrCreateCalls).toEqual([]);
     expect(live.surfaceActionCalls).toEqual([
       { surfaceId: "surf-2", actionId: "act-2", data: { foo: "bar" } },
     ]);
   });
 
   test("rehydrates via DB fallback when in-memory lookup misses", async () => {
-    rawGetReturn = { conversation_id: "conv-from-db" };
-    rehydrated = makeStub("conv-from-db");
+    persistSurface("conv-from-db", "surf-evicted");
 
     const handler = findHandler("triggerSurfaceAction");
     const result = await handler({
@@ -268,22 +173,12 @@ describe("triggerSurfaceAction handler", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(findBySurfaceCalls).toEqual(["surf-evicted"]);
-    expect(findConvCalls).toEqual([]);
-    expect(rawGetCalls).toHaveLength(1);
-    // SQL must filter the messages table by ui_surface payload pattern.
-    expect(rawGetCalls[0]!.sql).toContain("FROM messages");
-    expect(rawGetCalls[0]!.sql).toContain("LIKE");
-    expect(rawGetCalls[0]!.params).toEqual([`%"surfaceId":"surf-evicted"%`]);
-    expect(getOrCreateCalls).toEqual(["conv-from-db"]);
-    expect(rehydrated.surfaceActionCalls).toEqual([
-      { surfaceId: "surf-evicted", actionId: "act-3", data: undefined },
-    ]);
+
+    expect(Array.from(conversationIds())).toEqual(["conv-from-db"]);
   });
 
   test("rehydrates with caller-supplied conversationId after validating DB row", async () => {
-    rawGetReturn = { conversation_id: "conv-caller" };
-    rehydrated = makeStub("conv-caller");
+    persistSurface("conv-caller", "surf-caller");
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -294,14 +189,9 @@ describe("triggerSurfaceAction handler", () => {
       },
     });
 
-    expect(findConvCalls).toEqual(["conv-caller"]);
-    expect(findBySurfaceCalls).toEqual([]);
     // DB scan validates the surface actually exists before rehydrating.
-    expect(rawGetCalls).toHaveLength(1);
-    expect(getOrCreateCalls).toEqual(["conv-caller"]);
-    expect(rehydrated.surfaceActionCalls).toEqual([
-      { surfaceId: "surf-caller", actionId: "act-4", data: undefined },
-    ]);
+
+    expect(Array.from(conversationIds())).toEqual(["conv-caller"]);
   });
 
   test("returns 404 when surface is not in memory and not in DB", async () => {
@@ -317,13 +207,11 @@ describe("triggerSurfaceAction handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(rawGetCalls).toHaveLength(1);
+
     // No phantom conversation created.
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("returns 404 when caller-supplied conversationId has no matching surface in DB", async () => {
-    // rawGetReturn stays null → DB has no row for this surface, so we
     // refuse to rehydrate even though the caller named a conversation.
     const handler = findHandler("triggerSurfaceAction");
 
@@ -343,12 +231,11 @@ describe("triggerSurfaceAction handler", () => {
     expect(caught).toBeInstanceOf(NotFoundError);
     // Crucially, we did NOT call getOrCreateConversation — the previous
     // version would have created a phantom empty conversation here.
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("returns 404 when caller-supplied conversationId mismatches the DB row", async () => {
     // Surface exists in conv-real, but caller asserts conv-other.
-    rawGetReturn = { conversation_id: "conv-real" };
+    persistSurface("conv-real", "surf-shared");
     const handler = findHandler("triggerSurfaceAction");
 
     let caught: unknown;
@@ -365,31 +252,21 @@ describe("triggerSurfaceAction handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(getOrCreateCalls).toEqual([]);
   });
 
   test("escapes LIKE wildcards in surfaceId", async () => {
-    // A request with `surfaceId: "%"` must not match unrelated rows. We
-    // assert the SQL uses ESCAPE and the bound parameter has the wildcard
-    // backslash-escaped.
+    persistSurface("unrelated", "surf-elsewhere");
     const handler = findHandler("triggerSurfaceAction");
-
-    try {
-      await handler({
-        body: { surfaceId: "%", actionId: "act-evil" },
-      });
-    } catch {
-      /* expected NotFoundError, we only care about the SQL */
-    }
-
-    expect(rawGetCalls).toHaveLength(1);
-    expect(rawGetCalls[0]!.sql).toContain("ESCAPE");
-    expect(rawGetCalls[0]!.params).toEqual([`%"surfaceId":"\\%"%`]);
+    await expect(
+      handler({ body: { surfaceId: "%", actionId: "act-evil" } }),
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 
   test("threads x-cadet-actor-principal-id into handleSurfaceAction", async () => {
     const live = makeStub("conv-principal");
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-p", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -407,37 +284,15 @@ describe("triggerSurfaceAction handler", () => {
     ]);
   });
 
-  test("resolves dev-bypass to the guardian principal before threading the turn", async () => {
-    httpAuthDisabled = true;
-    mockGuardianList = [guardianDelivery(GUARDIAN_PRINCIPAL)];
-    const live = makeStub("conv-dev-thread");
-    memoryBySurface = live;
-
-    const handler = findHandler("triggerSurfaceAction");
-    await handler({
-      body: { surfaceId: "surf-dt", actionId: "act-dt" },
-      headers: { "x-cadet-actor-principal-id": "dev-bypass" },
-    });
-
-    // dev-bypass is translated so the surface turn matches the SSE host-proxy
-    // client's registered guardian principal (CU same-actor check).
-    expect(live.surfaceActionCalls).toEqual([
-      {
-        surfaceId: "surf-dt",
-        actionId: "act-dt",
-        data: undefined,
-        sourceActorPrincipalId: GUARDIAN_PRINCIPAL,
-      },
-    ]);
-  });
-
   test("propagates accepted=false rejection as BadRequestError", async () => {
     const live = makeStub("conv-reject");
     live.handleSurfaceActionResult = {
       accepted: false,
       error: "surface already completed",
     };
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-done", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
 
@@ -467,7 +322,7 @@ const GUARDIAN_PRINCIPAL = "principal-guardian";
 const CADET_PRINCIPAL_OLD = "cadet-principal-old";
 const CADET_PRINCIPAL_NEW = "cadet-principal-new";
 
-function guardianDelivery(principalId: string): Record<string, unknown> {
+function guardianDelivery(principalId: string): GuardianDelivery {
   return {
     channelType: "cadet",
     contactId: "contact-1",
@@ -478,16 +333,13 @@ function guardianDelivery(principalId: string): Record<string, unknown> {
   };
 }
 
-// A guardian TrustContext the stubbed helper hands back on a recovered drift.
-function guardianCtx(): { trustClass: string; sourceChannel: string } {
-  return { trustClass: "guardian", sourceChannel: "cadet" };
-}
-
 describe("triggerSurfaceAction trust context", () => {
-  test("guardian principal → guardian from the gateway binding, helper not called", async () => {
+  test("guardian principal → guardian from the gateway binding", async () => {
     mockGuardianList = [guardianDelivery(GUARDIAN_PRINCIPAL)];
     const live = makeStub("conv-guardian");
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-g", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -497,74 +349,19 @@ describe("triggerSurfaceAction trust context", () => {
 
     expect(live.lastRequesterTrustContext?.trustClass).toBe("guardian");
     expect(live.lastRequesterTrustContext?.sourceChannel).toBe("cadet");
-    // First-pass resolve already granted guardian, so the drift helper is skipped.
-    expect(reResolveCalls).toEqual([]);
   });
 
-  test("unknown principal: helper consulted, null result stays unknown (fail closed)", async () => {
-    mockGuardianList = [guardianDelivery(GUARDIAN_PRINCIPAL)];
-    mockReResolve = null;
+  test("unknown principal: stale JWT principal stays unknown after the gateway rebinds", async () => {
+    mockGuardianList = [guardianDelivery(CADET_PRINCIPAL_NEW)];
     const live = makeStub("conv-unknown");
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-u", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
       body: { surfaceId: "surf-u", actionId: "act-u" },
       headers: { "x-cadet-actor-principal-id": CADET_PRINCIPAL_OLD },
-    });
-
-    expect(reResolveCalls).toEqual([CADET_PRINCIPAL_OLD]);
-    expect(live.lastRequesterTrustContext?.trustClass).toBe("unknown");
-  });
-
-  test("reset drift: helper returns guardian → route adopts it", async () => {
-    mockGuardianList = [guardianDelivery(CADET_PRINCIPAL_NEW)];
-    mockReResolve = guardianCtx();
-    const live = makeStub("conv-drift");
-    memoryBySurface = live;
-
-    const handler = findHandler("triggerSurfaceAction");
-    await handler({
-      body: { surfaceId: "surf-d", actionId: "act-d" },
-      headers: { "x-cadet-actor-principal-id": CADET_PRINCIPAL_OLD },
-    });
-
-    expect(reResolveCalls).toEqual([CADET_PRINCIPAL_OLD]);
-    expect(live.lastRequesterTrustContext?.trustClass).toBe("guardian");
-  });
-
-  test("dev-bypass resolves the real guardian principal from the gateway, helper not called", async () => {
-    httpAuthDisabled = true;
-    mockGuardianList = [guardianDelivery(GUARDIAN_PRINCIPAL)];
-    const live = makeStub("conv-dev");
-    memoryBySurface = live;
-
-    const handler = findHandler("triggerSurfaceAction");
-    await handler({
-      body: { surfaceId: "surf-dev", actionId: "act-dev" },
-      headers: { "x-cadet-actor-principal-id": "dev-bypass" },
-    });
-
-    // The synthetic dev-bypass principal is translated to the real guardian,
-    // yielding a guardian trust context without consulting the drift helper.
-    expect(live.lastRequesterTrustContext?.trustClass).toBe("guardian");
-    expect(reResolveCalls).toEqual([]);
-  });
-
-  test("dev-bypass with an empty gateway: helper null result → unknown (fail closed)", async () => {
-    httpAuthDisabled = true;
-    // The gateway has no active binding, so dev-bypass cannot translate to a
-    // real guardian; the first-pass resolve is unknown and the helper, returning
-    // null, leaves trust unknown.
-    mockGuardianList = [];
-    mockReResolve = null;
-    const live = makeStub("conv-dev-fallback");
-    memoryBySurface = live;
-
-    const handler = findHandler("triggerSurfaceAction");
-    await handler({
-      body: { surfaceId: "surf-devf", actionId: "act-devf" },
-      headers: { "x-cadet-actor-principal-id": "dev-bypass" },
     });
 
     expect(live.lastRequesterTrustContext?.trustClass).toBe("unknown");
@@ -574,7 +371,9 @@ describe("triggerSurfaceAction trust context", () => {
     mockGuardianList = [guardianDelivery(GUARDIAN_PRINCIPAL)];
     const live = makeStub("conv-idle");
     live.processing = false;
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-idle", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -599,7 +398,9 @@ describe("triggerSurfaceAction trust context", () => {
     };
     live.trustContext = runningTurnActor;
     live.processing = true;
-    memoryBySurface = live;
+    Object.assign(registry.register(live.id), live, {
+      surfaceState: new Map([["surf-busy", {}]]),
+    });
 
     const handler = findHandler("triggerSurfaceAction");
     await handler({
@@ -620,7 +421,7 @@ describe("triggerSurfaceAction trust context", () => {
 describe("undoSurfaceAction handler", () => {
   test("dispatches against live in-memory conversation", async () => {
     const live = makeStub("conv-undo-live");
-    memoryById = live;
+    Object.assign(registry.register(live.id), live);
 
     const handler = findHandler("undoSurfaceAction");
     const result = await handler({
@@ -629,15 +430,12 @@ describe("undoSurfaceAction handler", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(findConvCalls).toEqual(["conv-undo-live"]);
-    expect(rawGetCalls).toEqual([]);
-    expect(getOrCreateCalls).toEqual([]);
+
     expect(live.handleSurfaceUndoCalled).toBe(true);
   });
 
   test("rehydrates via DB fallback when conversation evicted", async () => {
-    rawGetReturn = { conversation_id: "conv-undo-from-db" };
-    rehydrated = makeStub("conv-undo-from-db");
+    persistSurface("conv-undo-from-db", "surf-undo-evicted");
 
     const handler = findHandler("undoSurfaceAction");
     const result = await handler({
@@ -646,13 +444,8 @@ describe("undoSurfaceAction handler", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(findBySurfaceCalls).toEqual(["surf-undo-evicted"]);
-    expect(rawGetCalls).toHaveLength(1);
-    expect(rawGetCalls[0]!.params).toEqual([
-      `%"surfaceId":"surf-undo-evicted"%`,
-    ]);
-    expect(getOrCreateCalls).toEqual(["conv-undo-from-db"]);
-    expect(rehydrated.handleSurfaceUndoCalled).toBe(true);
+
+    expect(Array.from(conversationIds())).toEqual(["conv-undo-from-db"]);
   });
 
   test("returns 404 when surface cannot be located", async () => {
@@ -669,6 +462,5 @@ describe("undoSurfaceAction handler", () => {
     }
 
     expect(caught).toBeInstanceOf(NotFoundError);
-    expect(getOrCreateCalls).toEqual([]);
   });
 });

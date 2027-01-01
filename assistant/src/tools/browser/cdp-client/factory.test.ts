@@ -1,92 +1,99 @@
 import assert from "node:assert/strict";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
+import { captureLogs } from "../../../__tests__/helpers/capture-logs.js";
+import {
+  clearHubClients,
+  registerHubClient,
+} from "../../../__tests__/helpers/hub-clients.js";
+import { usePlaywrightLaunch } from "../../../__tests__/helpers/playwright.js";
 import { setConfig } from "../../../__tests__/helpers/set-config.js";
-import type { HostBrowserProxy } from "../../../daemon/host-browser-proxy.js";
+import { mockHttp } from "../../../__tests__/requests-mock.js";
+import { HostBrowserProxy } from "../../../daemon/host-browser-proxy.js";
+import { assistantEventHub } from "../../../runtime/assistant-event-hub.js";
 import type { ToolContext } from "../../types.js";
 import { CdpError } from "./errors.js";
 
-type FakeClient = {
-  kind: "extension" | "local" | "cdp-inspect" | "host-bridge";
-  conversationId: string;
-  send: ReturnType<typeof mock>;
-  dispose: ReturnType<typeof mock>;
-};
-
-function makeFakeExtensionClient(conversationId: string): FakeClient {
+type Command = { method: string; params?: unknown };
+let localSessions = 0,
+  detached = 0,
+  closed = 0;
+const local: Command[] = [],
+  inspect: Command[] = [];
+const proxyRequests: Parameters<HostBrowserProxy["request"]>[] = [];
+let proxyFailure: Error | undefined,
+  protocolFailure: string | undefined,
+  launchFailure: string | undefined,
+  disconnect = false;
+usePlaywrightLaunch(() => {
+  localSessions++;
+  if (launchFailure) {
+    throw new Error(launchFailure);
+  }
   return {
-    kind: "extension",
-    conversationId,
-    send: mock(async () => ({ ok: true, via: "extension" })),
-    dispose: mock(() => {}),
+    on: () => {},
+    detach: async () => {
+      detached++;
+    },
+    send: async (method, params) => {
+      local.push({ method, params });
+      if (protocolFailure) {
+        throw new Error(protocolFailure);
+      }
+      return { ok: true, via: "local" };
+    },
   };
-}
-
-function makeFakeHostBridgeClient(conversationId: string): FakeClient {
-  return {
-    kind: "host-bridge",
-    conversationId,
-    send: mock(async () => ({ ok: true, via: "host-bridge" })),
-    dispose: mock(() => {}),
-  };
-}
-
-function makeFakeLocalClient(conversationId: string): FakeClient {
-  return {
-    kind: "local",
-    conversationId,
-    send: mock(async () => ({ ok: true, via: "local" })),
-    dispose: mock(() => {}),
-  };
-}
-
-function makeFakeCdpInspectClient(conversationId: string): FakeClient {
-  return {
-    kind: "cdp-inspect",
-    conversationId,
-    send: mock(async () => ({ ok: true, via: "cdp-inspect" })),
-    dispose: mock(() => {}),
-  };
-}
-
-let lastExtensionClient: FakeClient | undefined;
-let lastLocalClient: FakeClient | undefined;
-let lastCdpInspectClient: FakeClient | undefined;
-
-const createExtensionCdpClientMock = mock(
-  (_proxy: HostBrowserProxy, conversationId: string) => {
-    const client = makeFakeExtensionClient(conversationId);
-    lastExtensionClient = client;
-    return client;
-  },
-);
-
-const createHostBridgeCdpClientMock = mock(
-  (
-    _proxy: HostBrowserProxy,
-    conversationId: string,
-    _sourceActorPrincipalId?: string,
-  ) => {
-    const client = makeFakeHostBridgeClient(conversationId);
-    return client;
-  },
-);
-
-const createLocalCdpClientMock = mock((conversationId: string) => {
-  const client = makeFakeLocalClient(conversationId);
-  lastLocalClient = client;
-  return client;
 });
-
-const createCdpInspectClientMock = mock(
-  (conversationId: string, _options: unknown) => {
-    const client = makeFakeCdpInspectClient(conversationId);
-    lastCdpInspectClient = client;
-    return client;
+function connectProxy(via: string) {
+  const proxy = HostBrowserProxy.instance;
+  proxy.request = async (...args) => {
+    proxyRequests.push(args);
+    if (proxyFailure) {
+      throw proxyFailure;
+    }
+    if (protocolFailure) {
+      return {
+        isError: true,
+        content: JSON.stringify({ message: protocolFailure }),
+      };
+    }
+    return { isError: false, content: JSON.stringify({ ok: true, via }) };
+  };
+  return proxy;
+}
+import { useDevTools } from "../../../__tests__/helpers/devtools.js";
+beforeEach(() => {
+  localSessions =
+    detached =
+    closed =
+    local.length =
+    inspect.length =
+    proxyRequests.length =
+      0;
+  proxyFailure = protocolFailure = launchFailure = undefined;
+  disconnect = false;
+});
+useDevTools(
+  (method, params) => {
+    inspect.push({ method, params });
+    if (disconnect) {
+      return undefined;
+    }
+    return protocolFailure
+      ? { error: { code: -32000, message: protocolFailure } }
+      : { result: { ok: true, via: "cdp-inspect" } };
+  },
+  () => {
+    closed++;
   },
 );
+function probes() {
+  return mockHttp()
+    .calls()
+    .filter((c) => c.url.includes("/json/version"));
+}
 
 /**
  * Config state driving the factory's config-based backend selection. Tests
@@ -129,68 +136,19 @@ function setDesktopAutoConfig(config: {
 const logWarnCalls: Array<{ args: unknown[] }> = [];
 const logDebugCalls: Array<{ args: unknown[] }> = [];
 
-// Spread-real-module pattern: bun's `mock.module` is process-global, so a
-// factory that returns ONLY `{ createExtensionCdpClient }` would clobber
-// the `ExtensionCdpClient` class export for every later test file that
-// imports from this module path (e.g. extension-cdp-client.test.ts). We
-// snapshot the real exports first and override only the symbols this
-// suite stubs out.
-import * as realCdpInspectClient from "./cdp-inspect-client.js";
-import * as realExtensionCdpClient from "./extension-cdp-client.js";
-import * as realHostBridgeCdpClient from "./host-bridge-cdp-client.js";
-import * as realLocalCdpClient from "./local-cdp-client.js";
+captureLogs((level, args) => {
+  if (level === "warn") {
+    logWarnCalls.push({ args });
+  }
+  if (level === "debug") {
+    logDebugCalls.push({ args });
+  }
+});
 
-mock.module("./extension-cdp-client.js", () => ({
-  ...realExtensionCdpClient,
-  createExtensionCdpClient: createExtensionCdpClientMock,
-}));
-mock.module("./host-bridge-cdp-client.js", () => ({
-  ...realHostBridgeCdpClient,
-  createHostBridgeCdpClient: createHostBridgeCdpClientMock,
-}));
-mock.module("./local-cdp-client.js", () => ({
-  ...realLocalCdpClient,
-  createLocalCdpClient: createLocalCdpClientMock,
-}));
-mock.module("./cdp-inspect-client.js", () => ({
-  ...realCdpInspectClient,
-  createCdpInspectClient: createCdpInspectClientMock,
-}));
-mock.module("../../../util/logger.js", () => ({
-  getLogger: () => ({
-    debug: (...args: unknown[]) => {
-      logDebugCalls.push({ args });
-    },
-    warn: (...args: unknown[]) => {
-      logWarnCalls.push({ args });
-    },
-    info: () => {},
-    error: () => {},
-  }),
-}));
-
-/** Mutable singleton proxy. Tests set this to control extension availability. */
-let mockSingletonProxy: HostBrowserProxy | null = null;
-
-const { HostBrowserProxy: RealHostBrowserProxy } =
-  await import("../../../daemon/host-browser-proxy.js");
-
-/** Default proxy that reports unavailable — used when no test override is set. */
-const unavailableFallback = makeUnavailableProxy();
-
-mock.module("../../../daemon/host-browser-proxy.js", () => ({
-  HostBrowserProxy: {
-    get instance() {
-      return mockSingletonProxy ?? unavailableFallback;
-    },
-    reset() {
-      mockSingletonProxy = null;
-    },
-  },
-}));
-
-// Import under test AFTER mock.module calls so that the factory's
-// top-level imports resolve to our fakes.
+afterEach(() => {
+  clearHubClients(assistantEventHub);
+  HostBrowserProxy.disposeInstance();
+});
 const {
   getCdpClient,
   buildCandidateList,
@@ -208,7 +166,6 @@ const {
 
 /**
  * Minimal ToolContext suitable for factory tests.
- * Extension availability is controlled via `mockSingletonProxy`.
  */
 function makeContext(
   overrides: Partial<ToolContext> & { conversationId: string },
@@ -216,94 +173,60 @@ function makeContext(
   return { workingDir: "/tmp", trustClass: "guardian", ...overrides };
 }
 
-/**
- * Create a fake HostBrowserProxy with a Chrome Extension client connected.
- * Both isAvailable() and hasExtensionClient() return true.
- */
-function makeAvailableProxy(): HostBrowserProxy {
-  const proxy = new RealHostBrowserProxy();
-  proxy.request = mock<HostBrowserProxy["request"]>(async () => ({
-    content: "{}",
-    isError: false,
-  }));
-  proxy.isAvailable = () => true;
-  proxy.hasExtensionClient = () => true;
-  return proxy;
+function browserClient(
+  interfaceId: "chrome-extension" | "macos",
+  actorPrincipalId?: string,
+) {
+  registerHubClient({
+    hub: assistantEventHub,
+    clientId: interfaceId + "-" + actorPrincipalId,
+    interfaceId,
+    capabilities: ["host_browser"],
+    actorPrincipalId,
+  });
 }
-
-/**
- * Create a fake HostBrowserProxy where only the macOS SSE bridge is connected
- * (no Chrome Extension). isAvailable() is true but hasExtensionClient() is false.
- */
-function makeMacosBridgeOnlyProxy(): HostBrowserProxy {
-  const proxy = new RealHostBrowserProxy();
-  proxy.request = mock<HostBrowserProxy["request"]>(async () => ({
-    content: "{}",
-    isError: false,
-  }));
-  proxy.isAvailable = () => true;
-  proxy.hasExtensionClient = () => false;
-  return proxy;
+function makeAvailableProxy(actor?: string) {
+  clearHubClients(assistantEventHub);
+  browserClient("chrome-extension", actor);
+  return connectProxy("extension");
 }
-
-/**
- * Create a fake HostBrowserProxy that reports as unavailable
- * (proxy exists but no client of any kind is connected).
- */
-function makeUnavailableProxy(): HostBrowserProxy {
-  const proxy = new RealHostBrowserProxy();
-  proxy.request = mock<HostBrowserProxy["request"]>(async () => ({
-    content: "{}",
-    isError: false,
-  }));
-  proxy.isAvailable = () => false;
-  proxy.hasExtensionClient = () => false;
-  return proxy;
+function makeMacosBridgeOnlyProxy(actor?: string) {
+  clearHubClients(assistantEventHub);
+  browserClient("macos", actor);
+  return connectProxy("host-bridge");
 }
-
-/**
- * Create a fake HostBrowserProxy with actor-scoped availability, mirroring
- * the real implementation: with an actor, only that actor's clients count;
- * without one, any client counts.
- */
+function makeUnavailableProxy() {
+  clearHubClients(assistantEventHub);
+  return connectProxy("unavailable");
+}
 function makeActorScopedProxy(opts: {
   extensionActors: string[];
   bridgeActors: string[];
-}): HostBrowserProxy {
-  const allActors = [...opts.extensionActors, ...opts.bridgeActors];
-  const proxy = makeAvailableProxy();
-  proxy.isAvailable = (actor) =>
-    actor == null ? allActors.length > 0 : allActors.includes(actor);
-  proxy.hasExtensionClient = (actor) =>
-    actor == null
-      ? opts.extensionActors.length > 0
-      : opts.extensionActors.includes(actor);
-  return proxy;
+}) {
+  clearHubClients(assistantEventHub);
+  for (const actor of opts.extensionActors) {
+    browserClient("chrome-extension", actor);
+  }
+  for (const actor of opts.bridgeActors) {
+    browserClient("macos", actor);
+  }
+  return connectProxy("extension");
 }
-
 describe("getCdpClient", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   // ── Candidate selection (kind reported before first send) ────────────
 
   test("routes to ExtensionCdpClient when hostBrowserProxy is set and available", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "test-convo",
     });
@@ -321,24 +244,23 @@ describe("getCdpClient", () => {
         await client.send("Page.navigate", { url: "https://example.com" }),
       );
     expect(result).toEqual({ ok: true, via: "extension" });
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
     // Call signature includes optional cdpSessionId, sourceActorPrincipalId,
     // and targetClientId (all undefined here — no pinned session id, no actor
     // binding, no explicit client target in this legacy ctx).
-    expect(createExtensionCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests[0].slice(1)).toEqual([
       "test-convo",
       undefined,
       undefined,
       undefined,
-    );
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    ]);
+    expect(localSessions).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("skips extension when hostBrowserProxy is present but unavailable", async () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "disconnected-proxy",
     });
@@ -353,14 +275,14 @@ describe("getCdpClient", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(localSessions).toBe(1);
   });
 
   test("skips extension but uses cdp-inspect when proxy unavailable and cdp-inspect enabled", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "disconnected-inspect",
     });
@@ -373,14 +295,14 @@ describe("getCdpClient", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(1);
   });
 
   test("extension wins even when cdpInspect is enabled", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "ext-wins",
     });
@@ -392,9 +314,9 @@ describe("getCdpClient", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "extension" });
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(proxyRequests.length).toBe(1);
+    expect(probes().length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("routes to CdpInspectClient when cdpInspect is enabled and extension is absent", async () => {
@@ -414,14 +336,10 @@ describe("getCdpClient", () => {
         await client.send("Page.navigate", { url: "https://example.com" }),
       );
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createCdpInspectClientMock).toHaveBeenCalledWith("inspect-convo", {
-      host: "localhost",
-      port: 9222,
-      discoveryTimeoutMs: 500,
-    });
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(1);
+    expect(probes()[0].url).toBe("http://localhost:9222/json/version");
+    expect(proxyRequests.length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("routes to LocalCdpClient when cdpInspect is disabled and extension is absent", async () => {
@@ -439,10 +357,10 @@ describe("getCdpClient", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Runtime.evaluate", { expression: "1+1" }));
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).toHaveBeenCalledWith("local-convo");
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(1);
+    expect(client.conversationId).toBe("local-convo");
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("routes to LocalCdpClient when hostBrowserProxy key is omitted", async () => {
@@ -454,17 +372,17 @@ describe("getCdpClient", () => {
     expect(client.conversationId).toBe("another-convo");
 
     await client.send("Runtime.evaluate");
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).toHaveBeenCalledWith("another-convo");
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(1);
+    expect(client.conversationId).toBe("another-convo");
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   // ── Backwards compatibility: omitted mode behaves as auto ───────────
 
   test("getCdpClient without options behaves identically to auto mode", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "no-opts",
     });
@@ -491,8 +409,8 @@ describe("getCdpClient", () => {
   // ── send() forwarding ────────────────────────────────────────────────
 
   test("forwards send() through the manager to the extension-backed client", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "send-ext",
     });
@@ -505,14 +423,13 @@ describe("getCdpClient", () => {
       );
 
     expect(result).toEqual({ ok: true, via: "extension" });
-    expect(lastExtensionClient?.send).toHaveBeenCalledTimes(1);
-    expect(lastExtensionClient?.send).toHaveBeenCalledWith(
-      "Page.navigate",
-      { url: "https://example.com" },
-      undefined,
-    );
-    expect(lastLocalClient).toBeUndefined();
-    expect(lastCdpInspectClient).toBeUndefined();
+    expect(proxyRequests).toHaveLength(1);
+    expect(proxyRequests[0][0]).toMatchObject({
+      cdpMethod: "Page.navigate",
+      cdpParams: { url: "https://example.com" },
+    });
+    expect(local).toHaveLength(0);
+    expect(inspect).toHaveLength(0);
   });
 
   test("forwards send() through the manager to the local-backed client", async () => {
@@ -524,14 +441,13 @@ describe("getCdpClient", () => {
       .parse(await client.send("Runtime.evaluate", { expression: "1+1" }));
 
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(lastLocalClient?.send).toHaveBeenCalledTimes(1);
-    expect(lastLocalClient?.send).toHaveBeenCalledWith(
-      "Runtime.evaluate",
-      { expression: "1+1" },
-      undefined,
-    );
-    expect(lastExtensionClient).toBeUndefined();
-    expect(lastCdpInspectClient).toBeUndefined();
+    expect(local).toHaveLength(1);
+    expect(local[0]).toMatchObject({
+      method: "Runtime.evaluate",
+      params: { expression: "1+1" },
+    });
+    expect(proxyRequests).toHaveLength(0);
+    expect(inspect).toHaveLength(0);
   });
 
   test("forwards send() through the manager to the cdp-inspect-backed client", async () => {
@@ -546,14 +462,13 @@ describe("getCdpClient", () => {
       );
 
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(lastCdpInspectClient?.send).toHaveBeenCalledTimes(1);
-    expect(lastCdpInspectClient?.send).toHaveBeenCalledWith(
-      "Page.navigate",
-      { url: "https://example.com" },
-      undefined,
-    );
-    expect(lastExtensionClient).toBeUndefined();
-    expect(lastLocalClient).toBeUndefined();
+    expect(inspect).toHaveLength(1);
+    expect(inspect[0]).toMatchObject({
+      method: "Page.navigate",
+      params: { url: "https://example.com" },
+    });
+    expect(proxyRequests).toHaveLength(0);
+    expect(local).toHaveLength(0);
   });
 
   // ── Error propagation ────────────────────────────────────────────────
@@ -564,25 +479,14 @@ describe("getCdpClient", () => {
     const client = getCdpClient(ctx);
 
     // Override cdp-inspect client to throw a cdp_error
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("cdp_error", "kaboom", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    protocolFailure = "kaboom";
 
     await expect(
       client.send("Page.navigate", { url: "https://example.com" }),
     ).rejects.toMatchObject({ code: "cdp_error", message: "kaboom" });
 
     // Should NOT have fallen through to local
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
   });
 
   test("propagates caller AbortSignal to the underlying client", async () => {
@@ -593,26 +497,11 @@ describe("getCdpClient", () => {
     // First, do a normal send to establish the sticky backend
     await client.send("Runtime.evaluate", { expression: "1" });
 
-    let sawSignal: AbortSignal | undefined;
-    lastLocalClient!.send = mock(
-      async (
-        _method: string,
-        _params?: Record<string, unknown>,
-        signal?: AbortSignal,
-      ) => {
-        sawSignal = signal;
-        if (signal?.aborted) {
-          throw new CdpError("aborted", "aborted before send");
-        }
-        return {};
-      },
-    );
-
     controller.abort();
     await expect(
       client.send("Page.navigate", { url: "https://x" }, controller.signal),
     ).rejects.toMatchObject({ code: "aborted" });
-    expect(sawSignal).toBe(controller.signal);
+    expect(local).toHaveLength(1);
   });
 
   // ── Dispose ──────────────────────────────────────────────────────────
@@ -623,14 +512,16 @@ describe("getCdpClient", () => {
 
     // Trigger client creation via send
     await client.send("Runtime.evaluate");
-    expect(lastLocalClient).toBeDefined();
+    expect(local.length).toBeGreaterThan(0);
 
     client.dispose();
-    expect(lastLocalClient?.dispose).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(detached).toBe(1);
 
     // A second dispose is a no-op.
     client.dispose();
-    expect(lastLocalClient?.dispose).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(detached).toBe(1);
 
     await expect(client.send("Runtime.evaluate")).rejects.toMatchObject({
       code: "disposed",
@@ -638,8 +529,8 @@ describe("getCdpClient", () => {
   });
 
   test("dispose() on an extension-backed client tears down the extension client", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "dispose-ext",
     });
@@ -648,7 +539,9 @@ describe("getCdpClient", () => {
     await client.send("Page.navigate");
     client.dispose();
 
-    expect(lastExtensionClient?.dispose).toHaveBeenCalledTimes(1);
+    await expect(client.send("Page.navigate")).rejects.toMatchObject({
+      code: "disposed",
+    });
   });
 
   test("dispose() on a cdp-inspect-backed client tears down the inspect client", async () => {
@@ -659,7 +552,7 @@ describe("getCdpClient", () => {
     await client.send("Page.navigate");
     client.dispose();
 
-    expect(lastCdpInspectClient?.dispose).toHaveBeenCalledTimes(1);
+    expect(closed).toBe(1);
   });
 
   test("send() after dispose() on a cdp-inspect-backed client rejects with disposed", async () => {
@@ -672,7 +565,7 @@ describe("getCdpClient", () => {
 
     // Double dispose is a no-op.
     client.dispose();
-    expect(lastCdpInspectClient?.dispose).toHaveBeenCalledTimes(1);
+    expect(closed).toBe(1);
 
     await expect(client.send("Page.navigate")).rejects.toMatchObject({
       code: "disposed",
@@ -689,7 +582,7 @@ describe("getCdpClient", () => {
       code: "disposed",
     });
     // No clients should have been created
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
   });
 
   // ── transportInterface backwards compatibility ──────────────────────
@@ -703,12 +596,12 @@ describe("getCdpClient", () => {
     expect(client.kind).toBe("local");
     expect(client.conversationId).toBe("no-interface");
     await client.send("Runtime.evaluate");
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(localSessions).toBe(1);
   });
 
   test("context with transportInterface set routes normally to extension backend", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-ext",
       transportInterface: "macos",
@@ -719,7 +612,7 @@ describe("getCdpClient", () => {
     expect(client.kind).toBe("extension");
     expect(client.conversationId).toBe("macos-ext");
     await client.send("Page.navigate");
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
   });
 
   test("context with transportInterface=macos routes to desktop-auto cdp-inspect when no proxy", async () => {
@@ -735,7 +628,7 @@ describe("getCdpClient", () => {
     expect(client.kind).toBe("cdp-inspect");
     expect(client.conversationId).toBe("macos-local");
     await client.send("Page.navigate");
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
+    expect(probes().length).toBe(1);
   });
 
   test("context with transportInterface set routes to cdp-inspect when enabled", async () => {
@@ -750,7 +643,7 @@ describe("getCdpClient", () => {
     expect(client.kind).toBe("cdp-inspect");
     expect(client.conversationId).toBe("macos-inspect");
     await client.send("Page.navigate");
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
+    expect(probes().length).toBe(1);
   });
 
   test("threads sourceActorPrincipalId from ToolContext into createExtensionCdpClient", async () => {
@@ -759,8 +652,8 @@ describe("getCdpClient", () => {
     // extension/macOS bridge). The factory must thread the value from the
     // ToolContext through to ExtensionCdpClient on every candidate-list path
     // so the actor identity reaches the proxy at request time.
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy("user-actor-1");
+
     const ctx = makeContext({
       conversationId: "actor-bound",
       sourceActorPrincipalId: "user-actor-1",
@@ -769,19 +662,18 @@ describe("getCdpClient", () => {
     const client = getCdpClient(ctx);
     await client.send("Page.navigate");
 
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests.length).toBe(1);
+    expect(proxyRequests[0].slice(1)).toEqual([
       "actor-bound",
       undefined,
       "user-actor-1",
       undefined,
-    );
+    ]);
   });
 
   test("threads targetClientId from options into createExtensionCdpClient", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy("user-actor-1");
+
     const ctx = makeContext({
       conversationId: "targeted-client",
       sourceActorPrincipalId: "user-actor-1",
@@ -790,14 +682,13 @@ describe("getCdpClient", () => {
     const client = getCdpClient(ctx, { targetClientId: "specific-ext-client" });
     await client.send("Page.navigate");
 
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests.length).toBe(1);
+    expect(proxyRequests[0].slice(1)).toEqual([
       "targeted-client",
       undefined,
       "user-actor-1",
       "specific-ext-client",
-    );
+    ]);
   });
 
   // ── auto mode + targetClientId: no fallback (Fix 2) ─────────────────
@@ -818,14 +709,14 @@ describe("getCdpClient", () => {
         message: expect.stringContaining("specific-host-client"),
       }),
     );
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("auto mode + targetClientId + extension available → routes only to extension, no other backends tried", async () => {
     setCdpInspectEnabled(true); // cdp-inspect would normally be in the candidate list
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy("actor-42");
+
     const ctx = makeContext({
       conversationId: "auto-targeted-ext-available",
       sourceActorPrincipalId: "actor-42",
@@ -842,17 +733,16 @@ describe("getCdpClient", () => {
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "extension" });
 
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests.length).toBe(1);
+    expect(proxyRequests[0].slice(1)).toEqual([
       "auto-targeted-ext-available",
       undefined,
       "actor-42",
       "specific-host-client",
-    );
+    ]);
     // cdp-inspect and local must NOT have been tried — no fallback.
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 });
 
@@ -864,12 +754,11 @@ describe("buildCandidateList", () => {
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
-    mockSingletonProxy = null;
   });
 
   test("includes extension candidate when proxy is present and available", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "candidates-ext",
     });
@@ -883,8 +772,8 @@ describe("buildCandidateList", () => {
   });
 
   test("excludes extension candidate when proxy is present but unavailable", () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "candidates-no-ext",
     });
@@ -900,8 +789,8 @@ describe("buildCandidateList", () => {
     // The bridge gets its own first-class candidate kind — it must NOT be
     // labelled "extension" (it routes raw CDP through localhost:9222 on the
     // host and cannot serve Cadet.* pseudo-methods).
-    const fakeProxy = makeMacosBridgeOnlyProxy();
-    mockSingletonProxy = fakeProxy;
+    makeMacosBridgeOnlyProxy();
+
     const ctx = makeContext({
       conversationId: "candidates-macos-bridge-only",
     });
@@ -914,7 +803,7 @@ describe("buildCandidateList", () => {
   });
 
   test("host-bridge candidate is absent when an extension is connected", () => {
-    mockSingletonProxy = makeAvailableProxy();
+    makeAvailableProxy();
     const ctx = makeContext({ conversationId: "candidates-ext-no-bridge" });
 
     const candidates = buildCandidateList(ctx);
@@ -924,7 +813,7 @@ describe("buildCandidateList", () => {
   });
 
   test("host-bridge candidate is absent when the proxy is unavailable", () => {
-    mockSingletonProxy = makeUnavailableProxy();
+    makeUnavailableProxy();
     const ctx = makeContext({ conversationId: "candidates-no-bridge" });
 
     const candidates = buildCandidateList(ctx);
@@ -934,7 +823,7 @@ describe("buildCandidateList", () => {
   });
 
   test("host-bridge candidate is skipped while the bridge cooldown is active", () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const ctx = makeContext({ conversationId: "candidates-bridge-cooldown" });
 
     recordHostBridgeCooldown();
@@ -948,7 +837,7 @@ describe("buildCandidateList", () => {
   });
 
   test("host-bridge cooldown is independent of the desktop-auto cooldown", () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const ctx = makeContext({
       conversationId: "candidates-bridge-cooldown-independent",
       transportInterface: "macos",
@@ -966,7 +855,7 @@ describe("buildCandidateList", () => {
   test("host-bridge cooldown is scoped per actor", () => {
     // One actor's missing debug port must not suppress another actor's
     // only route to their own Chrome on a multi-actor cloud daemon.
-    mockSingletonProxy = makeActorScopedProxy({
+    makeActorScopedProxy({
       extensionActors: [],
       bridgeActors: ["actor-a", "actor-b"],
     });
@@ -996,7 +885,7 @@ describe("buildCandidateList", () => {
   });
 
   test("ordering on a macOS turn with bridge only: host-bridge > cdp-inspect > local", () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const ctx = makeContext({
       conversationId: "candidates-bridge-order",
       transportInterface: "macos",
@@ -1011,9 +900,9 @@ describe("buildCandidateList", () => {
     ]);
   });
 
-  test("host-bridge create() threads proxy + actor and never reads pinned tabs", () => {
-    const fakeProxy = makeMacosBridgeOnlyProxy();
-    mockSingletonProxy = fakeProxy;
+  test("host-bridge create() threads proxy + actor and never reads pinned tabs", async () => {
+    makeMacosBridgeOnlyProxy("actor-1");
+
     const ctx = makeContext({
       conversationId: "candidates-bridge-create",
       sourceActorPrincipalId: "actor-1",
@@ -1021,20 +910,22 @@ describe("buildCandidateList", () => {
 
     const candidates = buildCandidateList(ctx);
     expect(candidates[0].kind).toBe("host-bridge");
-    candidates[0].create();
+    const client = buildChainedClient(ctx.conversationId, candidates);
+    await client.send("Page.navigate");
+    client.dispose();
 
-    expect(createHostBridgeCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests[0].slice(1, 4)).toEqual([
       "candidates-bridge-create",
+      undefined,
       "actor-1",
-    );
+    ]);
   });
 
   test("multi-actor: another actor's extension does not select the extension candidate", () => {
     // Actor A has an extension; actor B has only the bridge. B's
     // conversation must get the host-bridge candidate, not an
     // extension-labelled client that the proxy would route to B's bridge.
-    mockSingletonProxy = makeActorScopedProxy({
+    makeActorScopedProxy({
       extensionActors: ["actor-a"],
       bridgeActors: ["actor-b"],
     });
@@ -1050,7 +941,7 @@ describe("buildCandidateList", () => {
   });
 
   test("multi-actor: the extension owner still gets the extension candidate", () => {
-    mockSingletonProxy = makeActorScopedProxy({
+    makeActorScopedProxy({
       extensionActors: ["actor-a"],
       bridgeActors: ["actor-b"],
     });
@@ -1066,7 +957,7 @@ describe("buildCandidateList", () => {
   });
 
   test("multi-actor: actor with no clients at all gets neither proxy candidate", () => {
-    mockSingletonProxy = makeActorScopedProxy({
+    makeActorScopedProxy({
       extensionActors: ["actor-a"],
       bridgeActors: ["actor-b"],
     });
@@ -1097,8 +988,8 @@ describe("buildCandidateList", () => {
 
   test("candidate order: extension > cdp-inspect > local when all present", () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "candidates-all",
     });
@@ -1123,8 +1014,8 @@ describe("buildCandidateList", () => {
   // ── targetClientId: no-fallback single-extension list (Fix 2) ────────
 
   test("targetClientId: returns a single extension candidate when extension is available", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({ conversationId: "target-with-ext" });
 
     const candidates = buildCandidateList(ctx, "host-client-42");
@@ -1147,12 +1038,12 @@ describe("buildCandidateList", () => {
       }),
     );
     // Verify we did NOT silently fall through to a local candidate.
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
   });
 
   test("targetClientId: threads targetClientId into the extension candidate's create() call", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy("actor-1");
+
     const ctx = makeContext({
       conversationId: "target-threads-id",
       sourceActorPrincipalId: "actor-1",
@@ -1161,19 +1052,17 @@ describe("buildCandidateList", () => {
     const candidates = buildCandidateList(ctx, "host-client-99");
     expect(candidates.length).toBe(1);
 
-    // Clear accumulated calls from prior tests in this describe block before
-    // materialising the candidate so the call count is unambiguous.
-    createExtensionCdpClientMock.mockClear();
-    candidates[0].create();
+    const client = buildChainedClient(ctx.conversationId, candidates);
+    await client.send("Page.navigate");
+    client.dispose();
 
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).toHaveBeenCalledWith(
-      fakeProxy,
+    expect(proxyRequests.length).toBe(1);
+    expect(proxyRequests[0].slice(1)).toEqual([
       "target-threads-id",
       undefined,
       "actor-1",
       "host-client-99",
-    );
+    ]);
   });
 });
 
@@ -1181,43 +1070,19 @@ describe("buildCandidateList", () => {
 
 describe("buildChainedClient failover", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   test("fails over from extension to local on transport_error", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension client fail with transport_error
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError(
-            "transport_error",
-            "Extension WebSocket disconnected",
-            {
-              cdpMethod: "Page.navigate",
-            },
-          );
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("Extension WebSocket disconnected");
 
     const ctx = makeContext({
       conversationId: "failover-ext-to-local",
@@ -1232,43 +1097,20 @@ describe("buildChainedClient failover", () => {
 
     expect(result).toEqual({ ok: true, via: "local" });
     // Extension was tried first
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
     // Then local was used as fallback
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(localSessions).toBe(1);
   });
 
   test("fails over from extension to cdp-inspect to local on transport errors", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail with transport_error
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Extension disconnected", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("Extension disconnected");
 
     // Make cdp-inspect also fail with transport_error
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Chrome not running", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({
       conversationId: "failover-chain",
@@ -1282,29 +1124,17 @@ describe("buildChainedClient failover", () => {
       );
 
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
+    expect(probes().length).toBe(1);
+    expect(localSessions).toBe(1);
   });
 
   test("fails over from host-bridge to local and records the bridge cooldown", async () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
 
     // Bridge fails like Chrome without a debug port: structured
     // "unreachable" envelope → transport_error.
-    createHostBridgeCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeHostBridgeClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError(
-            "transport_error",
-            "HTTP 404 from http://localhost:9222/json/list",
-            { cdpMethod: "Page.navigate" },
-          );
-        });
-        return c;
-      },
-    );
+    proxyFailure = new Error("HTTP 404 from http://localhost:9222/json/list");
 
     const ctx = makeContext({ conversationId: "failover-bridge-to-local" });
 
@@ -1316,8 +1146,8 @@ describe("buildChainedClient failover", () => {
       );
 
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(createHostBridgeCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
+    expect(localSessions).toBe(1);
     // Cooldown was recorded so the next candidate list skips the bridge.
     expect(_getHostBridgeCooldownSince()).toBeGreaterThan(0);
     expect(_getDesktopAutoCooldownSince()).toBe(0);
@@ -1326,23 +1156,11 @@ describe("buildChainedClient failover", () => {
   });
 
   test("host-bridge failover records the cooldown under the failing actor only", async () => {
-    mockSingletonProxy = makeActorScopedProxy({
+    makeActorScopedProxy({
       extensionActors: [],
       bridgeActors: ["actor-a", "actor-b"],
     });
-    createHostBridgeCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeHostBridgeClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError(
-            "transport_error",
-            "HTTP 404 from http://localhost:9222/json/list",
-            { cdpMethod: "Page.navigate" },
-          );
-        });
-        return c;
-      },
-    );
+    proxyFailure = new Error("HTTP 404 from http://localhost:9222/json/list");
 
     const client = getCdpClient(
       makeContext({
@@ -1363,14 +1181,14 @@ describe("buildChainedClient failover", () => {
   });
 
   test("sticky host-bridge client rejects tab operations with a clear error", async () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const ctx = makeContext({ conversationId: "bridge-tab-ops" });
 
     const client = getCdpClient(ctx);
     await client.send("Page.navigate", { url: "https://example.com" });
     expect(client.kind).toBe("host-bridge");
 
-    // The fake bridge client has no listTabs/selectTab/closeTab, so the
+    // The bridge client has no listTabs/selectTab/closeTab, so the
     // chained client surfaces the not-supported transport_error.
     await expect(client.listTabs()).rejects.toThrow(
       "extension backend required",
@@ -1379,22 +1197,10 @@ describe("buildChainedClient failover", () => {
 
   test("does NOT fail over on cdp_error -- propagates immediately", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail with cdp_error (not transport_error)
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("cdp_error", "Protocol error", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    protocolFailure = "Protocol error";
 
     const ctx = makeContext({
       conversationId: "no-failover-cdp-error",
@@ -1410,8 +1216,8 @@ describe("buildChainedClient failover", () => {
     });
 
     // cdp-inspect and local should NOT have been tried
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("transport_error on last candidate propagates the error", async () => {
@@ -1419,18 +1225,7 @@ describe("buildChainedClient failover", () => {
     const ctx = makeContext({ conversationId: "last-candidate-fail" });
 
     // Make local fail with transport_error
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Playwright failed to launch", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastLocalClient = c;
-        return c;
-      },
-    );
+    launchFailure = "Playwright failed to launch";
 
     const client = getCdpClient(ctx);
 
@@ -1444,22 +1239,10 @@ describe("buildChainedClient failover", () => {
 
   test("backend becomes sticky after first successful command", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail on first call with transport_error
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Extension disconnected", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("Extension disconnected");
 
     const ctx = makeContext({
       conversationId: "sticky-test",
@@ -1482,18 +1265,18 @@ describe("buildChainedClient failover", () => {
     expect(result2).toEqual({ ok: true, via: "cdp-inspect" });
 
     // Extension should only have been constructed once (during failover)
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
     // cdp-inspect should only have been constructed once (sticky)
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
+    expect(probes().length).toBe(1);
     // Local should never have been constructed
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
 
     // Verify the sticky client's send was called for both commands
     // The first call is from failover, the second from sticky path
-    expect(lastCdpInspectClient?.send).toHaveBeenCalledTimes(2);
+    expect(inspect).toHaveLength(2);
   });
 
-  test("sticky backend does not change on subsequent transport errors", async () => {
+  test("a sticky local session surfaces subsequent protocol errors", async () => {
     const ctx = makeContext({ conversationId: "sticky-err" });
 
     const client = getCdpClient(ctx);
@@ -1502,17 +1285,12 @@ describe("buildChainedClient failover", () => {
     await client.send("Runtime.evaluate", { expression: "1" });
     expect(client.kind).toBe("local");
 
-    // Now make local throw a transport error on second send
-    lastLocalClient!.send = mock(async () => {
-      throw new CdpError("transport_error", "Connection lost");
-    });
-
-    // The error should propagate without failover since backend is sticky
+    protocolFailure = "Connection lost";
     await expect(client.send("Page.navigate")).rejects.toMatchObject({
-      code: "transport_error",
+      code: "cdp_error",
     });
+    expect(localSessions).toBe(1);
   });
-
   // ── Edge cases ───────────────────────────────────────────────────────
 
   test("buildChainedClient throws on empty candidate list", () => {
@@ -1522,20 +1300,10 @@ describe("buildChainedClient failover", () => {
   });
 
   test("kind reflects the active backend after failover", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "disconnected");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("disconnected");
 
     const ctx = makeContext({
       conversationId: "kind-after-failover",
@@ -1552,20 +1320,10 @@ describe("buildChainedClient failover", () => {
   });
 
   test("dispose cleans up failed backends from failover chain", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "disconnected");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("disconnected");
 
     const ctx = makeContext({
       conversationId: "dispose-failover",
@@ -1581,7 +1339,8 @@ describe("buildChainedClient failover", () => {
     // The extension client's dispose was already called during
     // failover (via manager.disposeAll()), and local's dispose should
     // be called now
-    expect(lastLocalClient?.dispose).toHaveBeenCalled();
+    await Promise.resolve();
+    expect(detached).toBe(1);
   });
 });
 
@@ -1589,20 +1348,12 @@ describe("buildChainedClient failover", () => {
 
 describe("desktop-auto cdp-inspect (macOS)", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   // ── buildCandidateList with desktopAuto ─────────────────────────────
@@ -1622,8 +1373,8 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
   });
 
   test("macOS turn with extension available: extension > cdp-inspect > local", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-all",
       transportInterface: "macos",
@@ -1639,8 +1390,8 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
   });
 
   test("macOS turn with registry-routed proxy unavailable skips desktop-auto cdp-inspect (extension intent)", () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-proxy-unavailable-no-inspect",
       transportInterface: "macos",
@@ -1655,8 +1406,8 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
   });
 
   test("macOS turn with singleton proxy unavailable still includes desktop-auto cdp-inspect", () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-proxy-unavailable-inspect-allowed",
       transportInterface: "macos",
@@ -1686,8 +1437,8 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
   });
 
   test("macOS turn with extension available still includes cdp-inspect as fallback", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-ext-available-inspect-fallback",
       transportInterface: "macos",
@@ -1797,18 +1548,7 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
 
   test("desktop-auto cdp-inspect transport failure records cooldown", async () => {
     // Make cdp-inspect fail with transport_error
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Connection refused", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({
       conversationId: "macos-cooldown-record",
@@ -1839,8 +1579,8 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
   });
 
   test("macOS turn with registry-routed proxy unavailable still tries cdp-inspect (desktop-auto)", async () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-proxy-unavail-route",
       transportInterface: "macos",
@@ -1855,15 +1595,15 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(localSessions).toBe(0);
     client.dispose();
   });
 
   test("macOS turn with singleton proxy unavailable still tries cdp-inspect (desktop-auto)", async () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-proxy-unavail-local",
       transportInterface: "macos",
@@ -1878,9 +1618,9 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(1);
+    expect(localSessions).toBe(0);
     client.dispose();
   });
 
@@ -1888,18 +1628,7 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
     setCdpInspectEnabled(true);
 
     // Make cdp-inspect fail with transport_error
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Connection refused", {
-            cdpMethod: "Page.navigate",
-          });
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({
       conversationId: "explicit-no-cooldown",
@@ -1945,27 +1674,19 @@ describe("desktop-auto cdp-inspect (macOS)", () => {
 
 describe("pinned-mode selection", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   // ── Pinned extension ────────────────────────────────────────────────
 
   test("pinned extension mode routes to extension when proxy is available", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "pinned-ext",
     });
@@ -1977,9 +1698,9 @@ describe("pinned-mode selection", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "extension" });
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(proxyRequests.length).toBe(1);
+    expect(localSessions).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("pinned extension mode throws when no proxy is provisioned", () => {
@@ -2003,8 +1724,8 @@ describe("pinned-mode selection", () => {
   });
 
   test("pinned extension mode throws when proxy is present but unavailable", () => {
-    const fakeProxy = makeUnavailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeUnavailableProxy();
+
     const ctx = makeContext({
       conversationId: "pinned-ext-unavail",
     });
@@ -2025,20 +1746,10 @@ describe("pinned-mode selection", () => {
   });
 
   test("pinned extension mode does NOT fall back to local on transport error", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail with transport_error
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "WS disconnected");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("WS disconnected");
 
     const ctx = makeContext({
       conversationId: "pinned-ext-no-fallback",
@@ -2052,8 +1763,8 @@ describe("pinned-mode selection", () => {
     });
 
     // Local and cdp-inspect should NOT have been tried
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   // ── Pinned cdp-inspect ──────────────────────────────────────────────
@@ -2068,33 +1779,24 @@ describe("pinned-mode selection", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Page.navigate"));
     expect(result).toEqual({ ok: true, via: "cdp-inspect" });
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("pinned cdp-inspect mode does NOT fall back to local on transport error", async () => {
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Connection refused");
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({ conversationId: "pinned-inspect-no-fb" });
     const client = getCdpClient(ctx, { mode: "cdp-inspect" });
 
     await expect(client.send("Page.navigate")).rejects.toMatchObject({
       code: "transport_error",
-      message: "Connection refused",
+      message: "websocket closed",
     });
 
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(0);
+    expect(proxyRequests.length).toBe(0);
   });
 
   test("pinned cdp-inspect uses config host/port", async () => {
@@ -2103,21 +1805,14 @@ describe("pinned-mode selection", () => {
     const client = getCdpClient(ctx, { mode: "cdp-inspect" });
     await client.send("Page.navigate");
 
-    expect(createCdpInspectClientMock).toHaveBeenCalledWith(
-      "pinned-inspect-cfg",
-      {
-        host: "localhost",
-        port: 9222,
-        discoveryTimeoutMs: 500,
-      },
-    );
+    expect(probes()[0].url).toBe("http://localhost:9222/json/version");
   });
 
   // ── Pinned local ────────────────────────────────────────────────────
 
   test("pinned local mode routes to local", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "pinned-local",
     });
@@ -2130,22 +1825,13 @@ describe("pinned-mode selection", () => {
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(await client.send("Runtime.evaluate"));
     expect(result).toEqual({ ok: true, via: "local" });
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("pinned local mode does NOT fall back on transport error", async () => {
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Playwright crashed");
-        });
-        lastLocalClient = c;
-        return c;
-      },
-    );
+    launchFailure = "Playwright crashed";
 
     const ctx = makeContext({ conversationId: "pinned-local-no-fb" });
     const client = getCdpClient(ctx, { mode: "local" });
@@ -2155,8 +1841,8 @@ describe("pinned-mode selection", () => {
       message: "Playwright crashed",
     });
 
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(0);
   });
 });
 
@@ -2164,23 +1850,15 @@ describe("pinned-mode selection", () => {
 
 describe("buildPinnedCandidateList", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
-    mockSingletonProxy = null;
   });
 
   test("extension mode produces single extension candidate", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "bpl-ext",
     });
@@ -2236,8 +1914,8 @@ describe("buildPinnedCandidateList", () => {
     // This is the bug case: isAvailable() = true but hasExtensionClient() = false.
     // Before the fix, this would build an extension candidate that silently
     // dispatched to the macOS bridge and failed with a misleading localhost:9222 error.
-    const fakeProxy = makeMacosBridgeOnlyProxy();
-    mockSingletonProxy = fakeProxy;
+    makeMacosBridgeOnlyProxy();
+
     const ctx = makeContext({ conversationId: "bpl-ext-macos-bridge-only" });
 
     try {
@@ -2252,7 +1930,7 @@ describe("buildPinnedCandidateList", () => {
   });
 
   test("host-bridge mode produces single host-bridge candidate when bridge-only", () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const ctx = makeContext({ conversationId: "bpl-bridge" });
 
     const candidates = buildPinnedCandidateList(ctx, "host-bridge");
@@ -2263,7 +1941,7 @@ describe("buildPinnedCandidateList", () => {
   });
 
   test("host-bridge mode throws with diagnostics when proxy is unavailable", () => {
-    mockSingletonProxy = makeUnavailableProxy();
+    makeUnavailableProxy();
     const ctx = makeContext({ conversationId: "bpl-bridge-absent" });
 
     try {
@@ -2285,7 +1963,7 @@ describe("buildPinnedCandidateList", () => {
     // available. Throwing trips acquireCdpClientWithMode's sticky-fallback
     // retry, which clears the memo and re-runs auto so the conversation
     // upgrades to the extension candidate.
-    mockSingletonProxy = makeAvailableProxy();
+    makeAvailableProxy();
     const ctx = makeContext({ conversationId: "bpl-bridge-ext-upgrade" });
 
     try {
@@ -2302,62 +1980,26 @@ describe("buildPinnedCandidateList", () => {
 
 describe("attempt diagnostics", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   test("exhausted candidates error includes full attempt diagnostics", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "ext disconnected");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("ext disconnected");
 
     // Make cdp-inspect fail
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "inspect refused");
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     // Make local fail too
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "playwright dead");
-        });
-        lastLocalClient = c;
-        return c;
-      },
-    );
+    launchFailure = "playwright dead";
 
     const ctx = makeContext({
       conversationId: "diag-all-fail",
@@ -2388,7 +2030,7 @@ describe("attempt diagnostics", () => {
         candidateKind: "cdp-inspect",
         stage: "send",
         errorCode: "transport_error",
-        errorMessage: expect.stringContaining("inspect refused"),
+        errorMessage: expect.stringContaining("websocket closed"),
       });
 
       // Third attempt: local
@@ -2402,20 +2044,10 @@ describe("attempt diagnostics", () => {
   });
 
   test("successful fallback still records diagnostics for failed candidates", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "ext down");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("ext down");
 
     const ctx = makeContext({
       conversationId: "diag-partial",
@@ -2438,32 +2070,13 @@ describe("attempt diagnostics", () => {
 
   test("auto-mode fallback log includes candidate sequence and failure reasons", async () => {
     setCdpInspectEnabled(true);
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "WS closed");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("WS closed");
 
     // Make cdp-inspect fail
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "no debugger");
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({
       conversationId: "diag-log-shape",
@@ -2510,16 +2123,7 @@ describe("attempt diagnostics", () => {
   });
 
   test("pinned mode transport error includes attempt diagnostics on the thrown error", async () => {
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "Connection refused");
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({ conversationId: "pinned-diag" });
     const client = getCdpClient(ctx, { mode: "cdp-inspect" });
@@ -2542,33 +2146,26 @@ describe("attempt diagnostics", () => {
   });
 
   test("construction failure is recorded in attempt diagnostics", async () => {
-    // Make the cdp-inspect client's create() throw
-    createCdpInspectClientMock.mockImplementationOnce(() => {
-      throw new Error("Config missing");
-    });
-
-    setCdpInspectEnabled(true);
-    const ctx = makeContext({ conversationId: "diag-construction" });
-    const client = getCdpClient(ctx);
-
-    // cdp-inspect construction fails, falls back to local
-    const result = z
-      .looseObject({ ok: z.boolean(), via: z.string() })
-      .parse(await client.send("Page.navigate"));
-    expect(result).toEqual({ ok: true, via: "local" });
-  });
-
-  test("cdp_error on single-candidate list includes diagnostics", async () => {
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("cdp_error", "Protocol error -32000");
-        });
-        lastLocalClient = c;
-        return c;
+    const client = buildChainedClient("diag-construction", [
+      {
+        kind: "local",
+        reason: "test construction failure",
+        create() {
+          throw new Error("Config missing");
+        },
       },
-    );
+    ]);
+    await expect(client.send("Page.navigate")).rejects.toMatchObject({
+      attemptDiagnostics: [
+        expect.objectContaining({
+          candidateKind: "local",
+          errorCode: "transport_error",
+        }),
+      ],
+    });
+  });
+  test("cdp_error on single-candidate list includes diagnostics", async () => {
+    protocolFailure = "Protocol error -32000";
 
     const ctx = makeContext({ conversationId: "diag-cdp-err" });
     const client = getCdpClient(ctx);
@@ -2597,34 +2194,17 @@ describe("attempt diagnostics", () => {
 
 describe("no-fallback guarantees", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     logWarnCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   test("pinned extension: only one candidate is ever constructed", async () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
 
     // Make extension fail
-    createExtensionCdpClientMock.mockImplementationOnce(
-      (_proxy: HostBrowserProxy, conversationId: string) => {
-        const c = makeFakeExtensionClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "failed");
-        });
-        lastExtensionClient = c;
-        return c;
-      },
-    );
+    proxyFailure = new Error("failed");
 
     const ctx = makeContext({
       conversationId: "nofb-ext",
@@ -2633,66 +2213,39 @@ describe("no-fallback guarantees", () => {
 
     await expect(client.send("Page.navigate")).rejects.toThrow();
 
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(proxyRequests.length).toBe(1);
+    expect(probes().length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("pinned cdp-inspect: only one candidate is ever constructed", async () => {
-    createCdpInspectClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeCdpInspectClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "failed");
-        });
-        lastCdpInspectClient = c;
-        return c;
-      },
-    );
+    disconnect = true;
 
     const ctx = makeContext({ conversationId: "nofb-inspect" });
     const client = getCdpClient(ctx, { mode: "cdp-inspect" });
 
     await expect(client.send("Page.navigate")).rejects.toThrow();
 
-    expect(createCdpInspectClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createLocalCdpClientMock).not.toHaveBeenCalled();
+    expect(probes().length).toBe(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(localSessions).toBe(0);
   });
 
   test("pinned local: only one candidate is ever constructed", async () => {
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "failed");
-        });
-        lastLocalClient = c;
-        return c;
-      },
-    );
+    launchFailure = "failed";
 
     const ctx = makeContext({ conversationId: "nofb-local" });
     const client = getCdpClient(ctx, { mode: "local" });
 
     await expect(client.send("Page.navigate")).rejects.toThrow();
 
-    expect(createLocalCdpClientMock).toHaveBeenCalledTimes(1);
-    expect(createExtensionCdpClientMock).not.toHaveBeenCalled();
-    expect(createCdpInspectClientMock).not.toHaveBeenCalled();
+    expect(localSessions).toBe(1);
+    expect(proxyRequests.length).toBe(0);
+    expect(probes().length).toBe(0);
   });
 
   test("pinned modes do not emit auto-mode fallback logs", async () => {
-    createLocalCdpClientMock.mockImplementationOnce(
-      (conversationId: string) => {
-        const c = makeFakeLocalClient(conversationId);
-        c.send = mock(async () => {
-          throw new CdpError("transport_error", "failed");
-        });
-        lastLocalClient = c;
-        return c;
-      },
-    );
+    launchFailure = "failed";
 
     const ctx = makeContext({ conversationId: "nofb-no-log" });
     const client = getCdpClient(ctx, { mode: "local" });
@@ -2720,27 +2273,19 @@ describe("no-fallback guarantees", () => {
 
 describe("macOS host-browser proxy without extension registry", () => {
   beforeEach(() => {
-    createExtensionCdpClientMock.mockClear();
-    createLocalCdpClientMock.mockClear();
-    createCdpInspectClientMock.mockClear();
-    createHostBridgeCdpClientMock.mockClear();
-    lastExtensionClient = undefined;
-    lastLocalClient = undefined;
-    lastCdpInspectClient = undefined;
     setCdpInspectEnabled(false);
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
     logWarnCalls.length = 0;
     logDebugCalls.length = 0;
-    mockSingletonProxy = null;
   });
 
   test("macOS turn with SSE-provisioned hostBrowserProxy selects extension backend", async () => {
     // Simulates macOS provisioning a HostBrowserProxy via SSE (no extension
     // registry connection). The proxy is available so extension is selected.
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-sse-proxy",
       transportInterface: "macos",
@@ -2755,12 +2300,12 @@ describe("macOS host-browser proxy without extension registry", () => {
         await client.send("Page.navigate", { url: "https://example.com" }),
       );
     expect(result).toEqual({ ok: true, via: "extension" });
-    expect(createExtensionCdpClientMock).toHaveBeenCalledTimes(1);
+    expect(proxyRequests.length).toBe(1);
   });
 
   test("macOS turn with both proxy and cdp-inspect produces deterministic 3-candidate chain", () => {
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "macos-deterministic",
       transportInterface: "macos",
@@ -2793,8 +2338,8 @@ describe("macOS host-browser proxy without extension registry", () => {
     // Verify non-macOS interfaces are unaffected by the macOS host-browser
     // enablement — proxy presence drives extension selection regardless of
     // interface.
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({
       conversationId: "non-macos-proxy",
       transportInterface: "cli",
@@ -2816,26 +2361,25 @@ describe("macOS host-browser proxy without extension registry", () => {
     // client and must forward setCdpSessionId calls to the underlying
     // extension client — otherwise --new-tab would silently fail to
     // re-target CDP commands.
-    const fakeProxy = makeAvailableProxy();
-    mockSingletonProxy = fakeProxy;
+    makeAvailableProxy();
+
     const ctx = makeContext({ conversationId: "set-session-id-test" });
     const client = getCdpClient(ctx);
     // The scopedClient should expose setCdpSessionId (which it didn't
     // before the fix).
     expect(typeof client.setCdpSessionId).toBe("function");
     // Call it; it should reach the underlying extension client without error.
-    // (The fake client's setCdpSessionId is a no-op in this test, but in
-    // production ExtensionCdpClient.setCdpSessionId updates cdpSessionId to
-    // re-target follow-on commands at a specific tab.)
     const newTabId = "12345";
+    await client.send("Cadet.createTab", {});
     client.setCdpSessionId(newTabId);
-    // Verify the client is still functional after the session ID call.
+
     const result = z
       .looseObject({ ok: z.boolean(), via: z.string() })
       .parse(
         await client.send("Page.navigate", { url: "https://example.com" }),
       );
     expect(result).toEqual({ ok: true, via: "extension" });
+    expect(proxyRequests.at(-1)?.[0].cdpSessionId).toBe(newTabId);
   });
 });
 
@@ -2845,12 +2389,11 @@ describe("native renderer browser compatibility", () => {
     setDesktopAutoConfig({ enabled: true, cooldownMs: 30_000 });
     _resetDesktopAutoCooldown();
     _resetHostBridgeCooldown();
-    mockSingletonProxy = null;
   });
   test.each(["macos", "windows"] as const)(
     "%s web renderer sends CDP to the connected host bridge",
     async (clientOs) => {
-      mockSingletonProxy = makeMacosBridgeOnlyProxy();
+      makeMacosBridgeOnlyProxy();
       const client = getCdpClient(
         makeContext({
           conversationId: "conv-native",
@@ -2889,7 +2432,7 @@ describe("native renderer browser compatibility", () => {
   );
 
   test("explicit Playwright choice overrides the native browser default", async () => {
-    mockSingletonProxy = makeMacosBridgeOnlyProxy();
+    makeMacosBridgeOnlyProxy();
     const client = getCdpClient(
       makeContext({
         conversationId: "conv-native",

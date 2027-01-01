@@ -1,33 +1,19 @@
 name: PR macOS Checks
 
 on:
-  # rebrand(cadet): PR triggers disabled for the CI-minute budget.
-  # Vargas re-enables by uncommenting this block.
-  # pull_request:
-  #   types: [synchronize, opened, reopened]
-  #   paths:
-  #     - "package.json"
-  #     - "bun.lock"
-  #     - "patches/**"
-  #     - "clients/macos/**"
-  #     # The desktop CSP drift guard in packages/electron-desktop reads this file.
-  #     - "clients/web/index.html"
-  #     - "packages/electron-utils/**"
-  #     - "packages/electron-desktop/**"
-  #     # The macOS main process imports this contract's types directly, so a
-  #     # change here can break the macOS type check with no macOS file touched.
-  #     - "packages/ipc-contract/**"
-  #     - "packages/native-sidecar/**"
-  #     - "packages/local-mode/**"
-  #     - "packages/environments/**"
-  #     - "packages/avatar-catalog/**"
-  #     - "packages/avatar-manifest/**"
-  #     - ".github/workflows/pr-macos.yaml"
-  #
+  pull_request:
+    types: [synchronize, opened, reopened]
+    paths:
+      - "patches/**"
+      - "clients/macos/**"
+      - ".github/workflows/pr-macos.yaml"
   workflow_dispatch:
 concurrency:
   group: pr-macos-${{ github.event.pull_request.number }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   typecheck:
@@ -40,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -61,6 +49,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -83,6 +73,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -105,6 +97,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0

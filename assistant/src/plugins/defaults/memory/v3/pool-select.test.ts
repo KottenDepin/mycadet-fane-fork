@@ -1,4 +1,19 @@
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
+import { useMemorySecureKeys } from "../../../../__tests__/helpers/secure-keys.js";
+useMemorySecureKeys();
 import assert from "node:assert/strict";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import type {
+  Message,
+  Provider,
+  ProviderResponse,
+  SendMessageOptions,
+} from "@mycadet/plugin-api";
+import { z } from "zod";
+
+import { captureLogs } from "../../../../__tests__/helpers/capture-logs.js";
 /**
  * Tests for `pool-select.ts` — the single forced-tool selector over the
  * two-segment candidate pool (stable-prefix cards + dynamic finder tail).
@@ -29,17 +44,7 @@ import assert from "node:assert/strict";
  *
  * The provider is stubbed so no network calls fire; mirrors selector.test.ts.
  */
-import { createRequire } from "node:module";
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
-
-import type {
-  Message,
-  Provider,
-  ProviderResponse,
-  SendMessageOptions,
-} from "@mycadet/plugin-api";
-import { z } from "zod";
-
+import { useCloudIdentity } from "../../../../__tests__/helpers/cloud.js";
 import { jsonObjectSchema } from "../../../../__tests__/helpers/json-object-schema.js";
 import {
   estimatePromptTokensWithTools,
@@ -57,11 +62,10 @@ import type { MemoryRoutingTurn, Section } from "./types.js";
 // ---------------------------------------------------------------------------
 
 let providerStub: Provider | null = null;
-let selectorContextMockActive = false;
+
 let selectorMaxInputTokens = 200_000;
-const registryModule: typeof import("../../../../providers/registry.js") =
-  createRequire(import.meta.url)("../../../../providers/registry.js");
-const registryReal = { ...registryModule };
+import { initializeProviders } from "../../../../providers/registry.js";
+const cloud = useCloudIdentity();
 
 interface ProviderCall {
   messages: Message[];
@@ -70,45 +74,30 @@ interface ProviderCall {
 const providerCalls: ProviderCall[] = [];
 const warnCalls: Array<{ args: unknown[] }> = [];
 
-const realPluginApi = await import("@mycadet/plugin-api");
-mock.module("@mycadet/plugin-api", () => ({
-  ...realPluginApi,
-  getConfiguredProvider: async () => providerStub,
-  getEffectiveContextWindow: (
-    ...args: Parameters<typeof realPluginApi.getEffectiveContextWindow>
-  ) =>
-    selectorContextMockActive
-      ? {
-          provider: providerStub?.name ?? "stub",
-          model: providerStub?.defaultModel ?? "stub-model",
-          maxInputTokens: selectorMaxInputTokens,
-        }
-      : realPluginApi.getEffectiveContextWindow(...args),
-}));
-
-mock.module("../../../../providers/registry.js", () => ({
-  ...registryReal,
-  getProviderRoutingSource: (providerName: string) =>
-    providerName === "managed" ? "cloud-proxy" : "user-key",
-}));
-
-mock.module("../../../../util/logger.js", () => ({
-  getLogger: () => ({
-    info: () => {},
-    warn: (...args: unknown[]) => warnCalls.push({ args }),
-    child: () => ({
-      info: () => {},
-      warn: (...args: unknown[]) => warnCalls.push({ args }),
-    }),
-  }),
-}));
+captureLogs((level, args) => {
+  if (level !== "warn") {
+    return;
+  }
+  warnCalls.push({ args });
+});
 
 const {
-  selectPool,
+  selectPool: selectWithContext,
   MemoryV3RetrievalUnavailableError,
   TYPE_SAFE_POOL_KEEP_NOUL,
 } = await import("./pool-select.js");
-type SelectorPool = Parameters<typeof selectPool>[0];
+type SelectorPool = Parameters<typeof selectWithContext>[0];
+function selectPool(
+  pool: SelectorPool,
+  turn: MemoryRoutingTurn,
+  systemPrompt?: string,
+) {
+  return selectWithContext(pool, turn, systemPrompt, {
+    provider: providerStub,
+    model: providerStub?.defaultModel ?? "stub-model",
+    maxInputTokens: selectorMaxInputTokens,
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -255,14 +244,10 @@ function warnPayloads(): Array<Record<string, unknown>> {
 
 beforeEach(() => {
   providerStub = null;
-  selectorContextMockActive = true;
+
   selectorMaxInputTokens = 200_000;
   providerCalls.length = 0;
   warnCalls.length = 0;
-});
-
-afterAll(() => {
-  selectorContextMockActive = false;
 });
 
 // ---------------------------------------------------------------------------
@@ -526,6 +511,7 @@ describe("selectPool — infrastructure failures throw", () => {
     }
 
     assert(caught instanceof MemoryV3RetrievalUnavailableError);
+    expect(caught.reason).toBe("context_budget");
     expect(caught.message).toBe(
       "memory-v3 pool selector has no candidate that fits the context budget",
     );
@@ -536,13 +522,15 @@ describe("selectPool — infrastructure failures throw", () => {
   });
 
   test("cloud provider 402 attaches a non-terminal credits notice", async () => {
+    cloud();
+    await initializeProviders();
     providerStub = {
-      name: "managed",
+      name: "anthropic",
       sendMessage: async (messages, options) => {
         providerCalls.push({ messages, options });
         throw new ProviderError(
-          "Together AI API error (402): 402 status code (no body)",
-          "managed",
+          "Anthropic API error (402): 402 status code (no body)",
+          "anthropic",
           402,
         );
       },
@@ -578,7 +566,8 @@ describe("selectPool — infrastructure failures throw", () => {
     }
 
     expect(thrown).toBeInstanceOf(MemoryV3RetrievalUnavailableError);
-    assert(thrown instanceof Error);
+    assert(thrown instanceof MemoryV3RetrievalUnavailableError);
+    expect(thrown.reason).toBe("provider_error");
     expect(thrown.message).not.toContain(providerSecret);
     expect(thrown.message).toContain("[REDACTED]");
 

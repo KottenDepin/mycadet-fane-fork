@@ -1,3 +1,38 @@
+import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+
+import { z } from "zod";
+
+import { useAcpQueryLimits } from "../../__tests__/helpers/acp-query-limits.js";
+import { useCredentialRecords } from "../../__tests__/helpers/credential-records.js";
+import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../../__tests__/helpers/set-config.js";
+import {
+  clearHistory,
+  insertHistoryRow,
+} from "../../acp/__tests__/helpers/acp-history-db.js";
+import { installExecFileStub } from "../../acp/__tests__/helpers/exec-file-stub.js";
+import { installWhichStub } from "../../acp/__tests__/helpers/which-stub.js";
+import {
+  ACP_OAUTH_TOKEN_FIELD,
+  ACP_SERVICE,
+} from "../../acp/acp-credentials.js";
+import type { AcpSessionState } from "../../acp/index.js";
+import {
+  AcpResumeError,
+  AcpSessionNotFoundError,
+} from "../../acp/session-manager.js";
+import {
+  type AcpSessionUpdateEvent,
+  AcpSessionUpdateEventSchema,
+} from "../../api/events/acp-session-update.js";
+import { initializeDb } from "../../persistence/db-init.js";
+import { credentialKey } from "../../security/credential-key.js";
+import { setBroadcastOverrideForTesting } from "../assistant-event-hub.js";
+import * as pendingInteractions from "../pending-interactions.js";
+import { sessionEntrySchema } from "./acp-routes.js";
+import { FailedDependencyError, NotFoundError } from "./errors.js";
+
 /**
  * Tests for ACP route handlers.
  *
@@ -14,15 +49,6 @@
  * `bun add --global` outcomes. It also threads the optional `model` through to
  * the session manager and relays the warning a refused model comes back with.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
-
-import { z } from "zod";
-
-import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
-import { installAcpConfigStub } from "../../acp/__tests__/helpers/acp-config-stub.js";
-import { installExecFileStub } from "../../acp/__tests__/helpers/exec-file-stub.js";
-import { installWhichStub } from "../../acp/__tests__/helpers/which-stub.js";
-import { sessionEntrySchema } from "./acp-routes.js";
 
 const {
   execScripts,
@@ -31,12 +57,6 @@ const {
 } = installExecFileStub();
 
 // ---------------------------------------------------------------------------
-// Stub the ACP session manager so tests control the in-memory side without
-// spawning real child processes. The route handler imports
-// `getAcpSessionManager` from `../../../acp/index.js`; we replace that
-// module's export with a getter that returns whatever the current test set.
-// ---------------------------------------------------------------------------
-
 interface FakeSessionState {
   id: string;
   agentId: string;
@@ -60,6 +80,8 @@ interface FakeSessionState {
     outputTokens?: number;
   };
 }
+
+const bufferedUpdates = new Map<string, AcpSessionUpdateEvent[]>();
 
 let fakeInMemorySessions: FakeSessionState[] = [];
 
@@ -101,29 +123,12 @@ const steerOrResumeMock = mock(
     steerOrResumeImpl(id, instruction),
 );
 
-mock.module("../../acp/index.js", () => ({
-  getAcpSessionManager: () => ({
-    getStatus: () => fakeInMemorySessions,
-    getActiveAndPendingIds: () => fakeInMemorySessions.map((s) => s.id),
-    getBufferedUpdates: () => [],
-    spawn: spawnMock,
-    steerOrResume: steerOrResumeMock,
-  }),
-}));
-
-// Identity env-prep: the credential-broker plumbing it wraps is exercised in
-// its own suite; spawn tests here only care about the resolve/install flow.
-mock.module("../../acp/prepare-agent-env.js", () => ({
-  prepareAgentEnv: async (agentConfig: unknown) => agentConfig,
-}));
-
 // The spawn route and steer's resume branch gate on a high-risk approval
 // (ATL-822) before starting the host agent. These tests pin the
 // resolve/install/resume flow, so the hub mock auto-resolves the freshly
 // registered confirmation the same way `POST /v1/confirm` would (resolve +
 // directResolve). `approvalBehavior` flips allow/deny; `confirmationRequests`
 // captures the prompts. Other event types are ignored.
-import * as pendingInteractions from "../pending-interactions.js";
 
 let approvalBehavior: "allow" | "deny" = "allow";
 const confirmationRequests: Array<Record<string, unknown>> = [];
@@ -145,43 +150,36 @@ setBroadcastOverrideForTesting((msg: { type?: string; requestId?: string }) => {
   interaction?.directResolve?.(approvalBehavior);
 });
 
-// The credential a spawn would resolve, which every credential-failure marker
-// is compared against before it is served. Only the vault read is stubbed:
-// the comparison itself stays real, and spreading the module keeps every other
-// export intact for consumers that reach for one.
-let fakeStoredCredential: string | undefined;
+useCredentialRecords();
+const accessKey = credentialKey(ACP_SERVICE, ACP_OAUTH_TOKEN_FIELD);
+let keys: Record<string, string>;
 const realMarkerStore = await import("../../acp/acp-auth-marker-store.js");
-const realClaudeOauth = await import("../../acp/acp-claude-oauth.js");
-mock.module("../../acp/acp-claude-oauth.js", () => ({
-  ...realClaudeOauth,
-  storedClaudeTokenDigest: async () => fakeStoredCredential,
-}));
-
 /** Drain pending micro/macrotasks so background resume work settles. */
 const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const config = await installAcpConfigStub();
 const which = installWhichStub();
-
-import {
-  clearHistory,
-  insertHistoryRow,
-} from "../../acp/__tests__/helpers/acp-history-db.js";
-import {
-  AcpResumeError,
-  AcpSessionNotFoundError,
-} from "../../acp/session-manager.js";
-import { initializeDb } from "../../persistence/db-init.js";
-import { setBroadcastOverrideForTesting } from "../assistant-event-hub.js";
-import { FailedDependencyError, NotFoundError } from "./errors.js";
 
 const { ROUTES } = await import("./acp-routes.js");
 const { _resetAdapterInstallCacheForTests } =
   await import("../../acp/auto-install.js");
 
 await initializeDb();
+import {
+  getAcpSessionManager,
+  startAcpSessionManager,
+} from "../../acp/index.js";
+const stopManager = startAcpSessionManager();
+const manager = getAcpSessionManager();
+Object.assign(manager, {
+  getStatus: () => fakeInMemorySessions,
+  getActiveAndPendingIds: () => fakeInMemorySessions.map((s) => s.id),
+  getBufferedUpdates: (id: string) => bufferedUpdates.get(id) ?? [],
+  spawn: spawnMock,
+  steerOrResume: steerOrResumeMock,
+});
 
 afterAll(() => {
+  stopManager();
   which.restore();
 });
 
@@ -201,6 +199,7 @@ const sessionsResponseSchema = z.looseObject({
 
 beforeEach(() => {
   fakeInMemorySessions = [];
+  bufferedUpdates.clear();
   clearHistory();
   resetExecFileStub();
   spawnMock.mockClear();
@@ -208,12 +207,12 @@ beforeEach(() => {
   steerOrResumeMock.mockClear();
   steerOrResumeImpl = defaultSteerOrResumeImpl;
   _resetAdapterInstallCacheForTests();
-  config.setConfig({});
+  setConfig("acp", {});
   which.setWhich((cmd) => `/usr/local/bin/${cmd}`);
   approvalBehavior = "allow";
   confirmationRequests.length = 0;
   broadcasts.length = 0;
-  fakeStoredCredential = undefined;
+  keys = useMemorySecureKeys({ [accessKey]: "sk-ant-oat-test" });
 });
 
 describe("GET /v1/acp/sessions — merged in-memory + history", () => {
@@ -766,7 +765,7 @@ describe("POST /v1/acp/spawn: sandboxed bun auto-install on missing binary", () 
     // The allowlist itself (no npm invocation for unmapped commands) is
     // pinned in auto-install.test.ts and spawn.test.ts; this asserts only
     // the route's transport mapping of the plain-hint failure.
-    config.setConfig({
+    setConfig("acp", {
       agents: { custom: { command: "custom-bin", args: [] } },
     });
     which.setWhich({});
@@ -1072,7 +1071,6 @@ describe("POST /v1/acp/:id/steer: resume approval gate", () => {
 
 describe("GET /v1/acp/sessions: a marker answers for itself", () => {
   const REFUSED = realMarkerStore.claudeTokenDigest("sk-ant-oat-refused");
-  const REPLACEMENT = realMarkerStore.claudeTokenDigest("sk-ant-oat-new");
 
   function markedRow(overrides: Record<string, unknown> = {}) {
     insertHistoryRow({
@@ -1092,7 +1090,7 @@ describe("GET /v1/acp/sessions: a marker answers for itself", () => {
 
   test("serves the marker while the refused credential is still the stored one", async () => {
     markedRow();
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1108,7 +1106,7 @@ describe("GET /v1/acp/sessions: a marker answers for itself", () => {
     // The user completed Connect. Nothing swept the row; the comparison is
     // what stops the card rendering, so it needs no ordering to be right.
     markedRow();
-    fakeStoredCredential = REPLACEMENT;
+    keys[accessKey] = "sk-ant-oat-new";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1124,7 +1122,7 @@ describe("GET /v1/acp/sessions: a marker answers for itself", () => {
     // The sweep this replaced could only run once, which is why a restart or a
     // second client used to be able to lose the answer.
     markedRow();
-    fakeStoredCredential = REPLACEMENT;
+    keys[accessKey] = "sk-ant-oat-new";
 
     const handler = getSessionsHandler();
     const first = sessionsResponseSchema.parse(
@@ -1146,7 +1144,7 @@ describe("GET /v1/acp/sessions: a marker answers for itself", () => {
     // Written before the credential column existed. An unknown credential is
     // no evidence the failure was repaired.
     markedRow({ authErrorCredential: null });
-    fakeStoredCredential = REPLACEMENT;
+    keys[accessKey] = "sk-ant-oat-new";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1160,7 +1158,7 @@ describe("GET /v1/acp/sessions: a marker answers for itself", () => {
 
   test("serves the marker when the vault holds nothing", async () => {
     markedRow();
-    fakeStoredCredential = undefined;
+    delete keys[accessKey];
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1199,8 +1197,8 @@ describe("GET /v1/acp/sessions: markers resolve against configured tokens too", 
     // comparison would keep restoring the card forever, since the vault still
     // holds the refused value.
     markedRow();
-    fakeStoredCredential = REFUSED;
-    config.setConfig({
+    keys[accessKey] = "sk-ant-oat-refused";
+    setConfig("acp", {
       agents: {
         claude: {
           command: "claude-agent-acp",
@@ -1222,8 +1220,8 @@ describe("GET /v1/acp/sessions: markers resolve against configured tokens too", 
 
   test("serves it when the configured token is the one that was refused", async () => {
     markedRow();
-    fakeStoredCredential = undefined;
-    config.setConfig({
+    delete keys[accessKey];
+    setConfig("acp", {
       agents: {
         claude: {
           command: "claude-agent-acp",
@@ -1245,7 +1243,7 @@ describe("GET /v1/acp/sessions: markers resolve against configured tokens too", 
 
   test("never puts the credential digest on the wire", async () => {
     markedRow();
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1260,7 +1258,6 @@ describe("GET /v1/acp/sessions: markers resolve against configured tokens too", 
 
 describe("GET /v1/acp/sessions: retired markers do not accumulate past the page", () => {
   const REFUSED = realMarkerStore.claudeTokenDigest("sk-ant-oat-refused");
-  const REPLACEMENT = realMarkerStore.claudeTokenDigest("sk-ant-oat-new");
 
   test("stale marked rows outside the page are dropped, not carried along", async () => {
     // Marker columns are retained rather than cleared, so every failure a
@@ -1295,7 +1292,7 @@ describe("GET /v1/acp/sessions: retired markers do not accumulate past the page"
         eventLogJson: "[]",
       });
     }
-    fakeStoredCredential = REPLACEMENT;
+    keys[accessKey] = "sk-ant-oat-new";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1337,7 +1334,7 @@ describe("GET /v1/acp/sessions: retired markers do not accumulate past the page"
         eventLogJson: "[]",
       });
     }
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1386,7 +1383,7 @@ describe("GET /v1/acp/sessions: current markers are bounded too", () => {
         eventLogJson: "[]",
       });
     }
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1417,7 +1414,7 @@ describe("GET /v1/acp/sessions: current markers are bounded too", () => {
         authErrorCredential: REFUSED,
       });
     }
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1473,7 +1470,7 @@ describe("GET /v1/acp/sessions: the marker past the page is looked up, not filte
       status: "completed",
       eventLogJson: "[]",
     });
-    fakeStoredCredential = CURRENT;
+    keys[accessKey] = "sk-ant-oat-current";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1513,7 +1510,7 @@ describe("GET /v1/acp/sessions: the marker past the page is looked up, not filte
       status: "completed",
       eventLogJson: "[]",
     });
-    fakeStoredCredential = CURRENT;
+    keys[accessKey] = "sk-ant-oat-current";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1565,7 +1562,7 @@ describe("GET /v1/acp/sessions: a marker in the merged overflow", () => {
       authErrorCode: "acp_claude_auth_required",
       authErrorCredential: REFUSED,
     });
-    fakeStoredCredential = REFUSED;
+    keys[accessKey] = "sk-ant-oat-refused";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1603,7 +1600,7 @@ describe("GET /v1/acp/sessions: a marker in the merged overflow", () => {
       authErrorCode: "acp_claude_auth_required",
       authErrorCredential: REFUSED,
     });
-    fakeStoredCredential = realMarkerStore.claudeTokenDigest("sk-ant-oat-new");
+    keys[accessKey] = "sk-ant-oat-new";
 
     const handler = getSessionsHandler();
     const body = sessionsResponseSchema.parse(
@@ -1614,5 +1611,297 @@ describe("GET /v1/acp/sessions: a marker in the merged overflow", () => {
 
     expect(body.sessions).toHaveLength(1);
     expect(body.sessions[0].id).toBe("live-c");
+  });
+});
+
+function makeInMemoryState(
+  id: string,
+  parentConversationId: string,
+  extra?: Pick<AcpSessionState, "task" | "parentToolUseId" | "latestUsage">,
+): AcpSessionState {
+  return {
+    id,
+    agentId: "claude",
+    acpSessionId: `proto-${id}`,
+    parentConversationId,
+    status: "running",
+    startedAt: 1_700_000_000_000,
+    ...extra,
+  };
+}
+
+function makeUpdate(seq: number, content: string): AcpSessionUpdateEvent {
+  return {
+    type: "acp_session_update",
+    acpSessionId: "active",
+    updateType: "agent_message_chunk",
+    content,
+    seq,
+  };
+}
+
+const sessionListSchema = z.object({
+  sessions: z.array(
+    sessionEntrySchema.loose().extend({
+      eventLog: z.array(AcpSessionUpdateEventSchema.loose()).optional(),
+    }),
+  ),
+});
+
+describe("GET /v1/acp/sessions — eventLog", () => {
+  test("active in-memory session returns eventLog from the live ring buffer with seq", async () => {
+    fakeInMemorySessions.push(makeInMemoryState("active", "conv-1"));
+    bufferedUpdates.set("active", [
+      makeUpdate(1, "hello"),
+      makeUpdate(2, "world"),
+    ]);
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "active");
+    expect(session).toBeDefined();
+    const eventLog = session?.eventLog;
+    expect(eventLog).toHaveLength(2);
+    expect(eventLog?.map((u) => u.seq)).toEqual([1, 2]);
+    expect(eventLog?.[0]?.content).toBe("hello");
+  });
+
+  test("active in-memory session carries task and parentToolUseId from the SessionEntry", async () => {
+    fakeInMemorySessions.push(
+      makeInMemoryState("active", "conv-1", {
+        task: "Refactor the auth module",
+        parentToolUseId: "tool-use-abc",
+      }),
+    );
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "active");
+    expect(session).toBeDefined();
+    expect(session?.task).toBe("Refactor the auth module");
+    expect(session?.parentToolUseId).toBe("tool-use-abc");
+  });
+
+  test("terminal DB row returns its persisted eventLog", async () => {
+    insertHistoryRow({
+      id: "terminal",
+      agentId: "claude",
+      acpSessionId: "proto-terminal",
+      parentConversationId: "conv-1",
+      status: "completed",
+      startedAt: 1_699_000_000_000,
+      completedAt: 1_699_000_001_000,
+      error: null,
+      stopReason: "end_turn",
+      eventLogJson: JSON.stringify([makeUpdate(7, "persisted")]),
+    });
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "terminal");
+    expect(session).toBeDefined();
+    const eventLog = session?.eventLog;
+    expect(eventLog).toHaveLength(1);
+    expect(eventLog?.[0]?.seq).toBe(7);
+    expect(eventLog?.[0]?.content).toBe("persisted");
+  });
+
+  test("active and terminal sessions both surface tool_call rawInput/rawOutput in eventLog", async () => {
+    const rawInput = { command: "grep -rn foo", pattern: "foo" };
+    const rawOutput = "src/a.ts:1: foo\nsrc/b.ts:9: foo";
+
+    const activeToolCall: AcpSessionUpdateEvent = {
+      type: "acp_session_update",
+      acpSessionId: "active",
+      updateType: "tool_call",
+      toolCallId: "tc-active",
+      toolKind: "search",
+      toolStatus: "completed",
+      rawInput,
+      rawOutput,
+      seq: 1,
+    };
+    fakeInMemorySessions.push(makeInMemoryState("active", "conv-1"));
+    bufferedUpdates.set("active", [activeToolCall]);
+
+    insertHistoryRow({
+      id: "terminal",
+      parentConversationId: "conv-1",
+      eventLogJson: JSON.stringify([
+        {
+          type: "acp_session_update",
+          acpSessionId: "terminal",
+          updateType: "tool_call",
+          toolCallId: "tc-terminal",
+          toolKind: "search",
+          toolStatus: "completed",
+          rawInput,
+          rawOutput,
+          seq: 1,
+        } satisfies AcpSessionUpdateEvent,
+      ]),
+    });
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    for (const id of ["active", "terminal"]) {
+      const session = result.sessions.find((s) => s.id === id);
+      expect(session).toBeDefined();
+      const eventLog = session?.eventLog;
+      expect(eventLog).toHaveLength(1);
+      expect(eventLog?.[0]?.rawInput).toEqual(rawInput);
+      expect(eventLog?.[0]?.rawOutput).toBe(rawOutput);
+    }
+  });
+
+  test("active in-memory session surfaces latestUsage as the usage fields", async () => {
+    fakeInMemorySessions.push(
+      makeInMemoryState("active", "conv-1", {
+        latestUsage: {
+          usedTokens: 1234,
+          contextSize: 200_000,
+          costAmount: 0.5,
+          costCurrency: "USD",
+        },
+      }),
+    );
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "active");
+    expect(session).toBeDefined();
+    expect(session?.usedTokens).toBe(1234);
+    expect(session?.contextSize).toBe(200_000);
+    expect(session?.costAmount).toBe(0.5);
+    expect(session?.costCurrency).toBe("USD");
+  });
+
+  test("terminal DB row returns persisted task, parentToolUseId, and usage", async () => {
+    insertHistoryRow({
+      id: "terminal-usage",
+      parentConversationId: "conv-1",
+      task: "Refactor the parser",
+      parentToolUseId: "tool-use-xyz",
+      usedTokens: 8000,
+      contextSize: 200_000,
+      costAmount: 0.0456,
+      costCurrency: "USD",
+    });
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "terminal-usage");
+    expect(session).toBeDefined();
+    expect(session?.task).toBe("Refactor the parser");
+    expect(session?.parentToolUseId).toBe("tool-use-xyz");
+    expect(session?.usedTokens).toBe(8000);
+    expect(session?.contextSize).toBe(200_000);
+    expect(session?.costAmount).toBe(0.0456);
+    expect(session?.costCurrency).toBe("USD");
+  });
+
+  test("pre-migration terminal row (NULL usage columns) degrades to undefined", async () => {
+    insertHistoryRow({
+      id: "terminal-legacy",
+      parentConversationId: "conv-1",
+      // task/parentToolUseId/usage columns default to NULL.
+    });
+
+    const handler = getSessionsHandler();
+    const result = sessionListSchema.parse(
+      await handler({
+        queryParams: { conversationId: "conv-1" },
+      }),
+    );
+
+    const session = result.sessions.find((s) => s.id === "terminal-legacy");
+    expect(session).toBeDefined();
+    expect(session?.task).toBeUndefined();
+    expect(session?.parentToolUseId).toBeUndefined();
+    expect(session?.usedTokens).toBeUndefined();
+    expect(session?.contextSize).toBeUndefined();
+    expect(session?.costAmount).toBeUndefined();
+    expect(session?.costCurrency).toBeUndefined();
+  });
+});
+
+describe("Session history query limits", () => {
+  const capturedLimits = useAcpQueryLimits();
+  describe("GET /v1/acp/sessions — SQL pad amount", () => {
+    test("pads SQL limit by the conversation-filtered in-memory count, not the global one", async () => {
+      // Many in-memory sessions for an unrelated conversation, plus one
+      // that matches the target conversation.
+      for (let i = 0; i < 25; i++) {
+        fakeInMemorySessions.push(
+          makeInMemoryState(`other-${i}`, "conv-other"),
+        );
+      }
+      fakeInMemorySessions.push(makeInMemoryState("target-mem", "conv-target"));
+
+      const handler = getSessionsHandler();
+      await handler({
+        queryParams: { conversationId: "conv-target", limit: "10" },
+      });
+
+      expect(capturedLimits).toHaveLength(1);
+      // pad = filtered in-memory count (1), not global (26).
+      expect(capturedLimits[0]).toBe(11);
+    });
+
+    test("pads by zero when no in-memory sessions match the target conversation", async () => {
+      for (let i = 0; i < 10; i++) {
+        fakeInMemorySessions.push(
+          makeInMemoryState(`other-${i}`, "conv-other"),
+        );
+      }
+
+      const handler = getSessionsHandler();
+      await handler({
+        queryParams: { conversationId: "conv-target", limit: "5" },
+      });
+
+      expect(capturedLimits).toEqual([5]);
+    });
+
+    test("pads by the full in-memory count when no conversation filter is supplied", async () => {
+      for (let i = 0; i < 4; i++) {
+        fakeInMemorySessions.push(makeInMemoryState(`sess-${i}`, `conv-${i}`));
+      }
+
+      const handler = getSessionsHandler();
+      await handler({ queryParams: { limit: "20" } });
+
+      expect(capturedLimits).toEqual([24]);
+    });
   });
 });

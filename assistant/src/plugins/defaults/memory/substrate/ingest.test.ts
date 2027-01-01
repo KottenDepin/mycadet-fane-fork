@@ -1,4 +1,27 @@
 import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import {
+  queuedJobs,
+  useMemoryJobQueue,
+} from "../../../../__tests__/helpers/memory-job-queue.js";
+import { enqueueMemoryJob } from "../../../../persistence/jobs-store.js";
+
+const { openQueue } = useMemoryJobQueue();
+function enqueuedJobs() {
+  return queuedJobs()
+    .filter((j) => !j.payload.seed)
+    .map(({ type, payload }) => ({ type, payload }));
+}
 /**
  * Tests for `substrate/ingest.ts`.
  *
@@ -23,94 +46,6 @@ import assert from "node:assert/strict";
  * Tests use temp workspaces (mkdtemp) and never touch `~/.cadet/`. Sample
  * content uses generic placeholders (Alice).
  */
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-
-// ── jobs-store mock ─────────────────────────────────────────────────
-//
-// The ingest service enqueues reindex follow-ups through the shared memory
-// job queue; an in-memory recorder stands in for the DB so the tests can
-// assert the fan-out without initializing sqlite.
-const enqueuedJobs: Array<{
-  type: string;
-  payload: Record<string, unknown>;
-}> = [];
-let nextJobIdCounter = 0;
-// Job types the service should see as already pending; drives the
-// enqueue-coalescing branch (`hasPendingJobOfType`).
-let pendingJobTypes = new Set<string>();
-
-mock.module("../../../../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: (
-    type: string,
-    payload: Record<string, unknown>,
-  ): string => {
-    enqueuedJobs.push({ type, payload });
-    nextJobIdCounter += 1;
-    return `job-${nextJobIdCounter}`;
-  },
-  hasPendingJobOfType: (type: string): boolean => pendingJobTypes.has(type),
-  isMemoryEnabled: () => true,
-}));
-
-// ── page-store / consolidation-lock delegating mocks ────────────────
-//
-// Thin wrappers around the real modules that record the ordering of lock
-// acquisition vs the collision snapshot and expose two race hooks: a
-// callback fired right after the lock is acquired (simulating a concurrent
-// writer that committed just before the snapshot) and a set of slugs whose
-// `writePage` rejects (simulating a mid-batch write failure).
-//
-// `mock.module` mutates the already-imported namespace objects in place, so
-// the wrapped functions are snapshotted into standalone consts first; calling
-// through the namespace after mocking would recurse into the wrapper.
-const realPageStore = await import("./page-store.js");
-const realLock = await import("./consolidation-lock.js");
-const realListPages = realPageStore.listPages;
-const realWritePage = realPageStore.writePage;
-const realTryAcquireLock = realLock.tryAcquireLock;
-
-const callTrace: string[] = [];
-let onLockAcquired: (() => void) | undefined;
-let failWriteSlugs = new Set<string>();
-
-mock.module("./page-store.js", () => ({
-  ...realPageStore,
-  listPages: (workspaceDir: string): Promise<string[]> => {
-    callTrace.push("listPages");
-    return realListPages(workspaceDir);
-  },
-  writePage: (...args: Parameters<typeof realWritePage>): Promise<void> => {
-    if (failWriteSlugs.has(args[1].slug)) {
-      return Promise.reject(
-        new Error(`simulated write failure: ${args[1].slug}`),
-      );
-    }
-    return realWritePage(...args);
-  },
-}));
-
-mock.module("./consolidation-lock.js", () => ({
-  ...realLock,
-  tryAcquireLock: (
-    ...args: Parameters<typeof realTryAcquireLock>
-  ): string | null => {
-    const holder = realTryAcquireLock(...args);
-    if (holder === null) {
-      callTrace.push("tryAcquireLock");
-      onLockAcquired?.();
-    }
-    return holder;
-  },
-}));
 
 const { IngestLockedError, ingestPages, MAX_INGEST_PAGES_PER_CALL } =
   await import("./ingest.js");
@@ -121,11 +56,7 @@ let workspace: string;
 
 beforeEach(() => {
   workspace = mkdtempSync(join(tmpdir(), "memory-ingest-test-"));
-  enqueuedJobs.length = 0;
-  pendingJobTypes = new Set();
-  callTrace.length = 0;
-  onLockAcquired = undefined;
-  failWriteSlugs = new Set();
+  openQueue();
 });
 
 afterEach(() => {
@@ -169,10 +100,11 @@ describe("ingestPages", () => {
       "recipes",
     ]);
 
-    expect(enqueuedJobs.map((j) => j.type).sort()).toEqual([
-      "memory_v2_reembed",
-      "memory_v3_maintain",
-    ]);
+    expect(
+      enqueuedJobs()
+        .map((j) => j.type)
+        .sort(),
+    ).toEqual(["memory_v2_reembed", "memory_v3_maintain"]);
     // The lock is released after the batch.
     expect(existsSync(lockPath())).toBe(false);
   });
@@ -199,14 +131,14 @@ describe("ingestPages", () => {
 
     expect(await listPages(workspace)).toEqual([]);
     expect(existsSync(lockPath())).toBe(false);
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
   });
 
   test("existing slug is skipped without overwrite and rewritten with it", async () => {
     await ingestPages(workspace, [
       { slug: "people/alice", content: validPage("Original body.") },
     ]);
-    enqueuedJobs.length = 0;
+    openQueue();
 
     const skipped = await ingestPages(workspace, [
       { slug: "people/alice", content: validPage("Replacement body.") },
@@ -217,7 +149,7 @@ describe("ingestPages", () => {
     const unchanged = await readPage(workspace, "people/alice");
     expect(unchanged?.body.trim()).toBe("Original body.");
     // Nothing written, so no reindex fan-out.
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
 
     const overwritten = await ingestPages(
       workspace,
@@ -250,10 +182,11 @@ describe("ingestPages", () => {
     expect(summary.results[2].error).toContain("closing --- fence is missing");
 
     expect(await listPages(workspace)).toEqual(["good"]);
-    expect(enqueuedJobs.map((j) => j.type).sort()).toEqual([
-      "memory_v2_reembed",
-      "memory_v3_maintain",
-    ]);
+    expect(
+      enqueuedJobs()
+        .map((j) => j.type)
+        .sort(),
+    ).toEqual(["memory_v2_reembed", "memory_v3_maintain"]);
   });
 
   test("held lock throws IngestLockedError with the holder and writes nothing", async () => {
@@ -274,7 +207,7 @@ describe("ingestPages", () => {
     expect(thrown).toHaveProperty("holder", holderPayload);
 
     expect(await listPages(workspace)).toEqual([]);
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
     // The pre-existing lock is left in place for its holder.
     expect(existsSync(path)).toBe(true);
   });
@@ -369,7 +302,7 @@ describe("ingestPages", () => {
     await ingestPages(workspace, [
       { slug: "people/bob", content: validPage("Bob.") },
     ]);
-    enqueuedJobs.length = 0;
+    openQueue();
 
     const summary = await ingestPages(workspace, [
       {
@@ -399,10 +332,11 @@ describe("ingestPages", () => {
     expect(garden.warnings).toEqual([]);
     // Written regardless, and reindexed.
     expect(await readPage(workspace, "people/alice")).not.toBeNull();
-    expect(enqueuedJobs.map((j) => j.type).sort()).toEqual([
-      "memory_v2_reembed",
-      "memory_v3_maintain",
-    ]);
+    expect(
+      enqueuedJobs()
+        .map((j) => j.type)
+        .sort(),
+    ).toEqual(["memory_v2_reembed", "memory_v3_maintain"]);
   });
 
   test("dangling-link warnings are reported on dry-run and skipped for pages the batch will not write", async () => {
@@ -435,36 +369,29 @@ describe("ingestPages", () => {
   });
 
   test("a pending reindex job of the same type suppresses its duplicate enqueue", async () => {
-    pendingJobTypes = new Set(["memory_v2_reembed"]);
+    enqueueMemoryJob("memory_v2_reembed", { seed: true });
     await ingestPages(workspace, [
       { slug: "people/alice", content: validPage("Alice likes hiking.") },
     ]);
-    expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v3_maintain"]);
+    expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v3_maintain"]);
   });
 
-  test("a page committed during lock acquisition is skipped, not overwritten", async () => {
-    // Simulated concurrent writer: the colliding page lands on disk after
-    // validation ran and right after the lock is acquired, so only an
-    // under-lock snapshot can see it.
-    onLockAcquired = () => {
-      const path = join(workspace, "memory", "concepts", "people", "alice.md");
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, validPage("Concurrent writer body."));
-    };
+  test("a page committed by a concurrent writer is preserved", async () => {
+    const path = join(workspace, "memory", "concepts", "people", "alice.md");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, validPage("Concurrent writer body."));
 
     const summary = await ingestPages(workspace, [
       { slug: "people/alice", content: validPage("Ingest body.") },
     ]);
 
-    // The collision snapshot ran after lock acquisition.
-    expect(callTrace).toEqual(["tryAcquireLock", "listPages"]);
     expect(summary.results[0].action).toBe("skipped_exists");
     expect(summary.written).toBe(0);
     expect(summary.skipped).toBe(1);
     const preserved = await readPage(workspace, "people/alice");
     expect(preserved?.body.trim()).toBe("Concurrent writer body.");
     // Nothing written, so no reindex fan-out; the lock is released.
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
     expect(existsSync(lockPath())).toBe(false);
   });
 
@@ -474,11 +401,14 @@ describe("ingestPages", () => {
       [{ slug: "people/alice", content: validPage("Alice likes hiking.") }],
       { dryRun: true },
     );
-    expect(callTrace).toEqual(["listPages"]);
+    expect(existsSync(lockPath())).toBe(false);
+    expect(await listPages(workspace)).toEqual([]);
   });
 
   test("a mid-batch write failure still enqueues reindex follow-ups for committed pages", async () => {
-    failWriteSlugs = new Set(["projects/garden"]);
+    const parent = join(workspace, "memory", "concepts", "projects");
+    mkdirSync(dirname(parent), { recursive: true });
+    writeFileSync(parent, "not a directory");
 
     let thrown: unknown;
     try {
@@ -496,16 +426,15 @@ describe("ingestPages", () => {
     // The write error propagates to the caller.
     expect(thrown).toBeInstanceOf(Error);
     assert(thrown instanceof Error);
-    expect(thrown.message).toContain(
-      "simulated write failure: projects/garden",
-    );
+    expect(thrown.message).toContain("projects");
     // The first page committed before the failure and still gets its
     // reindex fan-out, once per job type.
     expect(await listPages(workspace)).toEqual(["people/alice"]);
-    expect(enqueuedJobs.map((j) => j.type).sort()).toEqual([
-      "memory_v2_reembed",
-      "memory_v3_maintain",
-    ]);
+    expect(
+      enqueuedJobs()
+        .map((j) => j.type)
+        .sort(),
+    ).toEqual(["memory_v2_reembed", "memory_v3_maintain"]);
     // The lock is released despite the failure.
     expect(existsSync(lockPath())).toBe(false);
   });

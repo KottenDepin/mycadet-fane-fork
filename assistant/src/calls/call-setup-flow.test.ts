@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { beforeEach, mock } from "bun:test";
+import { beforeEach } from "bun:test";
 
 import type { TrustVerdict } from "@mycadet/gateway-client";
 import { TrustClass } from "@mycadet/gateway-client";
 import { z } from "zod";
 
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 import type { ChannelStatus } from "../contacts/types.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import {
@@ -323,40 +324,25 @@ describe("CallSetupFlow", () => {
  * The gateway verdict is the sole trust source: a usable verdict (including
  * memberless unknown and memberful blocked/revoked) is consumed directly; an
  * unusable verdict (missing, failed, member-unresolvable, memberless guardian
- * claim) throws, and the flow's caller keeps the setup-time trust. Local
- * `resolveActorTrust` is never consulted.
+ * claim) throws, and the flow's caller keeps the setup-time trust.
  */
 
 const FROM_NUMBER = "+15555550100";
 
-// ── Module mocks ─────────────────────────────────────────────────────
+// ── Gateway responses ─────────────────────────────────────────────────────
 
-// Verdict returned by the mocked gateway reader; null exercises the
-// missing-verdict path.
+// A null verdict simulates a missing response from the gateway.
 let mockVerdict: TrustVerdict | null = null;
 
-const realInboundTrustReader = {
-  ...(await import("./inbound-trust-reader.js")),
-};
-
-// Records any (forbidden) fallback-path cache warms.
-let guardianDeliveryFreshCalls = 0;
-const realGuardianDeliveryReader = {
-  ...(await import("../contacts/guardian-delivery-reader.js")),
-};
-
-// Local resolver stub: `resolveActorTrust` must never be consulted mid-call.
-let localResolutions = 0;
-const realActorTrustResolver = {
-  ...(await import("../runtime/actor-trust-resolver.js")),
-};
+const gateway = useGatewayRequests();
 
 const { resolveMidCallTrustContext } = await import("./call-setup-flow.js");
 
 beforeEach(() => {
   mockVerdict = null;
-  guardianDeliveryFreshCalls = 0;
-  localResolutions = 0;
+  gateway.on("resolve_inbound_trust", () =>
+    mockVerdict ? { verdict: mockVerdict, admissionPolicy: null } : undefined,
+  );
 });
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -378,7 +364,7 @@ describe("resolveMidCallTrustContext", () => {
 
     const context = await resolveMidCallTrustContext("self", FROM_NUMBER);
 
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
     expect(context.sourceChannel).toBe("phone");
     expect(context.trustClass).toBe("guardian");
     expect(context.guardianExternalUserId).toBe(FROM_NUMBER);
@@ -395,7 +381,7 @@ describe("resolveMidCallTrustContext", () => {
     await expect(
       resolveMidCallTrustContext("self", FROM_NUMBER),
     ).rejects.toThrow(/verdict unavailable/);
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
   });
 
   test("usable trusted-contact member verdict is consumed directly", async () => {
@@ -410,7 +396,7 @@ describe("resolveMidCallTrustContext", () => {
 
     const context = await resolveMidCallTrustContext("self", FROM_NUMBER);
 
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
     expect(context.trustClass).toBe("trusted_contact");
     expect(context.memberStatus).toBe("active");
   });
@@ -421,8 +407,8 @@ describe("resolveMidCallTrustContext", () => {
     await expect(
       resolveMidCallTrustContext("self", FROM_NUMBER),
     ).rejects.toThrow(/verdict unavailable/);
-    expect(localResolutions).toBe(0);
-    expect(guardianDeliveryFreshCalls).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(0);
   });
 
   test("resolutionFailed verdict throws with no local fallback", async () => {
@@ -435,8 +421,8 @@ describe("resolveMidCallTrustContext", () => {
     await expect(
       resolveMidCallTrustContext("self", FROM_NUMBER),
     ).rejects.toThrow(/verdict unavailable/);
-    expect(localResolutions).toBe(0);
-    expect(guardianDeliveryFreshCalls).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(0);
   });
 
   test("member-claiming but unresolvable verdict throws with no local fallback", async () => {
@@ -452,7 +438,7 @@ describe("resolveMidCallTrustContext", () => {
     await expect(
       resolveMidCallTrustContext("self", FROM_NUMBER),
     ).rejects.toThrow(/verdict unavailable/);
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
   });
 
   test("memberless unknown verdict is consumed as unknown (gateway is authoritative)", async () => {
@@ -463,7 +449,7 @@ describe("resolveMidCallTrustContext", () => {
 
     const context = await resolveMidCallTrustContext("self", FROM_NUMBER);
 
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
     expect(context.trustClass).toBe("unknown");
   });
 
@@ -482,7 +468,7 @@ describe("resolveMidCallTrustContext", () => {
 
     const context = await resolveMidCallTrustContext("self", FROM_NUMBER);
 
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
     expect(context.memberStatus).toBe("blocked");
     expect(context.memberPolicy).toBe("deny");
   });
@@ -499,32 +485,11 @@ describe("resolveMidCallTrustContext", () => {
 
     const context = await resolveMidCallTrustContext("self", FROM_NUMBER);
 
-    expect(localResolutions).toBe(0);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
     expect(context.memberStatus).toBe("revoked");
     expect(context.memberPolicy).toBe("deny");
   });
 });
-
-mock.module("./inbound-trust-reader.js", () => ({
-  ...realInboundTrustReader,
-  getPhoneCallerVerdict: async () => mockVerdict,
-}));
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  ...realGuardianDeliveryReader,
-  getGuardianDeliveryFresh: async () => {
-    guardianDeliveryFreshCalls += 1;
-    return [];
-  },
-}));
-mock.module("../runtime/actor-trust-resolver.js", () => ({
-  ...realActorTrustResolver,
-  resolveActorTrust: () => {
-    localResolutions += 1;
-    throw new Error(
-      "resolveMidCallTrustContext must not call resolveActorTrust",
-    );
-  },
-}));
 
 // ---------------------------------------------------------------------------
 // Fixtures

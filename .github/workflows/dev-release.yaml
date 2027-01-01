@@ -37,6 +37,9 @@ env:
   GATEWAY_IMAGE_NAME: mycadet-gateway-dev
   CREDENTIAL_EXECUTOR_IMAGE_NAME: mycadet-credential-executor-dev
 
+permissions:
+  contents: read
+
 jobs:
   # Only dvargasfuertes may kick off a dev release by hand. The 2am Eastern
   # schedule fires as github-actions[bot] and passes through untouched; any
@@ -46,17 +49,19 @@ jobs:
   # (the publish legs' !cancelled() ifs all require needs.*.result ==
   # 'success', which a skipped need never satisfies).
   authorize-dispatch:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Authorize the dispatch actor
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.actor }}" != "dvargasfuertes" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.actor_id }}" != "7143571" ]; then
             echo "::error::Dev releases may only be dispatched by dvargasfuertes (actor: ${{ github.actor }})"
             exit 1
           fi
 
   compute-version:
+    if: github.ref == 'refs/heads/main'
     needs: authorize-dispatch
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -67,6 +72,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          persist-credentials: false
           sparse-checkout: meta/package.json
           sparse-checkout-cone-mode: false
 
@@ -88,6 +94,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -114,6 +122,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -146,6 +156,8 @@ jobs:
         shard: ["1", "2", "3", "4", "5", "6", "7", "8"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -176,6 +188,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -203,6 +217,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -220,28 +236,30 @@ jobs:
         run: bun run test
         working-directory: credential-executor
 
-  ci-local-mode:
+  ci-operator:
     needs: authorize-dispatch
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile --filter=@mycadet/local-mode
-        working-directory: packages/local-mode
+        run: bun install --frozen-lockfile --filter=@mycadet/operator
+        working-directory: operator
 
       - name: Typecheck
         run: bun run typecheck
-        working-directory: packages/local-mode
+        working-directory: operator
 
       - name: Test
         run: bun run test
-        working-directory: packages/local-mode
+        working-directory: operator
 
   ci-cli:
     needs: authorize-dispatch
@@ -249,6 +267,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -275,6 +295,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -298,6 +320,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -328,6 +352,8 @@ jobs:
         shard: ["1", "2", "3", "4"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -365,6 +391,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Setup bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -393,8 +421,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute image name
         id: image
@@ -415,7 +445,7 @@ jobs:
       # QEMU emulation.
       - name: Build image and export tarball
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: assistant/Dockerfile
@@ -426,7 +456,7 @@ jobs:
           cache-to: type=gha,mode=max,ignore-error=true,scope=assistant-dev-${{ matrix.platform }}
 
       - name: Upload image tarball
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assistant-image-dev-${{ steps.platform.outputs.suffix }}
           path: /tmp/image.tar
@@ -456,29 +486,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
       - name: Setup Node (for the npm-installed cadet bin)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
 
       # One image tarball per image, built on its native-arch runner. The
       # suite boots the amd64 images (the platform this runner matches).
       - name: Download assistant image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: assistant-image-dev-linux-amd64
           path: /tmp/images/assistant
       - name: Download gateway image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gateway-image-dev-linux-amd64
           path: /tmp/images/gateway
       - name: Download credential-executor image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: credential-executor-image-dev-linux-amd64
           path: /tmp/images/credential-executor
@@ -526,7 +559,7 @@ jobs:
 
       - name: Upload cadet-test logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docker-hatch-logs
           path: /tmp/cadet-qa-logs-*
@@ -548,21 +581,24 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Download image tarball (linux/amd64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: assistant-image-dev-linux-amd64
           path: /tmp/images/linux-amd64
       - name: Download image tarball (linux/arm64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: assistant-image-dev-linux-arm64
           path: /tmp/images/linux-arm64
       - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
       - name: Push platform images and export digests
         run: |
           mkdir -p /tmp/digests/linux-amd64 /tmp/digests/linux-arm64
@@ -578,13 +614,13 @@ jobs:
             echo "${DIGEST}" > "/tmp/digests/${SUFFIX}/${DIGEST}"
           done
       - name: Upload digest (linux/amd64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assistant-digests-dev-linux-amd64
           path: /tmp/digests/linux-amd64/*
           retention-days: 1
       - name: Upload digest (linux/arm64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assistant-digests-dev-linux-arm64
           path: /tmp/digests/linux-arm64/*
@@ -606,21 +642,24 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Download image tarball (linux/amd64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gateway-image-dev-linux-amd64
           path: /tmp/images/linux-amd64
       - name: Download image tarball (linux/arm64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gateway-image-dev-linux-arm64
           path: /tmp/images/linux-arm64
       - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
       - name: Push platform images and export digests
         run: |
           mkdir -p /tmp/digests/linux-amd64 /tmp/digests/linux-arm64
@@ -636,13 +675,13 @@ jobs:
             echo "${DIGEST}" > "/tmp/digests/${SUFFIX}/${DIGEST}"
           done
       - name: Upload digest (linux/amd64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-digests-dev-linux-amd64
           path: /tmp/digests/linux-amd64/*
           retention-days: 1
       - name: Upload digest (linux/arm64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-digests-dev-linux-arm64
           path: /tmp/digests/linux-arm64/*
@@ -664,21 +703,24 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Download image tarball (linux/amd64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: credential-executor-image-dev-linux-amd64
           path: /tmp/images/linux-amd64
       - name: Download image tarball (linux/arm64)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: credential-executor-image-dev-linux-arm64
           path: /tmp/images/linux-arm64
       - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
       - name: Push platform images and export digests
         run: |
           mkdir -p /tmp/digests/linux-amd64 /tmp/digests/linux-arm64
@@ -694,13 +736,13 @@ jobs:
             echo "${DIGEST}" > "/tmp/digests/${SUFFIX}/${DIGEST}"
           done
       - name: Upload digest (linux/amd64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: credential-executor-digests-dev-linux-amd64
           path: /tmp/digests/linux-amd64/*
           retention-days: 1
       - name: Upload digest (linux/arm64)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: credential-executor-digests-dev-linux-arm64
           path: /tmp/digests/linux-arm64/*
@@ -720,17 +762,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Log in to Docker Hub
-        env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          version: latest
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
 
       - name: Download digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: assistant-digests-dev-*
@@ -773,7 +815,7 @@ jobs:
           echo "${IMAGE}" > /tmp/manifest-digest/repository
 
       - name: Upload manifest digest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assistant-manifest-digest-dev
           path: /tmp/manifest-digest/*
@@ -796,8 +838,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute image name
         id: image
@@ -818,7 +862,7 @@ jobs:
       # QEMU emulation.
       - name: Build image and export tarball
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: gateway/Dockerfile
@@ -829,7 +873,7 @@ jobs:
           cache-to: type=gha,mode=max,ignore-error=true,scope=gateway-dev-${{ matrix.platform }}
 
       - name: Upload image tarball
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-image-dev-${{ steps.platform.outputs.suffix }}
           path: /tmp/image.tar
@@ -849,17 +893,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Log in to Docker Hub
-        env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          version: latest
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
 
       - name: Download digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: gateway-digests-dev-*
@@ -901,7 +945,7 @@ jobs:
           echo "${IMAGE}" > /tmp/manifest-digest/repository
 
       - name: Upload manifest digest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-manifest-digest-dev
           path: /tmp/manifest-digest/*
@@ -924,8 +968,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute image name
         id: image
@@ -946,7 +992,7 @@ jobs:
       # QEMU emulation.
       - name: Build image and export tarball
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: credential-executor/Dockerfile
@@ -957,7 +1003,7 @@ jobs:
           cache-to: type=gha,mode=max,ignore-error=true,scope=credential-executor-dev-${{ matrix.platform }}
 
       - name: Upload image tarball
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: credential-executor-image-dev-${{ steps.platform.outputs.suffix }}
           path: /tmp/image.tar
@@ -977,17 +1023,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Log in to Docker Hub
-        env:
-          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-        run: echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u mycadet --password-stdin
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          version: latest
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: mycadet
 
       - name: Download digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: credential-executor-digests-dev-*
@@ -1029,7 +1075,7 @@ jobs:
           echo "${IMAGE}" > /tmp/manifest-digest/repository
 
       - name: Upload manifest digest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: credential-executor-manifest-digest-dev
           path: /tmp/manifest-digest/*
@@ -1037,7 +1083,7 @@ jobs:
 
   # ── Web SPA (dev bucket) ─────────────────────────────────────────────
   # The cloud SPA ships to the dev GCS bucket with every dev release,
-  # not on merge to main; staging/production deploys live in release.yml.
+  # not on merge to main; staging/production deploys live in release.yaml.
   #
   # ci-web is the only hard gate: a dev release must always get the web changes
   # onto the dev instance, even when the backend half of the release does not
@@ -1048,7 +1094,7 @@ jobs:
   #
   # The trade-off is accepted on dev only: a dev SPA can briefly run against the
   # previously-released dev backend. Staging and production keep the strict
-  # gating in release.yml, where a UI ahead of its backend actually matters.
+  # gating in release.yaml, where a UI ahead of its backend actually matters.
   #
   # !cancelled() (rather than always()) keeps this quiet when a run is
   # superseded by the next release via concurrency.cancel-in-progress.
@@ -1058,11 +1104,9 @@ jobs:
     if: ${{ !cancelled() && needs.ci-web-lint.result == 'success' && needs.ci-web-types.result == 'success' && needs.ci-web-tests.result == 'success' && github.ref == 'refs/heads/main' && inputs.dry_run != true }}
     permissions:
       contents: read
-      id-token: write
     uses: ./.github/workflows/deploy-cloud-web-spa.yaml
     with:
       environment: dev
-    secrets: inherit
 
   build-chrome-extension:
     needs: [compute-version]
@@ -1071,6 +1115,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1089,7 +1135,7 @@ jobs:
         run: bash build.sh
 
       - name: Upload extension zip
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dev-chrome-extension
           path: clients/chrome-extension/cadet-browser-relay.zip
@@ -1106,9 +1152,9 @@ jobs:
     continue-on-error: true
     runs-on: macos-26
     timeout-minutes: 30
-    # Resolves the environment-scoped STRIPE_PUBLISHABLE_KEY secret baked into
+    # Resolves the environment-scoped STRIPE_PUBLISHABLE_KEY variable baked into
     # the renderer below.
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     defaults:
       run:
         working-directory: clients/macos
@@ -1118,6 +1164,8 @@ jobs:
       ELECTRON_TARGET_ARCH: arm64
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Select Xcode 26.2
         run: sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
@@ -1168,9 +1216,7 @@ jobs:
       - name: Install dependencies
         working-directory: ${{ github.workspace }}
         run: |
-          if ! bun install --frozen-lockfile --filter=@mycadet/macos --filter=@mycadet/app; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=@mycadet/macos --filter=@mycadet/app
-          fi
+          bun install --frozen-lockfile --filter=@mycadet/macos --filter=@mycadet/app
 
       # Installing does not download the Electron binary or build the mac
       # helper, so packaging provisions them explicitly.
@@ -1242,7 +1288,7 @@ jobs:
           # `environment: dev` above, else it resolves empty and the
           # payment-method modal can't mount Stripe Elements. Publishable keys
           # are public, so embedding them is expected.
-          VITE_STRIPE_PUBLISHABLE_KEY: ${{ secrets.STRIPE_PUBLISHABLE_KEY }}
+          VITE_STRIPE_PUBLISHABLE_KEY: ${{ vars.STRIPE_PUBLISHABLE_KEY }}
           VITE_APP_VERSION: ${{ needs.compute-version.outputs.version }}
           # A source-map upload failure degrades to a warning instead of failing
           # the dev-release build (see clients/web/vite.config.ts).
@@ -1272,8 +1318,8 @@ jobs:
       - name: Notarize DMG
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
         # The submit + timestamped wait live in the script (see its docblock
         # for why the wait is a poll and not `--wait`).
         run: bun scripts/notarize.ts "${{ steps.dmg.outputs.dmg_path }}"
@@ -1304,7 +1350,7 @@ jobs:
           xcrun stapler validate "${{ steps.dmg.outputs.dmg_path }}"
 
       - name: Upload Electron DMG artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dev-electron-dmg
           path: clients/macos/dist/mycadet-electron-dev.dmg
@@ -1312,7 +1358,7 @@ jobs:
           retention-days: 30
 
       - name: Upload Electron update artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dev-electron-update-arm64
           path: |
@@ -1340,7 +1386,7 @@ jobs:
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     defaults:
       run:
         working-directory: clients/linux
@@ -1348,6 +1394,8 @@ jobs:
       ELECTRON_TARGET_ARCH: x64
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1357,9 +1405,7 @@ jobs:
       - name: Install dependencies
         working-directory: ${{ github.workspace }}
         run: |
-          if ! bun install --frozen-lockfile --filter=@mycadet/linux --filter=@mycadet/web --filter=@mycadet/app; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=@mycadet/linux --filter=@mycadet/web --filter=@mycadet/app
-          fi
+          bun install --frozen-lockfile --filter=@mycadet/linux --filter=@mycadet/web --filter=@mycadet/app
 
       # generate-icon needs rsvg-convert + ImageMagick — neither is on the runner image
       - name: Install icon toolchain
@@ -1377,12 +1423,12 @@ jobs:
           CADET_ENABLE_CHROME_DEVTOOLS: "true"
           # Environment-scoped secret (pk_test_ on dev); requires the job's
           # `environment: dev` above.
-          VITE_STRIPE_PUBLISHABLE_KEY: ${{ secrets.STRIPE_PUBLISHABLE_KEY }}
+          VITE_STRIPE_PUBLISHABLE_KEY: ${{ vars.STRIPE_PUBLISHABLE_KEY }}
           VITE_APP_VERSION: ${{ needs.compute-version.outputs.version }}
         run: bun run pack --environment dev
 
       - name: Upload Electron AppImage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dev-electron-linux-appimage
           path: clients/linux/dist/*.AppImage
@@ -1404,23 +1450,24 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Stamp dev version
         run: jq --arg v "${{ needs.compute-version.outputs.version }}" '.version = $v' assistant/package.json > assistant/package.json.tmp && mv assistant/package.json.tmp assistant/package.json
       - name: Install package dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=./assistant; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=./assistant
-          fi
+          bun install --frozen-lockfile --filter=./assistant
       - name: Strip bundled deps from the manifest
         run: bun scripts/strip-bundled-deps.mjs assistant
       - name: Pack tarball
@@ -1441,7 +1488,7 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-assistant
           path: /tmp/npm-dist/package.tgz
@@ -1452,21 +1499,22 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Install package dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=./cli; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=./cli
-          fi
+          bun install --frozen-lockfile --filter=./cli
       # Stamps the dev version into the CLI + bundled manifests (so the
       # installed local-mode classifies the dev channel), renames the bin to
       # cadet-dev, packs, and rewrites the bundled deps to file: specifiers.
@@ -1483,7 +1531,7 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-cli
           path: /tmp/npm-dist/package.tgz
@@ -1494,23 +1542,24 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Stamp dev version
         run: jq --arg v "${{ needs.compute-version.outputs.version }}" '.version = $v' credential-executor/package.json > credential-executor/package.json.tmp && mv credential-executor/package.json.tmp credential-executor/package.json
       - name: Install package dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=./credential-executor; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=./credential-executor
-          fi
+          bun install --frozen-lockfile --filter=./credential-executor
       - name: Strip bundled deps from the manifest
         run: bun scripts/strip-bundled-deps.mjs credential-executor
       - name: Pack tarball
@@ -1531,7 +1580,7 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-credential-executor
           path: /tmp/npm-dist/package.tgz
@@ -1542,23 +1591,24 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Stamp dev version
         run: jq --arg v "${{ needs.compute-version.outputs.version }}" '.version = $v' gateway/package.json > gateway/package.json.tmp && mv gateway/package.json.tmp gateway/package.json
       - name: Install package dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=./gateway; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=./gateway
-          fi
+          bun install --frozen-lockfile --filter=./gateway
       - name: Strip bundled deps from the manifest
         run: bun scripts/strip-bundled-deps.mjs gateway
       - name: Pack tarball
@@ -1579,14 +1629,14 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-gateway
           path: /tmp/npm-dist/package.tgz
   # `@mycadet/plugin-api` is generated by scripts/build-plugin-api.ts (a single
   # self-contained `index.d.ts` rollup, zod-only external), not a package dir
   # `npm pack` consumes directly, so it keeps its own combined build/publish job
-  # instead of a slot in the npm publish family. Mirrors build/publish-plugin-api-* in release.yml.
+  # instead of a slot in the npm publish family. Mirrors build/publish-plugin-api-* in release.yaml.
   publish-plugin-api-dev:
     needs:
       [
@@ -1600,23 +1650,22 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Install dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=@mycadet/assistant; then
-            echo "bun install --frozen-lockfile failed; regenerating lockfile and retrying..."
-            rm -f bun.lock
-            bun install --filter=@mycadet/assistant
-          fi
+          bun install --frozen-lockfile --filter=@mycadet/assistant
       - name: Build plugin-api package
         run: cd assistant && bun run scripts/build-plugin-api.ts --version "${{ needs.compute-version.outputs.version }}"
       - name: Pack tarball
@@ -1642,14 +1691,17 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Install design-library dependencies
@@ -1658,9 +1710,7 @@ jobs:
       - name: Install web dependencies
         working-directory: clients/web
         run: |
-          if ! bun install --frozen-lockfile --filter=@mycadet/web --filter=@mycadet/assistant --filter=@mycadet/gateway; then
-            rm -f bun.lock && rm -rf node_modules && bun install --filter=@mycadet/web --filter=@mycadet/assistant --filter=@mycadet/gateway
-          fi
+          bun install --frozen-lockfile --filter=@mycadet/web --filter=@mycadet/assistant --filter=@mycadet/gateway
       - name: Generate API clients
         working-directory: clients/web
         run: bun run openapi-ts
@@ -1691,12 +1741,12 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-web
           path: /tmp/npm-dist/package.tgz
   publish-npm-app-dev:
-    # Dev mirror of release.yml's publish-app-prod: the app shell bundle on
+    # Dev mirror of release.yaml's publish-app-prod: the app shell bundle on
     # the dev channel, so `cadet tunnel --shell app` resolves @mycadet/app
     # from installed dev releases the same way it resolves @mycadet/web.
     needs: [compute-version]
@@ -1705,26 +1755,24 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) — no NPM_TOKEN
-    environment: ${{ github.ref == 'refs/heads/main' && 'dev' || '' }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Stamp dev version
         run: jq --arg v "${{ needs.compute-version.outputs.version }}" '.version = $v' clients/app/package.json > clients/app/package.json.tmp && mv clients/app/package.json.tmp clients/app/package.json
       - name: Install dependencies
         run: |
-          if ! bun install --frozen-lockfile --filter=@mycadet/app; then
-            echo "bun install --frozen-lockfile failed; regenerating lockfile and retrying..."
-            rm -f bun.lock
-            rm -rf node_modules
-            bun install --filter=@mycadet/app
-          fi
+          bun install --frozen-lockfile --filter=@mycadet/app
 
       - name: Build
         working-directory: clients/app
@@ -1765,7 +1813,7 @@ jobs:
           fi
           npm publish /tmp/npm-dist/package.tgz --tag dev --access public
       - name: Upload tarball for the off-registry meta shrinkwrap
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball-app
           path: /tmp/npm-dist/package.tgz
@@ -1793,14 +1841,17 @@ jobs:
     environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          package-manager-cache: false
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
       - name: Stamp dev version into meta package.json
         run: ./scripts/stamp-dev-meta-package.sh "${{ needs.compute-version.outputs.version }}"
       - name: Download the published tarballs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: npm-tarball-*
           path: /tmp/npm-tarballs
@@ -1836,28 +1887,38 @@ jobs:
     needs: [compute-version]
     if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
     uses: ./.github/workflows/release-ios.yaml
+    secrets:
+      DIST_CERTIFICATE_P12: ${{ secrets.DIST_CERTIFICATE_P12 }}
+      DIST_CERTIFICATE_PASSWORD: ${{ secrets.DIST_CERTIFICATE_PASSWORD }}
+      IOS_PROVISIONING_PROFILE_DEV: ${{ secrets.IOS_PROVISIONING_PROFILE_DEV }}
+      IOS_PROVISIONING_PROFILE_EXT_DEV: ${{ secrets.IOS_PROVISIONING_PROFILE_EXT_DEV }}
+      IOS_PROVISIONING_PROFILE_SHARE_DEV: ${{ secrets.IOS_PROVISIONING_PROFILE_SHARE_DEV }}
+      IOS_PROVISIONING_PROFILE_NSE_DEV: ${{ secrets.IOS_PROVISIONING_PROFILE_NSE_DEV }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
     with:
       environment: dev
       version: ${{ needs.compute-version.outputs.version }}
       tolerate_failure: true # ios on the dev channel is a canary — a failed ios leg must not red the dev release
-    secrets: inherit
 
   release-android:
-    # build-chrome-extension is offline (its own if: false marker); needs on
-    # a skipped job would silently skip the whole android release.
-    needs: [compute-version]
-    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+    # The published GitHub release determines the Android version code.
+    needs: [compute-version, release]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.dry_run != true && needs.release.result == 'success' }}
     permissions:
       contents: read
       id-token: write
     uses: ./.github/workflows/release-android.yaml
+    secrets:
+      ANDROID_UPLOAD_KEYSTORE_B64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_B64 }}
+      ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+      ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
     with:
       environment: dev
       version: ${{ needs.compute-version.outputs.version }}
       tolerate_failure: true # android on the dev channel is a canary — a failed android leg must not red the dev release
-    secrets: inherit
 
   build-windows:
+    if: github.ref == 'refs/heads/main' && inputs.dry_run != true
     needs: [compute-version]
     # Canary: a failed windows leg (e.g. missing Azure Trusted Signing
     # secrets on the dev environment) must not red the dev release.
@@ -1870,9 +1931,9 @@ jobs:
       version: ${{ needs.compute-version.outputs.version }}
       batch_signing: ${{ inputs.windows_batch_signing || false }}
       tolerate_failure: true
-    secrets: inherit
 
   release:
+    environment: dev
     needs: [compute-version, build-macos, build-linux, build-windows, publish-meta-dev]
     if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && inputs.dry_run != true && needs.publish-meta-dev.result == 'success' }}
     runs-on: ubuntu-latest
@@ -1880,24 +1941,26 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Download Mac installer
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dev-electron-dmg
           path: electron-artifacts
 
       - name: Download Linux installer
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dev-electron-linux-appimage
           path: linux-artifacts
 
       - name: Download Windows installer
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-release
           path: windows-artifacts
@@ -1909,13 +1972,4 @@ jobs:
           VERSION: ${{ needs.compute-version.outputs.version }}
         run: |
           VERSION_TAG="v${VERSION}"
-          NOTES_FILE=$(mktemp)
-          trap 'rm -f "$NOTES_FILE"' EXIT
-          if ! gh release view "$VERSION_TAG" >/dev/null 2>&1; then
-            bash scripts/prepare-github-release-notes.sh "$VERSION_TAG" "$NOTES_FILE"
-            gh release create "$VERSION_TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "Cadet $VERSION" --notes-file "$NOTES_FILE"
-          fi
-          bash scripts/attach-desktop-installers.sh "$VERSION_TAG"
-
-  # ── Slack notification (first failure only) ──────────────────────────
+          bash scripts/publish-draft.sh "$VERSION_TAG" dev

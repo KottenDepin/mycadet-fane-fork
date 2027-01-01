@@ -186,6 +186,7 @@ import {
   createWireToolSurfaceRecorder,
 } from "./conversation-tool-setup.js";
 import { canonicalizeTimeZone } from "./date-context.js";
+import { taggedHistoryText, taggedReaction } from "./history-text.js";
 import { HostCuProxy } from "./host-cu-proxy.js";
 import { shouldAttachHostProxyForCapability } from "./host-proxy-preactivation.js";
 import { filterMessagesForUntrustedActor } from "./message-provenance.js";
@@ -260,14 +261,6 @@ export interface ConversationConstructorOptions {
   speedOverride?: Speed;
   cacheTtl?: "5m" | "1h";
   modelOverride?: string;
-  /**
-   * Give this conversation's LLM calls provider-native (server-side) web
-   * search when the resolved provider supports it (see
-   * {@link AgentLoopConfig.enableNativeWebSearch}). Set by the subagent manager
-   * for the advisor consult so it can ground guidance with live web access;
-   * non-native providers get nothing. Defaults to false.
-   */
-  enableNativeWebSearch?: boolean;
   /**
    * For subagent conversations, the id of the parent that spawned this one.
    * Set once here (there is no setter) so it is the authoritative, non-writable
@@ -642,7 +635,6 @@ export class Conversation {
     this.currentTurnActorStampGeneration += 1;
   }
   /** @internal */ loadedHistoryTrustClass?: TrustClass;
-  /** @internal */ loadedHistoryPersonalMemoryAllowed?: boolean;
   /** @internal */ loadedHistoryStale = false;
   /**
    * @internal Reactions the current turn delivered, awaiting their durable
@@ -926,7 +918,6 @@ export class Conversation {
     options?: ConversationConstructorOptions,
   ) {
     const { maxTokens, speedOverride, cacheTtl, modelOverride } = options ?? {};
-    const enableNativeWebSearch = options?.enableNativeWebSearch ?? false;
     this.conversationId = conversationId;
     this.parentConversationId = options?.parentConversationId;
     this.systemPrompt = systemPrompt;
@@ -1003,7 +994,6 @@ export class Conversation {
       effort: resolvedMainAgent.effort,
       ...(resolvedSpeed === "fast" ? { speed: resolvedSpeed } : {}),
       ...(cacheTtl ? { cacheTtl } : {}),
-      ...(enableNativeWebSearch ? { enableNativeWebSearch: true } : {}),
     };
     if (configuredMaxTokens !== undefined) {
       agentLoopConfig.maxTokens = configuredMaxTokens;
@@ -1364,9 +1354,7 @@ export class Conversation {
     }
 
     // The injection-time personal-memory gate, so rehydration of the persisted
-    // blocks admits exactly the actors injection would. The shared helper folds
-    // in the HTTP-auth-disabled dev bypass, so a turn with no bound actor
-    // resolves the same way on both paths.
+    // blocks admits exactly the actors injection would.
     const personalMemoryAllowed = isPersonalMemoryAllowed(this.trustContext);
     // Pruned v3 sections, read lazily on the first row that carries a v3
     // block (most conversations carry none, so most loads never query). The
@@ -1450,59 +1438,58 @@ export class Conversation {
     const parsedMessages: Message[] = slicedDbMessages.map((m, index, arr) => {
       const isPreStripped = index < preStrippedCount;
       const role = m.role;
-      let content: ContentBlock[] = m.content;
-
+      // Channel metadata also covers earlier rows whose text predates typed
+      // blocks. Never replay a retracted user's text into a model prompt.
+      const channel =
+        m.metadata && /reaction|deletedAt/.test(m.metadata)
+          ? readProviderMetadata(m.metadata)
+          : undefined;
+      const reaction =
+        channel?.eventKind === "reaction"
+          ? renderReactionHistoryText(channel, resolveReactionTarget, {
+              selfAuthored: role === "assistant",
+            })
+          : null;
+      let content: ContentBlock[];
+      if (channel?.deletedAt !== undefined && role === "user") {
+        content = [{ type: "text", text: "<deleted/>" }];
+      } else if (reaction && channel?.deletedAt === undefined) {
+        content = [{ type: "text", text: taggedReaction(reaction) }];
+      } else {
+        content = m.content.map((block): ContentBlock => {
+          switch (block.type) {
+            case "text":
+              return channel?.deletedAt === undefined
+                ? block
+                : {
+                    type: "text",
+                    text: taggedHistoryText("deleted", block.text),
+                  };
+            case "deleted":
+              return {
+                type: "text",
+                text:
+                  role === "assistant"
+                    ? taggedHistoryText("deleted", block.text)
+                    : "<deleted/>",
+              };
+            case "reaction":
+              return { type: "text", text: "<reaction/>" };
+            case "system_card":
+            case "provider_error":
+              return {
+                type: "text",
+                text: taggedHistoryText(block.type, block.text),
+              };
+            case "no_response":
+              return { type: "text", text: "<no_response/>" };
+            default:
+              return block;
+          }
+        });
+      }
       content = reinjectAttachmentPathAnnotations(content, role, m.metadata);
       content = reinjectInterruptTurnNote(content, role, m.metadata);
-
-      // Channel facts stamped in metadata render at load time rather than
-      // at persist time, so every stored row reads correctly whenever it
-      // was written: a reaction row's "[reaction]" sentinel renders as who
-      // reacted with what to which message, and a deleted row's original
-      // text gives way to a deletion marker (the delete intercepts stamp
-      // metadata and deliberately leave the content column untouched). The
-      // substring guard keeps the per-row metadata parse off rows that can
-      // carry neither fact: both envelopes spell these keys literally, in
-      // providerMeta and in nested slackMeta alike.
-      if (
-        m.metadata &&
-        (m.metadata.includes("reaction") || m.metadata.includes("deletedAt"))
-      ) {
-        const providerMeta = readProviderMetadata(m.metadata);
-        if (providerMeta?.eventKind === "reaction") {
-          const rendered = renderReactionHistoryText(
-            providerMeta,
-            resolveReactionTarget,
-            // An assistant-role reaction row is the assistant's own act,
-            // persisted by the react tool.
-            { selfAuthored: role === "assistant" },
-          );
-          if (rendered) {
-            content = [{ type: "text", text: rendered }];
-          }
-        } else if (role === "user" && providerMeta?.deletedAt !== undefined) {
-          // Neutral marker, no actor: Discord deletes can be authorless
-          // (`actorUnattributed`), so the marker never claims who deleted.
-          content = [{ type: "text", text: "[This message was deleted]" }];
-        } else if (
-          role === "assistant" &&
-          providerMeta?.deletedAt !== undefined
-        ) {
-          // The assistant's own deleted post keeps its content: erasure is
-          // how a retracted USER message is honored, but rewriting what the
-          // assistant said would falsify its memory of its own output. The
-          // rendered fact is visibility: the message no longer exists on the
-          // channel, so the assistant should not refer to it as something
-          // participants can see.
-          content = [
-            ...content,
-            {
-              type: "text",
-              text: "[This message was deleted from the channel and is no longer visible to participants]",
-            },
-          ];
-        }
-      }
 
       // Re-inject persisted injection blocks from metadata so it survives
       // conversation reloads (eviction, restart, fork).
@@ -1891,7 +1878,6 @@ export class Conversation {
     }
 
     this.loadedHistoryTrustClass = trustClass;
-    this.loadedHistoryPersonalMemoryAllowed = personalMemoryAllowed;
 
     const loadElapsedMs = performance.now() - loadStartedAt;
     log.info(
@@ -1974,19 +1960,11 @@ export class Conversation {
    * Whether the resident history is the one an actor carrying `trustContext`
    * would be given.
    *
-   * Personal memory is asked alongside the trust class because `loadFromDb`
-   * gates personal-memory rehydration on `isPersonalMemoryAllowed`, which folds
-   * in the disabled-auth elevation of an unbound actor: two contexts can share
-   * a trust class and still differ here. A reuse that changes the answer has to
-   * reload, or stale personal-memory blocks persist into a turn that must not
-   * see them, or stay stripped from one that should.
    */
   private historyMatchesScope(trustContext: TrustContext | undefined): boolean {
     return (
       !this.loadedHistoryStale &&
-      this.loadedHistoryTrustClass === trustContext?.trustClass &&
-      this.loadedHistoryPersonalMemoryAllowed ===
-        isPersonalMemoryAllowed(trustContext)
+      this.loadedHistoryTrustClass === trustContext?.trustClass
     );
   }
 
@@ -2144,13 +2122,23 @@ export class Conversation {
    * Must be called before the first persistUserMessage() call — i.e. while
    * `this.messages` is still empty.
    */
-  injectInheritedContext(messages: Message[]): void {
+  injectInheritedContext(
+    messages: Message[],
+    historyTrustClass: TrustClass | undefined,
+  ): void {
     if (this.messages.length !== 0) {
       throw new Error(
         "injectInheritedContext must be called before any messages have been added",
       );
     }
+    // A fork may start after the parent's active actor has changed. Only
+    // reuse a snapshot loaded for the child's scope. Remember that scope so
+    // the first persist doesn't replace the prefix with empty child history.
+    if (historyTrustClass !== this.trustContext?.trustClass) {
+      return;
+    }
     this.messages = [...messages];
+    this.loadedHistoryTrustClass = historyTrustClass;
     this.contextWindowManager.seedNonPersistedPrefix(messages.length);
   }
 

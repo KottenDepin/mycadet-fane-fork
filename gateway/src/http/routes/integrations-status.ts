@@ -8,6 +8,7 @@ export const ROUTES: RouteDefinition[] = [
     path: /^\/(?:assistant\/|assistants\/[^/]+\/)?integrations\/status\/?$/,
     method: "get",
     auth: "edge",
+    authRateLimit: true,
     handler: () =>
       Response.json({
         email: {

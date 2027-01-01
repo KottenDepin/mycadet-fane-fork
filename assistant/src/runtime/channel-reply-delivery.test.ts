@@ -1,12 +1,26 @@
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
+import { ChannelReplyPayloadSchema } from "@mycadet/gateway-client";
 import { z } from "zod";
 
+import { useChannelDeliveries } from "../__tests__/helpers/channel-deliveries.js";
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { lockWrites, unlock } from "../__tests__/helpers/sqlite-write-lock.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import type { ConversationMessageAttachment } from "../api/responses/conversation-message.js";
 import { REACTION_MESSAGE_KIND } from "../persistence/conversation-types.js";
-import { resolveMessageContentBlocks } from "../persistence/message-content-file.js";
-import { getObjectProperty } from "../util/object.js";
-import type { RuntimeAttachmentMetadata } from "./http-types.js";
+import { getDb } from "../persistence/db-connection.js";
+import { getSqlite } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import {
+  attachments,
+  channelOutboundPosts,
+  messageAttachments,
+} from "../persistence/schema/conversations.js";
+
+useMemorySecureKeys();
 
 type DeliveryCall = {
   callbackUrl: string;
@@ -17,84 +31,90 @@ const deliveryCalls: DeliveryCall[] = [];
 type MockMessageRow = {
   id: string;
   role: string;
-  content: string;
+  content: unknown;
   metadata?: string | null;
 };
-const conversationMessages: MockMessageRow[] = [];
-const attachmentsByMessageId = new Map<
-  string,
-  Array<{
+function seedMessages(id: string, ...rows: MockMessageRow[]) {
+  seedHistory(id, rows);
+}
+function storedMessages() {
+  return getSqlite()
+    .query<
+      { id: string; metadata: string | null },
+      []
+    >("SELECT id,metadata FROM messages")
+    .all();
+}
+function attach(
+  messageId: string,
+  files: Array<{
     id: string;
-    originalFilename?: string;
-    mimeType?: string;
-    sizeBytes?: number;
-    kind?: string;
-  }>
->();
-type UpdateMessageMetadataCall = {
-  messageId: string;
-  updates: Record<string, unknown>;
-};
-const updateMessageMetadataCalls: UpdateMessageMetadataCall[] = [];
-
-/**
- * Number of leading `updateMessageMetadata` calls that throw a transient
- * SQLite error before the mock starts writing. Lets a test assert that a lost
- * reconciliation write is recovered rather than forfeited.
- */
-let metadataWriteFailuresRemaining = 0;
+    originalFilename: string;
+    mimeType: string;
+    sizeBytes: number;
+    kind: string;
+  }>,
+) {
+  for (const [position, file] of files.entries()) {
+    getDb()
+      .insert(attachments)
+      .values({ ...file, createdAt: Date.now(), dataBase64: "AA==" })
+      .run();
+    getDb()
+      .insert(messageAttachments)
+      .values({
+        id: crypto.randomUUID(),
+        attachmentId: file.id,
+        messageId,
+        position,
+        createdAt: Date.now(),
+      })
+      .run();
+  }
+}
+await initializeDb();
+function metadataWrites() {
+  return getSqlite()
+    .query<{ messageId: string }, []>("SELECT messageId FROM metadata_writes")
+    .all();
+}
+beforeEach(() => {
+  getSqlite().exec(
+    "DELETE FROM messages;CREATE TEMP TABLE IF NOT EXISTS metadata_writes(messageId TEXT);DELETE FROM metadata_writes;CREATE TEMP TRIGGER IF NOT EXISTS record_metadata AFTER UPDATE OF metadata ON messages BEGIN INSERT INTO metadata_writes VALUES(new.id); END",
+  );
+});
+afterEach(unlock);
 
 /** Per-test override for the synthetic Slack `ts` returned by deliverChannelReply. */
 let nextDeliveryTs: string | null = null;
 /** Per-segment ts values, consumed in order before `nextDeliveryTs`. */
 const deliveryTsQueue: string[] = [];
-
-type RenderedHistoryStub = {
-  text: string;
-  textSegments: string[];
-  toolCalls: unknown[];
-  toolCallsBeforeText: boolean;
-  contentOrder: string[];
-  surfaces: unknown[];
-  thinkingSegments: string[];
-};
-
-let renderedHistoryContent: RenderedHistoryStub = {
-  text: "",
-  textSegments: [],
-  toolCalls: [],
-  toolCallsBeforeText: false,
-  contentOrder: [],
-  surfaces: [],
-  thinkingSegments: [],
-};
-const renderedHistoryContentQueue: RenderedHistoryStub[] = [];
+function segmentedReply(...segments: string[]) {
+  return segments.flatMap((text, index) => [
+    ...(index
+      ? [{ type: "tool_use", id: "tool-" + index, name: "remember", input: {} }]
+      : []),
+    { type: "text", text },
+  ]);
+}
 
 let deliveryFailAtIndex = -1;
+let releaseOnNextDelivery = false;
 
 const editCalls: { callbackUrl: string; target: Record<string, unknown> }[] =
   [];
 
-mock.module("../messaging/providers/index.js", () => ({
-  editChannelMessage: async (
-    callbackUrl: string,
-    target: Record<string, unknown>,
-  ) => {
-    editCalls.push({ callbackUrl, target });
-    return { ok: true };
-  },
-}));
-
-mock.module("./gateway-client.js", () => ({
-  deliverChannelReply: async (
-    callbackUrl: string,
-    payload: Record<string, unknown>,
-  ) => {
+useChannelDeliveries(
+  async (callbackUrl: string, payload: Record<string, unknown>) => {
     if (
       deliveryFailAtIndex >= 0 &&
       deliveryCalls.length === deliveryFailAtIndex
     ) {
       throw new Error("Simulated delivery failure (502)");
+    }
+    if (releaseOnNextDelivery) {
+      unlock();
+      releaseOnNextDelivery = false;
     }
     deliveryCalls.push({ callbackUrl, payload });
     const queued = deliveryTsQueue.shift();
@@ -106,166 +126,39 @@ mock.module("./gateway-client.js", () => ({
     }
     return { ok: true };
   },
-}));
+  (callbackUrl, target) => {
+    editCalls.push({ callbackUrl, target: { ...target } });
+  },
+);
 
-mock.module("../persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  setConversationOriginChannelIfUnset: () => {},
-  updateConversationContextWindow: () => {},
-  deleteMessageById: () => {},
-  updateConversationTitle: () => {},
-  updateConversationUsage: () => {},
-  addMessage: () => ({ id: "mock-msg-id" }),
-  getConversation: () => ({
-    id: "conv-1",
-    contextSummary: null,
-    contextCompactedMessageCount: 0,
-    totalInputTokens: 0,
-    totalOutputTokens: 0,
-    totalEstimatedCost: 0,
-    title: null,
-  }),
-  provenanceFromTrustContext: () => ({
-    source: "user",
-    trustContext: undefined,
-  }),
-  getConversationOriginInterface: () => null,
-  getConversationOriginChannel: () => null,
-  getConversationMessageTail: (_conversationId: string, limit: number) =>
-    conversationMessages
-      .map((m) => ({
-        ...m,
-        content: resolveMessageContentBlocks(m.content),
-      }))
-      .slice(-limit),
-  getMessages: () =>
-    conversationMessages.map((m) => ({
-      ...m,
-      content: resolveMessageContentBlocks(m.content),
-    })),
-  getMessagesAfter: (
-    _conversationId: string,
-    afterMessageId: string | null,
-  ) => {
-    const resolved = conversationMessages.map((m) => ({
-      ...m,
-      content: resolveMessageContentBlocks(m.content),
-    }));
-    if (!afterMessageId) {
-      return resolved;
-    }
-    const index = resolved.findIndex(
-      (message) => message.id === afterMessageId,
-    );
-    return index === -1 ? [] : resolved.slice(index + 1);
-  },
-  getMessageById: (messageId: string) =>
-    conversationMessages.find((m) => m.id === messageId) ?? null,
-  // Stands in for the schema-validated parse. The delivery reader pairs it
-  // with the real `isReactionMessageMetadata`, so the marker the assertions
-  // turn on is still the production predicate reading a production-shaped row.
-  parseMessageMetadata: (metadataJson: string | null) => {
-    if (!metadataJson) {
-      return undefined;
-    }
-    try {
-      return jsonObjectSchema.parse(JSON.parse(metadataJson));
-    } catch {
-      return undefined;
-    }
-  },
-  updateMessageMetadata: (
-    messageId: string,
-    updates: Record<string, unknown>,
-  ) => {
-    if (metadataWriteFailuresRemaining > 0) {
-      metadataWriteFailuresRemaining -= 1;
-      // Shaped like bun:sqlite's error so `withSqliteRetry` classifies it as
-      // transient contention rather than a fatal write.
-      throw Object.assign(new Error("database is locked"), {
-        code: "SQLITE_BUSY",
+function outboundPosts() {
+  return getDb().select().from(channelOutboundPosts).all();
+}
+let onRecordOutboundPost:
+  | ((post: { providerMessageId: string }) => void)
+  | null = null;
+beforeEach(() => {
+  const db = getSqlite();
+  const prepare = db.prepare.bind(db);
+  const observer = spyOn(db, "prepare").mockImplementation((sql, ...args) => {
+    if (
+      /^insert into "channel_outbound_posts"/i.test(sql) &&
+      onRecordOutboundPost
+    ) {
+      // The insert runs synchronously. Observe its committed row before reconciliation resumes.
+      queueMicrotask(() => {
+        const post = outboundPosts().at(-1);
+        if (post) {
+          onRecordOutboundPost?.(post);
+        }
       });
     }
-    updateMessageMetadataCalls.push({ messageId, updates });
-    const row = conversationMessages.find((m) => m.id === messageId);
-    if (!row) {
-      return;
-    }
-    const existing =
-      row.metadata && typeof row.metadata === "string"
-        ? jsonObjectSchema.parse(JSON.parse(row.metadata))
-        : {};
-    row.metadata = JSON.stringify({ ...existing, ...updates });
-  },
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
-// The reconciler writes the outbound-posts index through delivery-crud;
-// stub it so this suite stays DB-free while capturing the writes.
-const recordedOutboundPosts: Array<Record<string, string>> = [];
-/** Runs after each index write: a seam to observe or interleave a deletion before the envelope stamp. */
-let onRecordOutboundPost: ((post: Record<string, string>) => void) | null =
-  null;
-mock.module("../persistence/delivery-crud.js", () => ({
-  recordOutboundPost: (post: Record<string, string>) => {
-    recordedOutboundPosts.push(post);
-    onRecordOutboundPost?.(post);
-  },
-}));
-
-mock.module("../persistence/attachments-store.js", () => ({
-  getAttachmentMetadataForMessage: (messageId: string) =>
-    attachmentsByMessageId.get(messageId) ?? [],
-  getFilePathForAttachment: () => null,
-}));
-
-/**
- * Renders keyed by a row's raw string content, consulted ahead of the queue.
- * The queue and the shared default are argument-blind, so a suite that mixes
- * rows in one scan cannot otherwise tell them apart, and a row the code under
- * test is supposed to skip would still render as its neighbour.
- */
-const renderedHistoryContentByContent = new Map<string, RenderedHistoryStub>();
-
-/**
- * Metadata each render was handed, in call order. The projection that decides
- * whether a row's plain text is working notes keys on the row's own
- * `assistantTextVisibility` marker, so delivery has to forward the row's
- * metadata rather than rendering it blind.
- */
-const renderMetadataCalls: unknown[] = [];
-
-mock.module("../daemon/handlers/shared.js", () => ({
-  renderHistoryContent: (
-    content: unknown,
-    _attachmentBlocks?: unknown,
-    _messageId?: string,
-    metadata?: unknown,
-  ) => {
-    renderMetadataCalls.push(metadata);
-    // A row read through `getMessageById` carries its stored string; one read
-    // through `getMessages` has already been resolved to blocks. Key on the
-    // stored text either way, so a scan that walks the turn renders the same
-    // per-row stub as a targeted read of one of its rows.
-    const key =
-      typeof content === "string"
-        ? content
-        : Array.isArray(content) &&
-            content.length === 1 &&
-            getObjectProperty(content[0], "type") === "text"
-          ? z.looseObject({ text: z.string().optional() }).parse(content[0])
-              .text
-          : undefined;
-    if (key !== undefined) {
-      const keyed = renderedHistoryContentByContent.get(key);
-      if (keyed) {
-        return keyed;
-      }
-    }
-    return renderedHistoryContentQueue.shift() ?? renderedHistoryContent;
-  },
-}));
+    return prepare(sql, ...args);
+  });
+  restoreObserver = () => observer.mockRestore();
+});
+let restoreObserver: (() => void) | undefined;
+afterEach(() => restoreObserver?.());
 
 const {
   deliverRenderedReplyViaCallback,
@@ -278,30 +171,19 @@ describe("channel-reply-delivery", () => {
   beforeEach(() => {
     deliveryCalls.length = 0;
     deliveryFailAtIndex = -1;
-    conversationMessages.length = 0;
-    attachmentsByMessageId.clear();
-    updateMessageMetadataCalls.length = 0;
-    metadataWriteFailuresRemaining = 0;
+
+    getDb().delete(attachments).run();
+
     nextDeliveryTs = null;
     deliveryTsQueue.length = 0;
-    recordedOutboundPosts.length = 0;
+    getDb().delete(channelOutboundPosts).run();
     onRecordOutboundPost = null;
-    renderedHistoryContentQueue.length = 0;
-    renderedHistoryContentByContent.clear();
-    renderMetadataCalls.length = 0;
-    renderedHistoryContent = {
-      text: "",
-      textSegments: [],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: [],
-      surfaces: [],
-      thinkingSegments: [],
-    };
+    releaseOnNextDelivery = false;
   });
 
   it("finds the assistant reply in the linked user turn", () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       {
         id: "user-target",
         role: "user",
@@ -328,15 +210,6 @@ describe("channel-reply-delivery", () => {
         content: "newer reply",
       },
     );
-    renderedHistoryContentQueue.push({
-      text: "Final reply.",
-      textSegments: ["Final reply."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    });
 
     expect(findAssistantReplyMessageIdForTurn("conv-1", "user-target")).toBe(
       "assistant-target",
@@ -344,39 +217,21 @@ describe("channel-reply-delivery", () => {
   });
 
   it("resolves the reply row past a trailing row that renders empty", () => {
-    // The shape a tool-gated turn ends in: the reply is on the row carrying
-    // the `send_user_message` call, and the turn's LAST row is private wrap-up
-    // text that projects to nothing. The push preview and the attachment link
-    // both resolve through this helper so they land on the row with words.
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "user-target", role: "user", content: "target" },
       { id: "assistant-reply", role: "assistant", content: "sent message" },
-      { id: "assistant-private", role: "assistant", content: "working notes" },
-    );
-    // The scan runs newest-first, so the private row renders first.
-    renderedHistoryContentQueue.push(
       {
-        text: "",
-        textSegments: [],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: [],
-        surfaces: [],
-        thinkingSegments: ["working notes"],
-      },
-      {
-        text: "You have two meetings today.",
-        textSegments: ["You have two meetings today."],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
+        id: "assistant-tool",
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "tu-1", name: "remember", input: {} },
+        ],
       },
     );
 
     expect(
-      resolveTurnReplyMessageId("conv-1", "user-target", "assistant-private"),
+      resolveTurnReplyMessageId("conv-1", "user-target", "assistant-tool"),
     ).toBe("assistant-reply");
   });
 
@@ -393,16 +248,6 @@ describe("channel-reply-delivery", () => {
     /** The body `persistReactionRecords` stores; never channel-visible text. */
     const SENTINEL = "[reaction]";
 
-    const stubFor = (text: string): RenderedHistoryStub => ({
-      text,
-      textSegments: [text],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    });
-
     /**
      * The row `persistReactionRecords` writes at the turn boundary, rendering
      * as the stored sentinel exactly as the real renderer would. Read
@@ -410,7 +255,6 @@ describe("channel-reply-delivery", () => {
      * a guard that only stops short of the delivery call.
      */
     const reactionRow = (id: string): MockMessageRow => {
-      renderedHistoryContentByContent.set(SENTINEL, stubFor(SENTINEL));
       return {
         id,
         role: "assistant",
@@ -422,13 +266,9 @@ describe("channel-reply-delivery", () => {
       };
     };
 
-    /** How the turn's one non-reaction assistant row renders. */
-    const renderAs = (text: string): void => {
-      renderedHistoryContent = stubFor(text);
-    };
-
     it("resolves a reaction-only turn to its silence marker, not the sentinel row", () => {
-      conversationMessages.push(
+      seedMessages(
+        "conv-1",
         { id: "user-target", role: "user", content: "target" },
         {
           id: "assistant-silence",
@@ -439,7 +279,6 @@ describe("channel-reply-delivery", () => {
         // one a newest-first scan reaches first.
         reactionRow("assistant-reaction"),
       );
-      renderAs("<no_response/>");
 
       expect(findAssistantReplyMessageIdForTurn("conv-1", "user-target")).toBe(
         "assistant-silence",
@@ -447,7 +286,8 @@ describe("channel-reply-delivery", () => {
     });
 
     it("posts nothing at all for a reaction-only turn", async () => {
-      conversationMessages.push(
+      seedMessages(
+        "conv-1",
         { id: "user-target", role: "user", content: "target" },
         {
           id: "assistant-silence",
@@ -456,7 +296,6 @@ describe("channel-reply-delivery", () => {
         },
         reactionRow("assistant-reaction"),
       );
-      renderAs("<no_response/>");
 
       await deliverReplyViaCallback(
         "conv-1",
@@ -470,12 +309,12 @@ describe("channel-reply-delivery", () => {
     });
 
     it("delivers the turn's real reply when a reaction row is newer than it", async () => {
-      conversationMessages.push(
+      seedMessages(
+        "conv-1",
         { id: "user-target", role: "user", content: "target" },
-        { id: "assistant-real", role: "assistant", content: "real reply" },
+        { id: "assistant-real", role: "assistant", content: "Done." },
         reactionRow("assistant-reaction"),
       );
-      renderAs("Done.");
 
       await deliverReplyViaCallback(
         "conv-1",
@@ -492,12 +331,12 @@ describe("channel-reply-delivery", () => {
     it("falls through to the real reply when the stored reply id names a reaction row", async () => {
       // The retry sweep persists whatever the turn scan returned, so a reply
       // id latched before this guard existed still points at a reaction row.
-      conversationMessages.push(
+      seedMessages(
+        "conv-1",
         { id: "user-target", role: "user", content: "target" },
-        { id: "assistant-real", role: "assistant", content: "real reply" },
+        { id: "assistant-real", role: "assistant", content: "Done." },
         reactionRow("assistant-reaction"),
       );
-      renderAs("Done.");
 
       await deliverReplyViaCallback(
         "conv-1",
@@ -513,7 +352,7 @@ describe("channel-reply-delivery", () => {
   });
 
   it("sends non-empty text segments as separate messages and puts attachments on the last segment", async () => {
-    const attachments: RuntimeAttachmentMetadata[] = [
+    const attachments: ConversationMessageAttachment[] = [
       {
         id: "att-1",
         filename: "file.txt",
@@ -570,7 +409,7 @@ describe("channel-reply-delivery", () => {
   });
 
   it("delivers a screenshot-only reply attachment", async () => {
-    const screenshot: RuntimeAttachmentMetadata = {
+    const screenshot: ConversationMessageAttachment = {
       id: "final-screenshot",
       filename: "computer-use-click.png",
       mimeType: "image/png",
@@ -595,7 +434,7 @@ describe("channel-reply-delivery", () => {
   });
 
   it("delivers the final screenshot with an unrelated PDF", async () => {
-    const attachments: RuntimeAttachmentMetadata[] = [
+    const attachments: ConversationMessageAttachment[] = [
       {
         id: "final-screenshot",
         filename: "computer-use-click.png",
@@ -626,15 +465,16 @@ describe("channel-reply-delivery", () => {
   });
 
   it("uses rendered textSegments (tool boundaries) when delivering from conversation history", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-user", role: "user", content: "hi" },
       {
         id: "msg-assistant",
         role: "assistant",
-        content: '[{"type":"text","text":"ignored"}]',
+        content: segmentedReply("Before tool.", "After tool."),
       },
     );
-    attachmentsByMessageId.set("msg-assistant", [
+    attach("msg-assistant", [
       {
         id: "att-2",
         originalFilename: "log.txt",
@@ -643,15 +483,6 @@ describe("channel-reply-delivery", () => {
         kind: "uploaded",
       },
     ]);
-    renderedHistoryContent = {
-      text: "Before tool.After tool.",
-      textSegments: ["Before tool.", "After tool."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0", "tool:0", "text:1"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
 
     await deliverReplyViaCallback(
       "conv-1",
@@ -686,7 +517,8 @@ describe("channel-reply-delivery", () => {
   });
 
   it("falls back to current-turn assistant text when the newest assistant row is tool-only", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-old-user", role: "user", content: "old prompt" },
       {
         id: "msg-old-assistant",
@@ -697,7 +529,7 @@ describe("channel-reply-delivery", () => {
       {
         id: "msg-current-text",
         role: "assistant",
-        content: '[{"type":"text","text":"current answer"}]',
+        content: "Current answer.",
       },
       {
         id: "msg-current-tool-result",
@@ -709,35 +541,6 @@ describe("channel-reply-delivery", () => {
         role: "assistant",
         content:
           '[{"type":"tool_use","id":"tu-2","name":"remember","input":{}}]',
-      },
-    );
-    renderedHistoryContentQueue.push(
-      {
-        text: "",
-        textSegments: [],
-        toolCalls: [{ name: "remember", input: {} }],
-        toolCallsBeforeText: true,
-        contentOrder: ["tool:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      },
-      {
-        text: "Current answer.",
-        textSegments: ["Current answer."],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      },
-      {
-        text: "Current answer.",
-        textSegments: ["Current answer."],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
       },
     );
 
@@ -754,7 +557,8 @@ describe("channel-reply-delivery", () => {
   });
 
   it("does not cross the current user boundary when no current-turn assistant text exists", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-old-user", role: "user", content: "old prompt" },
       {
         id: "msg-old-assistant",
@@ -769,15 +573,6 @@ describe("channel-reply-delivery", () => {
           '[{"type":"tool_use","id":"tu-1","name":"remember","input":{}}]',
       },
     );
-    renderedHistoryContentQueue.push({
-      text: "",
-      textSegments: [],
-      toolCalls: [{ name: "remember", input: {} }],
-      toolCallsBeforeText: true,
-      contentOrder: ["tool:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    });
 
     await deliverReplyViaCallback(
       "conv-1",
@@ -794,7 +589,8 @@ describe("channel-reply-delivery", () => {
   // last row was a sentinel". A trailing bare <no_response/> row must not
   // swallow the real reply written earlier in the same turn.
   it("delivers the earlier real reply when the turn ends with a bare no_response row", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-current-user", role: "user", content: "current prompt" },
       {
         id: "msg-current-text",
@@ -807,27 +603,6 @@ describe("channel-reply-delivery", () => {
         content: '[{"type":"text","text":"<no_response/>"}]',
       },
     );
-    const silentStub = {
-      text: "<no_response/>",
-      textSegments: ["<no_response/>"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    const answerStub = {
-      text: "current answer",
-      textSegments: ["current answer"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    // Turn scan reads the silent row then the text row; delivery re-reads
-    // the chosen text row.
-    renderedHistoryContentQueue.push(silentStub, answerStub, answerStub);
 
     await deliverReplyViaCallback(
       "conv-1",
@@ -842,7 +617,8 @@ describe("channel-reply-delivery", () => {
   });
 
   it("stays silent when a no_response turn has no real reply text anywhere", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-current-user", role: "user", content: "current prompt" },
       {
         id: "msg-current-silent",
@@ -850,18 +626,6 @@ describe("channel-reply-delivery", () => {
         content: '[{"type":"text","text":"<no_response/>"}]',
       },
     );
-    const silentStub = {
-      text: "<no_response/>",
-      textSegments: ["<no_response/>"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    // Turn scan reads the silent row; delivery re-reads it as the terminal
-    // deliberate-silence target.
-    renderedHistoryContentQueue.push(silentStub, silentStub);
 
     await deliverReplyViaCallback(
       "conv-1",
@@ -875,7 +639,8 @@ describe("channel-reply-delivery", () => {
   });
 
   it("falls through a messageId-targeted bare no_response row to the turn's real reply", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-current-user", role: "user", content: "current prompt" },
       {
         id: "msg-current-text",
@@ -887,32 +652,6 @@ describe("channel-reply-delivery", () => {
         role: "assistant",
         content: '[{"type":"text","text":"<no_response/>"}]',
       },
-    );
-    const silentStub = {
-      text: "<no_response/>",
-      textSegments: ["<no_response/>"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    const answerStub = {
-      text: "current answer",
-      textSegments: ["current answer"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    // messageId branch reads the targeted silent row, the turn scan reads
-    // the silent row then the text row, and delivery re-reads the text row.
-    renderedHistoryContentQueue.push(
-      silentStub,
-      silentStub,
-      answerStub,
-      answerStub,
     );
 
     await deliverReplyViaCallback(
@@ -931,7 +670,8 @@ describe("channel-reply-delivery", () => {
   // attachment delivery), so attachments alone must not make the row count
   // as the turn's real reply and stop the fall-through.
   it("falls through a bare no_response row with attachments to the turn's real reply", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "msg-current-user", role: "user", content: "current prompt" },
       {
         id: "msg-current-text",
@@ -944,7 +684,7 @@ describe("channel-reply-delivery", () => {
         content: '[{"type":"text","text":"<no_response/>"}]',
       },
     );
-    attachmentsByMessageId.set("msg-current-silent", [
+    attach("msg-current-silent", [
       {
         id: "att-silent",
         originalFilename: "chart.png",
@@ -953,32 +693,6 @@ describe("channel-reply-delivery", () => {
         kind: "generated",
       },
     ]);
-    const silentStub = {
-      text: "<no_response/>",
-      textSegments: ["<no_response/>"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    const answerStub = {
-      text: "current answer",
-      textSegments: ["current answer"],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
-    // messageId branch reads the targeted silent row, the turn scan reads
-    // the silent row then the text row, and delivery re-reads the text row.
-    renderedHistoryContentQueue.push(
-      silentStub,
-      silentStub,
-      answerStub,
-      answerStub,
-    );
 
     await deliverReplyViaCallback(
       "conv-1",
@@ -1099,7 +813,7 @@ describe("channel-reply-delivery", () => {
 
   it("updates a live-delivered message when skipped text has attachments", async () => {
     const seenTs: string[] = [];
-    const attachments: RuntimeAttachmentMetadata[] = [
+    const attachments: ConversationMessageAttachment[] = [
       {
         id: "attachment-1",
         filename: "report.txt",
@@ -1270,19 +984,15 @@ describe("channel-reply-delivery", () => {
   });
 
   it("passes startFromSegment through deliverReplyViaCallback options", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-resume",
       { id: "msg-u", role: "user", content: "hi" },
-      { id: "msg-a", role: "assistant", content: '"text"' },
+      {
+        id: "msg-a",
+        role: "assistant",
+        content: segmentedReply("Alpha.", "Beta.", "Gamma."),
+      },
     );
-    renderedHistoryContent = {
-      text: "Alpha.Beta.Gamma.",
-      textSegments: ["Alpha.", "Beta.", "Gamma."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0", "tool:0", "text:1", "tool:1", "text:2"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
 
     const delivered: number[] = [];
     await deliverReplyViaCallback(
@@ -1304,12 +1014,13 @@ describe("channel-reply-delivery", () => {
   });
 
   it("targets an explicit assistant message instead of the latest reply", async () => {
-    conversationMessages.push(
+    seedMessages(
+      "conv-target",
       { id: "msg-u", role: "user", content: "hi" },
       { id: "msg-old", role: "assistant", content: '"old reply"' },
       { id: "msg-new", role: "assistant", content: '"new reply"' },
     );
-    attachmentsByMessageId.set("msg-old", [
+    attach("msg-old", [
       {
         id: "att-old",
         originalFilename: "old.txt",
@@ -1318,7 +1029,7 @@ describe("channel-reply-delivery", () => {
         kind: "uploaded",
       },
     ]);
-    attachmentsByMessageId.set("msg-new", [
+    attach("msg-new", [
       {
         id: "att-new",
         originalFilename: "new.txt",
@@ -1327,15 +1038,6 @@ describe("channel-reply-delivery", () => {
         kind: "uploaded",
       },
     ]);
-    renderedHistoryContent = {
-      text: "Reply.",
-      textSegments: ["Reply."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    };
 
     await deliverReplyViaCallback(
       "conv-target",
@@ -1358,7 +1060,7 @@ describe("channel-reply-delivery", () => {
   });
 
   it("rejects an explicit target that is not an assistant message", async () => {
-    conversationMessages.push({ id: "msg-u", role: "user", content: "hi" });
+    seedMessages("conv-target", { id: "msg-u", role: "user", content: "hi" });
 
     await expect(
       deliverReplyViaCallback(
@@ -1404,39 +1106,19 @@ describe("channel-reply-delivery", () => {
       messageId: string,
       channelId: string,
       threadId?: string,
+      content: unknown = "hello",
     ): void {
-      conversationMessages.push({
+      seedMessages(conversationId, {
         id: messageId,
         role: "assistant",
-        content: '[{"type":"text","text":"hello"}]',
+        content,
         metadata: partialEnvelope(channelId, threadId),
       });
       // One segment, so onMessageTs fires once.
-      renderedHistoryContent = {
-        text: "hello",
-        textSegments: ["hello"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
-    }
-
-    function twoSegments(): void {
-      renderedHistoryContent = {
-        text: "AlphaBeta",
-        textSegments: ["Alpha", "Beta"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0", "tool:0", "text:1"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
     }
 
     function envelopeOf(messageId: string): Record<string, unknown> {
-      const row = conversationMessages.find((m) => m.id === messageId);
+      const row = storedMessages().find((m) => m.id === messageId);
       const outer = z
         .record(z.string(), z.string())
         .parse(JSON.parse(row?.metadata ?? "{}"));
@@ -1454,8 +1136,8 @@ describe("channel-reply-delivery", () => {
         "assistant-recon",
       );
 
-      expect(updateMessageMetadataCalls.length).toBe(1);
-      expect(updateMessageMetadataCalls[0].messageId).toBe("msg-recon-top");
+      expect(metadataWrites().length).toBe(1);
+      expect(metadataWrites()[0].messageId).toBe("msg-recon-top");
       const envelope = envelopeOf("msg-recon-top");
       expect(envelope.source).toBe("slack");
       expect(envelope.conversationExternalId).toBe("C123");
@@ -1464,8 +1146,8 @@ describe("channel-reply-delivery", () => {
       expect(envelope.threadId).toBeUndefined();
       // Slack's own field survived the stamp.
       expect(envelope.timestampTimezone).toBe("America/New_York");
-      expect(recordedOutboundPosts).toHaveLength(1);
-      expect(recordedOutboundPosts[0]).toMatchObject({
+      expect(outboundPosts()).toHaveLength(1);
+      expect(outboundPosts()[0]).toMatchObject({
         sourceChannel: "slack",
         externalChatId: "C123",
         providerMessageId: "1700000123.000456",
@@ -1497,7 +1179,7 @@ describe("channel-reply-delivery", () => {
     it("does NOT call updateMessageMetadata when the assistant row has no envelope", async () => {
       // cadet outbound: the row's metadata carries no provider envelope.
       // The reconciler must short-circuit silently.
-      conversationMessages.push({
+      seedMessages("conv-cadet", {
         id: "msg-cadet",
         role: "assistant",
         content: '[{"type":"text","text":"hi"}]',
@@ -1506,15 +1188,6 @@ describe("channel-reply-delivery", () => {
           assistantMessageChannel: "cadet",
         }),
       });
-      renderedHistoryContent = {
-        text: "hi",
-        textSegments: ["hi"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
       nextDeliveryTs = "1700000300.000800";
 
       await deliverReplyViaCallback(
@@ -1524,14 +1197,14 @@ describe("channel-reply-delivery", () => {
         "assistant-cadet",
       );
 
-      expect(updateMessageMetadataCalls.length).toBe(0);
-      expect(recordedOutboundPosts.length).toBe(0);
+      expect(metadataWrites().length).toBe(0);
+      expect(outboundPosts().length).toBe(0);
     });
 
     it("does NOT write again when the row already names the ts", async () => {
       // Idempotency: a redelivery of the same message must not write the
       // row or the index again.
-      conversationMessages.push({
+      seedMessages("conv-already", {
         id: "msg-already",
         role: "assistant",
         content: '[{"type":"text","text":"hi"}]',
@@ -1546,15 +1219,6 @@ describe("channel-reply-delivery", () => {
           }),
         }),
       });
-      renderedHistoryContent = {
-        text: "hi",
-        textSegments: ["hi"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
       nextDeliveryTs = "1699999999.000111";
 
       await deliverReplyViaCallback(
@@ -1564,14 +1228,14 @@ describe("channel-reply-delivery", () => {
         "assistant-already",
       );
 
-      expect(updateMessageMetadataCalls.length).toBe(0);
-      expect(recordedOutboundPosts.length).toBe(0);
+      expect(metadataWrites().length).toBe(0);
+      expect(outboundPosts().length).toBe(0);
     });
 
     it("stamps a reply reserved with Slack's pre-send envelope and converges it onto the neutral one", async () => {
       // Transitional: such a row is pending for the retry sweep only when a
       // daemon that reserved Slack replies under `slackMeta` left it there.
-      conversationMessages.push({
+      seedMessages("conv-presend", {
         id: "msg-presend-slack",
         role: "assistant",
         content: '[{"type":"text","text":"hello"}]',
@@ -1588,15 +1252,6 @@ describe("channel-reply-delivery", () => {
           }),
         }),
       });
-      renderedHistoryContent = {
-        text: "hello",
-        textSegments: ["hello"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
       nextDeliveryTs = "1700000321.000111";
 
       await deliverReplyViaCallback(
@@ -1606,16 +1261,14 @@ describe("channel-reply-delivery", () => {
         "assistant-presend",
       );
 
-      expect(recordedOutboundPosts).toHaveLength(1);
-      expect(recordedOutboundPosts[0]).toMatchObject({
+      expect(outboundPosts()).toHaveLength(1);
+      expect(outboundPosts()[0]).toMatchObject({
         sourceChannel: "slack",
         externalChatId: "C321",
         providerMessageId: "1700000321.000111",
         messageId: "msg-presend-slack",
       });
-      const row = conversationMessages.find(
-        (m) => m.id === "msg-presend-slack",
-      );
+      const row = storedMessages().find((m) => m.id === "msg-presend-slack");
       const outer = jsonObjectSchema.parse(JSON.parse(row?.metadata ?? "{}"));
       // One envelope per row: the pre-send Slack one is gone, the turn's
       // other keys survive.
@@ -1642,7 +1295,7 @@ describe("channel-reply-delivery", () => {
     });
 
     it("leaves a Slack reply that already names its post under slackMeta alone", async () => {
-      conversationMessages.push({
+      seedMessages("conv-complete", {
         id: "msg-slack-complete",
         role: "assistant",
         content: '[{"type":"text","text":"hello"}]',
@@ -1655,15 +1308,6 @@ describe("channel-reply-delivery", () => {
           }),
         }),
       });
-      renderedHistoryContent = {
-        text: "hello",
-        textSegments: ["hello"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
       nextDeliveryTs = "1700000321.000222";
 
       await deliverReplyViaCallback(
@@ -1673,13 +1317,18 @@ describe("channel-reply-delivery", () => {
         "assistant-complete",
       );
 
-      expect(updateMessageMetadataCalls.length).toBe(0);
-      expect(recordedOutboundPosts.length).toBe(0);
+      expect(metadataWrites().length).toBe(0);
+      expect(outboundPosts().length).toBe(0);
     });
 
     it("records every segment of a split reply: the first as messageId, the rest as additional posts, all in the index", async () => {
-      pushPartialAssistantRow("conv-multi", "msg-multi", "C999");
-      twoSegments();
+      pushPartialAssistantRow(
+        "conv-multi",
+        "msg-multi",
+        "C999",
+        undefined,
+        segmentedReply("Alpha", "Beta"),
+      );
       deliveryTsQueue.push("1700000500.000111", "1700000500.000222");
 
       await deliverReplyViaCallback(
@@ -1690,13 +1339,14 @@ describe("channel-reply-delivery", () => {
       );
 
       expect(deliveryCalls.length).toBe(2);
-      expect(updateMessageMetadataCalls.length).toBe(2);
+      expect(metadataWrites().length).toBe(2);
       const envelope = envelopeOf("msg-multi");
       expect(envelope.messageId).toBe("1700000500.000111");
       expect(envelope.additionalMessageIds).toEqual(["1700000500.000222"]);
-      expect(
-        recordedOutboundPosts.map((post) => post.providerMessageId),
-      ).toEqual(["1700000500.000111", "1700000500.000222"]);
+      expect(outboundPosts().map((post) => post.providerMessageId)).toEqual([
+        "1700000500.000111",
+        "1700000500.000222",
+      ]);
     });
 
     it("composes with caller-supplied onMessageTs without losing either side-effect", async () => {
@@ -1726,7 +1376,7 @@ describe("channel-reply-delivery", () => {
       pushPartialAssistantRow("conv-readback", "msg-readback", "C222");
       const { readSlackMetadataFromMessageMetadata } =
         await import("../messaging/providers/slack/message-metadata.js");
-      const before = conversationMessages.find((m) => m.id === "msg-readback");
+      const before = storedMessages().find((m) => m.id === "msg-readback");
       expect(readSlackMetadataFromMessageMetadata(before?.metadata)).toBeNull();
       nextDeliveryTs = "1700000700.000333";
 
@@ -1737,7 +1387,7 @@ describe("channel-reply-delivery", () => {
         "assistant-readback",
       );
 
-      const after = conversationMessages.find((m) => m.id === "msg-readback");
+      const after = storedMessages().find((m) => m.id === "msg-readback");
       const view = readSlackMetadataFromMessageMetadata(after?.metadata);
       expect(view).not.toBeNull();
       expect(view?.channelTs).toBe("1700000700.000333");
@@ -1753,7 +1403,10 @@ describe("channel-reply-delivery", () => {
       // the first attempt must not lose it.
       pushPartialAssistantRow("conv-busy", "msg-busy", "C333");
       nextDeliveryTs = "1700000800.000444";
-      metadataWriteFailuresRemaining = 1;
+      onRecordOutboundPost = () => {
+        lockWrites();
+        setTimeout(unlock, 15);
+      };
 
       await deliverReplyViaCallback(
         "conv-busy",
@@ -1762,7 +1415,7 @@ describe("channel-reply-delivery", () => {
         "assistant-busy",
       );
 
-      expect(updateMessageMetadataCalls.length).toBe(1);
+      expect(metadataWrites().length).toBe(1);
       expect(envelopeOf("msg-busy").messageId).toBe("1700000800.000444");
     });
 
@@ -1771,12 +1424,22 @@ describe("channel-reply-delivery", () => {
       // first id observed: a first-invocation latch would forfeit the id
       // forever when that write fails, and the row would never gain an id
       // of its own.
-      pushPartialAssistantRow("conv-lost", "msg-lost", "C444");
-      twoSegments();
+      pushPartialAssistantRow(
+        "conv-lost",
+        "msg-lost",
+        "C444",
+        undefined,
+        segmentedReply("Alpha", "Beta"),
+      );
       deliveryTsQueue.push("1700000900.000555", "1700000900.000556");
       // Exhaust the initial attempt plus every `withSqliteRetry` retry, so the
       // first segment's stamp is genuinely swallowed.
-      metadataWriteFailuresRemaining = 4;
+      onRecordOutboundPost = () => {
+        if (outboundPosts().length === 1) {
+          lockWrites();
+          releaseOnNextDelivery = true;
+        }
+      };
 
       await deliverReplyViaCallback(
         "conv-lost",
@@ -1786,21 +1449,27 @@ describe("channel-reply-delivery", () => {
       );
 
       expect(deliveryCalls.length).toBe(2);
-      expect(updateMessageMetadataCalls.length).toBe(1);
+      expect(metadataWrites().length).toBe(1);
       expect(envelopeOf("msg-lost").messageId).toBe("1700000900.000556");
       // Both posts still reached the index, which does not depend on the
       // envelope write.
-      expect(
-        recordedOutboundPosts.map((post) => post.providerMessageId),
-      ).toEqual(["1700000900.000555", "1700000900.000556"]);
+      expect(outboundPosts().map((post) => post.providerMessageId)).toEqual([
+        "1700000900.000555",
+        "1700000900.000556",
+      ]);
     });
 
     it("commits the reconciliation write before posting the next segment", async () => {
       // `onMessageTs` is awaited, so the row is durable at each segment
       // boundary. Otherwise a crash between two posts of a split reply loses
       // the stamp for a message the reader can already see.
-      pushPartialAssistantRow("conv-order", "msg-order", "C555");
-      twoSegments();
+      pushPartialAssistantRow(
+        "conv-order",
+        "msg-order",
+        "C555",
+        undefined,
+        segmentedReply("Alpha", "Beta"),
+      );
       deliveryTsQueue.push("1700001000.000666", "1700001000.000667");
       const seenAtSecondPost: unknown[] = [];
       onRecordOutboundPost = (post) => {
@@ -1827,7 +1496,7 @@ describe("channel-reply-delivery", () => {
       pushPartialAssistantRow("conv-window", "msg-window", "C666");
       nextDeliveryTs = "1700001100.000777";
       onRecordOutboundPost = () => {
-        const row = conversationMessages.find((m) => m.id === "msg-window")!;
+        const row = storedMessages().find((m) => m.id === "msg-window")!;
         const outer = z
           .record(z.string(), z.string())
           .parse(JSON.parse(row.metadata!));
@@ -1839,6 +1508,10 @@ describe("channel-reply-delivery", () => {
             deletedAt: 1700001101000,
           }),
         });
+        getSqlite().run("UPDATE messages SET metadata=? WHERE id=?", [
+          row.metadata,
+          row.id,
+        ]);
       };
 
       await deliverReplyViaCallback(
@@ -1858,7 +1531,7 @@ describe("channel-reply-delivery", () => {
       // The first post was deleted before the second segment reconciled, so
       // the row read as fully deleted. The second post is on the channel,
       // so the row is not; the per-post record of the first deletion stays.
-      conversationMessages.push({
+      seedMessages("conv-revive", {
         id: "msg-revive",
         role: "assistant",
         content: '[{"type":"text","text":"hello"}]',
@@ -1874,15 +1547,6 @@ describe("channel-reply-delivery", () => {
           }),
         }),
       });
-      renderedHistoryContent = {
-        text: "second",
-        textSegments: ["second"],
-        toolCalls: [],
-        toolCallsBeforeText: false,
-        contentOrder: ["text:0"],
-        surfaces: [],
-        thinkingSegments: [],
-      };
       nextDeliveryTs = "1700001200.000200";
 
       await deliverReplyViaCallback(
@@ -1902,30 +1566,29 @@ describe("channel-reply-delivery", () => {
 
 describe("resuming after a stream that delivered every segment", () => {
   beforeEach(() => {
+    mockHttp().on(
+      "POST",
+      "https://callback.example.com/reply",
+      ({ url, body }) => {
+        deliveryCalls.push({
+          callbackUrl: url,
+          payload: ChannelReplyPayloadSchema.parse(body),
+        });
+        return { ok: true };
+      },
+    );
     deliveryCalls.length = 0;
-    conversationMessages.length = 0;
-    renderedHistoryContentQueue.length = 0;
-    renderedHistoryContentByContent.clear();
   });
 
   it("posts nothing when the stream already carried the whole reply", () => {
     // One segment rendered, one segment reported delivered: nothing is owed.
-    renderedHistoryContentByContent.set("two-calls", {
-      text: "Looking now.\n\nTwo meetings today.",
-      textSegments: ["Looking now.\n\nTwo meetings today."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0"],
-      surfaces: [],
-      thinkingSegments: [],
-    });
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "user-target", role: "user", content: "what's on today?" },
       {
         id: "assistant-two-calls",
         role: "assistant",
-        content: "two-calls",
-        metadata: JSON.stringify({ assistantTextVisibility: "private" }),
+        content: "Looking now.\n\nTwo meetings today.",
       },
     );
 
@@ -1947,18 +1610,14 @@ describe("resuming after a stream that delivered every segment", () => {
 
   it("still posts the tail when the stream stopped short", () => {
     // Two segments rendered, one delivered: the second is genuinely owed.
-    renderedHistoryContentByContent.set("partial", {
-      text: "First. Second.",
-      textSegments: ["First.", "Second."],
-      toolCalls: [],
-      toolCallsBeforeText: false,
-      contentOrder: ["text:0", "text:1"],
-      surfaces: [],
-      thinkingSegments: [],
-    });
-    conversationMessages.push(
+    seedMessages(
+      "conv-1",
       { id: "user-target", role: "user", content: "hi" },
-      { id: "assistant-partial", role: "assistant", content: "partial" },
+      {
+        id: "assistant-partial",
+        role: "assistant",
+        content: segmentedReply("First.", "Second."),
+      },
     );
 
     return deliverReplyViaCallback(

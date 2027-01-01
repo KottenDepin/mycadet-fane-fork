@@ -1,8 +1,7 @@
 /**
  * Tests for the unattended plugin upgrade sweep, driven one pass at a time
  * (no timers) against a temp workspace: a real `config.json`, real plugin
- * directories, and a real on-disk sweep stamp. Only the two network-bound
- * seams are mocked — the marketplace drift check and the daemon IPC call.
+ * directories, and a real on-disk sweep stamp. HTTP supplies the marketplace catalog and a temporary socket serves the daemon replies.
  *
  * The contract under test:
  *   - a `manual` workspace (the default) never asks the daemon for anything;
@@ -31,7 +30,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 
 const ROOT = join(
   tmpdir(),
@@ -50,17 +49,14 @@ afterAll(() => {
   rmSync(ROOT, { recursive: true, force: true });
 });
 
-// ── Mocked seams: the marketplace drift check and the daemon call ───────────
-//
-// `mock.module` replaces the module for the whole test process, so each
-// factory spreads the real module and overrides only the one export this
-// file drives. Replacing either wholesale would strip the other exports out
-// from under any test file running alongside this one.
-
-/** Drift status `inspectPlugin` reports per plugin name. */
-let inspectStatus = new Map<string, string>();
-let inspectThrowsFor = new Set<string>();
-
+import { invalidatePluginCatalogCache } from "../cli/lib/plugin-catalog-cache.js";
+const plugins: Array<{
+  name: string;
+  repo: string;
+  ref: string;
+  path?: string;
+}> = [];
+let catalogFailures = 0;
 /** GitHub coordinates, as both the provenance sidecar and the catalog carry them. */
 interface Coordinates {
   /** `owner/repo`. */
@@ -68,17 +64,6 @@ interface Coordinates {
   /** Repo-relative plugin root; absent = repo root. */
   readonly path?: string;
 }
-
-/**
- * Provenance `inspectPlugin` reports per plugin name: where the installed copy
- * says it came from, and where the catalog entry claiming that name points.
- * Absent for a plugin that declares neither, which is what an older install
- * with no sidecar looks like.
- */
-let inspectProvenance = new Map<
-  string,
-  { readonly source?: Coordinates; readonly marketplace?: Coordinates }
->();
 
 type UpgradeReply = {
   ok: boolean;
@@ -95,49 +80,38 @@ const upgradeCalls: Array<{ name: string; strategy: unknown }> = [];
 /** Full request bodies, for the assertions that care about more than strategy. */
 const upgradeBodies: Array<Record<string, unknown>> = [];
 
-const realInspect = await import("../cli/lib/inspect-plugin.js");
-const realIpcClient = await import("../ipc/cli-client.js");
+import { z } from "zod";
 
-mock.module("../cli/lib/inspect-plugin.js", () => ({
-  ...realInspect,
-  inspectPlugin: async ({ name }: { name: string }) => {
-    if (inspectThrowsFor.has(name)) {
-      throw new Error("marketplace unreachable");
+import { captureTimeoutDelays } from "../__tests__/helpers/timeout-delays.js";
+import { mockHttp, useCliRequests } from "../__tests__/requests-mock.js";
+const ipc = useCliRequests();
+let expire: (() => void) | undefined;
+captureTimeoutDelays((ms, fire) => {
+  if (ms === 300000) {
+    expire = fire;
+  }
+});
+beforeEach(() => {
+  expire = undefined;
+  ipc.on("plugins_upgrade", ({ params }) => {
+    const {
+      body,
+      pathParams: { name },
+    } = z
+      .object({
+        pathParams: z.object({ name: z.string() }),
+        body: z.record(z.string(), z.unknown()),
+      })
+      .parse(params);
+    upgradeCalls.push({ name, strategy: body.strategy });
+    upgradeBodies.push(body);
+    const reply = upgradeReply(name);
+    if (reply.timedOut) {
+      expire?.();
     }
-    const provenance = inspectProvenance.get(name);
-    const source = provenance?.source;
-    const marketplace = provenance?.marketplace;
-    const [owner = "", repo = ""] = source?.repo.split("/") ?? [];
-    return {
-      name,
-      status: inspectStatus.get(name) ?? "up-to-date",
-      local: source
-        ? { source: { kind: "github", owner, repo, path: source.path } }
-        : null,
-      remote: marketplace
-        ? { repo: marketplace.repo, path: marketplace.path ?? "" }
-        : null,
-    };
-  },
-}));
-
-mock.module("../ipc/cli-client.js", () => ({
-  ...realIpcClient,
-  cliIpcCall: async (
-    _method: string,
-    params: {
-      pathParams: { name: string };
-      body: Record<string, unknown>;
-    },
-  ) => {
-    upgradeCalls.push({
-      name: params.pathParams.name,
-      strategy: params.body.strategy,
-    });
-    upgradeBodies.push(params.body);
-    return upgradeReply(params.pathParams.name);
-  },
-}));
+    return reply;
+  });
+});
 
 const { invalidateConfigCache } = await import("../config/loader.js");
 const { runPluginAutoUpdateSweepIfDue } =
@@ -150,7 +124,7 @@ function writeConfig(pluginUpdates: Record<string, unknown>): void {
   invalidateConfigCache();
 }
 
-/** Materialize an installed plugin and declare what inspect says about it. */
+/** Materialize an installed plugin and seed its install metadata and catalog entry. */
 function installPlugin(
   name: string,
   opts: {
@@ -171,12 +145,25 @@ function installPlugin(
   if (opts.disabled) {
     writeFileSync(join(dir, ".disabled"), "");
   }
-  inspectStatus.set(name, opts.status ?? "update-available");
-  if (opts.source || opts.marketplace) {
-    inspectProvenance.set(name, {
-      source: opts.source,
-      marketplace: opts.marketplace,
-    });
+  const marketplace = opts.marketplace ?? { repo: "acme/" + name };
+  const current = "a".repeat(40);
+  if (opts.status !== "not-in-marketplace") {
+    plugins.push({ name, ...marketplace, ref: current });
+  }
+  if (opts.status !== "unknown-provenance") {
+    const source = opts.source ?? marketplace;
+    const [owner, repo] = source.repo.split("/");
+    const commit = opts.status === "up-to-date" ? current : "b".repeat(40);
+    writeFileSync(
+      join(dir, "install-meta.json"),
+      JSON.stringify({
+        name,
+        origin: "cadet",
+        source: { kind: "github", owner, repo, path: source.path, ref: commit },
+        commit,
+        installedAt: "2026-06-10T12:00:00.000Z",
+      }),
+    );
   }
 }
 
@@ -188,9 +175,16 @@ function stampAgedBy(ms: number): void {
 }
 
 beforeEach(() => {
-  inspectStatus = new Map();
-  inspectThrowsFor = new Set();
-  inspectProvenance = new Map();
+  invalidatePluginCatalogCache();
+  plugins.length = 0;
+  catalogFailures = 0;
+  mockHttp().on("/v1/plugins/", () => {
+    if (catalogFailures > 0) {
+      catalogFailures--;
+      return new Response(null, { status: 503 });
+    }
+    return { plugins };
+  });
   upgradeReply = () => ({
     ok: true,
     result: { outcome: "upgraded", toCommit: "abc1234" },
@@ -249,12 +243,9 @@ describe("plugin auto-update sweep", () => {
 
   test("a plugin whose drift cannot be resolved is skipped, not attempted", async () => {
     writeConfig({ mode: "auto" });
-    // The catalog was unreachable for one, and the inspect call itself blew
-    // up for the other; an upgrade would hit the same failure.
-    installPlugin("alpha", { status: "remote-unavailable" });
-    installPlugin("gamma", { status: "update-available" });
-    inspectThrowsFor = new Set(["gamma"]);
-    installPlugin("beta", { status: "update-available" });
+    catalogFailures = 1;
+    installPlugin("alpha");
+    installPlugin("beta");
 
     await runPluginAutoUpdateSweepIfDue();
 

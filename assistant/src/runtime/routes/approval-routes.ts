@@ -12,7 +12,6 @@ import { z } from "zod";
 import { PendingToolQuestionSchema } from "../../api/responses/conversation-message.js";
 import { syncTerminalGuardianRequestStatus } from "../../approvals/guardian-request-status-sync.js";
 import { findConversation } from "../../daemon/conversation-registry.js";
-import type { UserDecision } from "../../permissions/types.js";
 import { getConversationByKey } from "../../persistence/conversation-key-store.js";
 import {
   hasInteriorWhitespace,
@@ -22,25 +21,16 @@ import { getLogger } from "../../util/logger.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
 import {
   get,
-  getAll,
   getByConversation,
   resolvePendingInteraction,
+  resolvePluginInteraction,
 } from "../pending-interactions.js";
+import { listPending } from "../pending-store.js";
+import { interactionSchema } from "../plugin-interaction.js";
 import { BadRequestError, NotFoundError } from "./errors.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 const log = getLogger("approval-routes");
-
-function canonicalizeConfirmDecision(params: {
-  decision: string;
-  interaction: NonNullable<ReturnType<typeof get>>;
-}): UserDecision | null {
-  const { decision } = params;
-  if (decision === "allow" || decision === "deny") {
-    return decision;
-  }
-  return null;
-}
 
 /**
  * POST /v1/confirm — resolve a pending confirmation by requestId.
@@ -53,8 +43,12 @@ function handleConfirm({ body }: RouteHandlerArgs) {
     throw new BadRequestError("requestId is required");
   }
 
-  const peeked = get(requestId);
-  if (!peeked) {
+  const interaction = get(requestId);
+  if (
+    !interaction ||
+    (interaction.kind !== "confirmation" &&
+      interaction.kind !== "acp_confirmation")
+  ) {
     log.warn(
       { requestId, decision },
       "Confirmation POST for unknown requestId (already consumed or never registered)",
@@ -62,23 +56,14 @@ function handleConfirm({ body }: RouteHandlerArgs) {
     throw new NotFoundError("No pending interaction found for this requestId");
   }
 
-  const effectiveDecision =
-    typeof decision === "string"
-      ? canonicalizeConfirmDecision({ decision, interaction: peeked })
-      : null;
-
-  if (effectiveDecision == null) {
+  if (decision !== "allow" && decision !== "deny") {
     throw new BadRequestError("decision must resolve to allow or deny");
   }
-
-  // Validation passed. Use get() here — the prompter (or ACP directResolve path)
-  // owns deregistration via pendingInteractions.resolvePendingInteraction().
-  const interaction = peeked;
 
   log.info(
     {
       requestId,
-      decision: effectiveDecision,
+      decision,
       toolName: interaction.confirmationDetails?.toolName,
       conversationId: interaction.conversationId,
     },
@@ -90,15 +75,15 @@ function handleConfirm({ body }: RouteHandlerArgs) {
   if (interaction.directResolve) {
     resolvePendingInteraction(
       requestId,
-      effectiveDecision === "allow" ? "approved" : "rejected",
+      decision === "allow" ? "approved" : "rejected",
     );
-    interaction.directResolve(effectiveDecision);
+    interaction.directResolve(decision);
     // When a guardian request was promoted for this confirmation, bring its
     // row to the matching terminal status and withdraw its cards; with no
     // such row the CAS misses and this is a no-op.
     void syncTerminalGuardianRequestStatus({
       requestId,
-      status: effectiveDecision === "allow" ? "approved" : "denied",
+      status: decision === "allow" ? "approved" : "denied",
       syncContext: "confirm-direct-resolve",
     });
     return { accepted: true };
@@ -111,7 +96,7 @@ function handleConfirm({ body }: RouteHandlerArgs) {
     );
   }
 
-  conversation.handleConfirmationResponse(requestId, effectiveDecision, {
+  conversation.handleConfirmationResponse(requestId, decision, {
     emissionContext: { source: "button" },
   });
 
@@ -214,7 +199,7 @@ function handleSecret({ body }: RouteHandlerArgs) {
  * GET /v1/pending-interactions?conversationKey=...&conversationId=...
  *
  * Returns pending interactions. When conversationKey or conversationId is
- * provided, returns the outstanding confirmation, secret, and question for
+ * provided, returns the outstanding confirmation, secret, plugin request, and question for
  * that conversation. When neither is provided, returns all pending
  * interactions across all conversations (diagnostic mode).
  *
@@ -233,15 +218,8 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
 
   // When no filters are provided, return all interactions (diagnostic mode).
   if (!conversationId && !conversationKey) {
-    const all = getAll();
     return {
-      interactions: all.map((i) => ({
-        requestId: i.requestId,
-        conversationId: i.conversationId,
-        kind: i.kind,
-        toolName: i.confirmationDetails?.toolName,
-        riskLevel: i.confirmationDetails?.riskLevel,
-      })),
+      interactions: listPending(),
     };
   }
 
@@ -255,6 +233,7 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
 
   if (!resolvedConversationId) {
     return {
+      pendingPlugin: null,
       pendingConfirmation: null,
       pendingSecret: null,
       pendingQuestion: null,
@@ -263,6 +242,7 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
 
   const interactions = getByConversation(resolvedConversationId);
 
+  const plugin = interactions.find((i) => i.kind === "plugin");
   const confirmation = interactions.find(
     (i) => i.kind === "confirmation" || i.kind === "acp_confirmation",
   );
@@ -275,7 +255,18 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
   const questions = interactions.filter((i) => i.kind === "question");
   const question = questions[questions.length - 1];
 
+  const draft = plugin?.pluginDetails.request;
   return {
+    pendingPlugin:
+      draft && plugin
+        ? {
+            requestId: plugin.requestId,
+            title: draft.title,
+            fields: draft.fields,
+            accept: { label: draft.accept.label },
+            dismiss: { label: draft.dismiss.label },
+          }
+        : null,
     pendingConfirmation: confirmation
       ? {
           requestId: confirmation.requestId,
@@ -326,7 +317,53 @@ function handleListPendingInteractions({ queryParams }: RouteHandlerArgs) {
 // Route definitions
 // ---------------------------------------------------------------------------
 
+const pluginResponse = z.object({
+  requestId: z.string().min(1),
+  conversationId: z.string().min(1),
+  decision: z.discriminatedUnion("accepted", [
+    z.object({
+      accepted: z.literal(true),
+      text: z.string().trim().min(1).max(4096),
+    }),
+    z.object({ accepted: z.literal(false) }),
+  ]),
+});
+
 export const ROUTES: RouteDefinition[] = [
+  {
+    operationId: "plugin_interaction_response",
+    endpoint: "plugin-interaction-response",
+    method: "POST",
+    policy: {
+      requiredScopes: ["approval.write"],
+      allowedPrincipalTypes: ACTOR_PRINCIPALS,
+    },
+    requireGuardian: true,
+    summary: "Resolve a pending plugin interaction",
+    description: "Submit an edited value or dismiss the plugin request.",
+    tags: ["approvals"],
+    requestBody: pluginResponse,
+    responseBody: z.object({ ok: z.boolean() }),
+    handler: async ({ body }) => {
+      const parsed = pluginResponse.safeParse(body);
+      if (!parsed.success) {
+        throw new BadRequestError("Invalid plugin response");
+      }
+      const { requestId, conversationId, decision } = parsed.data;
+      if (
+        !(await resolvePluginInteraction(
+          requestId,
+          conversationId,
+          decision.accepted ? decision.text : null,
+        ))
+      ) {
+        throw new NotFoundError(
+          "No pending plugin request for this conversation",
+        );
+      }
+      return { ok: true };
+    },
+  },
   {
     operationId: "confirm",
     endpoint: "confirm",
@@ -418,6 +455,10 @@ export const ROUTES: RouteDefinition[] = [
         .passthrough()
         .nullable()
         .describe("Pending secret request or null")
+        .optional(),
+      pendingPlugin: interactionSchema
+        .safeExtend({ requestId: z.string() })
+        .nullable()
         .optional(),
       pendingQuestion: PendingToolQuestionSchema.nullable()
         .describe("Outstanding ask_question prompt or null")

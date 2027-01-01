@@ -1,6 +1,10 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import type { GuardianDelivery } from "@mycadet/gateway-client";
 
 import { createGatewayVerificationSessionsStub } from "../../../__tests__/helpers/gateway-verification-sessions-stub.js";
+import { useGuardianDeliveryRequests } from "../../../__tests__/helpers/guardian-delivery-requests.js";
+import { mockHttp } from "../../../__tests__/requests-mock.js";
 
 // ---------------------------------------------------------------------------
 // Mocks — must be set up before importing the module under test
@@ -8,21 +12,19 @@ import { createGatewayVerificationSessionsStub } from "../../../__tests__/helper
 
 // Gateway guardian-delivery list: empty = unbound, one entry = bound,
 // null = gateway unreachable.
-let mockGuardianList: Array<Record<string, unknown>> | null = [];
+let mockGuardianList: GuardianDelivery[] | null = [];
 
-// Track calls manually to avoid TypeScript issues with mock() generics
-let deliverChannelReplyCalls: unknown[][] = [];
-let emitNotificationSignalCalls: unknown[] = [];
+import {
+  clearSignals,
+  recordedSignals,
+} from "../../../__tests__/helpers/notifications.js";
+import { waitFor } from "../../../__tests__/helpers/wait-for.js";
+import { useWorkspaceDatabase } from "../../../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
+const activations = () => recordedSignals("guardian.channel_activation");
 let messageIdCounter = 0;
 
-mock.module("../../../contacts/guardian-delivery-reader.js", () => ({
-  // Existence guard reads fresh (uncached) — only this variant is stubbed.
-  getGuardianDeliveryFresh: () => Promise.resolve(mockGuardianList),
-  guardianForChannel: (
-    list: Array<{ channelType: string; status: string }>,
-    channelType: string,
-  ) => list.find((g) => g.channelType === channelType && g.status === "active"),
-}));
+useGuardianDeliveryRequests(() => mockGuardianList);
 
 // Gateway-backed session client (async IPC); the throw toggles simulate an
 // unreachable gateway, where the client wrappers throw transport errors.
@@ -35,30 +37,6 @@ const gatewaySessions = createGatewayVerificationSessionsStub({
     ttlSeconds: 600,
   }),
 });
-mock.module(
-  "../../../channels/gateway-verification-sessions.js",
-  () => gatewaySessions.module,
-);
-
-mock.module("../../gateway-client.js", () => ({
-  deliverChannelReply: (url: unknown, payload: unknown, token: unknown) => {
-    deliverChannelReplyCalls.push([url, payload, token]);
-    return Promise.resolve({ ok: true });
-  },
-}));
-
-mock.module("../../../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: (params: unknown) => {
-    emitNotificationSignalCalls.push(params);
-    return Promise.resolve({
-      signalId: "sig-1",
-      deduplicated: false,
-      dispatched: true,
-      reason: "ok",
-      deliveryResults: [],
-    });
-  },
-}));
 
 // Import after mocks are installed
 const { handleGuardianActivationIntercept } =
@@ -97,13 +75,8 @@ describe("handleGuardianActivationIntercept", () => {
   beforeEach(() => {
     gatewaySessions.reset();
     mockGuardianList = [];
-    deliverChannelReplyCalls = [];
-    emitNotificationSignalCalls = [];
-  });
-
-  afterEach(() => {
-    deliverChannelReplyCalls = [];
-    emitNotificationSignalCalls = [];
+    mockHttp().on("POST", "https://gateway/reply", { ok: true });
+    clearSignals();
   });
 
   test("bare /start with no guardian creates session and returns early", async () => {
@@ -128,17 +101,17 @@ describe("handleGuardianActivationIntercept", () => {
     });
 
     // Verify deliverChannelReply was called with the welcome/verify message
-    expect(deliverChannelReplyCalls).toHaveLength(1);
-    expect(deliverChannelReplyCalls[0][0]).toBe("https://gateway/reply");
-    expect(deliverChannelReplyCalls[0][1]).toEqual({
+    expect(mockHttp().calls("POST")).toHaveLength(1);
+    expect(mockHttp().calls("POST")[0].url).toBe("https://gateway/reply");
+    expect(mockHttp().calls("POST")[0].body).toEqual({
       chatId: "chat-123",
       text: "Welcome! To verify your identity as guardian, check your assistant app for a verification code and enter it here.",
       assistantId: "self",
     });
 
     // Verify emitNotificationSignal was called with guardian.channel_activation
-    expect(emitNotificationSignalCalls).toHaveLength(1);
-    expect(emitNotificationSignalCalls[0]).toMatchObject({
+    await waitFor(() => activations().length === 1);
+    expect(activations()[0]).toMatchObject({
       sourceEventName: "guardian.channel_activation",
       contextPayload: {
         verificationCode: "123456",
@@ -151,7 +124,14 @@ describe("handleGuardianActivationIntercept", () => {
   });
 
   test("bare /start with existing guardian returns null", async () => {
-    mockGuardianList = [{ channelType: "telegram", status: "active" }];
+    mockGuardianList = [
+      {
+        channelType: "telegram",
+        status: "active",
+        contactId: "guardian",
+        address: "telegram-1",
+      },
+    ];
 
     const result = await handleGuardianActivationIntercept(makeParams());
     expect(result).toBeNull();
@@ -236,15 +216,15 @@ describe("handleGuardianActivationIntercept", () => {
     expect(gatewaySessions.calls.create).toHaveLength(0);
 
     // deliverChannelReply should be called with the "already in progress" message
-    expect(deliverChannelReplyCalls).toHaveLength(1);
-    expect(deliverChannelReplyCalls[0][1]).toEqual({
+    expect(mockHttp().calls("POST")).toHaveLength(1);
+    expect(mockHttp().calls("POST")[0].body).toEqual({
       chatId: "chat-123",
       text: "A verification is already in progress. Check your assistant app for the code and enter it here.",
       assistantId: "self",
     });
 
     // emitNotificationSignal should NOT be called
-    expect(emitNotificationSignalCalls).toHaveLength(0);
+    expect(activations()).toHaveLength(0);
   });
 
   test("someone else verifying does not turn this sender away", async () => {
@@ -270,7 +250,7 @@ describe("handleGuardianActivationIntercept", () => {
       "ifNoneActiveForExternalUserId",
       "user-42",
     );
-    expect(emitNotificationSignalCalls).toHaveLength(1);
+    await waitFor(() => activations().length === 1);
   });
 
   test("losing the concurrent create race does not invalidate the first activation's code", async () => {
@@ -287,13 +267,13 @@ describe("handleGuardianActivationIntercept", () => {
       guardianActivationPending: true,
     });
     expect(gatewaySessions.calls.create).toHaveLength(1);
-    expect(deliverChannelReplyCalls).toHaveLength(1);
-    expect(deliverChannelReplyCalls[0][1]).toEqual({
+    expect(mockHttp().calls("POST")).toHaveLength(1);
+    expect(mockHttp().calls("POST")[0].body).toEqual({
       chatId: "chat-123",
       text: "A verification is already in progress. Check your assistant app for the code and enter it here.",
       assistantId: "self",
     });
-    expect(emitNotificationSignalCalls).toHaveLength(0);
+    expect(activations()).toHaveLength(0);
   });
 
   test("gateway unreachable on the session read skips auto-activation without throwing", async () => {
@@ -304,8 +284,8 @@ describe("handleGuardianActivationIntercept", () => {
     // Degrades to the normal pipeline: no session, no reply, no signal.
     expect(result).toBeNull();
     expect(gatewaySessions.calls.create).toHaveLength(0);
-    expect(deliverChannelReplyCalls).toHaveLength(0);
-    expect(emitNotificationSignalCalls).toHaveLength(0);
+    expect(mockHttp().calls("POST")).toHaveLength(0);
+    expect(activations()).toHaveLength(0);
   });
 
   test("gateway unreachable on session creation skips auto-activation and stays retryable", async () => {
@@ -314,7 +294,7 @@ describe("handleGuardianActivationIntercept", () => {
 
     const result = await handleGuardianActivationIntercept(params);
     expect(result).toBeNull();
-    expect(emitNotificationSignalCalls).toHaveLength(0);
+    expect(activations()).toHaveLength(0);
 
     // Not marked processed on failure: the next webhook retry succeeds once
     // the gateway is reachable again.
@@ -333,8 +313,8 @@ describe("handleGuardianActivationIntercept", () => {
     const body1 = result1!;
     expect(body1).toEqual({ accepted: true, guardianActivation: true });
     expect(gatewaySessions.calls.create).toHaveLength(1);
-    expect(deliverChannelReplyCalls).toHaveLength(1);
-    expect(emitNotificationSignalCalls).toHaveLength(1);
+    expect(mockHttp().calls("POST")).toHaveLength(1);
+    await waitFor(() => activations().length === 1);
 
     // Second call with same externalMessageId should be deduped
     const result2 = await handleGuardianActivationIntercept(params);
@@ -344,7 +324,7 @@ describe("handleGuardianActivationIntercept", () => {
 
     // No additional session/reply/signal calls
     expect(gatewaySessions.calls.create).toHaveLength(1);
-    expect(deliverChannelReplyCalls).toHaveLength(1);
-    expect(emitNotificationSignalCalls).toHaveLength(1);
+    expect(mockHttp().calls("POST")).toHaveLength(1);
+    await waitFor(() => activations().length === 1);
   });
 });

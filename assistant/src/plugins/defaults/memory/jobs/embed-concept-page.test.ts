@@ -1,3 +1,30 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+
+import { v5 as uuidv5 } from "uuid";
+import { z } from "zod";
+
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
+
+const embedCalls = useEmbeddingRequests({
+  vectors: (inputs) => inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
+  dimension: () => 4,
+});
+
 /**
  * Tests for `assistant/src/memory/jobs/embed-concept-page.ts`.
  *
@@ -10,108 +37,41 @@
  *     vector and skips the embedding backend.
  *   - Skips when slug is missing from the payload (defensive).
  *
- * Mocks: the embedding backend, Qdrant client, and v2 qdrant module are
- * stubbed so the test runs without network/IO. Pages live on a temp
- * workspace under `os.tmpdir()` per the cross-cutting safety rule.
+ * Tests embed temporary pages and inspect the resulting Qdrant requests.
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  test,
-} from "bun:test";
-
-// ── Embedding backend stub ─────────────────────────────────────────
-// `embedConceptPageJob` calls `getMemoryBackendStatus` first to verify a
-// provider is configured, then `embedWithBackend` for the dense vector and
-// `generateSparseEmbedding` for the sparse one. Stub all three so tests run
-// without an embedding backend.
-
-const embedWithBackendCalls: Array<{
-  inputs: unknown;
-  options: unknown;
-}> = [];
-
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  getMemoryBackendStatus: async () => ({
-    enabled: true,
-    degraded: false,
-    provider: "local",
-    model: "test-model",
-    reason: null,
-  }),
-  embedWithBackend: async (
-    _config: unknown,
-    inputs: unknown[],
-    options?: unknown,
-  ) => {
-    embedWithBackendCalls.push({ inputs, options });
-    // Return a dense vector matching the test config's vectorSize (4).
-    return {
-      provider: "local" as const,
-      model: "test-model",
-      vectors: inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
-    };
-  },
-  generateSparseEmbedding: (text: string) => ({
-    indices: [text.length % 100],
-    values: [1],
-  }),
-  durableEmbeddingCacheExtras: () => [],
-  // Other exports from the real module — stubbed so adjacent imports
-  // (e.g. via transitive `db.ts` → `indexer.ts`) don't crash on missing
-  // names when the mock replaces the module wholesale.
-  selectedBackendSupportsMultimodal: async () => false,
-}));
-
 // ── v2 qdrant stub ─────────────────────────────────────────────────
-// `embedConceptPageJob` upserts via `upsertConceptPageEmbedding` and deletes
-// via `deleteConceptPageEmbedding`. Capture both so we can assert on them.
-
-const upsertCalls: Array<{
-  slug: string;
-  dense: number[];
-  sparse: { indices: number[]; values: number[] };
-  summary?: {
-    dense: number[];
-    sparse: { indices: number[]; values: number[] };
-  };
-  updatedAt: number;
-}> = [];
-
+const sparse = z.object({
+  indices: z.array(z.number()),
+  values: z.array(z.number()),
+});
+const vector = z.object({
+  dense: z.array(z.number()),
+  sparse,
+  summary_dense: z.array(z.number()).optional(),
+  summary_sparse: sparse.optional(),
+});
+const point = z.object({
+  payload: z.object({ slug: z.string(), updated_at: z.number() }),
+  vector,
+});
+const upsertCalls: Array<z.infer<typeof point>> = [];
 const deleteCalls: string[] = [];
-
-mock.module("../substrate/qdrant.js", () => ({
-  upsertConceptPageEmbedding: async (params: {
-    slug: string;
-    dense: number[];
-    sparse: { indices: number[]; values: number[] };
-    summary?: {
-      dense: number[];
-      sparse: { indices: number[]; values: number[] };
-    };
-    updatedAt: number;
-  }) => {
-    upsertCalls.push(params);
+useQdrantRequests({
+  collectionExists: () => ({ exists: false }),
+  createCollection: () => true,
+  createPayloadIndex: () => true,
+  upsert(_name, body) {
+    upsertCalls.push(
+      ...z.object({ points: z.array(point) }).parse(body).points,
+    );
   },
-  deleteConceptPageEmbedding: async (slug: string) => {
-    deleteCalls.push(slug);
+  delete(_name, body) {
+    deleteCalls.push(
+      ...z.object({ points: z.array(z.string()) }).parse(body).points,
+    );
   },
-  // Other exports from the real module — stubbed so transitive imports
-  // don't crash on missing names when the mock replaces the module wholesale.
-  hybridQueryConceptPages: async () => [],
-  _resetMemoryV2QdrantForTests: () => {},
-  ensureConceptPageCollection: async () => {},
-  MEMORY_V2_COLLECTION: "memory_v2_concept_pages",
-}));
+});
 
 // ── Workspace setup ────────────────────────────────────────────────
 let tmpWorkspace: string;
@@ -159,6 +119,10 @@ const TEST_CONFIG = {
   ...DEFAULT_CONFIG,
   memory: {
     ...DEFAULT_CONFIG.memory,
+    embeddings: {
+      ...DEFAULT_CONFIG.memory.embeddings,
+      ...embeddingConfig.embeddings,
+    },
     qdrant: {
       ...DEFAULT_CONFIG.memory.qdrant,
       vectorSize: 4,
@@ -192,7 +156,7 @@ beforeEach(async () => {
   // earlier tests (or earlier suites in the same process) don't leak into
   // the enqueue/coalesce assertions.
   getMemoryDb()!.run("DELETE FROM memory_jobs");
-  embedWithBackendCalls.length = 0;
+  embedCalls.length = 0;
   upsertCalls.length = 0;
   deleteCalls.length = 0;
   _resetQdrantBreaker();
@@ -222,17 +186,19 @@ describe("embedConceptPageJob — happy path", () => {
       TEST_CONFIG,
     );
 
-    // Dense embedding came from the backend stub once (no cache to start).
-    expect(embedWithBackendCalls).toHaveLength(1);
+    // Dense embedding came from a single HTTP request (no cache to start).
+    expect(embedCalls).toHaveLength(1);
 
     // Exactly one upsert with both vectors and the slug payload.
     expect(upsertCalls).toHaveLength(1);
     const call = upsertCalls[0];
-    expect(call.slug).toBe("alice-prefers-vs-code");
-    expect(call.dense).toEqual([0.1, 0.2, 0.3, 0.4]);
-    expect(call.sparse.indices.length).toBe(1);
-    expect(call.sparse.values).toEqual([1]);
-    expect(typeof call.updatedAt).toBe("number");
+    expect(call.payload.slug).toBe("alice-prefers-vs-code");
+    expect(call.vector.dense).toEqual([0.1, 0.2, 0.3, 0.4]);
+    expect(call.vector.sparse.indices.length).toBeGreaterThan(0);
+    expect(call.vector.sparse.values).toHaveLength(
+      call.vector.sparse.indices.length,
+    );
+    expect(typeof call.payload.updated_at).toBe("number");
 
     // Delete path was never taken.
     expect(deleteCalls).toEqual([]);
@@ -279,15 +245,15 @@ describe("embedConceptPageJob — summary embedding", () => {
     );
 
     // Body and summary are batched into one backend call (saves a round-trip).
-    expect(embedWithBackendCalls).toHaveLength(1);
-    expect(embedWithBackendCalls[0].inputs).toHaveLength(2);
+    expect(embedCalls).toHaveLength(1);
+    expect(embedCalls[0]).toHaveLength(2);
     expect(upsertCalls).toHaveLength(1);
     const call = upsertCalls[0];
-    expect(call.slug).toBe("summarized-page");
-    expect(call.dense).toEqual([0.1, 0.2, 0.3, 0.4]);
-    expect(call.sparse).toBeDefined();
-    expect(call.summary?.dense).toEqual([0.1, 0.2, 0.3, 0.4]);
-    expect(call.summary?.sparse).toBeDefined();
+    expect(call.payload.slug).toBe("summarized-page");
+    expect(call.vector.dense).toEqual([0.1, 0.2, 0.3, 0.4]);
+    expect(call.vector.sparse).toBeDefined();
+    expect(call.vector.summary_dense).toEqual([0.1, 0.2, 0.3, 0.4]);
+    expect(call.vector.summary_sparse).toBeDefined();
   });
 
   test("skips summary embedding when the page has no summary in frontmatter", async () => {
@@ -300,10 +266,10 @@ describe("embedConceptPageJob — summary embedding", () => {
     await embedConceptPageJob(makeJob({ slug: "legacy-page" }), TEST_CONFIG);
 
     // Only the body was embedded.
-    expect(embedWithBackendCalls).toHaveLength(1);
+    expect(embedCalls).toHaveLength(1);
     expect(upsertCalls).toHaveLength(1);
     const call = upsertCalls[0];
-    expect(call.summary).toBeUndefined();
+    expect(call.vector.summary_dense).toBeUndefined();
   });
 
   test("skips summary embedding when the summary is whitespace-only", async () => {
@@ -325,8 +291,8 @@ describe("embedConceptPageJob — summary embedding", () => {
       TEST_CONFIG,
     );
 
-    expect(embedWithBackendCalls).toHaveLength(1);
-    expect(upsertCalls[0].summary).toBeUndefined();
+    expect(embedCalls).toHaveLength(1);
+    expect(upsertCalls[0].vector.summary_dense).toBeUndefined();
   });
 
   test("body and summary cache rows are independent (summary edit doesn't invalidate body)", async () => {
@@ -343,8 +309,8 @@ describe("embedConceptPageJob — summary embedding", () => {
     });
     await embedConceptPageJob(makeJob({ slug: "cached-summary" }), TEST_CONFIG);
     // Body + summary batched into a single backend call on first run.
-    expect(embedWithBackendCalls).toHaveLength(1);
-    expect(embedWithBackendCalls[0].inputs).toHaveLength(2);
+    expect(embedCalls).toHaveLength(1);
+    expect(embedCalls[0]).toHaveLength(2);
 
     // Edit only the summary — body stays identical, only the summary text
     // changes. Re-running the job should hit the body cache (no re-embed)
@@ -361,8 +327,8 @@ describe("embedConceptPageJob — summary embedding", () => {
     });
     await embedConceptPageJob(makeJob({ slug: "cached-summary" }), TEST_CONFIG);
     // One additional backend call with only the summary text — body hit the cache.
-    expect(embedWithBackendCalls).toHaveLength(2);
-    expect(embedWithBackendCalls[1].inputs).toHaveLength(1);
+    expect(embedCalls).toHaveLength(2);
+    expect(embedCalls[1]).toHaveLength(1);
   });
 });
 
@@ -379,14 +345,14 @@ describe("embedConceptPageJob — cache hit", () => {
       makeJob({ slug: "alice-prefers-vs-code" }),
       TEST_CONFIG,
     );
-    expect(embedWithBackendCalls).toHaveLength(1);
+    expect(embedCalls).toHaveLength(1);
 
     // Second run with identical body — backend should not be hit again.
     await embedConceptPageJob(
       makeJob({ slug: "alice-prefers-vs-code" }),
       TEST_CONFIG,
     );
-    expect(embedWithBackendCalls).toHaveLength(1);
+    expect(embedCalls).toHaveLength(1);
 
     // Both runs upserted to Qdrant — caching only saves the embedding step.
     expect(upsertCalls).toHaveLength(2);
@@ -415,7 +381,7 @@ describe("embedConceptPageJob — cache hit", () => {
     );
 
     // Both runs hit the backend because the second body produces a new hash.
-    expect(embedWithBackendCalls).toHaveLength(2);
+    expect(embedCalls).toHaveLength(2);
     expect(upsertCalls).toHaveLength(2);
   });
 });
@@ -425,9 +391,11 @@ describe("embedConceptPageJob — delete propagation", () => {
     // No `writePage` → page does not exist. Worker should clean up Qdrant.
     await embedConceptPageJob(makeJob({ slug: "deleted-slug" }), TEST_CONFIG);
 
-    expect(deleteCalls).toEqual(["deleted-slug"]);
+    expect(deleteCalls).toEqual([
+      uuidv5("deleted-slug", "8b9c5d4f-0e1a-4f3b-9c2d-7e8f1a2b3c4d"),
+    ]);
     expect(upsertCalls).toEqual([]);
-    expect(embedWithBackendCalls).toEqual([]);
+    expect(embedCalls).toEqual([]);
   });
 });
 
@@ -436,7 +404,7 @@ describe("embedConceptPageJob — defensive", () => {
     await embedConceptPageJob(makeJob({}), TEST_CONFIG);
     expect(upsertCalls).toEqual([]);
     expect(deleteCalls).toEqual([]);
-    expect(embedWithBackendCalls).toEqual([]);
+    expect(embedCalls).toEqual([]);
   });
 
   test("skips when slug is the empty string", async () => {
@@ -511,7 +479,9 @@ describe("embedConceptPageJob — Qdrant breaker integration", () => {
       Date.now = originalNow;
     }
 
-    expect(deleteCalls).toEqual(["missing-slug"]);
+    expect(deleteCalls).toEqual([
+      uuidv5("missing-slug", "8b9c5d4f-0e1a-4f3b-9c2d-7e8f1a2b3c4d"),
+    ]);
     expect(isQdrantBreakerOpen()).toBe(false);
   });
 });
@@ -544,7 +514,7 @@ describe("enqueueEmbedConceptPageJob", () => {
 
     await embedConceptPageJob(job, TEST_CONFIG);
     expect(upsertCalls).toHaveLength(1);
-    expect(upsertCalls[0].slug).toBe("round-trip-slug");
+    expect(upsertCalls[0].payload.slug).toBe("round-trip-slug");
   });
 
   test("inserted job row carries the right type and slug payload", () => {

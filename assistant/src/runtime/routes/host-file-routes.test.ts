@@ -11,56 +11,28 @@ import assert from "node:assert/strict";
  *  6. Targeted + matching client-id but missing actor principal header → 403, NOT consumed
  *  7. Targeted + matching client-id but target client has no stored actor → 403, NOT consumed
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 
-// ── Module mocks ────────────────────────────────────────────────────────────
-
-process.env.DISABLE_HTTP_AUTH = "true";
-
+import { HostFileProxy } from "../../daemon/host-file-proxy.js";
+import { initializeDb } from "../../persistence/db-init.js";
 import type { PendingInteraction } from "../pending-interactions.js";
+import {
+  clear as clearPendingInteractions,
+  get as getPendingInteraction,
+  register as registerPendingInteraction,
+} from "../pending-interactions.js";
 
-const pendingStore = new Map<string, PendingInteraction>();
-const resolvedIds: string[] = [];
+await initializeDb();
 
-mock.module("../pending-interactions.js", () => ({
-  get: (requestId: string) => pendingStore.get(requestId),
-  resolve: (requestId: string) => {
-    const entry = pendingStore.get(requestId);
-    if (entry) {
-      pendingStore.delete(requestId);
-      resolvedIds.push(requestId);
-    }
-    return entry;
-  },
-}));
-
-interface FileResolveCall {
-  requestId: string;
-  result: { content: string; isError: boolean; imageData?: string };
-}
-
-const resolveSpy: FileResolveCall[] = [];
-
-mock.module("../../daemon/host-file-proxy.js", () => ({
-  HostFileProxy: {
-    get instance() {
-      return {
-        resolve(
-          requestId: string,
-          result: { content: string; isError: boolean; imageData?: string },
-        ) {
-          // Simulate the real resolve: consume the pending interaction
-          const entry = pendingStore.get(requestId);
-          if (entry) {
-            pendingStore.delete(requestId);
-            resolvedIds.push(requestId);
-          }
-          resolveSpy.push({ requestId, result });
-        },
-      };
-    },
-  },
-}));
+const resolveSpy = spyOn(HostFileProxy.instance, "resolve");
 
 // Stub event hub so tests control what actorPrincipalId is associated with
 // each connected client.
@@ -72,17 +44,18 @@ setHubClientsForTesting({
     clientActors.get(clientId),
 });
 
-// ── Real imports (after mocks) ──────────────────────────────────────────────
-
 import {
   setBroadcastOverrideForTesting,
   setHubClientsForTesting,
 } from "../assistant-event-hub.js";
 import { BadRequestError, ForbiddenError } from "./errors.js";
 import { ROUTES } from "./host-file-routes.js";
+afterEach(() => clearPendingInteractions());
 
 afterAll(() => {
-  mock.restore();
+  resolveSpy.mockRestore();
+  setBroadcastOverrideForTesting();
+  setHubClientsForTesting();
 });
 
 const handleHostFileResult = ROUTES.find(
@@ -93,14 +66,14 @@ const handleHostFileResult = ROUTES.find(
 
 function registerPending(
   requestId: string,
-  overrides: Partial<PendingInteraction> = {},
+  overrides: Partial<Omit<PendingInteraction, "kind">> = {},
 ): void {
   const targetActorPrincipalId =
     overrides.targetActorPrincipalId ??
     (overrides.targetClientId
       ? clientActors.get(overrides.targetClientId)
       : undefined);
-  pendingStore.set(requestId, {
+  registerPendingInteraction(requestId, {
     conversationId: "conv-1",
     kind: "host_file",
     ...overrides,
@@ -120,9 +93,7 @@ function fileBody(requestId: string): Record<string, unknown> {
 
 describe("handleHostFileResult — targetClientId guard", () => {
   beforeEach(() => {
-    pendingStore.clear();
-    resolvedIds.length = 0;
-    resolveSpy.length = 0;
+    resolveSpy.mockClear();
     clientActors.clear();
   });
 
@@ -143,9 +114,9 @@ describe("handleHostFileResult — targetClientId guard", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolveSpy[0].requestId).toBe(requestId);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy.mock.calls[0][0]).toBe(requestId);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("trims whitespace from header before comparing", async () => {
@@ -197,8 +168,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -246,8 +216,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -263,8 +232,8 @@ describe("handleHostFileResult — targetClientId guard", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("accepts when header is present (header ignored for untargeted)", async () => {
@@ -277,7 +246,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
     });
 
     test("rejects a different actor when the pending request recorded a source actor", () => {
@@ -306,7 +275,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -344,8 +313,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -393,8 +361,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -431,8 +398,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 });
@@ -441,9 +407,7 @@ describe("handleHostFileResult — targetClientId guard", () => {
 
 describe("handleHostFileResult: request body validation", () => {
   beforeEach(() => {
-    pendingStore.clear();
-    resolvedIds.length = 0;
-    resolveSpy.length = 0;
+    resolveSpy.mockClear();
     clientActors.clear();
   });
 
@@ -469,8 +433,8 @@ describe("handleHostFileResult: request body validation", () => {
       }),
     ).toThrow(BadRequestError);
 
-    expect(resolveSpy).toHaveLength(0);
-    expect(pendingStore.has(requestId)).toBe(true);
+    expect(resolveSpy).toHaveBeenCalledTimes(0);
+    expect(getPendingInteraction(requestId)).toBeDefined();
   });
 
   test("accepts a body carrying only requestId", async () => {
@@ -480,8 +444,8 @@ describe("handleHostFileResult: request body validation", () => {
     const result = await handleHostFileResult({ body: { requestId } });
 
     expect(result).toEqual({ accepted: true });
-    expect(resolveSpy[0].result.content).toBe("");
-    expect(resolveSpy[0].result.isError).toBe(false);
+    expect(resolveSpy.mock.calls[0][1].content).toBe("");
+    expect(resolveSpy.mock.calls[0][1].isError).toBe(false);
   });
 
   test("tolerates unknown keys", async () => {
@@ -493,6 +457,6 @@ describe("handleHostFileResult: request body validation", () => {
     });
 
     expect(result).toEqual({ accepted: true });
-    expect(resolveSpy[0].result).not.toHaveProperty("somethingNew");
+    expect(resolveSpy.mock.calls[0][1]).not.toHaveProperty("somethingNew");
   });
 });

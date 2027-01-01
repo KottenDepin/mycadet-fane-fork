@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { forwardedIdentityHeaders } from "@mycadet/assistant-client";
-import { getAuthRateLimiter } from "./auth-rate-limiter.js";
 import { getAssistantRuntimeBaseUrl, getGatewayPort } from "./config.js";
 import { CircuitBreakerOpenError } from "./runtime/client.js";
 import {
@@ -16,12 +15,6 @@ import {
   messageSttStreamWebsocket,
   openSttStreamWebsocket,
 } from "./http/routes/stt-stream-websocket.js";
-import {
-  closeWatchStreamWebsocket,
-  isWatchStreamSocketData,
-  messageWatchStreamWebsocket,
-  openWatchStreamWebsocket,
-} from "./http/routes/watch-stream-websocket.js";
 import {
   closeDesktopStreamWebsocket,
   isDesktopStreamSocketData,
@@ -48,10 +41,7 @@ import {
 } from "./http/routes/plugin-webhook-websocket.js";
 import { getLogger } from "./logger.js";
 import { buildSchema } from "./schema.js";
-import {
-  extractBearerToken,
-  isHttpAuthDisabled,
-} from "./http/middleware/auth.js";
+import { extractBearerToken } from "./http/middleware/auth.js";
 import {
   resolveExtensionOrigin,
   handleExtensionPreflight,
@@ -61,9 +51,7 @@ import {
   withCorsHeaders,
 } from "./http/middleware/cors.js";
 import { validateEdgeToken } from "./auth/token-exchange.js";
-import { checkAuthRateLimit } from "./http/middleware/rate-limit.js";
 import { dispatchRoute } from "./http/router.js";
-import { getClientIp } from "./util/get-client-ip.js";
 import { refreshRouteSchema } from "./ipc/route-schema-cache.js";
 import { runPostAssistantReady } from "./post-assistant-ready.js";
 import {
@@ -90,8 +78,6 @@ const log = getLogger("gateway-server");
 function generateTraceId(): string {
   return randomBytes(8).toString("hex");
 }
-
-const authRateLimiter = getAuthRateLimiter();
 
 /** Log-safe socket-type discriminant for unknown-socket diagnostics. */
 function extractWsType(data: unknown): unknown {
@@ -140,10 +126,6 @@ export async function startServer(): Promise<() => void> {
           openSttStreamWebsocket(ws);
           return;
         }
-        if (isWatchStreamSocketData(ws)) {
-          openWatchStreamWebsocket(ws);
-          return;
-        }
         if (isDesktopStreamSocketData(ws)) {
           openDesktopStreamWebsocket(ws);
           return;
@@ -171,10 +153,6 @@ export async function startServer(): Promise<() => void> {
           messageSttStreamWebsocket(ws, message);
           return;
         }
-        if (isWatchStreamSocketData(ws)) {
-          messageWatchStreamWebsocket(ws, message);
-          return;
-        }
         if (isDesktopStreamSocketData(ws)) {
           messageDesktopStreamWebsocket(ws, message);
           return;
@@ -200,10 +178,6 @@ export async function startServer(): Promise<() => void> {
         }
         if (isSttStreamSocketData(ws)) {
           closeSttStreamWebsocket(ws, code, reason);
-          return;
-        }
-        if (isWatchStreamSocketData(ws)) {
-          closeWatchStreamWebsocket(ws, code, reason);
           return;
         }
         if (isDesktopStreamSocketData(ws)) {
@@ -273,9 +247,7 @@ export async function startServer(): Promise<() => void> {
         // Probes without credentials (k8s liveness) read authenticated:false —
         // they only look at the status code.
         const token = extractBearerToken(req);
-        const authenticated = isHttpAuthDisabled()
-          ? true
-          : token !== null && validateEdgeToken(token).ok;
+        const authenticated = token !== null && validateEdgeToken(token).ok;
         return Response.json({
           status: "ok",
           version: APP_VERSION,
@@ -322,10 +294,9 @@ export async function startServer(): Promise<() => void> {
       // can distinguish "still migrating" (200, ready:false) from "ready" and
       // detect terminally failed migrations.
       try {
-        const upstream = await fetch(
-          `${getAssistantRuntimeBaseUrl()}/readyz`,
-          { signal: AbortSignal.timeout(3000) },
-        );
+        const upstream = await fetch(`${getAssistantRuntimeBaseUrl()}/readyz`, {
+          signal: AbortSignal.timeout(3000),
+        });
         const upstreamBody = (await upstream
           .json()
           .catch(() => null)) as Record<string, unknown> | null;
@@ -378,22 +349,6 @@ export async function startServer(): Promise<() => void> {
 
     if (url.pathname === "/schema") {
       return Response.json(buildSchema());
-    }
-
-    // Per-request IP resolver — scoped to this request so it remains
-    // correct across async yields under concurrent load.
-
-    const rateLimitResponse = checkAuthRateLimit(
-      url,
-      authRateLimiter,
-      getClientIp(req, svr),
-    );
-    if (rateLimitResponse) {
-      if (extensionOrigin)
-        return withExtensionCorsHeaders(rateLimitResponse, extensionOrigin);
-      if (webviewOrigin)
-        return withCorsHeaders(rateLimitResponse, webviewOrigin);
-      return rateLimitResponse;
     }
 
     // Attach a trace ID to every non-healthcheck request for

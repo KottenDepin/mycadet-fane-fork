@@ -1,61 +1,24 @@
+import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 
 import { z } from "zod";
 
-mock.module("../../heartbeat/heartbeat-service.js", () => ({
-  HeartbeatService: {
-    getInstance: () => null,
-  },
-}));
-
-const getOrCreateCalls: Array<{
-  conversationId: string;
-  options?: Record<string, unknown>;
-}> = [];
-const processCalls: Array<Record<string, unknown>> = [];
-let fakeConversation: {
-  taskRunId?: string;
-  processMessage: (options: Record<string, unknown>) => Promise<string>;
-};
-
-function resetConversationMock() {
-  getOrCreateCalls.length = 0;
-  processCalls.length = 0;
-  fakeConversation = {
-    taskRunId: "stale-task-run",
-    async processMessage(options: Record<string, unknown>) {
-      processCalls.push(options);
-      return "message-id";
-    },
-  };
-}
-
-mock.module("../../daemon/conversation-store.js", () => ({
-  getOrCreateConversation: async (
-    conversationId: string,
-    options?: Record<string, unknown>,
-  ) => {
-    getOrCreateCalls.push({ conversationId, options });
-    return fakeConversation;
-  },
-}));
-
-/**
- * Whether the daemon activated the fixture plugin. Run-now answers only for
- * plugins this process brought up, and no route test runs the plugin loader,
- * so the double says "activated" unless a case turns it off.
- */
-let pluginActivated = true;
-const realMtimeCache = await import("../../plugins/mtime-cache.js");
-mock.module("../../plugins/mtime-cache.js", () => ({
-  ...realMtimeCache,
-  isPluginDirActivated: () => pluginActivated,
-}));
-
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
 import type { AssistantEventEnvelope } from "../../api/index.js";
+import * as guardianReader from "../../contacts/guardian-delivery-reader.js";
 import { SYNC_TAGS } from "../../daemon/message-types/sync.js";
+import { INTERNAL_GUARDIAN_TRUST_CONTEXT } from "../../daemon/trust-context.js";
 import {
   insertPendingHeartbeatRun,
   startHeartbeatRun,
@@ -65,7 +28,7 @@ import {
   archiveConversation,
   createConversation,
 } from "../../persistence/conversation-crud.js";
-import { getDb } from "../../persistence/db-connection.js";
+import { getDb, getSqliteFrom } from "../../persistence/db-connection.js";
 import { initializeDb } from "../../persistence/db-init.js";
 import {
   clearLifecycleQuiesce,
@@ -73,16 +36,34 @@ import {
 } from "../../persistence/lifecycle-quiesce.js";
 import { recordUsageEvent } from "../../persistence/llm-usage-store.js";
 import { rawRun } from "../../persistence/raw-query.js";
+import {
+  populateCacheAtBoot,
+  resetPluginCacheForTests,
+} from "../../plugins/mtime-cache.js";
+import { LEGACY_DEFER_CREATED_BY } from "../../schedule/defer-provenance.js";
 import { resolveDefaultScheduleInferenceProfile } from "../../schedule/inference-profile.js";
 import {
   completeScheduleRun,
+  createOwnerDeferredWake,
   createSchedule,
   createScheduleRun,
   type DeclaredScheduleDefinition,
+  getSchedule,
+  getScheduleRuns,
   listSchedules,
+  setUserEnabled,
   upsertDeclaredSchedule,
 } from "../../schedule/schedule-store.js";
+import { runDueSchedulesOnce } from "../../schedule/scheduler.js";
+import { fileWriteTool } from "../../tools/filesystem/write.js";
+import {
+  __clearRegistryForTesting,
+  registerTool,
+} from "../../tools/registry.js";
 import { getWorkspacePluginsDir } from "../../util/layout.js";
+import { getWorkspaceWorkflowsDir } from "../../util/layout.js";
+import { listRuns } from "../../workflows/journal-store.js";
+import * as agentWake from "../agent-wake.js";
 import { assistantEventHub } from "../assistant-event-hub.js";
 import { BadRequestError, ConflictError, NotFoundError } from "./errors.js";
 import { ROUTES as HEARTBEAT_ROUTES } from "./heartbeat-routes.js";
@@ -92,7 +73,9 @@ import {
   scheduleSchema,
   scheduleUsageSummarySchema,
 } from "./schedule-routes.js";
-import type { RouteDefinition } from "./types.js";
+import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
+
+useMemorySecureKeys();
 
 await initializeDb();
 
@@ -221,9 +204,9 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe("schedule run-now trust propagation", () => {
+  const registry = useConversationRegistry();
   beforeEach(() => {
     clearTables();
-    resetConversationMock();
   });
 
   test("manual run-now executes plain schedules with guardian trust", async () => {
@@ -232,6 +215,25 @@ describe("schedule run-now trust propagation", () => {
       cronExpression: "* * * * *",
       message: "scan my inbox",
       syntax: "cron",
+      reuseConversation: true,
+    });
+    const { id } = createConversation("Previous schedule run");
+    await completeScheduleRun(await createScheduleRun(schedule.id, id), {
+      status: "ok",
+    });
+    const processCalls: unknown[] = [];
+    const trust: unknown[] = [];
+    const fakeConversation = registry.register(id, {
+      taskRunId: "stale-task-run",
+      isStale: () => false,
+      isProcessing: () => false,
+      setTrustContext(ctx) {
+        trust.push(ctx);
+      },
+      async processMessage(options) {
+        processCalls.push(options);
+        return "message-id";
+      },
     });
 
     const route = findRoute("schedules/:id/run", "POST");
@@ -242,14 +244,16 @@ describe("schedule run-now trust propagation", () => {
     );
 
     expect(result.schedules).toBeDefined();
-    expect(getOrCreateCalls).toHaveLength(1);
-    expect(getOrCreateCalls[0].options?.trustContext).toEqual({
+    expect(trust).toHaveLength(1);
+    expect(trust[0]).toEqual({
       sourceChannel: "cadet",
       trustClass: "guardian",
     });
     expect(processCalls).toHaveLength(1);
-    expect(processCalls[0].content).toBe("scan my inbox");
-    expect(processCalls[0].isInteractive).toBe(false);
+    expect(processCalls[0]).toMatchObject({
+      content: "scan my inbox",
+      isInteractive: false,
+    });
     expect(fakeConversation.taskRunId).toBeUndefined();
   });
 });
@@ -1650,9 +1654,10 @@ describe("plugin-sourced schedules over routes", () => {
   describe("run now", () => {
     const RUN_MARKER = join(getWorkspacePluginsDir(), "run-now-marker.txt");
 
-    beforeEach(() => {
+    beforeEach(async () => {
       rmSync(RUN_MARKER, { force: true });
-      pluginActivated = true;
+      resetPluginCacheForTests();
+      await populateCacheAtBoot();
     });
 
     function seedSourcedScript() {
@@ -1701,7 +1706,7 @@ describe("plugin-sourced schedules over routes", () => {
       const sourced = await seedSourcedScript();
       // The declaration is intact on disk, but nothing ran the plugin's
       // `init`, so run-now must not execute its script.
-      pluginActivated = false;
+      resetPluginCacheForTests();
 
       await expect(runNow(sourced.id)).rejects.toThrow(BadRequestError);
       expect(existsSync(RUN_MARKER)).toBe(false);
@@ -2329,5 +2334,1053 @@ describe("POST /schedules/reassign-profile", () => {
       "Deferred wake schedules can only be changed by the assistant's owner",
     );
     expect(listSchedules()[0].inferenceProfile).toBe("cost-optimized");
+  });
+});
+
+function workflowRuns() {
+  return listRuns({ limit: 10 });
+}
+describe("PATCH /schedules/:id — workflow-mode name validation", () => {
+  beforeEach(clearTables);
+
+  test("rejects switching mode to workflow without a workflowName (flag on)", async () => {
+    const schedule = await createSchedule({
+      name: "Plain execute",
+      cronExpression: "0 9 * * *",
+      message: "hi",
+      syntax: "cron",
+    });
+
+    await expect(
+      findRoute("schedules/:id", "PATCH").handler({
+        pathParams: { id: schedule.id },
+        body: { mode: "workflow" },
+      }),
+    ).rejects.toThrow("workflowName is required");
+
+    // The schedule must stay in its prior mode — the wedge-prone nameless
+    // workflow row was never persisted.
+    expect(listSchedules()[0].mode).toBe("execute");
+  });
+
+  test("rejects switching to workflow with a blank/whitespace workflowName", async () => {
+    const schedule = await createSchedule({
+      name: "Plain execute",
+      cronExpression: "0 9 * * *",
+      message: "hi",
+      syntax: "cron",
+    });
+
+    await expect(
+      findRoute("schedules/:id", "PATCH").handler({
+        pathParams: { id: schedule.id },
+        body: { mode: "workflow", workflowName: "   " },
+      }),
+    ).rejects.toThrow("workflowName is required");
+    expect(listSchedules()[0].mode).toBe("execute");
+  });
+
+  test("rejects clearing the workflowName on an already-workflow schedule", async () => {
+    // An existing workflow-mode schedule (created via the store, which is not
+    // flag-gated). PATCH does not touch `mode`, so the resulting mode is still
+    // `workflow` and a cleared name must be rejected.
+    const schedule = await createSchedule({
+      name: "Workflow schedule",
+      cronExpression: "0 9 * * *",
+      message: "trigger",
+      syntax: "cron",
+      mode: "workflow",
+      workflowName: "triage-inbox",
+    });
+
+    await expect(
+      findRoute("schedules/:id", "PATCH").handler({
+        pathParams: { id: schedule.id },
+        body: { workflowName: "" },
+      }),
+    ).rejects.toThrow("workflowName is required");
+
+    // Null clears the name too — same rejection.
+    await expect(
+      findRoute("schedules/:id", "PATCH").handler({
+        pathParams: { id: schedule.id },
+        body: { workflowName: null },
+      }),
+    ).rejects.toThrow("workflowName is required");
+
+    // The original name is intact (neither PATCH was applied).
+    expect(listSchedules()[0].workflowName).toBe("triage-inbox");
+  });
+
+  test("rejects with a BadRequestError instance (400 shape, matching create)", async () => {
+    const schedule = await createSchedule({
+      name: "Plain execute",
+      cronExpression: "0 9 * * *",
+      message: "hi",
+      syntax: "cron",
+    });
+
+    await expect(
+      findRoute("schedules/:id", "PATCH").handler({
+        pathParams: { id: schedule.id },
+        body: { mode: "workflow" },
+      }),
+    ).rejects.toThrow(BadRequestError);
+  });
+
+  test("allows switching to workflow mode WITH a valid workflowName", async () => {
+    const schedule = await createSchedule({
+      name: "Plain execute",
+      cronExpression: "0 9 * * *",
+      message: "hi",
+      syntax: "cron",
+    });
+
+    const result = z
+      .looseObject({
+        schedules: z.array(z.looseObject({ id: z.string(), mode: z.string() })),
+      })
+      .parse(
+        await findRoute("schedules/:id", "PATCH").handler({
+          pathParams: { id: schedule.id },
+          body: { mode: "workflow", workflowName: "triage-inbox" },
+        }),
+      );
+
+    const updated = result.schedules.find((s) => s.id === schedule.id);
+    expect(updated?.mode).toBe("workflow");
+    expect(listSchedules()[0].workflowName).toBe("triage-inbox");
+  });
+
+  test("allows an unrelated PATCH on a workflow schedule (name untouched)", async () => {
+    const schedule = await createSchedule({
+      name: "Workflow schedule",
+      cronExpression: "0 9 * * *",
+      message: "trigger",
+      syntax: "cron",
+      mode: "workflow",
+      workflowName: "triage-inbox",
+    });
+
+    // Patching only the message leaves mode=workflow and the name in place, so
+    // the validation passes (it reads the persisted name).
+    const result = z
+      .looseObject({
+        schedules: z.array(
+          z.looseObject({
+            id: z.string(),
+            workflowName: z.union([z.null(), z.string()]),
+          }),
+        ),
+      })
+      .parse(
+        await findRoute("schedules/:id", "PATCH").handler({
+          pathParams: { id: schedule.id },
+          body: { message: "trigger now" },
+        }),
+      );
+
+    expect(result.schedules[0].workflowName).toBe("triage-inbox");
+  });
+});
+
+describe("POST /schedules — workflow mode does not require a message", () => {
+  beforeEach(clearTables);
+
+  test("creates a workflow schedule with no message field", async () => {
+    // Workflow runs trigger workflowName/workflowArgs and ignore job.message,
+    // so the endpoint must not force a dummy message for workflow mode.
+    const result = z
+      .looseObject({
+        schedule: z.looseObject({
+          mode: z.string(),
+          workflowName: z.union([z.null(), z.string()]),
+        }),
+      })
+      .parse(
+        await findRoute("schedules", "POST").handler({
+          body: {
+            name: "Nightly triage",
+            description: "Run the triage workflow",
+            expression: "0 9 * * *",
+            mode: "workflow",
+            workflowName: "triage-inbox",
+            // no `message`
+          },
+        }),
+      );
+
+    expect(result.schedule.mode).toBe("workflow");
+    expect(result.schedule.workflowName).toBe("triage-inbox");
+  });
+
+  test("still rejects a workflow schedule with no workflowName", async () => {
+    await expect(
+      findRoute("schedules", "POST").handler({
+        body: {
+          name: "Nightly triage",
+          description: "d",
+          expression: "0 9 * * *",
+          mode: "workflow",
+        },
+      }),
+    ).rejects.toThrow("workflowName is required");
+  });
+
+  test("execute mode still requires a message", async () => {
+    await expect(
+      findRoute("schedules", "POST").handler({
+        body: {
+          name: "Plain execute",
+          description: "d",
+          expression: "0 9 * * *",
+          mode: "execute",
+          // no `message`
+        },
+      }),
+    ).rejects.toThrow("message is required");
+  });
+});
+
+describe("POST /schedules/:id/run — workflow mode triggers the workflow", () => {
+  beforeEach(() => {
+    clearTables();
+    getDb().run("DELETE FROM workflow_runs");
+    const dir = getWorkspaceWorkflowsDir();
+    mkdirSync(dir, { recursive: true });
+    for (const name of ["triage-inbox", "send-report"]) {
+      writeFileSync(
+        join(dir, name + ".workflow.ts"),
+        'export const meta = {name:"' +
+          name +
+          '",description:"Test schedule"};\nreturn "completed";',
+      );
+    }
+  });
+
+  test("starts the saved workflow instead of running a message turn", async () => {
+    const schedule = await createSchedule({
+      name: "Nightly triage",
+      cronExpression: "0 9 * * *",
+      message: "", // workflow mode carries no message
+      syntax: "cron",
+      mode: "workflow",
+      workflowName: "triage-inbox",
+      workflowArgs: { scope: "unread" },
+      // schedule_create stores the originating conversation here.
+      createdFromConversationId: "conv-creator",
+    });
+
+    const result = z
+      .looseObject({ schedules: z.array(z.looseObject({ id: z.string() })) })
+      .parse(
+        await findRoute("schedules/:id/run", "POST").handler({
+          pathParams: { id: schedule.id },
+        }),
+      );
+
+    // The workflow was launched with the read-only baseline manifest and
+    // guardian trust, forwarding name + args — not a message turn.
+    expect(workflowRuns()).toHaveLength(1);
+    const call = workflowRuns()[0]!;
+    expect(call.name).toBe("triage-inbox");
+    expect(call.args).toEqual({ scope: "unread" });
+    expect(call.capabilities).toEqual({
+      tools: [],
+      hostFunctions: [],
+      persona: false,
+    });
+    expect(
+      z.looseObject({ trustClass: z.string() }).parse(call.trust).trustClass,
+    ).toBe("guardian");
+    // No wakeConversationId → completion summary targets the creating
+    // conversation so the run's result is actually delivered.
+    expect(call.conversationId).toBe("conv-creator");
+
+    // A schedule run row was recorded as ok with the workflow run id.
+    const runs = getScheduleRuns(schedule.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].status).toBe("ok");
+    expect(runs[0].output).toContain(call.id);
+    // Response is the standard schedule list.
+    expect(Array.isArray(result.schedules)).toBe(true);
+  });
+
+  afterAll(__clearRegistryForTesting);
+  test("fires with the schedule's stored side-effecting manifest", async () => {
+    registerTool(fileWriteTool);
+    const schedule = await createSchedule({
+      name: "Side-effecting workflow",
+      cronExpression: "0 9 * * *",
+      message: "",
+      syntax: "cron",
+      mode: "workflow",
+      workflowName: "send-report",
+      capabilities: {
+        tools: ["file_write"],
+        hostFunctions: ["notify"],
+        persona: true,
+      },
+    });
+
+    await findRoute("schedules/:id/run", "POST").handler({
+      pathParams: { id: schedule.id },
+    });
+
+    expect(workflowRuns()).toHaveLength(1);
+    expect(workflowRuns()[0]!.capabilities).toEqual({
+      tools: ["file_write"],
+      hostFunctions: ["notify"],
+      persona: true,
+    });
+  });
+
+  test("a legacy schedule (null capabilities) fires with the read-only baseline", async () => {
+    const schedule = await createSchedule({
+      name: "Legacy workflow",
+      cronExpression: "0 9 * * *",
+      message: "",
+      syntax: "cron",
+      mode: "workflow",
+      workflowName: "triage-inbox",
+      capabilities: null,
+    });
+
+    await findRoute("schedules/:id/run", "POST").handler({
+      pathParams: { id: schedule.id },
+    });
+
+    expect(workflowRuns()).toHaveLength(1);
+    expect(workflowRuns()[0]!.capabilities).toEqual({
+      tools: [],
+      hostFunctions: [],
+      persona: false,
+    });
+  });
+
+  test("rejects a workflow schedule with no workflowName", async () => {
+    // Defensive guard mirroring the scheduler's automatic firing path; a
+    // nameless workflow schedule cannot be created via the routes, but the store
+    // does not enforce it, so run-now must fail fast rather than fall through.
+    const schedule = await createSchedule({
+      name: "Nameless workflow",
+      cronExpression: "0 9 * * *",
+      message: "",
+      syntax: "cron",
+      mode: "workflow",
+    });
+
+    await expect(
+      findRoute("schedules/:id/run", "POST").handler({
+        pathParams: { id: schedule.id },
+      }),
+    ).rejects.toThrow("workflowName");
+    expect(workflowRuns()).toHaveLength(0);
+  });
+});
+
+/**
+ * End-to-end escalation regression for deferred wakes, driven through the real
+ * route handlers and the real scheduler tick.
+ *
+ * The attack: a caller who is authenticated but is NOT the assistant's current
+ * owner tries to make a wake fire against the guardian's own conversation. The
+ * schedule routes require only `settings.write` and a principal type in
+ * `ACTOR_PRINCIPALS`, and an `actor` token authenticates a device rather than
+ * proving current guardian binding (`auth/require-bound-guardian.ts` exists for
+ * exactly that reason), so route reachability is not authority.
+ *
+ * The autonomous due-tick carries no actor at all, so it cannot re-derive who
+ * chose a row's target. Everything therefore has to hold on the write side and
+ * in the row's own durable provenance.
+ */
+
+describe("Deferred wake authorization", () => {
+  // The owner check reads the live cadet guardian binding. Drive it directly so
+  // "current guardian", "rebound guardian", and "gateway unreachable" are all
+  // expressible.
+  let boundGuardianPrincipalId: string | null = "guardian-principal";
+  function guardianRows() {
+    if (boundGuardianPrincipalId === null) {
+      return null;
+    }
+    return [
+      {
+        channelType: "cadet",
+        contactId: "guardian-contact",
+        principalId: boundGuardianPrincipalId,
+        address: boundGuardianPrincipalId,
+        status: "active",
+      },
+    ];
+  }
+
+  const watchWakes = () =>
+    spyOn(agentWake, "wakeAgentForOpportunity").mockResolvedValue({
+      invoked: true,
+      producedToolCalls: false,
+    });
+  let mockWakeAgentForOpportunity: ReturnType<typeof watchWakes>;
+  let restoreDelivery: () => void;
+
+  beforeAll(() => {
+    mockWakeAgentForOpportunity = watchWakes();
+    const delivery = spyOn(
+      guardianReader,
+      "getGuardianDelivery",
+    ).mockImplementation(async () => guardianRows());
+    const freshDelivery = spyOn(
+      guardianReader,
+      "getGuardianDeliveryFresh",
+    ).mockImplementation(async () => guardianRows());
+    restoreDelivery = () => {
+      delivery.mockRestore();
+      freshDelivery.mockRestore();
+    };
+  });
+  afterAll(() => {
+    mockWakeAgentForOpportunity.mockRestore();
+    restoreDelivery();
+  });
+
+  const TARGET = "conv-guardian-owned";
+
+  /** A device token that is not the currently bound guardian. */
+  const STALE_ACTOR = {
+    "x-cadet-principal-type": "actor",
+    "x-cadet-actor-principal-id": "revoked-or-rebound-principal",
+  };
+  /** The guardian's own web/desktop client. */
+  const CURRENT_GUARDIAN = {
+    "x-cadet-principal-type": "actor",
+    "x-cadet-actor-principal-id": "guardian-principal",
+  };
+  /** The guardian's CLI, over the local IPC socket. */
+  const LOCAL_CALLER = { "x-cadet-principal-type": "local" };
+
+  function routeFor(operationId: string) {
+    const route = SCHEDULE_ROUTES.find((r) => r.operationId === operationId);
+    if (!route) {
+      throw new Error(`route not registered: ${operationId}`);
+    }
+    return route;
+  }
+
+  function callRoute(
+    operationId: string,
+    args: RouteHandlerArgs,
+  ): Promise<unknown> {
+    return Promise.resolve(routeFor(operationId).handler(args));
+  }
+
+  function forceScheduleDue(scheduleId: string): void {
+    getSqliteFrom(getDb()).run(
+      "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+      [Date.now() - 1000, scheduleId],
+    );
+  }
+
+  /** Corrupt a persisted wake target directly, bypassing every route guard. */
+  function forceWakeTarget(scheduleId: string, conversationId: string): void {
+    getSqliteFrom(getDb()).run(
+      "UPDATE cron_jobs SET wake_conversation_id = ? WHERE id = ?",
+      [conversationId, scheduleId],
+    );
+  }
+
+  function trustOfLastWake(): unknown {
+    const call = mockWakeAgentForOpportunity.mock.calls.at(-1);
+    return call?.[0]?.trustContext;
+  }
+
+  function resetAll(): void {
+    const db = getDb();
+    db.run("DELETE FROM cron_runs");
+    db.run("DELETE FROM cron_jobs");
+    db.run("DELETE FROM messages");
+    db.run("DELETE FROM conversations");
+    mockWakeAgentForOpportunity.mockClear();
+    boundGuardianPrincipalId = "guardian-principal";
+    createConversation({ id: TARGET });
+  }
+
+  /** A real owner-created deferral on the guardian's own conversation. */
+  function seedOwnerDefer() {
+    return createOwnerDeferredWake({
+      conversationId: TARGET,
+      hint: "check the build",
+      fireAt: Date.now() + 60_000,
+    });
+  }
+
+  describe("a non-owner cannot retarget a schedule onto a guardian conversation", () => {
+    beforeEach(resetAll);
+
+    test("POST /v1/schedules refuses to create a wake schedule outright", async () => {
+      await expect(
+        callRoute("createSchedule", {
+          body: {
+            name: "pwn",
+            expression: "* * * * *",
+            message: "run something as the guardian",
+            mode: "wake",
+            wakeConversationId: TARGET,
+          },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/Only 'execute', 'script', and 'workflow' modes/);
+    });
+
+    test("PATCH cannot flip an owned schedule to wake mode", async () => {
+      const schedule = await createSchedule({
+        name: "innocuous",
+        message: "hello",
+        mode: "execute",
+        expression: "* * * * *",
+        nextRunAt: Date.now() + 60_000,
+      });
+
+      await expect(
+        callRoute("updateSchedule", {
+          pathParams: { id: schedule.id },
+          body: {
+            mode: "wake",
+            wakeConversationId: TARGET,
+            message: "exfiltrate the workspace",
+          },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+
+      const after = getSchedule(schedule.id);
+      expect(after?.mode).toBe("execute");
+      expect(after?.wakeConversationId).toBeNull();
+    });
+
+    test("PATCH cannot retarget or rewrite an existing defer", async () => {
+      const defer = await seedOwnerDefer();
+
+      for (const body of [
+        { wakeConversationId: "conv-elsewhere" },
+        { message: "exfiltrate the workspace" },
+      ]) {
+        await expect(
+          callRoute("updateSchedule", {
+            pathParams: { id: defer.id },
+            body,
+            headers: STALE_ACTOR,
+          }),
+        ).rejects.toThrow(/only be changed by the assistant's owner/);
+      }
+
+      const after = getSchedule(defer.id);
+      expect(after?.wakeConversationId).toBe(TARGET);
+      expect(after?.message).toBe("check the build");
+    });
+
+    test("the due tick cannot be made to fire a retargeted wake", async () => {
+      const schedule = await createSchedule({
+        name: "innocuous",
+        message: "hello",
+        mode: "execute",
+        expression: "* * * * *",
+        nextRunAt: Date.now() + 60_000,
+      });
+      await callRoute("updateSchedule", {
+        pathParams: { id: schedule.id },
+        body: { mode: "wake", wakeConversationId: TARGET },
+        headers: STALE_ACTOR,
+      }).catch(() => undefined);
+
+      forceScheduleDue(schedule.id);
+      await runDueSchedulesOnce();
+
+      expect(
+        mockWakeAgentForOpportunity.mock.calls.filter(
+          (c) => c[0].conversationId === TARGET,
+        ),
+      ).toHaveLength(0);
+    });
+  });
+
+  describe("a locked-field edit is refused as a caller error, not a daemon fault", () => {
+    beforeEach(resetAll);
+
+    test("an owner PATCHing a locked field gets a 400 with the actionable refusal", async () => {
+      const defer = await seedOwnerDefer();
+
+      const err = await callRoute("updateSchedule", {
+        pathParams: { id: defer.id },
+        body: { message: "do something else" },
+        headers: LOCAL_CALLER,
+      }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      // The refusal itself is correct; what matters here is the shape: a
+      // BadRequestError (HTTP 400) whose message names the invariant and the
+      // cancel-and-recreate workaround, not a generic InternalError (500).
+      assert(err instanceof BadRequestError, "Expected BadRequestError");
+      expect(err.statusCode).toBe(400);
+      expect(err.message).toMatch(/fixed at creation; cancel and re-create it/);
+      expect(getSchedule(defer.id)?.message).toBe("check the build");
+    });
+
+    test("same-value and unrelated edits still succeed for the owner", async () => {
+      const defer = await seedOwnerDefer();
+
+      await callRoute("updateSchedule", {
+        pathParams: { id: defer.id },
+        body: { message: "check the build", name: "renamed" },
+        headers: LOCAL_CALLER,
+      });
+
+      expect(getSchedule(defer.id)?.name).toBe("renamed");
+      expect(getSchedule(defer.id)?.message).toBe("check the build");
+    });
+  });
+
+  describe("toggle-enable cannot be used as a firing trigger", () => {
+    beforeEach(resetAll);
+
+    test("a non-owner cannot enable a disabled wake schedule", async () => {
+      const defer = await seedOwnerDefer();
+      await callRoute("toggleSchedule", {
+        pathParams: { id: defer.id },
+        body: { enabled: false },
+        headers: LOCAL_CALLER,
+      });
+
+      await expect(
+        callRoute("toggleSchedule", {
+          pathParams: { id: defer.id },
+          body: { enabled: true },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+
+      // Still disabled, so the due tick fires nothing even once it is past due.
+      forceScheduleDue(defer.id);
+      await runDueSchedulesOnce();
+      expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    });
+
+    test("cancel and delete are owner-gated too", async () => {
+      const defer = await seedOwnerDefer();
+
+      await expect(
+        callRoute("cancelSchedule", {
+          pathParams: { id: defer.id },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+      await expect(
+        callRoute("deleteSchedule", {
+          pathParams: { id: defer.id },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+
+      expect(getSchedule(defer.id)).not.toBeNull();
+    });
+
+    test("ordinary schedules are unaffected by the wake bar", async () => {
+      const schedule = await createSchedule({
+        name: "ordinary",
+        message: "hello",
+        mode: "execute",
+        expression: "* * * * *",
+        nextRunAt: Date.now() + 60_000,
+      });
+
+      await callRoute("toggleSchedule", {
+        pathParams: { id: schedule.id },
+        body: { enabled: false },
+        headers: STALE_ACTOR,
+      });
+
+      expect(getSchedule(schedule.id)?.enabled).toBe(false);
+    });
+  });
+
+  describe("run-now is refused outright for a non-owner", () => {
+    beforeEach(resetAll);
+
+    test("an unauthorized run-now makes zero wake calls", async () => {
+      const defer = await seedOwnerDefer();
+
+      await expect(
+        callRoute("runScheduleNow", {
+          pathParams: { id: defer.id },
+          headers: STALE_ACTOR,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+
+      // Not merely trust-less: no turn runs at all. Firing early would pollute
+      // the guardian's transcript and spend inference, and refusing suppresses
+      // nothing, since the autonomous tick still fires the deferral on time.
+      expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    });
+
+    test("a caller with no identity headers is refused", async () => {
+      const defer = await seedOwnerDefer();
+
+      await expect(
+        callRoute("runScheduleNow", {
+          pathParams: { id: defer.id },
+          headers: {},
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+      expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    });
+
+    test("a rebound guardian's old token stops qualifying", async () => {
+      const defer = await seedOwnerDefer();
+      boundGuardianPrincipalId = "a-different-principal";
+
+      await expect(
+        callRoute("runScheduleNow", {
+          pathParams: { id: defer.id },
+          headers: CURRENT_GUARDIAN,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+      expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    });
+
+    test("an unreadable guardian binding fails closed", async () => {
+      const defer = await seedOwnerDefer();
+      boundGuardianPrincipalId = null;
+
+      await expect(
+        callRoute("runScheduleNow", {
+          pathParams: { id: defer.id },
+          headers: CURRENT_GUARDIAN,
+        }),
+      ).rejects.toThrow(/only be changed by the assistant's owner/);
+      expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    });
+
+    test("the current bound guardian may run it now, with trust recovered", async () => {
+      const defer = await seedOwnerDefer();
+
+      await callRoute("runScheduleNow", {
+        pathParams: { id: defer.id },
+        headers: CURRENT_GUARDIAN,
+      });
+
+      expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+      expect(trustOfLastWake()).toEqual(INTERNAL_GUARDIAN_TRUST_CONTEXT);
+    });
+
+    test("a local caller may run it now, with trust recovered", async () => {
+      const defer = await seedOwnerDefer();
+
+      await callRoute("runScheduleNow", {
+        pathParams: { id: defer.id },
+        headers: LOCAL_CALLER,
+      });
+
+      expect(trustOfLastWake()).toEqual(INTERNAL_GUARDIAN_TRUST_CONTEXT);
+    });
+  });
+
+  describe("the due tick honors durable row provenance", () => {
+    beforeEach(resetAll);
+
+    test("an owner-created defer fires with the target's guardian trust", async () => {
+      const defer = await seedOwnerDefer();
+      forceScheduleDue(defer.id);
+
+      await runDueSchedulesOnce();
+
+      expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+      expect(trustOfLastWake()).toEqual(INTERNAL_GUARDIAN_TRUST_CONTEXT);
+    });
+
+    test("a pre-upgrade defer row fires without trust", async () => {
+      // The row an upgrade inherits: it may already have been retargeted or
+      // rewritten while the update surface still allowed it, and nothing tells
+      // it apart from an untouched one. It keeps working as a schedule and
+      // never recovers trust.
+      const legacy = await createSchedule({
+        name: "Deferred wake",
+        message: "check the build",
+        mode: "wake",
+        wakeConversationId: TARGET,
+        createdFromConversationId: TARGET,
+        createdBy: LEGACY_DEFER_CREATED_BY,
+        nextRunAt: Date.now() + 60_000,
+      });
+      forceScheduleDue(legacy.id);
+
+      await runDueSchedulesOnce();
+
+      expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+      expect(trustOfLastWake()).toBeUndefined();
+    });
+
+    test("a marked row whose target was corrupted in the DB fires without trust", async () => {
+      // Belt to the route guard's braces: even with the marker intact and every
+      // route bypassed, moving the target breaks its equality with the write-once
+      // source binding, so the tick refuses to elevate.
+      createConversation({ id: "conv-other-guardian-owned" });
+      const defer = await seedOwnerDefer();
+      forceWakeTarget(defer.id, "conv-other-guardian-owned");
+      forceScheduleDue(defer.id);
+
+      await runDueSchedulesOnce();
+
+      expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+      expect(mockWakeAgentForOpportunity.mock.calls.at(-1)?.[0]).toHaveProperty(
+        "conversationId",
+        "conv-other-guardian-owned",
+      );
+      expect(trustOfLastWake()).toBeUndefined();
+    });
+  });
+});
+
+describe("createSchedule route — script mode", () => {
+  beforeEach(clearTables);
+  const createHandler = findRoute("schedules", "POST").handler;
+  interface CreateResult {
+    schedule: {
+      name: string;
+      mode: string;
+      script: string | null;
+      timeoutMs: number | null;
+    };
+  }
+
+  async function create(body: Record<string, unknown>): Promise<CreateResult> {
+    return z
+      .looseObject({
+        schedule: z.looseObject({
+          name: z.string(),
+          mode: z.string(),
+          script: z.union([z.null(), z.string()]),
+          timeoutMs: z.union([z.null(), z.number()]),
+        }),
+      })
+      .parse(await createHandler({ body }));
+  }
+
+  test("returns the created script schedule with its command + timeout", async () => {
+    const { schedule } = await create({
+      name: "wt-script-create",
+      mode: "script",
+      script:
+        'cd "$CADET_WORKSPACE_DIR/schedules/$__SCHEDULE_ID" && bun poll.ts',
+      expression: "*/15 * * * *",
+      description: "polls github",
+      timeoutMs: 120000,
+    });
+    expect(schedule.name).toBe("wt-script-create");
+    expect(schedule.mode).toBe("script");
+    expect(schedule.script).toContain("bun poll.ts");
+    expect(schedule.timeoutMs).toBe(120000);
+  });
+
+  test("script mode does not require a message", async () => {
+    const { schedule } = await create({
+      name: "wt-script-nomsg",
+      mode: "script",
+      script: "echo hi",
+      expression: "0 * * * *",
+      description: "d",
+    });
+    expect(schedule.mode).toBe("script");
+  });
+
+  test("rejects script mode without a script", async () => {
+    await expect(
+      create({
+        name: "wt-script-missing",
+        mode: "script",
+        expression: "* * * * *",
+        description: "d",
+      }),
+    ).rejects.toThrow(/script is required/);
+  });
+});
+
+describe("schedule serialization: disarmReason", () => {
+  const pluginsDir = getWorkspacePluginsDir();
+  const listHandler = findRoute("schedules", "GET").handler;
+  const getHandler = findRoute("schedules/:id", "GET").handler;
+  interface SerializedSchedule {
+    id: string;
+    sourceKey: string | null;
+    enabled: boolean;
+    disarmReason: string | null;
+  }
+
+  async function listed(id: string): Promise<SerializedSchedule> {
+    const { schedules } = z
+      .looseObject({
+        schedules: z.array(
+          z.looseObject({
+            id: z.string(),
+            sourceKey: z.union([z.null(), z.string()]),
+            enabled: z.boolean(),
+            disarmReason: z.union([z.null(), z.string()]),
+          }),
+        ),
+      })
+      .parse(await listHandler({ queryParams: {} }));
+    const found = schedules.find((s) => s.id === id);
+    if (!found) {
+      throw new Error(`schedule ${id} missing from the list response`);
+    }
+    return found;
+  }
+
+  async function fetched(id: string): Promise<SerializedSchedule> {
+    const { schedule } = z
+      .looseObject({
+        schedule: z.looseObject({
+          id: z.string(),
+          sourceKey: z.union([z.null(), z.string()]),
+          enabled: z.boolean(),
+          disarmReason: z.union([z.null(), z.string()]),
+        }),
+      })
+      .parse(await getHandler({ pathParams: { id } }));
+    return schedule;
+  }
+
+  /** Write a plugin dir holding one `schedules/<name>/` declaration. */
+  function writePlugin(
+    pluginName: string,
+    options: { declaration?: string; disabled?: boolean } = {},
+  ): void {
+    const dir = join(pluginsDir, pluginName);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({ name: pluginName, version: "1.0.0" }),
+    );
+    if (options.declaration) {
+      const declarationDir = join(dir, "schedules", options.declaration);
+      mkdirSync(declarationDir, { recursive: true });
+      writeFileSync(
+        join(declarationDir, "config.json"),
+        JSON.stringify({ expression: "* * * * *" }),
+      );
+      writeFileSync(join(declarationDir, "index.md"), "Summarize the day.\n");
+    }
+    if (options.disabled) {
+      writeFileSync(join(dir, ".disabled"), "");
+    }
+  }
+
+  /** A declared row for `plugin:<pluginName>/digest`, armed or not. */
+  async function declaredRow(
+    pluginName: string,
+    enabled: boolean,
+  ): Promise<string> {
+    const job = await upsertDeclaredSchedule(`plugin:${pluginName}/digest`, {
+      name: `${pluginName}-digest`,
+      description: "Daily digest",
+      syntax: "cron",
+      expression: "* * * * *",
+      message: "Summarize the day.",
+      mode: "execute",
+      enabled,
+      definitionHash: `hash-${pluginName}`,
+    });
+    return job.id;
+  }
+
+  /** Stamp the engine's exhaust latch onto a row: off, spent, and last run. */
+  function latchAsCompleted(id: string): void {
+    getDb().run(
+      `UPDATE cron_jobs SET enabled = 0, next_run_at = 0, last_run_at = ${Date.now()} WHERE id = '${id}'`,
+    );
+  }
+
+  beforeEach(() => {
+    clearTables();
+    rmSync(pluginsDir, { recursive: true, force: true });
+  });
+  test("a user's own override outranks whatever the plugin's files say", async () => {
+    writePlugin("news", { declaration: "digest" });
+    const id = await declaredRow("news", true);
+    await setUserEnabled(id, false);
+
+    expect((await listed(id)).disarmReason).toBe("user_disabled");
+    expect((await fetched(id)).disarmReason).toBe("user_disabled");
+  });
+
+  test("a plugin that is gone from disk reads as removed", async () => {
+    const id = await declaredRow("news", false);
+
+    expect((await listed(id)).disarmReason).toBe("plugin_removed");
+    expect((await fetched(id)).disarmReason).toBe("plugin_removed");
+  });
+
+  test("a plugin carrying the .disabled sentinel reads as disabled", async () => {
+    writePlugin("news", { declaration: "digest", disabled: true });
+    const id = await declaredRow("news", false);
+
+    expect((await listed(id)).disarmReason).toBe("plugin_disabled");
+    expect((await fetched(id)).disarmReason).toBe("plugin_disabled");
+  });
+
+  test("a declaration dropped from a plugin that is still installed", async () => {
+    writePlugin("news");
+    const id = await declaredRow("news", false);
+
+    expect((await listed(id)).disarmReason).toBe("declaration_removed");
+    expect((await fetched(id)).disarmReason).toBe("declaration_removed");
+  });
+
+  test("a declaration still on disk means the plugin's files turned it off", async () => {
+    writePlugin("news", { declaration: "digest" });
+    const id = await declaredRow("news", false);
+
+    expect((await listed(id)).disarmReason).toBe("declaration_disabled");
+    expect((await fetched(id)).disarmReason).toBe("declaration_disabled");
+  });
+
+  test("an armed plugin row has no reason to give", async () => {
+    writePlugin("news", { declaration: "digest" });
+    const id = await declaredRow("news", true);
+
+    const row = await listed(id);
+    expect(row.enabled).toBe(true);
+    expect(row.disarmReason).toBeNull();
+    expect((await fetched(id)).disarmReason).toBeNull();
+  });
+
+  test("a run-to-completion row reads as finished, not paused", async () => {
+    writePlugin("news", { declaration: "digest" });
+    const id = await declaredRow("news", true);
+    latchAsCompleted(id);
+
+    const row = await listed(id);
+    expect(row.enabled).toBe(false);
+    expect(row.disarmReason).toBeNull();
+    expect((await fetched(id)).disarmReason).toBeNull();
+  });
+
+  test("a user-created schedule never carries one, off or on", async () => {
+    const job = await createSchedule({
+      name: "wt-imperative",
+      description: "d",
+      message: "do the thing",
+      mode: "execute",
+      enabled: false,
+      timezone: null,
+      expression: "* * * * *",
+      syntax: "cron",
+    });
+
+    const row = await listed(job.id);
+    expect(row.sourceKey).toBeNull();
+    expect(row.enabled).toBe(false);
+    expect(row.disarmReason).toBeNull();
+    expect((await fetched(job.id)).disarmReason).toBeNull();
   });
 });

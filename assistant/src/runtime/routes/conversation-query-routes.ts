@@ -42,6 +42,7 @@ import {
   withSuppressedConfigDiskWrites,
   withSuppressedConfigDiskWritesSync,
 } from "../../config/loader.js";
+import { withProfileDefaults } from "../../config/profile-defaults.js";
 import {
   type AssistantConfig,
   AssistantConfigSchema,
@@ -55,7 +56,6 @@ import {
 } from "../../config/schemas/llm.js";
 import { VALID_MEMORY_EMBEDDING_PROVIDERS } from "../../config/schemas/memory-storage.js";
 import { ServiceModeSchema } from "../../config/schemas/services.js";
-import { seedInferenceProfiles } from "../../config/seed-inference-profiles.js";
 import {
   describeShadowedConfigSet,
   findSubstrateShadowing,
@@ -108,7 +108,6 @@ import { ROUTING_IDENTITY_PROVIDERS } from "../../providers/inference/auth.js";
 import { PROVIDERS_REQUIRING_BASE_URL_AND_MODELS } from "../../providers/inference/auth.js";
 import {
   createConnection,
-  getConnection,
   LEGACY_MANAGED_CONNECTION_NAMES,
   listConnections,
 } from "../../providers/inference/connections.js";
@@ -121,7 +120,6 @@ import {
   resolvePricingForUsage,
   usesAnthropicPricingRules,
 } from "../../util/pricing.js";
-import { resolveActorPrincipalIdForLocalGuardian } from "../local-actor-identity.js";
 import { publishConfigChanged } from "../sync/resource-sync-events.js";
 import {
   BadRequestError,
@@ -570,7 +568,6 @@ const ConfigPatchRequestSchema = z
           .optional(),
         profileOrder: z.array(z.string().min(1)).optional(),
         activeProfile: z.string().min(1).nullable().optional(),
-        advisorProfile: z.string().min(1).nullable().optional(),
         callSites: z
           .record(z.string(), CallSiteOverrideDraftSchema.nullable())
           .optional(),
@@ -737,6 +734,12 @@ export async function commitConfigWrite(
   publishConfigChanged();
 }
 
+// Expose the same defaults as runtime consumers without writing them back on unrelated edits.
+function getConfigForDisplay(): AssistantConfig {
+  const config = getConfig();
+  return { ...config, llm: withProfileDefaults(config.llm) };
+}
+
 async function handlePatchConfig({ body }: RouteHandlerArgs) {
   // First-class body parse — the same schema the route spec declares — so a
   // malformed subtree is rejected with path-qualified messages before any
@@ -776,7 +779,7 @@ async function handlePatchConfig({ body }: RouteHandlerArgs) {
 
   await handleSetConfig(merged);
 
-  return getConfig();
+  return getConfigForDisplay();
 }
 
 /**
@@ -839,9 +842,6 @@ export async function handleSetConfigByKey({ body }: { body?: unknown }) {
   const value = parsedBody.data.value;
 
   const merged: AssistantConfig = structuredClone(getConfig());
-  // Captured before the write: a fresh workspace has no `llm.default`
-  // provider yet — the marker of a hatch's first provider selection.
-  const hadDefaultProviderBefore = merged.llm?.default?.provider != null;
   // `assistant config set ingress.publicBaseUrl <url>`, what the webhook
   // diagnostics tell users to run, retargets ingress like the settings route.
   if (path === "ingress.publicBaseUrl") {
@@ -851,28 +851,6 @@ export async function handleSetConfigByKey({ body }: { body?: unknown }) {
   scrubNulledAcpAgentLeaves(merged);
 
   await handleSetConfig(merged);
-
-  // A hatch's first provider selection arrives through this route — the
-  // retired boot-time config overlay's replacement — so re-run the profile
-  // seeder in its hatch mode: the personal provider connection, the
-  // active-profile stamp, and the BYOK matrix land exactly as they did when
-  // the seeder consumed the overlay before boot. Once-only, gated on the
-  // workspace having had no `llm.default.provider` before this write.
-  if (
-    path === "llm.default.provider" &&
-    !hadDefaultProviderBefore &&
-    typeof value === "string" &&
-    value.length > 0
-  ) {
-    try {
-      seedInferenceProfiles({ isHatch: true, db: getDb() });
-    } catch (err) {
-      log.warn(
-        { err },
-        "Post-provider-write inference profile seeding failed — continuing",
-      );
-    }
-  }
 
   // A `memory.v2` substrate tunable whose `memory.substrate` twin is set does
   // not mean what an unpaired write means: the substrate namespace wins in
@@ -1077,10 +1055,7 @@ async function handleReplaceInferenceProfile({
   // profile sharing a cloud name is fully editable, so it takes the
   // derivation like any other custom profile.
   const fragment: Record<string, unknown> = parsed.data;
-  // Routing identities resolve their connection per-request from the
-  // provider value; deriving one here would stamp the canonical cadet row
-  // ("cadet" is its stored provider) or create a junk "<identity>-personal"
-  // connection for chatgpt.
+  // Routing identities select their own connection at dispatch.
   const provider = fragment.provider;
   if (
     !isCloud &&
@@ -1099,10 +1074,7 @@ async function handleReplaceInferenceProfile({
     );
     if (active) {
       fragment.provider_connection = active.name;
-    } else if (
-      CLOUD_ROUTABLE_PROVIDERS.has(provider) &&
-      getConnection(db, CADET_CLOUD_CONNECTION_NAME)
-    ) {
+    } else if (CLOUD_ROUTABLE_PROVIDERS.has(provider)) {
       // Managed-routable providers are served by the single Cadet Cloud
       // connection; prefer it over lazily creating a personal connection.
       fragment.provider_connection = CADET_CLOUD_CONNECTION_NAME;
@@ -1404,13 +1376,9 @@ async function handleDeleteQueuedMessage(args: RouteHandlerArgs) {
   // Verified caller identity. Both adapters derive this header from the auth
   // context, never from a caller-supplied one. Normalize it exactly as the
   // send path does before comparing against the principal recorded at
-  // enqueue, or the two disagree: `resolveActorPrincipalIdForLocalGuardian`
-  // translates the synthetic `dev-bypass` principal to the real local
-  // guardian under `DISABLE_HTTP_AUTH=true` (a no-op for real JWT
-  // principals), and every sibling handler in this layer trims first.
-  const actorPrincipalId = await resolveActorPrincipalIdForLocalGuardian(
-    headers["x-cadet-actor-principal-id"]?.trim() || undefined,
-  );
+  // enqueue.
+  const actorPrincipalId =
+    headers["x-cadet-actor-principal-id"]?.trim() || undefined;
   const result = deleteQueuedMessage(conversationId, pathParams.id ?? "", {
     actorPrincipalId,
   });
@@ -1436,9 +1404,8 @@ async function handleSteerToMessage(args: RouteHandlerArgs) {
   }
   // Verified caller identity, normalized exactly as the delete path above
   // (see the comment in `handleDeleteQueuedMessage`).
-  const actorPrincipalId = await resolveActorPrincipalIdForLocalGuardian(
-    headers["x-cadet-actor-principal-id"]?.trim() || undefined,
-  );
+  const actorPrincipalId =
+    headers["x-cadet-actor-principal-id"]?.trim() || undefined;
   const result = steerToMessage(conversationId, pathParams.id ?? "", {
     actorPrincipalId,
   });
@@ -1541,10 +1508,10 @@ export const ROUTES: RouteDefinition[] = [
       allowedPrincipalTypes: ACTOR_PRINCIPALS,
     },
     summary: "Get full config",
-    description: "Return the raw settings.json configuration object.",
+    description: "Return the effective Assistant configuration.",
     tags: ["config"],
     responseBody: ConfigGetResponseSchema,
-    handler: getConfig,
+    handler: getConfigForDisplay,
   },
   {
     operationId: "config_patch",

@@ -1,8 +1,7 @@
 import type { SQLQueryBindings } from "bun:sqlite";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
-import { z } from "zod";
-
+import { useWakeTurns } from "../__tests__/helpers/wake-turns.js";
 import {
   createConversation,
   incrementProcessingResumeAttempts,
@@ -22,9 +21,7 @@ import { INTERNAL_GUARDIAN_TRUST_CONTEXT } from "./trust-context.js";
 
 await initializeDb();
 
-const actualConversationCrud =
-  await import("../persistence/conversation-crud.js");
-
+const { register, turns } = useWakeTurns();
 function readRow(id: string): {
   processing_started_at: number | null;
   processing_resume_attempts: number;
@@ -196,19 +193,14 @@ describe("resumeInterruptedConversations", () => {
     // we can prove a conversation still queued behind another has not been
     // charged yet — a crash mid-resume must not burn its budget.
     const attemptsWhenWoken: Record<string, { a: number; b: number }> = {};
-    const wakeCalls: Array<Record<string, unknown>> = [];
-    const wakeMock = mock(async (opts: Record<string, unknown>) => {
-      const conversationId = z.string().parse(opts.conversationId);
-      attemptsWhenWoken[conversationId] = {
-        a: readRow("conv-a").processing_resume_attempts,
-        b: readRow("conv-b").processing_resume_attempts,
-      };
-      wakeCalls.push(opts);
-      return { invoked: true, producedToolCalls: false };
-    });
-    mock.module("../runtime/agent-wake.js", () => ({
-      wakeAgentForOpportunity: wakeMock,
-    }));
+    for (const conversationId of ["conv-a", "conv-b"]) {
+      register(conversationId, () => {
+        attemptsWhenWoken[conversationId] = {
+          a: readRow("conv-a").processing_resume_attempts,
+          b: readRow("conv-b").processing_resume_attempts,
+        };
+      });
+    }
 
     await resumeInterruptedConversations([
       guardianTarget("conv-a"),
@@ -222,13 +214,12 @@ describe("resumeInterruptedConversations", () => {
     expect(readRow("conv-a").processing_resume_attempts).toBe(1);
     expect(readRow("conv-b").processing_resume_attempts).toBe(1);
 
-    expect(wakeCalls).toHaveLength(2);
-    expect(wakeCalls[0]).toMatchObject({
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toMatchObject({
       conversationId: "conv-a",
       source: "interrupted-turn-resume",
       trustContext: INTERNAL_GUARDIAN_TRUST_CONTEXT,
       clientless: true,
-      persistTriggerAsEvent: true,
     });
   });
 
@@ -236,18 +227,10 @@ describe("resumeInterruptedConversations", () => {
     createConversation({ id: "conv-bad" });
     createConversation({ id: "conv-good" });
 
-    const wakeCalls: string[] = [];
-    const wakeMock = mock(async (opts: Record<string, unknown>) => {
-      const conversationId = z.string().parse(opts.conversationId);
-      wakeCalls.push(conversationId);
-      if (conversationId === "conv-bad") {
-        throw new Error("wake blew up");
-      }
-      return { invoked: true, producedToolCalls: false };
+    register("conv-bad", () => {
+      throw new Error("wake blew up");
     });
-    mock.module("../runtime/agent-wake.js", () => ({
-      wakeAgentForOpportunity: wakeMock,
-    }));
+    register("conv-good");
 
     await resumeInterruptedConversations([
       guardianTarget("conv-bad"),
@@ -256,7 +239,10 @@ describe("resumeInterruptedConversations", () => {
 
     // The bad conversation was attempted (so it was charged), and the failure
     // did not block the remaining conversation.
-    expect(wakeCalls).toEqual(["conv-bad", "conv-good"]);
+    expect(turns.map((t) => t.conversationId)).toEqual([
+      "conv-bad",
+      "conv-good",
+    ]);
     expect(readRow("conv-bad").processing_resume_attempts).toBe(1);
     expect(readRow("conv-good").processing_resume_attempts).toBe(1);
   });
@@ -269,40 +255,28 @@ describe("resumeInterruptedConversations", () => {
     // startup) must be logged and skipped for that conversation, exactly like a
     // failing wake — never rejected out of the loop, which would strand every
     // conversation queued behind it.
-    // Captured before mock.module: the namespace binding is live post-mock, so
-    // delegating through it would recurse into this override.
-    const realIncrement =
-      actualConversationCrud.incrementProcessingResumeAttempts;
-    mock.module("../persistence/conversation-crud.js", () => ({
-      ...actualConversationCrud,
-      incrementProcessingResumeAttempts: (id: string) => {
-        if (id === "conv-bad") {
-          throw new Error("counter write failed");
-        }
-        return realIncrement(id);
-      },
-    }));
+    const sqlite = getSqliteFrom(getDb());
+    sqlite.exec(
+      "CREATE TEMP TRIGGER fail_counter BEFORE UPDATE OF processing_resume_attempts ON conversations WHEN OLD.id='conv-bad' BEGIN SELECT RAISE(ABORT, 'counter write failed'); END",
+    );
 
-    const wakeCalls: string[] = [];
-    const wakeMock = mock(async (opts: Record<string, unknown>) => {
-      if (typeof opts.conversationId !== "string") {
-        throw new Error("Expected the conversation id passed to wake");
-      }
-      wakeCalls.push(opts.conversationId);
-      return { invoked: true, producedToolCalls: false };
+    register("conv-bad", () => {
+      throw new Error("wake blew up");
     });
-    mock.module("../runtime/agent-wake.js", () => ({
-      wakeAgentForOpportunity: wakeMock,
-    }));
+    register("conv-good");
 
-    await resumeInterruptedConversations([
-      guardianTarget("conv-bad"),
-      guardianTarget("conv-good"),
-    ]);
+    try {
+      await resumeInterruptedConversations([
+        guardianTarget("conv-bad"),
+        guardianTarget("conv-good"),
+      ]);
+    } finally {
+      sqlite.exec("DROP TRIGGER fail_counter");
+    }
 
     // conv-bad's counter threw before its wake ran, so it was skipped and never
     // charged; conv-good still resumed and charged its own attempt.
-    expect(wakeCalls).toEqual(["conv-good"]);
+    expect(turns.map((t) => t.conversationId)).toEqual(["conv-good"]);
     expect(readRow("conv-bad").processing_resume_attempts).toBe(0);
     expect(readRow("conv-good").processing_resume_attempts).toBe(1);
   });

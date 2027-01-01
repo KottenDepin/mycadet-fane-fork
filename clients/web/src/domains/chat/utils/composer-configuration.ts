@@ -1,53 +1,41 @@
 import { type ProfilePickerEntry } from "@/assistant/profile-pickers";
 import { t } from "@/i18n";
 import type { ProfileMap } from "@/assistant/use-sticky-profiles";
-import type { InferenceProfileSummary } from "@/generated/daemon/types.gen";
 import { z } from "zod";
+import { inferenceProfilesGetOptions } from "@/generated/daemon/@tanstack/react-query.gen";
+import type { InferenceProfileSummary } from "@/generated/daemon/types.gen";
 
 export const AutonomySchema = z.enum(["none", "low", "medium", "high"]);
 export type Autonomy = z.infer<typeof AutonomySchema>;
 export const AUTONOMY_LEVELS = AutonomySchema.options;
 
+export function composerProfileCatalogOptions(assistantId: string) {
+  return {
+    ...inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
+    staleTime: 30_000,
+    retry: false,
+  };
+}
+
 export function modelProfiles(
   profiles: ProfileMap,
   profileOrder: readonly string[],
+  effective?: readonly InferenceProfileSummary[],
 ): ProfilePickerEntry[] {
+  if (effective) {
+    return effective.map(({ name, label, status, provider, model, mix }) => ({
+      ...profiles[name],
+      name,
+      label: label ?? undefined,
+      status,
+      provider,
+      model,
+      mix: mix ?? profiles[name]?.mix,
+    }));
+  }
   return [...new Set([...profileOrder, ...Object.keys(profiles)])].flatMap(
     (name) => (profiles[name] ? [{ name, ...profiles[name] }] : []),
   );
-}
-/**
- * Fane fork: the picker list built from the assistant's effective catalog
- * (`GET /inference/profiles`) instead of the stored `llm.profiles` map.
- *
- * On an own-key install the default profiles (`balanced`,
- * `quality-optimized`, ...) are resolved from code and never stored, so the
- * stored map alone lists only custom profiles and the composer menu could not
- * offer the defaults. The catalog carries them, already in presentation
- * order. Falls back to the stored map while the catalog is not loaded (or on
- * an assistant too old to serve it).
- */
-export function effectiveModelProfiles(
-  profiles: ProfileMap,
-  profileOrder: readonly string[],
-  catalog: readonly InferenceProfileSummary[] | undefined,
-): ProfilePickerEntry[] {
-  if (!catalog?.length) {
-    return modelProfiles(profiles, profileOrder);
-  }
-  return catalog.map((summary) => {
-    const stored = profiles[summary.name];
-    return {
-      name: summary.name,
-      label: summary.label ?? stored?.label,
-      status: summary.status,
-      provider: summary.provider,
-      model: summary.model,
-      ...(summary.mix ? { mix: summary.mix } : {}),
-      description: stored?.description,
-      managed: summary.name in BUILTIN_KEYS && !stored?.model,
-    };
-  });
 }
 export const AUTONOMY_COPY = {
   none: {
@@ -86,16 +74,11 @@ const BUILTIN_KEYS: Record<
 };
 
 export function isBuiltinModelProfile(entry: ProfilePickerEntry): boolean {
-  return (
-    (entry.provider === "cadet" || entry.managed === true) &&
-    entry.name in BUILTIN_KEYS
-  );
+  return entry.provider === "cadet" && entry.name in BUILTIN_KEYS;
 }
 
 export function modelProfileHint(entry: ProfilePickerEntry): string {
-  // An own-key default names its concrete model (the custom hint below): the
-  // generic tier copy is written for the cloud column.
-  if (isBuiltinModelProfile(entry) && entry.provider === "cadet") {
+  if (isBuiltinModelProfile(entry)) {
     return t(BUILTIN_KEYS[entry.name]);
   }
   return (

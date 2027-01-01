@@ -5,11 +5,7 @@
  * The gateway owns the session table; integration tests here have no live
  * gateway, so this sim reimplements the gateway store/service semantics
  * (status guards, revoke-prior-on-create, single consume, sliding-window
- * rate limits) over a Map. Wire in an `ipcCallPersistent` mock:
- *
- *   if (isVerificationSessionsIpcMethod(method)) {
- *     return handleVerificationSessionsIpc(method, params);
- *   }
+ * rate limits) over a Map. Call `useVerificationSessionRequests()` at suite scope.
  *
  * Tests may also call the exported lifecycle functions directly to seed or
  * inspect sessions. Call `resetVerificationSessionsSim()` between tests.
@@ -20,16 +16,20 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
+import { beforeEach } from "bun:test";
 
 import {
   bindsSameIdentity,
   boundIdentity,
+  FindActiveSessionIpcParamsSchema,
   hashVerificationSecret,
   VERIFICATION_SESSIONS_IPC_METHODS,
   VerificationSessionSchema,
   type VerificationSessionWire,
 } from "@mycadet/gateway-client";
 import { z } from "zod";
+
+import { useGatewayRequests } from "../requests-mock.js";
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
@@ -630,8 +630,11 @@ export async function handleVerificationSessionsIpc(
       );
     case M.getPending:
       return getPendingSession(string.parse(params.channel));
-    case M.findActive:
-      return findActiveSession(string.parse(params.channel));
+    case M.findActive: {
+      const { channel, ...filter } =
+        FindActiveSessionIpcParamsSchema.parse(params);
+      return findActiveSession(channel, filter);
+    }
     case M.resolveBootstrap:
       return resolveBootstrapToken(
         string.parse(params.channel),
@@ -690,4 +693,14 @@ export async function handleVerificationSessionsIpc(
     default:
       throw new Error(`sim: unhandled verification_sessions method ${method}`);
   }
+}
+
+export function useVerificationSessionRequests() {
+  const gateway = useGatewayRequests();
+  beforeEach(() => {
+    gateway.on(
+      ({ method }) => isVerificationSessionsIpcMethod(method),
+      ({ method, params }) => handleVerificationSessionsIpc(method, params),
+    );
+  });
 }

@@ -1,133 +1,69 @@
 /**
- * Tests for the local-actor-identity cache-warm path.
- *
- * The SSE eager-subscribe path resolves the local actor principal
- * synchronously from the IO-free guardian-delivery cache snapshot. A cold
- * cache returns undefined, so the daemon warms it at startup
- * (`warmLocalGuardianPrincipalCache`) before clients register. These tests pin
- * that the sync read is cold before the warm and resolves the gateway-owned
- * principal after it.
+ * Tests for the local-actor-identity module's decidable-principal resolution.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 
 import type { GuardianDelivery } from "@mycadet/gateway-client";
 
-// ── Controllable IPC mock ──────────────────────────────────────────────────
-
-type IpcHandler = (params?: Record<string, unknown>) => unknown;
-const ipcHandlers = new Map<string, IpcHandler>();
-
-mock.module("../ipc/gateway-client.js", () => ({
-  ipcCall: async (method: string, params?: Record<string, unknown>) => {
-    const handler = ipcHandlers.get(method);
-    return handler ? handler(params) : undefined;
-  },
-  ipcCallPersistent: async () => undefined,
-  resetPersistentClient: () => {},
-}));
-
-let httpAuthDisabled = false;
-mock.module("../config/env.js", () => ({
-  isHttpAuthDisabled: () => httpAuthDisabled,
-}));
-
 import { __resetGuardianDeliveryCacheForTest } from "../contacts/guardian-delivery-reader.js";
+import * as gateway from "../ipc/gateway-client.js";
+import { DAEMON_INTERNAL_ASSISTANT_ID } from "./assistant-scope.js";
+import { CURRENT_POLICY_EPOCH } from "./auth/policy.js";
+import { resolveScopeProfile } from "./auth/scopes.js";
 import {
-  findLocalGuardianPrincipalIdFromStore,
-  resolveActorPrincipalIdForLocalGuardianSync,
+  buildLocalAuthContext,
+  findLocalGuardianPrincipalId,
   resolveDecidableGuardianPrincipalId,
-  warmLocalGuardianPrincipalCache,
 } from "./local-actor-identity.js";
 
 const METHOD = "resolve_guardian_delivery";
 
-const cadetGuardian: GuardianDelivery = {
+const cadetGuardian = {
   channelType: "cadet",
   contactId: "contact-1",
   address: "self",
   status: "active",
   principalId: "principal-abc",
-};
+} satisfies GuardianDelivery;
 
-describe("warmLocalGuardianPrincipalCache", () => {
-  beforeEach(() => {
-    __resetGuardianDeliveryCacheForTest();
-    ipcHandlers.clear();
-    httpAuthDisabled = false;
+let guardians: GuardianDelivery[] | undefined;
+let reads = 0;
+beforeEach(() => {
+  __resetGuardianDeliveryCacheForTest();
+  guardians = undefined;
+  reads = 0;
+  spyOn(gateway, "ipcCall").mockImplementation(async (method) => {
+    if (method !== METHOD) {
+      return undefined;
+    }
+    reads++;
+    return { guardians };
   });
-
-  afterEach(() => {
-    __resetGuardianDeliveryCacheForTest();
-  });
-
-  test("sync read is cold before warming", () => {
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
-
-    // No warm yet — the cache snapshot is empty.
-    expect(findLocalGuardianPrincipalIdFromStore()).toBeUndefined();
-  });
-
-  test("warming populates the cache for the sync read", async () => {
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
-
-    await warmLocalGuardianPrincipalCache();
-
-    expect(findLocalGuardianPrincipalIdFromStore()).toBe("principal-abc");
-  });
-
-  test("cold-start SSE registration resolves the principal after warm", async () => {
-    httpAuthDisabled = true;
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
-
-    // Cold cache: dev-bypass header resolves to no principal.
-    expect(
-      resolveActorPrincipalIdForLocalGuardianSync("dev-bypass"),
-    ).toBeUndefined();
-
-    await warmLocalGuardianPrincipalCache();
-
-    // Warmed: the SSE sync path now resolves the gateway-owned principal.
-    expect(resolveActorPrincipalIdForLocalGuardianSync("dev-bypass")).toBe(
-      "principal-abc",
-    );
-  });
-
-  test("warm tolerates an unreachable gateway without caching a failure", async () => {
-    ipcHandlers.set(METHOD, () => {
-      throw new Error("gateway down");
-    });
-
-    await warmLocalGuardianPrincipalCache();
-
-    // Failure not cached; a later successful read warms the cache.
-    expect(findLocalGuardianPrincipalIdFromStore()).toBeUndefined();
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
-    await warmLocalGuardianPrincipalCache();
-    expect(findLocalGuardianPrincipalIdFromStore()).toBe("principal-abc");
-  });
+});
+afterEach(() => {
+  mock.restore();
+  __resetGuardianDeliveryCacheForTest();
 });
 
 describe("resolveDecidableGuardianPrincipalId", () => {
-  beforeEach(() => {
-    __resetGuardianDeliveryCacheForTest();
-    ipcHandlers.clear();
-  });
-
-  afterEach(() => {
-    __resetGuardianDeliveryCacheForTest();
-  });
-
   test("a present binding principal is returned without an anchor read", async () => {
-    // No IPC handler registered: an anchor read would resolve undefined, so a
-    // "binding-1" result proves the binding principal short-circuits.
     expect(await resolveDecidableGuardianPrincipalId("binding-1")).toBe(
       "binding-1",
     );
+    expect(reads).toBe(0);
   });
 
   test("a null binding principal adopts the cadet anchor principal", async () => {
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
+    guardians = [cadetGuardian];
 
     expect(await resolveDecidableGuardianPrincipalId(null)).toBe(
       "principal-abc",
@@ -135,12 +71,94 @@ describe("resolveDecidableGuardianPrincipalId", () => {
   });
 
   test("an empty-string binding principal is unresolved, never returned", async () => {
-    ipcHandlers.set(METHOD, () => ({ guardians: [cadetGuardian] }));
+    guardians = [cadetGuardian];
 
     expect(await resolveDecidableGuardianPrincipalId("")).toBe("principal-abc");
   });
 
   test("unresolvable everywhere → undefined (caller fails closed)", async () => {
     expect(await resolveDecidableGuardianPrincipalId(null)).toBeUndefined();
+  });
+});
+
+describe("buildLocalAuthContext", () => {
+  test("produces correct subject pattern", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.subject).toBe("local:self:session-abc");
+  });
+
+  test("sets principalType to local", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.principalType).toBe("local");
+  });
+
+  test("uses DAEMON_INTERNAL_ASSISTANT_ID for assistantId", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.assistantId).toBe(DAEMON_INTERNAL_ASSISTANT_ID);
+    expect(ctx.assistantId).toBe("self");
+  });
+
+  test("includes conversationId from argument", () => {
+    const ctx = buildLocalAuthContext("my-session-123");
+    expect(ctx.conversationId).toBe("my-session-123");
+  });
+
+  test("uses local_v1 scope profile", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.scopeProfile).toBe("local_v1");
+  });
+
+  test("resolves scopes from local_v1 profile", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    const expectedScopes = resolveScopeProfile("local_v1");
+    expect(ctx.scopes).toBe(expectedScopes);
+    expect(ctx.scopes.has("local.all")).toBe(true);
+  });
+
+  test("uses current policy epoch", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.policyEpoch).toBe(CURRENT_POLICY_EPOCH);
+  });
+
+  test("does not set actorPrincipalId", () => {
+    const ctx = buildLocalAuthContext("session-abc");
+    expect(ctx.actorPrincipalId).toBeUndefined();
+  });
+
+  test("matches AuthContext shape from HTTP JWT-derived contexts", () => {
+    const ctx = buildLocalAuthContext("session-xyz");
+
+    // Verify all required AuthContext fields are present
+    expect(typeof ctx.subject).toBe("string");
+    expect(typeof ctx.principalType).toBe("string");
+    expect(typeof ctx.assistantId).toBe("string");
+    expect(typeof ctx.scopeProfile).toBe("string");
+    expect(typeof ctx.policyEpoch).toBe("number");
+    expect(ctx.scopes).toBeDefined();
+    expect(typeof ctx.scopes.has).toBe("function");
+  });
+
+  test("different conversation IDs produce different subjects", () => {
+    const ctx1 = buildLocalAuthContext("session-1");
+    const ctx2 = buildLocalAuthContext("session-2");
+    expect(ctx1.subject).not.toBe(ctx2.subject);
+    expect(ctx1.conversationId).not.toBe(ctx2.conversationId);
+  });
+});
+
+describe("local guardian principal lookup", () => {
+  beforeEach(() => {
+    guardians = [];
+  });
+  test("reads the cache by default", async () => {
+    guardians = [cadetGuardian];
+    expect(await findLocalGuardianPrincipalId()).toBe(
+      cadetGuardian.principalId,
+    );
+    guardians = [];
+    expect(await findLocalGuardianPrincipalId()).toBe(
+      cadetGuardian.principalId,
+    );
+    expect(reads).toBe(1);
   });
 });

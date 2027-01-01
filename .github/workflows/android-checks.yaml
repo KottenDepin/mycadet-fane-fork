@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Java
         uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
@@ -37,7 +39,7 @@ jobs:
       # whole AGP classpath from Maven Central over shared runner egress
       # IPs, which rate-limit (429) the build to death.
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -54,14 +56,31 @@ jobs:
           CADET_ENVIRONMENT: ${{ matrix.environment }}
         run: bun run build
 
-      - name: Run JVM tests
-        if: matrix.environment == 'dev'
+      - name: Run dev JVM tests, lint and bundle release
         working-directory: clients/android
-        run: ./gradlew :app:testDevDebugUnitTest
+        env:
+          ANDROID_FLAVOR: ${{ matrix.flavor }}
+        run: |
+          tasks=(":app:lint${ANDROID_FLAVOR}Release" ":app:bundle${ANDROID_FLAVOR}Release")
+          if [[ "$ANDROID_FLAVOR" == Dev ]]; then
+            tasks=(:app:testDevDebugUnitTest "${tasks[@]}")
+          fi
+          gradle_log=$(mktemp)
+          trap 'rm -f "$gradle_log"' EXIT
 
-      - name: Lint and bundle release
-        working-directory: clients/android
-        run: >-
-          ./gradlew
-          :app:lint${{ matrix.flavor }}Release
-          :app:bundle${{ matrix.flavor }}Release
+          for delay in 0 30 60; do
+            if (( delay > 0 )); then
+              echo "::warning::Maven Central rate-limited Gradle. Retrying in ${delay}s."
+              sleep "$delay"
+            fi
+
+            if ./gradlew "${tasks[@]}" 2>&1 | tee "$gradle_log"; then
+              exit 0
+            else
+              gradle_status=${PIPESTATUS[0]}
+            fi
+
+            if (( delay == 60 )) || ! grep -Eq 'https://repo\.maven\.apache\.org/.*(status code 429|429 Too Many Requests)' "$gradle_log"; then
+              exit "$gradle_status"
+            fi
+          done

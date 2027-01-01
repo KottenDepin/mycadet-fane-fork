@@ -1,32 +1,337 @@
-import { describe, expect, mock, test } from "bun:test";
+/**
+ * Reuse and invalidation of the stored dynamic client registration.
+ *
+ * Dynamic registration writes a record on the authorization server, so
+ * registering per attempt leaves records behind that nobody cleans up. The
+ * stored registration is therefore reused, and only withheld when it
+ * provably no longer applies. Both halves matter: reusing one bound to a
+ * stale redirect URI produces authorization requests the server rejects,
+ * and re-registering unnecessarily is the accumulation this exists to stop.
+ */
+import { writeFileSync } from "node:fs";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 
-// ── Module mocks (must precede SUT import) ────────────────────────────────────
-// startGatewayCallback() dynamically imports these to resolve the public
-// callback URL. Stub them so the gateway flow runs without platform infra.
+import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 
-mock.module("../inbound/cloud-callback-registration.js", () => ({
-  resolveCallbackUrl: async () =>
-    "https://test-cloud.mycadet.ai/v1/gateway/callbacks/abc/webhooks/oauth/callback/",
-}));
+import { useFaultableSecureKeyMap } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import * as secureKeysModule from "../security/secure-keys.js";
+import { getWorkspacePromptPath } from "../util/layout.js";
+import type { McpOAuthCredentialTarget } from "./credential-target.js";
 
-mock.module("../inbound/public-ingress-urls.js", () => ({
-  getOAuthCallbackUrl: () =>
-    "https://test-cloud.mycadet.ai/v1/gateway/callbacks/abc/webhooks/oauth/callback/",
-  getMcpOAuthClientMetadataUrl: () =>
-    "http://localhost/oauth/client-metadata.json",
-}));
+const CALLBACK_URL =
+  "https://test-cloud.mycadet.ai/v1/gateway/callbacks/abc/webhooks/oauth/callback/";
+const PUBLIC_BASE_URL = "https://tunnel.example/assistant-123";
 
-mock.module("../config/loader.js", () => ({
-  // `clientMetadata` reads the assistant's name, which pulls the persona
-  // resolver into the provider's import graph, and that reads config.
-  getConfig: () => ({}),
-}));
+const CLIENT_METADATA_URL = `${PUBLIC_BASE_URL}/oauth/client-metadata.json`;
 
-// ── Import SUT after mocks ────────────────────────────────────────────────────
+import { mockHttp } from "../__tests__/requests-mock.js";
+import { credentialKey } from "../security/credential-key.js";
+writeFileSync(getWorkspacePromptPath("IDENTITY.md"), "**Name:** Jarvis\n");
 
-const { McpOAuthProvider } = await import("./mcp-oauth-provider.js");
+/** In-memory stand-in for the credential store. */
+const { store, setAllUnreachable } = useFaultableSecureKeyMap();
+
+import { setCloudAssistantId } from "../config/env.js";
+setCloudAssistantId("019d6d4f-6dbd-779f-91d3-cb273b9429a5");
+
+const { McpOAuthProvider, deletePluginMcpOAuthCredentials } =
+  await import("./mcp-oauth-provider.js");
+
+const REGISTRATION = { client_id: "generated-client-id" };
 
 function newProvider() {
+  return new McpOAuthProvider(
+    "unabyss",
+    "https://mcp.unabyss.com",
+    /* interactive */ false,
+  );
+}
+
+/** Seed discovery state the way the SDK would after running discovery. */
+async function seedDiscovery(
+  provider: InstanceType<typeof McpOAuthProvider>,
+  issuer: string,
+  clientMetadataDocumentSupported?: boolean,
+): Promise<void> {
+  // The stored discovery state parses through the SDK metadata schemas since
+  // the zod read landed — a bare `{issuer}` fails the union and silently
+  // disarms every stale-binding check below, so seed the full OAuth
+  // metadata the SDK's discovery would actually persist.
+  await provider.saveDiscoveryState({
+    authorizationServerUrl: issuer,
+    authorizationServerMetadata: {
+      issuer,
+      authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`,
+      response_types_supported: ["code"],
+      ...(clientMetadataDocumentSupported !== undefined && {
+        client_id_metadata_document_supported: clientMetadataDocumentSupported,
+      }),
+    },
+  });
+}
+
+/** Run one registration the way a completed flow would. */
+async function register(issuer = "https://mcp.unabyss.com"): Promise<void> {
+  const provider = newProvider();
+  await provider.startCallbackServer();
+  await seedDiscovery(provider, issuer);
+  await provider.saveClientInformation(REGISTRATION);
+  provider.stopCallbackServer();
+}
+
+beforeEach(() => {
+  store.clear();
+  setAllUnreachable(false);
+  store.set(credentialKey("cadet", "assistant_api_key"), "key");
+  setConfig("ingress", { publicBaseUrl: "" });
+  mockHttp().on("/callback-routes/register/", () =>
+    Response.json({ callback_url: CALLBACK_URL }),
+  );
+});
+
+describe("McpOAuthProvider client registration reuse", () => {
+  test("a stored registration is reused on the next flow", async () => {
+    await register();
+
+    const next = newProvider();
+    await next.startCallbackServer();
+    await seedDiscovery(next, "https://mcp.unabyss.com");
+
+    // Returning the stored value is what keeps the server from accruing a
+    // fresh client record on every `assistant mcp auth`.
+    expect(await next.clientInformation()).toEqual(REGISTRATION);
+  });
+
+  test("no stored registration means the SDK registers", async () => {
+    const provider = newProvider();
+    await provider.startCallbackServer();
+    expect(await provider.clientInformation()).toBeUndefined();
+  });
+
+  test("a changed redirect URI withholds the registration", async () => {
+    await register();
+
+    // The assistant moved, so its callback URL moved with it. The stored
+    // client is registered for the old one and the server would reject it.
+    setConfig("ingress", { publicBaseUrl: "https://other.example" });
+    const next = newProvider();
+    await next.startCallbackServer();
+    await seedDiscovery(next, "https://mcp.unabyss.com");
+
+    expect(await next.clientInformation()).toBeUndefined();
+  });
+
+  test("a changed authorization server withholds the registration", async () => {
+    await register("https://auth.unabyss.com");
+
+    const next = newProvider();
+    await next.startCallbackServer();
+    await seedDiscovery(next, "https://different-auth.example");
+
+    expect(await next.clientInformation()).toBeUndefined();
+  });
+
+  test("a stored metadata client is reused while the server advertises support", async () => {
+    setConfig("ingress", { publicBaseUrl: PUBLIC_BASE_URL });
+    const first = newProvider();
+    await first.startCallbackServer();
+    await seedDiscovery(first, "https://mcp.unabyss.com", true);
+    await first.saveClientInformation({
+      client_id: CLIENT_METADATA_URL,
+    });
+
+    const next = newProvider();
+    await next.startCallbackServer();
+    await seedDiscovery(next, "https://mcp.unabyss.com", true);
+
+    expect(await next.clientInformation()).toEqual({
+      client_id: CLIENT_METADATA_URL,
+    });
+  });
+
+  test("a stored metadata client falls back when the server stops advertising support", async () => {
+    setConfig("ingress", { publicBaseUrl: PUBLIC_BASE_URL });
+    const first = newProvider();
+    await first.startCallbackServer();
+    await seedDiscovery(first, "https://mcp.unabyss.com", true);
+    await first.saveClientInformation({
+      client_id: CLIENT_METADATA_URL,
+    });
+
+    const next = newProvider();
+    await next.startCallbackServer();
+    await seedDiscovery(next, "https://mcp.unabyss.com", false);
+
+    expect(await next.clientInformation()).toBeUndefined();
+  });
+
+  test("a silent reconnect reuses the registration without a redirect URI", async () => {
+    await register();
+
+    // `McpClient.connect` never prepares a callback, so `_redirectUrl` is
+    // unset. Treating that as a mismatch would turn every background
+    // reconnect into a registration.
+    const silent = newProvider();
+    await seedDiscovery(silent, "https://mcp.unabyss.com");
+
+    expect(await silent.clientInformation()).toEqual(REGISTRATION);
+  });
+
+  test("a registration stored before bindings existed is kept", async () => {
+    // Upgrading must not invalidate every existing registration at once.
+    store.set(
+      "mcp:unabyss:client_info",
+      JSON.stringify({ client_id: "legacy" }),
+    );
+
+    const provider = newProvider();
+    await provider.startCallbackServer();
+    await seedDiscovery(provider, "https://mcp.unabyss.com");
+
+    expect(await provider.clientInformation()).toEqual({
+      client_id: "legacy",
+    });
+  });
+
+  test("invalidating the client drops its binding too", async () => {
+    await register();
+    expect(store.has("mcp:unabyss:client_binding")).toBe(true);
+
+    const provider = newProvider();
+    await provider.invalidateCredentials("client");
+
+    expect(store.has("mcp:unabyss:client_info")).toBe(false);
+    // A surviving binding would let the next registration inherit the
+    // previous one's issuer and redirect URI.
+    expect(store.has("mcp:unabyss:client_binding")).toBe(false);
+  });
+});
+
+describe("McpOAuthProvider client metadata", () => {
+  test("registers under the assistant's own name", async () => {
+    const provider = newProvider();
+    expect(provider.clientMetadata.client_name).toEqual("Jarvis");
+  });
+
+  test("carries the assistant id as software_id", async () => {
+    const provider = newProvider();
+    expect(provider.clientMetadata.software_id).toEqual(
+      "019d6d4f-6dbd-779f-91d3-cb273b9429a5",
+    );
+  });
+
+  test("presents an anonymously fetchable logo", async () => {
+    // The consent screen loads this without credentials, so it cannot be
+    // the assistant's own avatar, which is served behind authentication.
+    const provider = newProvider();
+    expect(provider.clientMetadata.logo_uri).toEqual(
+      "https://mycadet.ai/favicon.svg",
+    );
+  });
+
+  test("registers the resolved callback URL as the redirect URI", async () => {
+    const provider = newProvider();
+    await provider.startCallbackServer();
+    expect(provider.clientMetadata.redirect_uris).toEqual([CALLBACK_URL]);
+  });
+
+  test("advertises a URL-based client id for a direct HTTPS callback", async () => {
+    setConfig("ingress", { publicBaseUrl: PUBLIC_BASE_URL });
+    const provider = newProvider();
+
+    await provider.startCallbackServer();
+
+    expect(provider.clientMetadataUrl).toBe(CLIENT_METADATA_URL);
+  });
+
+  test("preserves DCR fallback for a cloud-relayed callback", async () => {
+    const provider = newProvider();
+
+    await provider.startCallbackServer();
+
+    expect(provider.clientMetadataUrl).toBeUndefined();
+  });
+
+  test("preserves DCR fallback when direct ingress is not HTTPS", async () => {
+    const publicBaseUrl = "http://localhost:8501/assistant-123";
+    setConfig("ingress", { publicBaseUrl });
+
+    const provider = newProvider();
+
+    await provider.startCallbackServer();
+
+    expect(provider.clientMetadataUrl).toBeUndefined();
+  });
+});
+
+describe("MCP SDK URL-based client selection", () => {
+  test("uses the metadata URL as client_id without calling DCR", async () => {
+    setConfig("ingress", { publicBaseUrl: PUBLIC_BASE_URL });
+    let authorizationUrl: URL | undefined;
+    const provider = new McpOAuthProvider(
+      "upwork",
+      "https://mcp.upwork.test/mcp",
+      false,
+      {
+        onAuthorizationUrl: (url) => {
+          authorizationUrl = new URL(url);
+        },
+      },
+    );
+    await provider.startCallbackServer();
+    await provider.saveDiscoveryState({
+      authorizationServerUrl: "https://www.upwork.test",
+      authorizationServerMetadata: {
+        issuer: "https://www.upwork.test",
+        authorization_endpoint: "https://www.upwork.test/authorize",
+        token_endpoint: "https://www.upwork.test/token",
+        registration_endpoint: "https://www.upwork.test/register",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+        client_id_metadata_document_supported: true,
+      },
+    });
+
+    const requests: Array<{ method: string; url: string }> = [];
+    const fetchFn = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push({
+          method: init?.method ?? "GET",
+          url:
+            input instanceof Request
+              ? input.url
+              : input instanceof URL
+                ? input.toString()
+                : input,
+        });
+        return new Response("not found", { status: 404 });
+      },
+    );
+
+    await expect(
+      auth(provider, {
+        serverUrl: "https://mcp.upwork.test/mcp",
+        fetchFn,
+      }),
+    ).resolves.toBe("REDIRECT");
+
+    expect(
+      requests.some(
+        ({ method, url }) => method === "POST" || url.endsWith("/register"),
+      ),
+    ).toBe(false);
+    expect(authorizationUrl?.searchParams.get("client_id")).toBe(
+      CLIENT_METADATA_URL,
+    );
+    expect(JSON.parse(store.get("mcp:upwork:client_info") ?? "null")).toEqual({
+      client_id: CLIENT_METADATA_URL,
+    });
+  });
+});
+
+function callbackProvider() {
   return new McpOAuthProvider(
     "comms",
     "https://comms.example/mcp",
@@ -43,7 +348,7 @@ describe("McpOAuthProvider callback", () => {
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
     try {
-      const provider = newProvider();
+      const provider = callbackProvider();
 
       // Intentionally do NOT consume the returned codePromise — this mirrors the
       // early-exit paths where connect() throws before the OAuth tail is wired up.
@@ -65,12 +370,164 @@ describe("McpOAuthProvider callback", () => {
   });
 
   test("stopCallbackServer() still rejects a consumer that is awaiting the code", async () => {
-    const provider = newProvider();
+    const provider = callbackProvider();
     await provider.startCallbackServer();
 
     const codePromise = provider.waitForCode();
     provider.stopCallbackServer();
 
     await expect(codePromise).rejects.toThrow("MCP OAuth callback cancelled");
+  });
+});
+
+describe("McpOAuthProvider redirectUrl", () => {
+  test("redirectUrl is undefined until startCallbackServer() is called", () => {
+    const nonInteractive = new McpOAuthProvider(
+      "test-server",
+      "https://example.com/mcp",
+      /* interactive */ false,
+    );
+    expect(nonInteractive.redirectUrl).toBeUndefined();
+
+    const interactive = new McpOAuthProvider(
+      "test-server",
+      "https://example.com/mcp",
+      /* interactive */ true,
+    );
+    expect(interactive.redirectUrl).toBeUndefined();
+  });
+});
+
+const { pluginMcpOAuthCredentialTarget, workspaceMcpOAuthCredentialTarget } =
+  await import("./credential-target.js");
+
+function provider(
+  serverId: string,
+  url: string,
+  credentialTarget: McpOAuthCredentialTarget,
+) {
+  return new McpOAuthProvider(serverId, url, false, { credentialTarget });
+}
+
+describe("McpOAuthProvider plugin credential isolation", () => {
+  test("round-trips across provider instances without crossing owners or workspace", async () => {
+    const url = "https://mcp.example.com/a";
+    const pluginA = pluginMcpOAuthCredentialTarget("plugin-a", "server", {
+      type: "streamable-http",
+      url,
+    });
+    const pluginB = pluginMcpOAuthCredentialTarget("plugin-b", "server", {
+      type: "streamable-http",
+      url,
+    });
+    const workspace = workspaceMcpOAuthCredentialTarget("plugin-a");
+
+    await provider("plugin-a", url, pluginA).saveTokens({
+      access_token: "plugin-a-token",
+      token_type: "bearer",
+    });
+
+    expect(await provider("plugin-a", url, pluginA).tokens()).toMatchObject({
+      access_token: "plugin-a-token",
+    });
+    expect(await provider("plugin-b", url, pluginB).tokens()).toBeUndefined();
+    expect(await provider("plugin-a", url, workspace).tokens()).toBeUndefined();
+  });
+
+  test("an endpoint change cannot read or invalidate the old endpoint tokens", async () => {
+    const oldUrl = "https://mcp.example.com/a";
+    const newUrl = "https://mcp.example.com/b";
+    const oldTarget = pluginMcpOAuthCredentialTarget("plugin-a", "server", {
+      type: "streamable-http",
+      url: oldUrl,
+    });
+    const newTarget = pluginMcpOAuthCredentialTarget("plugin-a", "server", {
+      type: "streamable-http",
+      url: newUrl,
+    });
+    await provider("plugin-a", oldUrl, oldTarget).saveTokens({
+      access_token: "old-token",
+      token_type: "bearer",
+    });
+
+    expect(
+      await provider("plugin-a", newUrl, newTarget).tokens(),
+    ).toBeUndefined();
+    await provider("plugin-a", newUrl, newTarget).invalidateCredentials(
+      "tokens",
+    );
+    expect(
+      await provider("plugin-a", oldUrl, oldTarget).tokens(),
+    ).toMatchObject({ access_token: "old-token" });
+  });
+});
+
+const deleteSpy = spyOn(secureKeysModule, "deleteSecureKeyAsync");
+
+describe("plugin MCP OAuth credential cleanup", () => {
+  beforeEach(() => {
+    deleteSpy.mockClear();
+  });
+
+  test("deletes only the exact plugin owner prefix", async () => {
+    store.set("mcp-plugin/v1/cGx1Z2lu/client/digest/tokens", "t1");
+    store.set("mcp-plugin/v1/cGx1Z2lu/client/digest/discovery", "d1");
+    store.set("mcp-plugin/v1/cGx1Z2luMg/client/digest/tokens", "t2");
+    store.set("mcp:plugin:tokens", "t3");
+
+    const result = await deletePluginMcpOAuthCredentials("plugin");
+
+    expect(deleteSpy.mock.calls.map(([key]) => key)).toEqual([
+      "mcp-plugin/v1/cGx1Z2lu/client/digest/tokens",
+      "mcp-plugin/v1/cGx1Z2lu/client/digest/discovery",
+    ]);
+    expect(result).toEqual({
+      ok: true,
+      unreachable: false,
+      matchedKeys: [
+        "mcp-plugin/v1/cGx1Z2lu/client/digest/tokens",
+        "mcp-plugin/v1/cGx1Z2lu/client/digest/discovery",
+      ],
+      failedKeys: [],
+    });
+  });
+
+  test("does not attempt deletion when credential storage is unreachable", async () => {
+    setAllUnreachable(true);
+
+    const result = await deletePluginMcpOAuthCredentials("plugin");
+
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      ok: false,
+      unreachable: true,
+      matchedKeys: [],
+      failedKeys: [],
+    });
+  });
+
+  test("reports any matched key that could not be deleted", async () => {
+    const key = "mcp-plugin/v1/cGx1Z2lu/client/digest/tokens";
+    store.set(key, "t1");
+    deleteSpy.mockImplementationOnce(async () => "error" as const);
+
+    const result = await deletePluginMcpOAuthCredentials("plugin");
+
+    expect(result.ok).toBe(false);
+    expect(result.failedKeys).toEqual([key]);
+  });
+
+  test("reports a rejected matched-key deletion as a failure", async () => {
+    const key = "mcp-plugin/v1/cGx1Z2lu/client/digest/tokens";
+    store.set(key, "t1");
+    deleteSpy.mockImplementationOnce(async () => {
+      throw new Error("backend failed");
+    });
+
+    const result = await deletePluginMcpOAuthCredentials("plugin");
+
+    expect(result.ok).toBe(false);
+    expect(result.unreachable).toBe(false);
+    expect(result.failedKeys).toEqual([key]);
   });
 });

@@ -16,6 +16,7 @@ my-plugin/
 ├── hooks/                     # Lifecycle hooks, one per file
 │   ├── init.ts
 │   └── pre-model-call.ts
+├── bin/                       # Executables available to Bash
 ├── tools/                     # Model-visible tools, one per file
 │   └── example.ts
 ├── routes/                    # HTTP routes, served under /x/plugins/<name>/
@@ -28,6 +29,12 @@ my-plugin/
 ├── apps/                      # Interactive apps served in the workspace panel
 │   └── my-app/
 │       └── src/               # (dist/ is generated — never committed)
+├── schedules/                 # Recurring prompts or scripts, one directory each
+│   └── my-schedule/
+│       ├── config.json
+│       └── index.md           # or index.sh
+├── commands/                  # Slash commands, one prompt file each
+│   └── my-command.md
 └── src/                       # Internal modules (NOT walked by the loader)
     └── state.ts
 ```
@@ -263,10 +270,14 @@ Reads and writes on the host conversation store (rows, message history, processi
 | `UsageTotals`      | type  | Return shape of `getUsageTotals`.                                                                                                                                                                                                                                                                                                                                                |
 | `UsageTotalsRange` | type  | The `{ from, to }` range `getUsageTotals` takes.                                                                                                                                                                                                                                                                                                                                 |
 
-#### Notifications
+#### Guardian interactions and notifications
 
 | Export                       | Kind  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ---------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `requestInteraction` | value | Request an editable Guardian decision. See [Interactions](interactions.md). |
+| `InteractionRequest` | type | Title, one textarea, and accept and dismiss actions. |
+| `InteractionResult` | type | Registration receipt containing requestId. |
+| `InteractionResponseContext` | type | JSON decision with a stable response messageId sent to the plugin’s CLI on standard input. |
 | `notifyGuardian`             | value | Send the guardian a notification from the calling plugin, delivered as written through the same path as `assistant notifications send` (no classifier call); it lands in the inbox and home feed. Takes `message`, an optional `title`, `urgency` (default `"low"`), and `dedupeKey`: a message with a key goes out at most once, even across processes, and keys are namespaced by plugin. Call it from a hook, tool, or route handler: it throws `GuardianNotificationError` with no plugin in context, an empty message, or a pipeline failure. |
 | `GuardianNotification`       | type  | Options for `notifyGuardian`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `GuardianNotificationResult` | type  | What `notifyGuardian` returns: whether the message was `dispatched`, and whether it was `deduplicated` by an earlier message with the same key.                                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -276,12 +287,9 @@ Reads and writes on the host conversation store (rows, message history, processi
 
 The assistant supports these surfaces today, but they are not yet contributed through the plugin system. They may be added in the future.
 
-| Surface        | What it does                                                                                |
-| -------------- | ------------------------------------------------------------------------------------------- |
-| Schedules      | Cron-style triggers that fire on a recurring schedule.                                      |
-| Artifacts      | Versioned outputs the assistant produces and tracks (documents, diagrams, generated files). |
-| Prompts        | Reusable system prompt fragments and templates.                                             |
-| UIs            | Custom UI surfaces rendered in the conversation or workspace.                               |
-| Bin            | CLI commands the assistant exposes as tools.                                                |
-| Integrations   | OAuth-connected external services (Google, Linear, Slack, etc.) with credential management. |
-| Slash commands | Shortcuts triggered by typing `/` in the conversation, expanding into prompts or actions.   |
+| Surface      | What it does                                                                                |
+| ------------ | ------------------------------------------------------------------------------------------- |
+| Artifacts    | Versioned outputs the assistant produces and tracks (documents, diagrams, generated files). |
+| Prompts      | Reusable system prompt fragments and templates.                                             |
+| UIs          | Custom UI surfaces rendered in the conversation or workspace.                               |
+| Integrations | OAuth-connected external services (Google, Linear, Slack, etc.) with credential management. |

@@ -18,13 +18,19 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { useCliRequests } from "../../../__tests__/requests-mock.js";
+const ipc = useCliRequests();
+import { captureTimeoutDelays } from "../../../__tests__/helpers/timeout-delays.js";
+const delays = captureTimeoutDelays();
 
 import { Command } from "commander";
 import { z } from "zod";
 
 import { assertNotLiveDb } from "../../../__tests__/assert-not-live-db.js";
 import { applyCommandHelp } from "../../lib/cli-command-help.js";
+import { runCliCommand } from "../__tests__/cli-test-harness.js";
 import { memoryHelp } from "./index.help.js";
 
 // ---------------------------------------------------------------------------
@@ -35,7 +41,6 @@ interface CapturedIpcCall {
   method: string;
 
   params?: any;
-  options?: { timeoutMs?: number; signal?: AbortSignal };
 }
 
 /** Every `cliIpcCall` invocation, in order. */
@@ -43,9 +48,6 @@ let ipcCalls: CapturedIpcCall[] = [];
 
 /** Computes the mock IPC result for each call; overridable per test. */
 let ipcHandler: (method: string, params?: any) => any = defaultIpcHandler;
-
-/** Captured log output for assertion. */
-let logOutput: string[] = [];
 
 /** Success result echoing one `written` entry per requested page. */
 function defaultIpcHandler(_method: string, params?: any) {
@@ -68,101 +70,24 @@ function defaultIpcHandler(_method: string, params?: any) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-
-mock.module("../../../ipc/cli-client.js", () => ({
-  cliIpcCall: async (
-    method: string,
-
-    params?: any,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
-  ) => {
-    ipcCalls.push({ method, params, options });
-    return ipcHandler(method, params);
-  },
-  exitFromIpcResult: (r: { statusCode?: number }) => {
-    process.exitCode = r.statusCode === undefined ? 10 : 1;
-  },
-  // Mirrors the real exit-code matrix (cli-client.ts): no statusCode = 10
-  // (transport), 5xx = 3, 4xx = 2, otherwise 1.
-  exitCodeFromIpcResult: (r: { statusCode?: number }) => {
-    if (r.statusCode === undefined) {
-      return 10;
-    }
-    if (r.statusCode >= 500) {
-      return 3;
-    }
-    if (r.statusCode >= 400) {
-      return 2;
-    }
-    return 1;
-  },
-}));
-
-// The CLI lazily imports the batch cap straight from the plugin's substrate
-// module; mock it so the chunking tests control the cap the CLI chunks by.
-// Only the constant is consumed at runtime - the MemoryIngestResult import
-// is type-only and erased. The value comes from the substrate module itself
-// (the constant's true owner) so the chunking tests track the real cap
-// instead of a hardcoded copy.
-import { MAX_INGEST_PAGES_PER_CALL } from "../../../plugins/defaults/memory/substrate/ingest.js";
-
-mock.module("../../../plugins/defaults/memory/substrate/ingest.js", () => ({
-  MAX_INGEST_PAGES_PER_CALL,
-}));
-
-const capture = (...args: unknown[]) => {
-  logOutput.push(args.map(String).join(" "));
-};
-const fakeLogger = {
-  info: capture,
-  warn: capture,
-  error: capture,
-  debug: () => {},
-};
-mock.module("../../../util/logger.js", () => ({
-  getLogger: () => fakeLogger,
-  getCliLogger: () => fakeLogger,
-}));
-
-// ---------------------------------------------------------------------------
-// Import modules under test (after mocks)
-// ---------------------------------------------------------------------------
-
 const { registerMemoryIngestCommand } = await import("./memory-ingest.js");
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
-function buildProgram(): Command {
-  const program = new Command();
-  program.exitOverride();
-  program.configureOutput({
-    writeErr: () => {},
-    writeOut: () => {},
-  });
+function register(program: Command) {
   const memory = program.command("memory");
   applyCommandHelp(memory, memoryHelp);
   registerMemoryIngestCommand(memory);
+}
+function buildProgram() {
+  const program = new Command();
+  register(program);
   return program;
 }
-
-async function runCommand(args: string[]): Promise<{ exitCode: number }> {
-  process.exitCode = 0;
-  try {
-    const program = buildProgram();
-    await program.parseAsync(["node", "assistant", ...args]);
-  } catch {
-    if (process.exitCode === 0) {
-      process.exitCode = 1;
-    }
-  }
-  const exitCode = process.exitCode ?? 0;
-  process.exitCode = 0;
-  return { exitCode };
+function runCommand(args: string[]) {
+  return runCliCommand(register, args);
 }
 
 /** Create a temp dir, run the callback, and always clean it up. */
@@ -193,8 +118,11 @@ function writeManifest(dir: string, count: number): string {
 
 beforeEach(() => {
   ipcCalls = [];
+  ipc.on("memory_ingest", ({ method, params }) => {
+    ipcCalls.push({ method, params });
+    return ipcHandler(method, params);
+  });
   ipcHandler = defaultIpcHandler;
-  logOutput = [];
   process.exitCode = 0;
 });
 
@@ -224,7 +152,7 @@ describe("registration", () => {
       expect(exitCode).toBe(0);
       expect(ipcCalls).toHaveLength(1);
       expect(ipcCalls[0].method).toBe("memory_ingest");
-      expect(ipcCalls[0].options!.timeoutMs).toBe(5 * 60 * 1000);
+      expect(delays).toContain(5 * 60 * 1000);
     });
   });
 });
@@ -255,7 +183,7 @@ describe("--dir input", () => {
   });
 
   test("fails with an actionable error when the directory does not exist", async () => {
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "memory",
       "ingest",
       "--dir",
@@ -264,7 +192,7 @@ describe("--dir input", () => {
 
     expect(exitCode).toBe(1);
     expect(ipcCalls).toHaveLength(0);
-    expect(logOutput.join("\n")).toContain("Directory not found");
+    expect(stderr).toContain("Directory not found");
   });
 });
 
@@ -277,7 +205,7 @@ describe("batching", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 250);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stdout } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -290,7 +218,7 @@ describe("batching", () => {
       expect(ipcCalls[0].params!.body.pages).toHaveLength(200);
       expect(ipcCalls[1].params!.body.pages).toHaveLength(50);
 
-      const summary = JSON.parse(logOutput.at(-1)!);
+      const summary = JSON.parse(stdout);
       expect(summary.written).toBe(250);
       expect(summary.skipped).toBe(0);
       expect(summary.invalid).toBe(0);
@@ -326,7 +254,7 @@ describe("mid-run daemon failure", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 250);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stdout } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -338,7 +266,7 @@ describe("mid-run daemon failure", () => {
       expect(exitCode).toBe(2);
       expect(ipcCalls).toHaveLength(2);
 
-      const envelope = JSON.parse(logOutput.at(-1)!);
+      const envelope = JSON.parse(stdout);
       expect(envelope.ok).toBe(false);
       expect(envelope.error).toContain("Ingest is locked");
       expect(envelope.partial.written).toBe(200);
@@ -354,7 +282,7 @@ describe("mid-run daemon failure", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 250);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -362,7 +290,7 @@ describe("mid-run daemon failure", () => {
       ]);
 
       expect(exitCode).toBe(2);
-      const output = logOutput.join("\n");
+      const output = stderr;
       expect(output).toContain("Ingest is locked");
       expect(output).toContain("wrote 200 page(s)");
       expect(output).toContain("skipped 0 existing");
@@ -376,7 +304,7 @@ describe("mid-run daemon failure", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 1);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stdout } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -385,7 +313,7 @@ describe("mid-run daemon failure", () => {
       ]);
 
       expect(exitCode).toBe(10);
-      const envelope = JSON.parse(logOutput.at(-1)!);
+      const envelope = JSON.parse(stdout);
       expect(envelope.ok).toBe(false);
       expect(envelope.error).toContain("Daemon is not running");
       expect(envelope.partial.written).toBe(0);
@@ -459,7 +387,7 @@ describe("invalid page results", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 2);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -467,7 +395,7 @@ describe("invalid page results", () => {
       ]);
 
       expect(exitCode).toBe(1);
-      const output = logOutput.join("\n");
+      const output = stderr;
       expect(output).toContain("bad/page");
       expect(output).toContain("missing frontmatter");
     });
@@ -491,7 +419,7 @@ describe("manifest validation", () => {
       const path = join(dir, "manifest.json");
       writeFileSync(path, JSON.stringify(manifest));
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -500,8 +428,8 @@ describe("manifest validation", () => {
 
       expect(exitCode).toBe(1);
       expect(ipcCalls).toHaveLength(0);
-      expect(logOutput.join("\n")).toContain("Duplicate slugs in input");
-      expect(logOutput.join("\n")).toContain("page-0");
+      expect(stderr).toContain("Duplicate slugs in input");
+      expect(stderr).toContain("page-0");
     });
   });
 
@@ -510,7 +438,7 @@ describe("manifest validation", () => {
       const path = join(dir, "manifest.json");
       writeFileSync(path, JSON.stringify({ not: "an array" }));
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -519,7 +447,7 @@ describe("manifest validation", () => {
 
       expect(exitCode).toBe(1);
       expect(ipcCalls).toHaveLength(0);
-      expect(logOutput.join("\n")).toContain("must be a JSON array");
+      expect(stderr).toContain("must be a JSON array");
     });
   });
 
@@ -534,7 +462,7 @@ describe("manifest validation", () => {
         ]),
       );
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -543,7 +471,7 @@ describe("manifest validation", () => {
 
       expect(exitCode).toBe(1);
       expect(ipcCalls).toHaveLength(0);
-      expect(logOutput.join("\n")).toContain("[1].content");
+      expect(stderr).toContain("[1].content");
     });
   });
 
@@ -552,7 +480,7 @@ describe("manifest validation", () => {
       const path = join(dir, "manifest.json");
       writeFileSync(path, "{ not json");
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--file",
@@ -561,7 +489,7 @@ describe("manifest validation", () => {
 
       expect(exitCode).toBe(1);
       expect(ipcCalls).toHaveLength(0);
-      expect(logOutput.join("\n")).toContain("Invalid JSON manifest");
+      expect(stderr).toContain("Invalid JSON manifest");
     });
   });
 
@@ -569,7 +497,7 @@ describe("manifest validation", () => {
     await withTempDir(async (dir) => {
       const manifest = writeManifest(dir, 1);
 
-      const { exitCode } = await runCommand([
+      const { exitCode, stderr } = await runCommand([
         "memory",
         "ingest",
         "--dir",
@@ -580,7 +508,7 @@ describe("manifest validation", () => {
 
       expect(exitCode).toBe(1);
       expect(ipcCalls).toHaveLength(0);
-      expect(logOutput.join("\n")).toContain("not both");
+      expect(stderr).toContain("not both");
     });
   });
 });

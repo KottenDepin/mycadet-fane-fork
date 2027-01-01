@@ -74,8 +74,7 @@ const USAGE_ATTRIBUTION_HEADER_NAMES = {
   resolvedMixArm: "X-Cadet-Resolved-Mix-Arm",
   // Delegated-work attribution. Every subagent variety shares
   // `llm_call_site = "subagentSpawn"`, so on the authoritative billing path
-  // these two orthogonal dimensions are the only way to tell an advisor
-  // consult from a fork from a regular spawn.
+  // role and spawn mode distinguish delegated work.
   subagentRole: "X-Cadet-Subagent-Role",
   subagentSpawnMode: "X-Cadet-Subagent-Spawn-Mode",
 } as const;
@@ -1572,7 +1571,6 @@ export class RetryProvider implements Provider {
               retryAttempt = probeSends;
               break;
             }
-            fallbackAttempted = true;
             const served = await this.sendOnFallbackRoute(
               messages,
               options,
@@ -1683,7 +1681,6 @@ export class RetryProvider implements Provider {
             credentialSource: this.options.credentialSource,
           })
         ) {
-          fallbackAttempted = true;
           // What the failure indicts: the whole upstream for an outage, only
           // this model for a retirement or rename. A malformed output that
           // takes a corrective hint indicts neither: it is conditioned on this

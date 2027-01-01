@@ -28,6 +28,8 @@ import {
 
 import { z } from "zod";
 
+import { enableMemoryV3LiveForNewWorkspacesMigration } from "../workspace/migrations/105-enable-memory-v3-live-for-new-workspaces.js";
+
 // ---------------------------------------------------------------------------
 // Mocks — declared before imports that depend on platform/logger
 // ---------------------------------------------------------------------------
@@ -39,35 +41,30 @@ afterAll(() => {
   mock.restore();
 });
 
-import { Database } from "bun:sqlite";
-
-import { drizzle } from "drizzle-orm/bun-sqlite";
-
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-import type { DrizzleDb } from "../persistence/db-connection.js";
-import { migrateCreateProviderConnections } from "../persistence/migrations/243-provider-connections.js";
-import { migrateProviderConnectionStatusLabel } from "../persistence/migrations/244-provider-connection-status-label.js";
-import { migrateProviderConnectionBaseUrlAndModels } from "../persistence/migrations/250-provider-connection-base-url-and-models.js";
-import { schema } from "../persistence/schema/index.js";
-import { getConnection } from "../providers/inference/connections.js";
 import { getProviderDefaultModel } from "../providers/model-intents.js";
 import { getConfigQuarantineNoticePath } from "../util/layout.js";
 import { getConfigValidationResetNoticePath } from "../util/layout.js";
-import { getObjectProperty } from "../util/object.js";
 import {
   CODE_DEFAULT_PROFILE_ENTRIES,
   getEffectiveProfile,
   getEffectiveProfiles,
   getEffectiveProfilesForProvider,
 } from "./default-profile-catalog.js";
-import { getConfig, invalidateConfigCache } from "./loader.js";
+import { resolveCallSiteConfig } from "./llm-resolver.js";
+import {
+  _recoverFromInvalidConfigForTests,
+  _resetLastKnownGoodConfigForTests,
+  getConfig,
+  getConfigReadOnly,
+  invalidateConfigCache,
+} from "./loader.js";
 import { deepMergeOverwrite } from "./loader.js";
 import { loadRawConfig, saveRawConfig } from "./loader.js";
 import { _writeQuarantineNotice } from "./loader.js";
 import { withSuppressedConfigDiskWritesSync } from "./loader.js";
-import { LLMSchema } from "./schemas/llm.js";
-import { seedInferenceProfiles } from "./seed-inference-profiles.js";
-
+import { withProfileDefaults } from "./profile-defaults.js";
+import { LLMSchema, type ProfileEntry } from "./schemas/llm.js";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -301,7 +298,7 @@ describe("cloud-managed config defaults", () => {
 
   test("IS_CLOUD=true, config file exists without a services key → in-memory config has all managed modes", () => {
     // Regression guard for the cloud-managed boot order: by the time
-    // `getConfig()` runs, lifecycle steps such as `seedInferenceProfiles`
+    // `getConfig()` runs, earlier workspace migrations
     // have already written `config.json` (with `llm.profiles` etc.), so
     // `configFileExisted` is true even on a brand-new cloud-managed
     // assistant. Deployment-context defaults must still be applied to the
@@ -425,51 +422,6 @@ function writeConfig(obj: unknown): void {
   writeFileSync(CONFIG_PATH, JSON.stringify(obj, null, 2) + "\n");
 }
 
-function seedProfilesAtBoot(db?: DrizzleDb): void {
-  seedInferenceProfiles({ db });
-}
-
-/**
- * Mirror the config overlay's replacement flow: the hatch CLI config-sets
- * `llm.default.model` (when provided) and then `llm.default.provider`
- * through the assistant's config API, and the config-write route re-runs
- * the profile seeder in hatch mode on that first provider write (see
- * handleSetConfigByKey). The helper performs the same write-then-seed
- * sequence against the workspace config on disk.
- */
-function applyHatchProviderSelection(options: {
-  provider: string;
-  model?: string;
-  activeProfile?: string;
-  profiles?: Record<string, unknown>;
-  db?: DrizzleDb;
-}): void {
-  const raw = existsSync(CONFIG_PATH)
-    ? jsonObjectSchema.parse(JSON.parse(readFileSync(CONFIG_PATH, "utf-8")))
-    : {};
-  const llm: Record<string, unknown> = {
-    ...jsonObjectSchema.parse(raw.llm ?? {}),
-  };
-  const hadDefaultProviderBefore =
-    getObjectProperty(llm.default, "provider") != null;
-  if (options.profiles !== undefined) {
-    llm.profiles = options.profiles;
-  }
-  if (options.activeProfile !== undefined) {
-    llm.activeProfile = options.activeProfile;
-  }
-  llm.default = {
-    ...jsonObjectSchema.parse(llm.default ?? {}),
-    ...(options.model !== undefined ? { model: options.model } : {}),
-    provider: options.provider,
-  };
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...raw, llm }, null, 2) + "\n");
-  invalidateConfigCache();
-  if (!hadDefaultProviderBefore) {
-    seedInferenceProfiles({ isHatch: true, db: options.db });
-  }
-}
-
 /**
  * Profile names that must stay absent from `llm.profiles` after a BYOK
  * hatch: the default keys (no disabled stubs) and their `custom-*`
@@ -492,16 +444,6 @@ const LEGACY_HATCH_PROFILE_NAMES = [
 const MANAGED_BALANCED_MODEL = z
   .string()
   .parse(CODE_DEFAULT_PROFILE_ENTRIES.balanced.model);
-
-function createProviderConnectionsDb(): DrizzleDb {
-  const sqlite = new Database(":memory:");
-  sqlite.exec("PRAGMA journal_mode=WAL");
-  const db = drizzle(sqlite, { schema });
-  migrateCreateProviderConnections(db);
-  migrateProviderConnectionStatusLabel(db);
-  migrateProviderConnectionBaseUrlAndModels(db);
-  return db;
-}
 
 // ---------------------------------------------------------------------------
 // Tests: deepMergeOverwrite (unit) — JSON-null-as-deletion semantics
@@ -829,82 +771,48 @@ describe("getConfig startup behavior", () => {
     expect(raw.calls?.voice?.telephonyStreaming).toBe(false);
   });
 
-  test("boot repairs a non-dispatchable active profile", () => {
-    writeConfig({
-      llm: {
-        default: { provider: "anthropic", model: "claude-opus-4-7" },
-        profiles: {
-          placeholder: { label: "Placeholder" },
+  test("reading a legacy BYOK workspace preserves edited copies and their references", () => {
+    const llm = {
+      default: { provider: "anthropic" },
+      activeProfile: "custom-balanced",
+      profiles: {
+        balanced: {
+          provider: "cadet",
+          status: "disabled",
+          label: "Balanced (Managed)",
         },
-        profileOrder: ["placeholder"],
-        activeProfile: "placeholder",
-      },
-    });
-
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-
-    expect(raw.llm.profiles.placeholder).toBeUndefined();
-    expect(raw.llm.profileOrder).not.toContain("placeholder");
-    expect(raw.llm.activeProfile).toBe("balanced");
-  });
-
-  test("boot removes non-dispatchable profile references", () => {
-    writeConfig({
-      llm: {
-        default: { provider: "anthropic", model: "claude-opus-4-7" },
-        profiles: {
-          placeholder: { label: "Placeholder" },
-          pinned: {
-            provider: "anthropic",
-            model: "claude-opus-4-7",
-          },
-          blend: {
-            mix: [
-              { profile: "placeholder", weight: 1 },
-              { profile: "pinned", weight: 1 },
-            ],
-          },
+        "custom-balanced": {
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          label: "My edits",
         },
-        profileOrder: ["placeholder", "blend", "pinned"],
-        activeProfile: "blend",
-        advisorProfile: "placeholder",
-        callSites: {
-          commitMessage: {
-            profile: "placeholder",
-            maxTokens: 256,
-          },
+        "custom-quality-optimized": {
+          provider: "anthropic",
+          model: "claude-opus-4-8",
         },
       },
-    });
-
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-
-    expect(raw.llm.profiles.placeholder).toBeUndefined();
-    expect(raw.llm.profiles.blend).toBeUndefined();
-    expect(raw.llm.profiles.pinned.provider).toBe("anthropic");
-    expect(raw.llm.profileOrder).not.toContain("placeholder");
-    expect(raw.llm.profileOrder).not.toContain("blend");
-    expect(raw.llm.activeProfile).toBe("balanced");
-    expect(raw.llm.advisorProfile).toBe("quality-optimized");
-    expect(raw.llm.callSites.commitMessage.profile).toBeUndefined();
-    expect(raw.llm.callSites.commitMessage.maxTokens).toBe(256);
+    };
+    writeConfig({ llm: { ...llm, advisorProfile: "retired-missing-profile" } });
+    const before = readFileSync(CONFIG_PATH, "utf8");
+    const view = withProfileDefaults(getConfig().llm);
+    expect(view).toMatchObject(llm);
+    expect(view).not.toHaveProperty("advisorProfile");
+    expect(readFileSync(CONFIG_PATH, "utf8")).toBe(before);
   });
 
   test("off-cloud hatch with openai resolves the defaults through the openai column", () => {
-    applyHatchProviderSelection({ provider: "openai" });
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    writeConfig({ llm: { default: { provider: "openai" } } });
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.activeProfile).toBe("balanced");
-    expect(raw.llm.default).toEqual({ provider: "openai" });
+    expect(view.activeProfile).toBe("balanced");
+    expect(view.default).toEqual({ provider: "openai" });
     for (const name of LEGACY_HATCH_PROFILE_NAMES) {
-      expect(raw.llm.profiles[name]).toBeUndefined();
+      expect(view.profiles[name]).toBeUndefined();
     }
 
     // The defaults resolve active through the openai column of the matrix,
     // stamped with the personal connection.
-    const effective = getEffectiveProfilesForProvider(LLMSchema.parse(raw.llm));
+    const effective = getEffectiveProfilesForProvider(LLMSchema.parse(view));
     expect(effective.balanced?.provider).toBe("openai");
     expect(effective.balanced?.model).toBe("gpt-5.6-luna");
     expect(effective.balanced?.provider_connection).toBe("openai-personal");
@@ -918,23 +826,17 @@ describe("getConfig startup behavior", () => {
     // `together` has no column in PROFILE_IMPLS and no intent table: the
     // defaults must still anchor on it (not fall back to anthropic), backed
     // by the `together-personal` connection and its catalog defaultModel.
-    const db = createProviderConnectionsDb();
 
-    applyHatchProviderSelection({ provider: "together", db });
-    const config = getConfig();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    writeConfig({ llm: { default: { provider: "together" } } });
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.activeProfile).toBe("balanced");
-    expect(raw.llm.default).toEqual({ provider: "together" });
-    // The parsed schema keeps the blob — the partial-fragment field must not
-    // drop it.
-    expect(config.llm.default).toEqual({ provider: "together" });
+    expect(view.activeProfile).toBe("balanced");
+    expect(view.default).toEqual({ provider: "together" });
     for (const name of LEGACY_HATCH_PROFILE_NAMES) {
-      expect(raw.llm.profiles[name]).toBeUndefined();
+      expect(view.profiles[name]).toBeUndefined();
     }
-    expect(getConnection(db, "together-personal")).not.toBeNull();
 
-    const effective = getEffectiveProfilesForProvider(LLMSchema.parse(raw.llm));
+    const effective = getEffectiveProfilesForProvider(LLMSchema.parse(view));
     for (const name of [
       "balanced",
       "quality-optimized",
@@ -943,39 +845,6 @@ describe("getConfig startup behavior", () => {
       expect(effective[name]?.provider).toBe("together");
       expect(effective[name]?.provider_connection).toBe("together-personal");
       expect(effective[name]?.model).toBe(getProviderDefaultModel("together"));
-    }
-  });
-
-  test("off-cloud hatch with a connection-eligible provider that is not a default-provider choice falls back to anthropic", () => {
-    // `typesafe` passes the connection gate (API-key catalog provider, and
-    // not in PROVIDERS_REQUIRING_BASE_URL_AND_MODELS) but it is not a known
-    // LLM provider, so no profile can reference it and it is not a
-    // DEFAULT_PROVIDER_CHOICES member. The key and `typesafe-personal`
-    // connection are still stored for manually-created profiles, but the
-    // defaults anchor on anthropic: the seeder re-anchors the freshly
-    // written provider on its way through.
-    const db = createProviderConnectionsDb();
-
-    applyHatchProviderSelection({ provider: "typesafe", db });
-    const config = getConfig();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-
-    expect(raw.llm.activeProfile).toBe("balanced");
-    expect(raw.llm.default).toEqual({ provider: "anthropic" });
-    expect(config.llm.default).toEqual({ provider: "anthropic" });
-    for (const name of LEGACY_HATCH_PROFILE_NAMES) {
-      expect(raw.llm.profiles[name]).toBeUndefined();
-    }
-    expect(getConnection(db, "typesafe-personal")).not.toBeNull();
-
-    const effective = getEffectiveProfilesForProvider(LLMSchema.parse(raw.llm));
-    for (const name of [
-      "balanced",
-      "quality-optimized",
-      "cost-optimized",
-    ] as const) {
-      expect(effective[name]?.provider).toBe("anthropic");
-      expect(effective[name]?.provider_connection).toBe("anthropic-personal");
     }
   });
 
@@ -994,35 +863,16 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    // Non-hatch boot (no overlay).
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toEqual(drifted);
-    expect(raw.llm.activeProfile).toBe("balanced");
+    expect(view.profiles.balanced).toEqual(drifted);
+    expect(view.activeProfile).toBe("balanced");
     // Resolution ignores the drifted body: a cadet-provider entry
     // contributes only label/status/topP, everything else comes from the
     // catalog.
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.model).toBe(MANAGED_BALANCED_MODEL);
     expect(effectiveBalanced?.provider_connection).toBeUndefined();
-  });
-
-  test("defaults the advisor profile to the cloud Quality profile", () => {
-    writeConfig({ llm: { default: { provider: "anthropic" } } });
-
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-
-    // The strongest active managed default via the effective view. No
-    // workspace entry backs it — the content is code-owned.
-    expect(raw.llm.advisorProfile).toBe("quality-optimized");
-    expect(raw.llm.profiles["quality-optimized"]).toBeUndefined();
-    const effectiveQuality = getEffectiveProfile(
-      raw.llm.profiles,
-      "quality-optimized",
-    );
-    expect(effectiveQuality?.model).toBe("gpt-5.6-sol");
   });
 
   test("platform boot leaves a drifted managed entry byte-identical; resolution serves catalog content", () => {
@@ -1044,13 +894,11 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    // Non-hatch boot (no overlay).
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toEqual(drifted);
-    expect(raw.llm.activeProfile).toBe("balanced");
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toEqual(drifted);
+    expect(view.activeProfile).toBe("balanced");
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.model).toBe(MANAGED_BALANCED_MODEL);
     expect(effectiveBalanced?.maxTokens).toBe(32000);
     expect(effectiveBalanced?.provider_connection).toBeUndefined();
@@ -1065,7 +913,7 @@ describe("getConfig startup behavior", () => {
     // view overlays them onto the code-owned body.
     process.env.IS_CLOUD = "true";
 
-    const edited = {
+    const edited: ProfileEntry = {
       provider: "cadet",
       label: "My Default",
       status: "disabled",
@@ -1077,11 +925,10 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toEqual(edited);
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toEqual(edited);
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     // Content is served from the catalog...
     expect(effectiveBalanced?.model).toBe(MANAGED_BALANCED_MODEL);
     // ...with the user's label and status overlaid.
@@ -1100,13 +947,12 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
     // The stub is untouched, and the user's label rides on top of the
     // catalog body in the effective view.
-    expect(raw.llm.profiles.balanced).toEqual(stub);
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toEqual(stub);
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.label).toBe("My Default");
     expect(effectiveBalanced?.model).toBe(MANAGED_BALANCED_MODEL);
   });
@@ -1114,7 +960,7 @@ describe("getConfig startup behavior", () => {
   test("off-cloud boot preserves user-toggled status on a managed stub", () => {
     // Simulate a user who disabled the cloud "balanced" profile via
     // PUT /v1/config/llm/profiles/balanced { status: "disabled" }.
-    const stub = { provider: "cadet", status: "disabled" };
+    const stub: ProfileEntry = { provider: "cadet", status: "disabled" };
     writeConfig({
       llm: {
         profiles: { balanced: stub },
@@ -1122,11 +968,10 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toEqual(stub);
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toEqual(stub);
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.status).toBe("disabled");
     // Content still comes from the catalog — only label/status/topP are
     // workspace-owned.
@@ -1146,11 +991,10 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toEqual(stub);
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toEqual(stub);
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.topP).toBe(0.5);
     // Content still comes from the catalog — topP is workspace-owned, the
     // rest is code-owned.
@@ -1163,15 +1007,14 @@ describe("getConfig startup behavior", () => {
     // has none either.
     writeConfig({ llm: {} });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toBeUndefined();
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toBeUndefined();
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect("topP" in (effectiveBalanced ?? {})).toBe(false);
   });
 
-  test("off-cloud reseed preserves an explicit null label (user cleared it)", () => {
+  test("off-cloud profile resolution preserves an explicit null label (user cleared it)", () => {
     // Setting label to null is the "clear" intent — must survive too,
     // otherwise the next boot would re-stamp the template's default
     // label and ignore the user's clear action.
@@ -1188,10 +1031,9 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced.label).toBeNull();
+    expect(view.profiles.balanced.label).toBeNull();
   });
 
   test("non-hatch off-cloud boot writes no managed entries; defaults resolve bare-labeled from the catalog", () => {
@@ -1201,11 +1043,10 @@ describe("getConfig startup behavior", () => {
     // plain boot serves the bare catalog labels through the effective view.
     writeConfig({});
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced).toBeUndefined();
-    const effectiveBalanced = getEffectiveProfile(raw.llm.profiles, "balanced");
+    expect(view.profiles.balanced).toBeUndefined();
+    const effectiveBalanced = getEffectiveProfile(view.profiles, "balanced");
     expect(effectiveBalanced?.label).toBe("Balanced");
     expect(effectiveBalanced?.model).toBe(MANAGED_BALANCED_MODEL);
     // Status is unset — the default resolves active.
@@ -1217,8 +1058,7 @@ describe("getConfig startup behavior", () => {
     // materialized in `llm.profiles`, so selecting one persists nothing but
     // the reference. If the schema did not treat backup keys as
     // always-available references, the strip-and-reparse in `getConfig`
-    // would drop `activeProfile` and the seeder would reset the user's
-    // chat-model selection to `balanced` on the next boot.
+    // would drop `activeProfile` and fall back to balanced.
     writeConfig({
       llm: {
         default: {
@@ -1229,22 +1069,15 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    const config = getConfig();
-    expect(config.llm.activeProfile).toBe("balanced-backup");
-
-    seedProfilesAtBoot();
-
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-    expect(raw.llm.activeProfile).toBe("balanced-backup");
-    expect(raw.llm.profiles["balanced-backup"]).toBeUndefined();
+    const view = withProfileDefaults(getConfig().llm);
+    expect(view.activeProfile).toBe("balanced-backup");
+    expect(view.profiles["balanced-backup"]).toBeUndefined();
   });
 
-  test("an active managed backup profile is repaired on a BYOK install", () => {
+  test("an active managed backup profile falls back on a BYOK install", () => {
     // Backups live on the cloud column alone, so under a BYOK default
     // provider the selection names a profile that resolves to nothing. The
-    // schema rejects the reference on load and the seeder, which resolves
-    // availability through the same provider-aware view, repairs the stored
-    // selection instead of preserving a dead pointer.
+    // schema rejects the reference on load. Only the read view supplies the default.
     writeConfig({
       llm: {
         default: {
@@ -1255,13 +1088,10 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    const config = getConfig();
-    expect(config.llm.activeProfile).toBeUndefined();
+    expect(getConfig().llm.activeProfile).toBeUndefined();
 
-    seedProfilesAtBoot();
-
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-    expect(raw.llm.activeProfile).toBe("balanced");
+    const view = withProfileDefaults(getConfig().llm);
+    expect(view.activeProfile).toBe("balanced");
   });
 
   test("a call site pinned to a cloud backup profile survives a reload", () => {
@@ -1276,129 +1106,25 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    const config = getConfig();
-    expect(config.llm.callSites.recall?.profile).toBe("cost-optimized-backup");
-
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-    expect(raw.llm.callSites.recall.profile).toBe("cost-optimized-backup");
-  });
-
-  test("off-cloud BYOK hatch defaults advisor to quality-optimized", () => {
-    applyHatchProviderSelection({ provider: "anthropic" });
-    const config = getConfig();
-
-    expect(config.llm.activeProfile).toBe("balanced");
-    expect(config.llm.advisorProfile).toBe("quality-optimized");
-  });
-
-  test("off-cloud boot clears a disabled managed advisor even when a personal profile exists", () => {
-    writeConfig({
-      llm: {
-        advisorProfile: "frontier",
-        profiles: {
-          frontier: {
-            provider: "cadet",
-            model: "claude-opus-4-8",
-            status: "disabled",
-          },
-          balanced: {
-            provider: "cadet",
-            model: "open-model",
-            status: "disabled",
-          },
-          "quality-optimized": {
-            provider: "cadet",
-            model: "accounts/fireworks/models/glm-5p2",
-            status: "disabled",
-          },
-          "cost-optimized": {
-            provider: "cadet",
-            model: "accounts/fireworks/models/deepseek-v4-flash",
-            status: "disabled",
-          },
-          "custom-quality-optimized": {
-            provider: "cadet",
-            provider_connection: "anthropic-personal",
-            model: "claude-opus-4-8",
-            label: "Quality",
-          },
-        },
-      },
-    });
-
-    seedProfilesAtBoot();
-    const config = getConfig();
-
-    // Advisor repair only considers the cloud defaults; a user profile is
-    // never auto-selected, so a fully-disabled managed set clears the field.
-    expect(config.llm.advisorProfile).toBeUndefined();
-  });
-
-  test("platform boot repairs a disabled managed advisor to an active cloud profile", () => {
-    process.env.IS_CLOUD = "true";
-    writeConfig({
-      llm: {
-        advisorProfile: "frontier",
-        profiles: {
-          frontier: {
-            provider: "cadet",
-            model: "claude-opus-4-8",
-            status: "disabled",
-          },
-          "custom-quality-optimized": {
-            provider: "cadet",
-            provider_connection: "anthropic-personal",
-            model: "claude-opus-4-8",
-            label: "Quality",
-          },
-        },
-      },
-    });
-
-    seedProfilesAtBoot();
-    const config = getConfig();
-
-    expect(config.llm.advisorProfile).toBe("quality-optimized");
-  });
-
-  test("off-cloud managed-inference hatch respects explicit non-managed active connection", () => {
-    const db = createProviderConnectionsDb();
-
-    applyHatchProviderSelection({
-      provider: "anthropic",
-      activeProfile: "balanced",
-      profiles: {
-        balanced: {
-          provider: "cadet",
-          provider_connection: "anthropic-personal",
-          model: "claude-sonnet-4-6",
-        },
-      },
-      db,
-    });
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-
-    expect(raw.llm.activeProfile).toBe("balanced");
-    expect(raw.llm.profiles.balanced.provider_connection).toBe(
-      "anthropic-personal",
+    expect(getConfig().llm.callSites.recall?.profile).toBe(
+      "cost-optimized-backup",
     );
-    // Connections exist (status is no longer a connection-level concept).
-    expect(getConnection(db, "anthropic-managed")).not.toBeNull();
-    expect(getConnection(db, "openai-managed")).not.toBeNull();
-    expect(getConnection(db, "gemini-managed")).not.toBeNull();
+
+    const view = withProfileDefaults(getConfig().llm);
+    expect(view.callSites.recall?.profile).toBe("cost-optimized-backup");
   });
 
   test("on-cloud hatch writes no managed stubs; catalog labels stay bare", () => {
     process.env.IS_CLOUD = "true";
 
-    applyHatchProviderSelection({ provider: "anthropic" });
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    writeConfig({ llm: { default: { provider: "anthropic" } } });
+    const view = withProfileDefaults(getConfig().llm);
 
     // Platform hatches materialize nothing, and the catalog labels carry no
     // "(Managed)" suffix — the personal profiles don't exist here so there's
     // nothing to disambiguate from.
-    expect(raw.llm.profiles).toEqual({});
-    const effective = getEffectiveProfiles(raw.llm.profiles);
+    expect(view.profiles).toEqual({});
+    const effective = getEffectiveProfiles(view.profiles);
     expect(effective.balanced?.label).toBe("Balanced");
     expect(effective["quality-optimized"]?.label).toBe("Quality");
     expect(effective["cost-optimized"]?.label).toBe("Budget");
@@ -1424,10 +1150,9 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profileOrder).toEqual([
+    expect(view.profileOrder).toEqual([
       "balanced",
       "quality-optimized",
       "cost-optimized",
@@ -1469,12 +1194,10 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    // No overlay → not a hatch.
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles).toEqual(legacyProfiles);
-    const effective = getEffectiveProfiles(raw.llm.profiles);
+    expect(view.profiles).toEqual(legacyProfiles);
+    const effective = getEffectiveProfiles(view.profiles);
     expect(effective.balanced?.label).toBe("Balanced");
     expect(effective["quality-optimized"]?.label).toBe("Quality");
     expect(effective["cost-optimized"]?.label).toBe("Speed");
@@ -1507,12 +1230,11 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(raw.llm.profiles.balanced.label).toBe("My Balanced");
-    expect(raw.llm.profiles["quality-optimized"].label).toBeNull();
-    expect(raw.llm.profiles["cost-optimized"].label).toBe("Speed (Managed)");
+    expect(view.profiles.balanced.label).toBe("My Balanced");
+    expect(view.profiles["quality-optimized"].label).toBeNull();
+    expect(view.profiles["cost-optimized"].label).toBe("Speed (Managed)");
   });
 
   test("platform boot leaves a bare label on a cloud entry untouched", () => {
@@ -1533,10 +1255,9 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    seedProfilesAtBoot();
-    const config = getConfig();
+    const view = withProfileDefaults(getConfig().llm);
 
-    expect(config.llm.profiles.balanced?.label).toBe("Balanced");
+    expect(view.profiles.balanced?.label).toBe("Balanced");
   });
 
   test("subsequent off-cloud boot preserves user-set status on cloud profiles", () => {
@@ -1563,14 +1284,12 @@ describe("getConfig startup behavior", () => {
       },
     });
 
-    // No overlay → this is a normal boot, not a hatch.
-    seedProfilesAtBoot();
-    const config = getConfig();
+    const view = withProfileDefaults(getConfig().llm);
 
     // User's "active" decision survives the boot upsert.
-    expect(config.llm.profiles.balanced?.status).toBe("active");
+    expect(view.profiles.balanced?.status).toBe("active");
     // Label is still suffixed (Cadet can push label updates).
-    expect(config.llm.profiles.balanced?.label).toBe("Balanced (Managed)");
+    expect(view.profiles.balanced?.label).toBe("Balanced (Managed)");
   });
 });
 
@@ -2124,5 +1843,661 @@ describe("config-validation-reset notice sentinel", () => {
     expect(existsSync(NOTICE_PATHConfigLoaderValidationResetNotice)).toBe(
       false,
     );
+  });
+});
+
+/** Stash and restore IS_CLOUD across each test. */
+let originalIsPlatform: string | undefined;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("deployment-context embedding-provider default (via getConfig)", () => {
+  beforeEach(() => {
+    resetWorkspace();
+    invalidateConfigCache();
+
+    originalIsPlatform = process.env.IS_CLOUD;
+    delete process.env.IS_CLOUD;
+  });
+
+  afterEach(() => {
+    invalidateConfigCache();
+
+    if (originalIsPlatform !== undefined) {
+      process.env.IS_CLOUD = originalIsPlatform;
+    } else {
+      delete process.env.IS_CLOUD;
+    }
+  });
+
+  test("IS_CLOUD=true fills provider=gemini in memory without persisting it", () => {
+    writeConfig({});
+    process.env.IS_CLOUD = "true";
+
+    const config = getConfig();
+
+    // In-memory effective config reflects the cloud intent.
+    expect(config.memory.embeddings.provider).toBe("gemini");
+    // geminiModel carries its own schema default — not forced here.
+    expect(config.memory.embeddings.geminiModel).toBe("gemini-embedding-2");
+
+    // config.json on disk is NOT mutated: no persisted provider / vectorSize /
+    // geminiDimensions under memory. The fill is in-memory only.
+    const raw = readConfig();
+    const memoryRaw = jsonObjectSchema.parse(raw.memory ?? {});
+    const embeddingsRaw = jsonObjectSchema.parse(memoryRaw.embeddings ?? {});
+    const qdrantRaw = jsonObjectSchema.parse(memoryRaw.qdrant ?? {});
+    expect(embeddingsRaw.provider).toBeUndefined();
+    expect(embeddingsRaw.geminiDimensions).toBeUndefined();
+    expect(qdrantRaw.vectorSize).toBeUndefined();
+  });
+
+  test("first launch (no config.json) persists cloud service modes but not the cloud embedding provider", () => {
+    // No config.json on disk: this is the first-launch SEED path that writes a
+    // default config so the file exists for users to edit.
+    if (existsSync(CONFIG_PATH)) {
+      rmSync(CONFIG_PATH, { force: true });
+    }
+    process.env.IS_CLOUD = "true";
+
+    const config = getConfig();
+
+    // In-memory effective config still reflects the cloud intent.
+    expect(config.memory.embeddings.provider).toBe("gemini");
+
+    // The seeded config.json persists the cloud service modes (for
+    // discoverability) but OMITS the embedding provider entirely — not even the
+    // schema default "auto". Persisting any value would be read back on the next
+    // load as an explicit user choice and permanently suppress re-applying the
+    // platform "gemini" default.
+    const raw = readConfig();
+    const memoryRaw = jsonObjectSchema.parse(raw.memory ?? {});
+    const embeddingsRaw = jsonObjectSchema.parse(memoryRaw.embeddings ?? {});
+    expect(embeddingsRaw.provider).toBeUndefined();
+
+    // Managed service modes ARE persisted on first launch, but web-search is
+    // exempt: `provider` is its only axis, and a context-filled `mode` would
+    // override BYOK configs on every load. The persisted value is the schema
+    // default rather than an injected "managed".
+    const servicesRaw = jsonObjectSchema.parse(raw.services ?? {});
+    const webSearchRaw = jsonObjectSchema.parse(
+      servicesRaw["web-search"] ?? {},
+    );
+    expect(webSearchRaw.mode).not.toBe("managed");
+
+    // image-generation's managed axis is its provider: the seeded value is
+    // the cloud fill "cadet", never an injected managed mode.
+    const imageGenRaw = jsonObjectSchema.parse(
+      servicesRaw["image-generation"] ?? {},
+    );
+    expect(imageGenRaw.provider).toBe("cadet");
+    expect(imageGenRaw.mode).not.toBe("managed");
+
+    // Regression guard: on the NEXT load (config.json now exists with the
+    // provider leaf absent), the cloud default re-applies in memory rather
+    // than being lost to a persisted "auto" read back as an explicit choice.
+    invalidateConfigCache();
+    expect(getConfig().memory.embeddings.provider).toBe("gemini");
+  });
+
+  test("IS_CLOUD='1' also fills provider=gemini in memory", () => {
+    writeConfig({});
+    process.env.IS_CLOUD = "1";
+
+    const config = getConfig();
+
+    expect(config.memory.embeddings.provider).toBe("gemini");
+  });
+
+  test("explicit provider on disk wins over the cloud default", () => {
+    writeConfig({
+      memory: { embeddings: { provider: "local" } },
+    });
+    process.env.IS_CLOUD = "true";
+
+    const config = getConfig();
+
+    expect(config.memory.embeddings.provider).toBe("local");
+    expect(config.memory.qdrant.vectorSize).toBe(384);
+
+    // On-disk value is preserved exactly; the cloud default does not bleed in.
+    const raw = readConfig();
+    const memoryRaw = jsonObjectSchema.parse(raw.memory);
+    const embeddingsRaw = jsonObjectSchema.parse(memoryRaw.embeddings);
+    expect(embeddingsRaw.provider).toBe("local");
+  });
+
+  test("provider stays auto when IS_CLOUD is unset", () => {
+    writeConfig({});
+    delete process.env.IS_CLOUD;
+
+    const config = getConfig();
+
+    expect(config.memory.embeddings.provider).toBe("auto");
+    expect(config.memory.qdrant.vectorSize).toBe(384);
+  });
+
+  test("first launch persists nothing under memory.v3, not even `live`", () => {
+    if (existsSync(CONFIG_PATH)) {
+      rmSync(CONFIG_PATH, { force: true });
+    }
+    delete process.env.IS_CLOUD;
+
+    const config = getConfig();
+
+    // In-memory effective config still carries the full tuning (schema defaults).
+    expect(config.memory.v3.gate.denseThreshold).toBe(0.66);
+    expect(config.memory.v3.needleK).toBe(100);
+
+    // Nothing under memory.v3 is frozen to disk. Tuning knobs stay absent so a
+    // shipped schema-default change reaches this assistant on its next load
+    // (mirrors the embedding-provider strip above), and `live` stays absent so
+    // migration 105 can record the initial choice: 105 bails on any value
+    // already present, and this seed runs before workspace migrations.
+    const raw = readConfig();
+    const v3Raw = jsonObjectSchema.parse(
+      jsonObjectSchema.parse(raw.memory).v3 ?? {},
+    );
+    expect(Object.keys(v3Raw)).toEqual([]);
+    expect(v3Raw.gate).toBeUndefined();
+    expect(v3Raw.needleK).toBeUndefined();
+  });
+
+  test("migration 105 turns v3 on for a workspace this seed just created", () => {
+    if (existsSync(CONFIG_PATH)) {
+      rmSync(CONFIG_PATH, { force: true });
+    }
+    delete process.env.IS_CLOUD;
+
+    getConfig();
+    enableMemoryV3LiveForNewWorkspacesMigration.run(WORKSPACE_DIR, {
+      isNewWorkspace: true,
+    });
+
+    const raw = readConfig();
+    const v3Raw = jsonObjectSchema.parse(
+      jsonObjectSchema.parse(raw.memory).v3 ?? {},
+    );
+    expect(v3Raw.live).toBe(true);
+  });
+
+  describe("quarantine-reseed carries memory.v3.live forward", () => {
+    function removeQuarantineFiles(): void {
+      for (const name of readdirSync(WORKSPACE_DIR)) {
+        if (name.startsWith("config.json.corrupt-")) {
+          rmSync(join(WORKSPACE_DIR, name), { force: true });
+        }
+      }
+    }
+
+    function readV3Raw(): Record<string, unknown> {
+      const raw = readConfig();
+      return jsonObjectSchema.parse(
+        jsonObjectSchema.parse(raw.memory).v3 ?? {},
+      );
+    }
+
+    afterEach(() => {
+      removeQuarantineFiles();
+    });
+
+    test("a corrupt live-v3 config is quarantined and the reseed keeps live=true", () => {
+      // Truncated mid-write JSON from a memory-v3 assistant: unparseable,
+      // but the live flag survives in the raw text.
+      writeFileSync(
+        CONFIG_PATH,
+        `{\n  "memory": {\n    "v3": {\n      "live": true\n    }\n  },\n  "llm": {\n    "activeProf`,
+      );
+
+      const config = getConfig();
+
+      // The corrupt file was quarantined and the reseeded config carries the
+      // tier forward, both in-memory (this boot runs v3) and on disk
+      // (migration 105 is checkpointed on existing workspaces and never
+      // re-runs, so the persisted value is the only durable record).
+      expect(config.memory.v3.live).toBe(true);
+      expect(readV3Raw()).toEqual({ live: true });
+    });
+
+    test("a corrupt config without live=true reseeds with the leaf absent", () => {
+      writeFileSync(
+        CONFIG_PATH,
+        `{\n  "memory": {\n    "v3": {\n      "live": false\n    }\n  },\n  "llm": {\n    "activeProf`,
+      );
+
+      const config = getConfig();
+
+      // Never carry `false` forward: an absent leaf is the only way to keep
+      // "no decision recorded" representable for migration 105.
+      expect(config.memory.v3.live).toBe(false);
+      expect(readV3Raw()).toEqual({});
+    });
+
+    test("a deleted config with an earlier live-v3 quarantine still carries live=true", () => {
+      if (existsSync(CONFIG_PATH)) {
+        rmSync(CONFIG_PATH, { force: true });
+      }
+      writeFileSync(
+        join(
+          WORKSPACE_DIR,
+          "config.json.corrupt-2026-08-01T10-00-00.000Z.json",
+        ),
+        JSON.stringify({ memory: { v3: { live: true } } }, null, 2),
+      );
+
+      const config = getConfig();
+
+      expect(config.memory.v3.live).toBe(true);
+      expect(readV3Raw()).toEqual({ live: true });
+    });
+  });
+});
+
+describe("config recovery", () => {
+  let savedCloud: string | undefined;
+  beforeEach(() => {
+    savedCloud = process.env.IS_CLOUD;
+    delete process.env.IS_CLOUD;
+    resetWorkspace();
+    invalidateConfigCache();
+    _resetLastKnownGoodConfigForTests();
+  });
+  afterEach(() => {
+    if (savedCloud === undefined) {
+      delete process.env.IS_CLOUD;
+    } else {
+      process.env.IS_CLOUD = savedCloud;
+    }
+    rmSync(CONFIG_PATH, { force: true });
+    invalidateConfigCache();
+    _resetLastKnownGoodConfigForTests();
+  });
+  /**
+   * Base config where the active profile resolves to a DIFFERENT model than the
+   * `balanced` profile. This lets each test distinguish the failure modes:
+   *   - active profile applied (prune fallback)  -> model "active-model"
+   *   - balanced anchor applied (no active set)  -> model "balanced-model"
+   */
+  function baseLlm(callSites: Record<string, unknown>): unknown {
+    return {
+      llm: {
+        default: { provider: "anthropic", model: "default-model" },
+        profiles: {
+          balanced: { provider: "anthropic", model: "balanced-model" },
+          speedy: { provider: "anthropic", model: "active-model" },
+        },
+        activeProfile: "speedy",
+        callSites,
+      },
+    };
+  }
+
+  describe("config recovery prunes call-site overrides emptied by a strip", () => {
+    test("an undefined call-site profile ref falls past the override rung to the active profile", () => {
+      // The `.profile` ref is invalid (no such profile), so schema recovery
+      // strips it. Before the fix this left `callSites.memoryV3SelectL2 = {}`,
+      // which the resolver treats as a present override. The prune keeps the
+      // chain honest: the site carries no override, so resolution proceeds down
+      // the single-winner chain to the active profile.
+      writeConfig(baseLlm({ memoryV3SelectL2: { profile: "ghost-profile" } }));
+
+      const config = getConfig();
+
+      // The emptied call-site entry must be pruned entirely, not left as `{}`.
+      expect(config.llm.callSites?.memoryV3SelectL2).toBeUndefined();
+
+      // With no override (rung 2) the chain lands on the active profile
+      // ("speedy" -> "active-model"), never on the stripped ghost ref.
+      const resolved = resolveCallSiteConfig("memoryV3SelectL2", config.llm);
+      expect(resolved.model).toBe("active-model");
+    });
+
+    test("a valid sibling call-site override survives while the invalid one is pruned", () => {
+      // memoryRouter -> balanced is valid and must be preserved; only the invalid
+      // memoryV3SelectL2 entry is pruned. Guards against over-pruning the parent.
+      writeConfig(
+        baseLlm({
+          memoryV3SelectL2: { profile: "missing" },
+          memoryRouter: { profile: "balanced" },
+        }),
+      );
+
+      const config = getConfig();
+
+      expect(config.llm.callSites?.memoryV3SelectL2).toBeUndefined();
+      expect(config.llm.callSites?.memoryRouter).toEqual({
+        profile: "balanced",
+      });
+    });
+
+    test("a partial override keeping other fields is not pruned", () => {
+      // Stripping the invalid `.profile` leaves a non-empty `{temperature:0.5}`,
+      // a legitimate user override the resolver should keep (and which therefore
+      // still shadows the shipped default per existing either/or semantics).
+      writeConfig(
+        baseLlm({ memoryV3SelectL2: { profile: "missing", temperature: 0.5 } }),
+      );
+
+      const config = getConfig();
+
+      expect(config.llm.callSites?.memoryV3SelectL2).toEqual({
+        temperature: 0.5,
+      });
+    });
+  });
+
+  /**
+   * Pins the `deepMergeOverwrite` behaviour that the Action Overrides editor
+   * depends on when it builds an `llm.callSites` patch (LUM-2949).
+   *
+   * A persisted call-site entry may carry tuning the web editor renders no
+   * control for (`effort`, `thinking`, `maxTokens`, ...). The editor decides
+   * per entry whether to send the picker triple, send `null`, or omit the key
+   * entirely, and each of those choices is only correct because of how this
+   * merge treats it. Asserting on the patch body alone would not catch a
+   * change here, so the contract is pinned where it lives.
+   */
+
+  type Raw = Record<string, unknown>;
+
+  function callSites(entries: Raw) {
+    return { llm: { callSites: entries } };
+  }
+
+  function mergedCallSites(before: Raw, patch: Raw): Raw {
+    const raw = callSites(before);
+    deepMergeOverwrite(raw, callSites(patch));
+    return raw.llm.callSites;
+  }
+
+  const TUNED = {
+    profile: "latency-optimized",
+    effort: "low",
+    thinking: { enabled: false },
+  };
+
+  describe("llm.callSites patch merge", () => {
+    test("an omitted key keeps its persisted value", () => {
+      // What the editor sends for an active row: the picker triple only.
+      const after = mergedCallSites(
+        { voiceFrontDoor: TUNED },
+        {
+          voiceFrontDoor: { profile: "balanced", provider: null, model: null },
+        },
+      );
+      expect(after.voiceFrontDoor).toEqual({
+        profile: "balanced",
+        effort: "low",
+        thinking: { enabled: false },
+      });
+    });
+
+    test("a null on an absent key is a no-op, not a write", () => {
+      const after = mergedCallSites(
+        { voiceFrontDoor: TUNED },
+        { heartbeatAgent: null },
+      );
+      expect(after).toEqual({ voiceFrontDoor: TUNED });
+    });
+
+    test("a null deletes the whole entry, tuning included", () => {
+      // Why the editor must not send `null` for a row the user left alone:
+      // an entry holding only tuning would be erased.
+      const after = mergedCallSites(
+        { tuningOnly: { effort: "low", thinking: { enabled: false } } },
+        { tuningOnly: null },
+      );
+      expect("tuningOnly" in after).toBe(false);
+    });
+
+    test("omitting a tuning-only entry leaves it untouched", () => {
+      const before = {
+        tuningOnly: { effort: "low", thinking: { enabled: false } },
+      };
+      const after = mergedCallSites(before, {
+        heartbeatAgent: { profile: "balanced", provider: null, model: null },
+      });
+      expect(after.tuningOnly).toEqual({
+        effort: "low",
+        thinking: { enabled: false },
+      });
+    });
+
+    test("an explicit null clears a scalar that is present", () => {
+      // The picker triple relies on this to drop a stale provider/model pin.
+      const after = mergedCallSites(
+        { pinned: { provider: "anthropic", model: "claude-fable-5" } },
+        { pinned: { profile: "balanced", provider: null, model: null } },
+      );
+      expect(after.pinned).toEqual({
+        profile: "balanced",
+        provider: null,
+        model: null,
+      });
+    });
+  });
+  /** Write raw bytes to config.json without JSON-stringifying them. */
+  function writeRawConfig(contents: string): void {
+    writeFileSync(CONFIG_PATH, contents);
+  }
+
+  /** A synthetic irreparable-issue set for driving the ladder directly. */
+  const IRREPARABLE_ISSUES = [
+    { path: [], message: "synthetic irreparable issue" },
+  ];
+
+  describe("config recovery ladder for cleanup-resistant invalid config", () => {
+    test("keeps the last-known-good config when recovery runs after a good load", () => {
+      // A valid load captures the last-known-good snapshot for this process.
+      writeConfig({ maxStepsPerSession: 123 });
+      expect(getConfig().maxStepsPerSession).toBe(123);
+
+      // Recovery for an irreparable config returns the snapshot — the whole
+      // config is NOT reset to schema defaults (which would be 50).
+      const recovered = _recoverFromInvalidConfigForTests(
+        {},
+        IRREPARABLE_ISSUES,
+        [""],
+      );
+      expect(recovered.maxStepsPerSession).toBe(123);
+    });
+
+    test("salvages valid sections on first load and defaults only the invalid one", () => {
+      // No last-known-good config exists (fresh process). One section is valid
+      // and distinctive; another cannot validate on its own.
+      const recovered = _recoverFromInvalidConfigForTests(
+        { maxStepsPerSession: 123, tools: "not-an-object" },
+        IRREPARABLE_ISSUES,
+        ["tools"],
+      );
+
+      // The valid section survives untouched...
+      expect(recovered.maxStepsPerSession).toBe(123);
+      // ...while only the invalid section is reset to its schema default.
+      expect(recovered.tools.exclude).toEqual([]);
+    });
+
+    test("a single invalid leaf key falls back to default for that key only", () => {
+      // `maxStepsPerSession` is out of range (max 200) but `tools.exclude` is a
+      // valid distinctive value. Per-key cleanup strips only the invalid leaf, so
+      // the sibling value is preserved and the recovery ladder is never reached.
+      writeConfig({
+        maxStepsPerSession: 9999,
+        tools: { exclude: ["keep-me"] },
+      });
+
+      const config = getConfig();
+
+      expect(config.maxStepsPerSession).toBe(50);
+      expect(config.tools.exclude).toEqual(["keep-me"]);
+    });
+
+    test("an invalid array element heals in place across a reload — valid siblings and sections survive", () => {
+      // A non-string element inside `tools.exclude` is stripped and the array
+      // compacted, so the cleaned config re-parses successfully: no recovery
+      // rung runs, the valid element survives, and sibling sections keep their
+      // values from the file (not from the last-known-good snapshot).
+      writeConfig({ maxStepsPerSession: 42 });
+      expect(getConfig().maxStepsPerSession).toBe(42);
+
+      writeConfig({
+        maxStepsPerSession: 123,
+        tools: { exclude: ["valid-tool", 456] },
+      });
+      invalidateConfigCache();
+      const healed = getConfig();
+
+      expect(healed.maxStepsPerSession).toBe(123);
+      expect(healed.tools.exclude).toEqual(["valid-tool"]);
+    });
+
+    test("invalidateConfigCache does not clear the last-known-good safety net", () => {
+      writeConfig({ maxStepsPerSession: 77 });
+      expect(getConfig().maxStepsPerSession).toBe(77);
+
+      // A bare cache invalidation must not drop the safety net.
+      invalidateConfigCache();
+
+      const recovered = _recoverFromInvalidConfigForTests(
+        {},
+        IRREPARABLE_ISSUES,
+        [""],
+      );
+      expect(recovered.maxStepsPerSession).toBe(77);
+    });
+
+    test("getConfigReadOnly returns schema defaults for a top-level `null` config without throwing", () => {
+      // `JSON.parse("null")` is valid JSON, so it reaches validateWithSchema as a
+      // non-object top-level value. `getConfig` quarantines non-object files
+      // before validation, so `getConfigReadOnly` (which validates the parsed
+      // value directly) is the path that exercises the recovery ladder's
+      // non-object guard. It must degrade to schema defaults, not throw on
+      // `Object.entries(null)`.
+      writeRawConfig("null");
+
+      const config = getConfigReadOnly();
+
+      expect(config.maxStepsPerSession).toBe(50);
+      expect(config.tools.exclude).toEqual([]);
+    });
+
+    test("getConfigReadOnly returns schema defaults for a top-level array config without throwing", () => {
+      writeRawConfig("[]");
+
+      const config = getConfigReadOnly();
+
+      expect(config.maxStepsPerSession).toBe(50);
+      expect(config.tools.exclude).toEqual([]);
+    });
+
+    test("recovery on a cloud daemon returns the context-filled effective config", () => {
+      process.env.IS_CLOUD = "true";
+
+      // First load with no config.json seeds the file and fills the
+      // deployment-context cloud OAuth service modes in memory; the
+      // last-known-good snapshot is refreshed AFTER that fill.
+      const seeded = getConfig();
+      expect(seeded.services["outlook-oauth"].mode).toBe("managed");
+
+      // Recovery keeps the last-known-good EFFECTIVE config, so the cloud mode
+      // survives rather than reverting to the schema default ("your-own").
+      const recovered = _recoverFromInvalidConfigForTests(
+        {},
+        IRREPARABLE_ISSUES,
+        [""],
+      );
+      expect(recovered.services["outlook-oauth"].mode).toBe("managed");
+    });
+  });
+  describe("config recovery compacts arrays after stripping invalid elements", () => {
+    test("one invalid array element is dropped and the valid elements survive", () => {
+      // `tools.exclude` is z.array(z.string()); the numeric element is invalid.
+      // Stripping it leaves a sparse hole, which re-parse reads as `undefined`
+      // and rejects unless the array is compacted first.
+      writeConfig({
+        tools: { exclude: ["tool-a", 123, "tool-b"] },
+        maxStepsPerSession: 77,
+      });
+
+      const config = getConfig();
+
+      expect(config.tools.exclude).toEqual(["tool-a", "tool-b"]);
+      // The rest of the config survives — cleanup succeeded, so recovery never
+      // reaches the drop-everything fallbacks.
+      expect(config.maxStepsPerSession).toBe(77);
+    });
+
+    test("multiple invalid elements in one array are all dropped", () => {
+      writeConfig({
+        tools: { exclude: [1, "tool-a", 2, "tool-b", 3] },
+      });
+
+      const config = getConfig();
+
+      expect(config.tools.exclude).toEqual(["tool-a", "tool-b"]);
+    });
+
+    test("an array emptied by stripping all invalid elements reverts to its schema default", () => {
+      // `tools.exclude` defaults to `[]`, so a fully-invalid array reverting to
+      // the default still resolves to `[]` — but it must not parse-fail, and the
+      // rest of the config must survive.
+      writeConfig({
+        tools: { exclude: [1, 2] },
+        maxStepsPerSession: 66,
+      });
+
+      const config = getConfig();
+
+      expect(config.tools.exclude).toEqual([]);
+      expect(config.maxStepsPerSession).toBe(66);
+    });
+
+    test("emptied-by-compaction array reverts to a non-empty schema default (skills.allowBundled)", () => {
+      // `skills.allowBundled` defaults to `null`, where `null` means "load all
+      // bundled skills" and `[]` means "load none". Stripping the sole invalid
+      // element must NOT leave an explicit `[]` that overrides the default —
+      // it must fall back to the schema default `null`.
+      writeConfig({
+        skills: { allowBundled: [123] },
+        maxStepsPerSession: 66,
+      });
+
+      const config = getConfig();
+
+      expect(config.skills.allowBundled).toBeNull();
+      expect(config.maxStepsPerSession).toBe(66);
+    });
+
+    test("emptied-by-compaction array reverts to a non-empty schema default (skills.allowBundled)", () => {
+      // `skills.allowBundled` defaults to `null` (load all bundled skills); an
+      // explicit `[]` would exclude ALL bundled skills. Stripping every invalid
+      // element must revert to the default, not silently disable all skills.
+      writeConfig({
+        skills: { allowBundled: [1, 2] },
+        maxStepsPerSession: 66,
+      });
+
+      const config = getConfig();
+
+      expect(config.skills.allowBundled).toBeNull();
+      expect(config.maxStepsPerSession).toBe(66);
+    });
+
+    test("an explicitly-empty array on disk is preserved as the user's choice", () => {
+      // `skills.allowBundled: []` has no invalid elements to strip, so it is
+      // never touched by compaction. An unrelated invalid field forces the
+      // cleanup path to run over the whole tree; the empty array must survive
+      // as the user's explicit "load no bundled skills" choice.
+      writeConfig({
+        skills: { allowBundled: [] },
+        maxStepsPerSession: "not-a-number",
+      });
+
+      const config = getConfig();
+
+      expect(config.skills.allowBundled).toEqual([]);
+    });
   });
 });

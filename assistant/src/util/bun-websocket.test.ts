@@ -1,107 +1,39 @@
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
+import { useCompletedMigrations } from "../__tests__/helpers/completed-migrations.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-import type {
-  StreamingTranscriber,
-  SttStreamServerEvent,
-} from "../stt/types.js";
+import { useProviderSocket } from "../__tests__/helpers/provider-socket.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import { credentialKey } from "../security/credential-key.js";
 import { openBunWebSocket } from "./bun-websocket.js";
 
-// `mock.module` is process-global in Bun and leaks into sibling files that
-// run later in the same `bun test` invocation, so the STT/preflight stubs
-// delegate to the real implementation unless this file's tests are active
-// (`shellMocksActive`, toggled in beforeAll/afterAll). The real exports are
-// snapshotted into plain objects NOW, before the stubs register — a module
-// namespace is a live view, so reading the real export after the stub
-// installs would resolve back to the stub (infinite recursion).
-let shellMocksActive = false;
-
-const realSttResolveModule = {
-  ...(await import("../providers/speech-to-text/resolve.js")),
-};
-const realPreflightModule = {
-  ...(await import("../live-voice/live-voice-credential-preflight.js")),
-};
-
-class MockStreamingTranscriber implements StreamingTranscriber {
-  readonly providerId = "deepgram" as const;
-  readonly boundaryId = "daemon-streaming" as const;
-  readonly audioChunks: number[][] = [];
-  readonly mimeTypes: string[] = [];
-  started = false;
-  private onEvent: ((event: SttStreamServerEvent) => void) | null = null;
-
-  async start(onEvent: (event: SttStreamServerEvent) => void): Promise<void> {
-    this.started = true;
-    this.onEvent = onEvent;
+const audioChunks: number[][] = [];
+const deepgram = useProviderSocket("api.deepgram.com", (socket, data) => {
+  if (typeof data === "string") {
+    return;
   }
-
-  sendAudio(audio: Buffer, mimeType: string): void {
-    this.audioChunks.push([...audio]);
-    this.mimeTypes.push(mimeType);
-    this.onEvent?.({
-      type: "partial",
-      text: `partial-${this.audioChunks.length}`,
-    });
-  }
-
-  stop(): void {
-    this.onEvent?.({ type: "closed" });
-  }
-}
-
-const resolvedTranscribers: MockStreamingTranscriber[] = [];
-function createResolvedTranscriber(): MockStreamingTranscriber {
-  const transcriber = new MockStreamingTranscriber();
-  resolvedTranscribers.push(transcriber);
-  return transcriber;
-}
-
-let resolveStreamingTranscriberImpl = async () => createResolvedTranscriber();
-const resolveStreamingTranscriberMock = mock(
-  (
-    options?: Parameters<
-      typeof realSttResolveModule.resolveStreamingTranscriber
-    >[0],
-  ) =>
-    shellMocksActive
-      ? resolveStreamingTranscriberImpl()
-      : realSttResolveModule.resolveStreamingTranscriber(options),
-);
-
-mock.module("../providers/speech-to-text/resolve.js", () => ({
-  ...realSttResolveModule,
-  resolveStreamingTranscriber: resolveStreamingTranscriberMock,
-}));
-
-// The shell tests exercise WebSocket frame routing and session locking, not
-// credential resolution — the preflight is stubbed ready so start frames
-// reach the session legs mocked above.
-mock.module("../live-voice/live-voice-credential-preflight.js", () => ({
-  ...realPreflightModule,
-  resolveLiveVoiceCredentialReadiness: async () =>
-    shellMocksActive
-      ? { status: "ready" }
-      : realPreflightModule.resolveLiveVoiceCredentialReadiness(),
-}));
-
+  audioChunks.push(Array.from(data));
+  socket.receive({
+    type: "Results",
+    channel_index: [0, 1],
+    duration: 1.5,
+    start: 0,
+    is_final: false,
+    speech_final: false,
+    channel: {
+      alternatives: [{ transcript: "partial-1", confidence: 0.99, words: [] }],
+    },
+  });
+});
+import { startTestRuntime } from "../runtime/__tests__/runtime-request.js";
 import {
   actorIdentityHeaders,
   gatewayIdentityHeaders,
-  requireHttpAuth,
   upgradeHeaders,
   waitForClose,
 } from "../runtime/__tests__/runtime-ws-test-utils.js";
-import { RuntimeHttpServer } from "../runtime/http-server.js";
 
 type JsonFrame = Record<string, unknown>;
 
@@ -196,32 +128,31 @@ function closeClient(ws: WebSocket): void {
   }
 }
 
+useCompletedMigrations();
+
 describe("RuntimeHttpServer live voice WebSocket shell", () => {
-  let server: RuntimeHttpServer;
+  let server: Awaited<ReturnType<typeof startTestRuntime>>;
   let baseUrl: string;
   let wsBaseUrl: string;
   let clients: WebSocket[];
-  let restoreAuthEnv: () => void;
-
-  beforeAll(() => {
-    shellMocksActive = true;
-  });
-
-  afterAll(() => {
-    shellMocksActive = false;
-  });
 
   beforeEach(async () => {
-    restoreAuthEnv = requireHttpAuth();
-    resolveStreamingTranscriberImpl = async () => createResolvedTranscriber();
-    resolveStreamingTranscriberMock.mockClear();
-    resolvedTranscribers.length = 0;
+    setConfig("services", {
+      stt: { provider: "deepgram" },
+      tts: {
+        provider: "fish-audio",
+        providers: { "fish-audio": { referenceId: "ref" } },
+      },
+    });
+    useMemorySecureKeys({
+      [credentialKey("deepgram", "api_key")]: "test",
+      [credentialKey("fish-audio", "api_key")]: "test",
+    });
+    audioChunks.length = 0;
     clients = [];
-    const port = 21100 + Math.floor(Math.random() * 300);
-    server = new RuntimeHttpServer({ port, hostname: "127.0.0.1" });
-    await server.start();
-    baseUrl = `http://127.0.0.1:${server.actualPort}`;
-    wsBaseUrl = `ws://127.0.0.1:${server.actualPort}`;
+    server = await startTestRuntime();
+    baseUrl = `http://127.0.0.1:${server.port}`;
+    wsBaseUrl = `ws://127.0.0.1:${server.port}`;
   });
 
   afterEach(async () => {
@@ -229,7 +160,6 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
       closeClient(client);
     }
     await server.stop();
-    restoreAuthEnv();
   });
 
   function openLiveVoiceClient(): WebSocket {
@@ -276,13 +206,11 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
     expect(typeof ready.sessionId).toBe("string");
     // The config default is "multi", so the session carries a language into
     // the resolver rather than leaving it to be inferred downstream.
-    expect(resolveStreamingTranscriberMock).toHaveBeenCalledWith({
-      sampleRate: 24_000,
-      providerId: "deepgram",
-      language: "multi",
-    });
-    expect(resolvedTranscribers).toHaveLength(1);
-    expect(resolvedTranscribers[0]?.started).toBe(true);
+    await waitFor(() => deepgram.sockets.length === 1, { timeoutMs: 3000 });
+    const params = deepgram.sockets[0].url.searchParams;
+    expect(params.get("sample_rate")).toBe("24000");
+    expect(params.get("language")).toBe("multi");
+    expect(params.get("encoding")).toBe("linear16");
 
     ws.send(new Uint8Array([1, 2, 3]));
     const partial = await waitForJsonFrame(ws);
@@ -291,8 +219,7 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
       seq: 2,
       text: "partial-1",
     });
-    expect(resolvedTranscribers[0]?.audioChunks).toEqual([[1, 2, 3]]);
-    expect(resolvedTranscribers[0]?.mimeTypes).toEqual(["audio/pcm"]);
+    expect(audioChunks).toEqual([[1, 2, 3]]);
   });
 
   test("sends an error for malformed frames and can still start", async () => {
@@ -349,14 +276,7 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
   });
 
   test("releases the session lock after startup STT failure without WebSocket close", async () => {
-    let attempts = 0;
-    resolveStreamingTranscriberImpl = async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        throw new Error("Deepgram credentials missing");
-      }
-      return createResolvedTranscriber();
-    };
+    deepgram.failNext(new Error("Deepgram connection refused"));
     const ws = openLiveVoiceClient();
     await waitForOpen(ws);
 
@@ -372,7 +292,7 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
     expect(error).toMatchObject({
       type: "error",
       code: "invalid_field",
-      message: expect.stringContaining("Deepgram credentials missing"),
+      message: expect.stringContaining("Deepgram connection refused"),
     });
 
     ws.send(startFrame("conversation-retry"));
@@ -383,8 +303,7 @@ describe("RuntimeHttpServer live voice WebSocket shell", () => {
       conversationId: "conversation-retry",
     });
     expect(typeof ready.sessionId).toBe("string");
-    expect(resolveStreamingTranscriberMock).toHaveBeenCalledTimes(2);
-    expect(resolvedTranscribers).toHaveLength(1);
-    expect(resolvedTranscribers[0]?.started).toBe(true);
+
+    await waitFor(() => deepgram.sockets.length === 1, { timeoutMs: 3000 });
   });
 });

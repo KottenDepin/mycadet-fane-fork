@@ -1,72 +1,78 @@
+import { seedHistory } from "../../../__tests__/helpers/conversation-history.js";
+import { waitFor } from "../../../__tests__/helpers/wait-for.js";
+import { findLatestDecisionByEventId } from "../../../notifications/decisions-store.js";
+async function decisionLog() {
+  const id = recordedSignals("ingress.access_request")[0]!.id;
+  await waitFor(() => !!findLatestDecisionByEventId(id), { timeoutMs: 2000 });
+  return findLatestDecisionByEventId(id)?.validationResults;
+}
+import { useGuardianDeliveryRequests } from "../../../__tests__/helpers/guardian-delivery-requests.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../../../__tests__/helpers/notifications.js";
+import { useMemorySecureKeys } from "../../../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../../../__tests__/helpers/workspace-database.js";
+import { setConversationKey } from "../../../persistence/conversation-key-store.js";
+import { buildScopedConversationKey } from "../../../persistence/delivery-crud.js";
+
+const inboundKey = buildScopedConversationKey("telegram", "chat-1");
 /**
  * Unit tests for `enforceIngressAcl` consuming the gateway trust verdict.
  *
  * Drives the stage directly with a `sourceMetadata.trustVerdict` and mocks the
- * leaf I/O (contact store, gateway delivery, guardian notification) so the
+ * leaf I/O (gateway delivery, guardian notification) so the
  * ACL decision logic is exercised in isolation.
  *
  * Covers: verdict-sourced member resolution, fail-closed deny on an ABSENT
  * verdict, hard-denies for blocked/revoked/policy, and the stranger deny lane
  * firing for a present stranger verdict.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type { TrustVerdict } from "@mycadet/gateway-client";
 
+import { useGuardianRequests } from "../../../__tests__/guardian-gateway-sim.js";
+import { useChannelDeliveries } from "../../../__tests__/helpers/channel-deliveries.js";
 import { createGatewayVerificationSessionsStub } from "../../../__tests__/helpers/gateway-verification-sessions-stub.js";
 import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
-import { getObjectProperty } from "../../../util/object.js";
-
-// Track contact-store reads to prove findContactChannel is NOT used on the
-// verdict path.
-const findContactChannelCalls: unknown[] = [];
-mock.module("../../../contacts/contact-store.js", () => ({
-  findContactChannel: (params: unknown) => {
-    findContactChannelCalls.push(params);
-    return null;
-  },
-}));
-
 // Deny copy reads the guardian name from the stamped verdict; this tracker
 // proves no per-deny guardian-delivery IPC fires.
-const guardianDeliveryCalls: unknown[] = [];
-mock.module("../../../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => {
-    guardianDeliveryCalls.push({});
-    return [];
+import { useGatewayRequests } from "../../../__tests__/requests-mock.js";
+import { getGuardianDelivery } from "../../../contacts/guardian-delivery-reader.js";
+import { getSqlite } from "../../../persistence/db-connection.js";
+import { getObjectProperty } from "../../../util/object.js";
+import { DAEMON_INTERNAL_ASSISTANT_ID } from "../../assistant-scope.js";
+useWorkspaceDatabase();
+useMemorySecureKeys();
+const guardian = useGuardianRequests();
+useGuardianDeliveryRequests(() => [
+  {
+    channelType: "cadet",
+    address: "owner",
+    contactId: "owner",
+    principalId: "owner",
+    status: "active",
   },
-}));
-
-mock.module("../../../prompts/user-reference.js", () => ({
-  resolveGuardianName: (displayName?: string | null) =>
-    displayName && displayName.trim().length > 0
-      ? displayName.trim()
-      : "my human",
-}));
+]);
+beforeEach(async () => {
+  clearSignals();
+  getSqlite().run("DELETE FROM conversation_keys");
+  await getGuardianDelivery();
+});
+const gateway = useGatewayRequests();
 
 const deliverReplyCalls: Array<{ url: string; payload: unknown }> = [];
-mock.module("../../gateway-client.js", () => ({
-  deliverChannelReply: async (url: string, payload: unknown) => {
-    deliverReplyCalls.push({ url, payload });
-  },
-}));
+useChannelDeliveries(async (url: string, payload: unknown) => {
+  deliverReplyCalls.push({ url, payload });
+});
 
-const accessRequestCalls: unknown[] = [];
-let approvalHandshakeForTest = false;
-mock.module("../../access-request-helper.js", () => ({
-  notifyGuardianOfAccessRequest: (params: unknown) => {
-    accessRequestCalls.push(params);
-    return { notified: true };
-  },
-  isApprovalHandshakeInProgress: () => approvalHandshakeForTest,
-}));
+function accessRequests() {
+  return recordedSignals("ingress.access_request").map((e) => e.contextPayload);
+}
 
 // The deny lanes resolve the originating conversation read-only through this
 // entrypoint; default to "no bound conversation" and let tests opt into one.
-let inboundConversationIdForTest: string | null = null;
-mock.module("../../../persistence/delivery-crud.js", () => ({
-  findInboundConversationId: () => inboundConversationIdForTest,
-}));
 
 // Gateway-backed verification-session client: track challenge minting so the
 // callback exemption (LUM-2673) can assert no session is created for button
@@ -83,10 +89,6 @@ const gatewaySessions = createGatewayVerificationSessionsStub({
     ttlSeconds: 600,
   }),
 });
-mock.module(
-  "../../../channels/gateway-verification-sessions.js",
-  () => gatewaySessions.module,
-);
 
 import type { UncheckedTrustVerdict } from "../../trust-verdict-consumer.js";
 import type { AclEnforcementParams } from "./acl-enforcement.js";
@@ -105,7 +107,7 @@ function makeParams(
     sourceMetadata: undefined,
     actorDisplayName: "Sender One",
     actorUsername: "sender_one",
-    replyCallbackUrl: "http://localhost/deliver",
+    replyCallbackUrl: "http://localhost/deliver/telegram",
     assistantId: "assistant-1",
     isCallbackInteraction: false,
     ...overrides,
@@ -135,12 +137,7 @@ function withVerdict(
 
 beforeEach(() => {
   gatewaySessions.reset();
-  findContactChannelCalls.length = 0;
   deliverReplyCalls.length = 0;
-  accessRequestCalls.length = 0;
-  approvalHandshakeForTest = false;
-  guardianDeliveryCalls.length = 0;
-  inboundConversationIdForTest = null;
 });
 
 describe("enforceIngressAcl — verdict-sourced member resolution", () => {
@@ -153,8 +150,6 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
     expect(result.resolvedMember).not.toBeNull();
     expect(result.resolvedMember!.status).toBe("active");
     expect(result.resolvedMember!.policy).toBe("allow");
-    // Member came from the verdict, never the local contact store.
-    expect(findContactChannelCalls.length).toBe(0);
   });
 
   test("guardian verdict is admitted purely from the verdict (empty contact store)", async () => {
@@ -169,7 +164,6 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
     expect(result.earlyResponse).toBeUndefined();
     expect(result.resolvedMember).not.toBeNull();
     expect(result.resolvedMember!.status).toBe("active");
-    expect(findContactChannelCalls.length).toBe(0);
   });
 
   test("member-less guardian verdict fails safe: denied with no stranger-lane side effects", async () => {
@@ -195,7 +189,7 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
       reason: "not_a_member",
     });
     expect(result.resolvedMember).toBeNull();
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(0);
     expect(gatewaySessions.calls.create.length).toBe(0);
   });
@@ -217,7 +211,7 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
 
     expect(result.earlyResponse).toBeUndefined();
     expect(result.resolvedMember).not.toBeNull();
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(0);
   });
 
@@ -242,7 +236,7 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
       denied: true,
       reason: "policy_deny",
     });
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(0);
   });
 
@@ -267,7 +261,7 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
       denied: true,
       reason: "not_a_member",
     });
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(0);
   });
 
@@ -290,7 +284,7 @@ describe("enforceIngressAcl — verdict-sourced member resolution", () => {
     });
     // Fail-safe, never fail-stranger: no access-request card, no
     // verification challenge, no canned reply.
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(0);
   });
 });
@@ -306,7 +300,7 @@ describe("enforceIngressAcl — hard denies from the verdict status/policy", () 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("member_blocked");
     // Blocked members do not trigger a guardian notification.
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("revoked verdict → member_revoked deny (even under strangers)", async () => {
@@ -354,12 +348,13 @@ describe("enforceIngressAcl — present stranger verdict enters the stranger lan
     expect(result.resolvedMember).toBeNull();
     // Stranger-lane side effects fire (unlike a fail-closed deny): the
     // guardian is notified and a canned reply is delivered.
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
     expect(deliverReplyCalls.length).toBe(1);
   });
 
   test("access request pins to the bound inbound conversation when one exists", async () => {
-    inboundConversationIdForTest = "conv-origin-1";
+    seedHistory("conv-origin-1", []);
+    setConversationKey(inboundKey, "conv-origin-1");
     const strangerVerdict: TrustVerdict = {
       trustClass: "unknown",
       canonicalSenderId: "stranger-1",
@@ -373,10 +368,8 @@ describe("enforceIngressAcl — present stranger verdict enters the stranger lan
       }),
     );
 
-    expect(accessRequestCalls.length).toBe(1);
-    expect(accessRequestCalls[0]).toMatchObject({
-      destinationConversationId: "conv-origin-1",
-    });
+    expect(accessRequests().length).toBe(1);
+    expect(await decisionLog()).toContain("reuse:conv-origin-1");
   });
 
   test("access request carries no destination pin when no conversation is bound", async () => {
@@ -393,10 +386,8 @@ describe("enforceIngressAcl — present stranger verdict enters the stranger lan
       }),
     );
 
-    expect(accessRequestCalls.length).toBe(1);
-    expect(
-      getObjectProperty(accessRequestCalls[0], "destinationConversationId"),
-    ).toBeUndefined();
+    expect(accessRequests().length).toBe(1);
+    expect(await decisionLog()).not.toContain("reuse:");
   });
 });
 
@@ -415,8 +406,7 @@ describe("enforceIngressAcl — fail-closed on absent verdict", () => {
     expect(result.resolvedMember).toBeNull();
     // Fail-closed deny short-circuits BEFORE any intercept or onboarding.
     expect(deliverReplyCalls.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
-    expect(findContactChannelCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("no sourceMetadata at all → not_a_member deny", async () => {
@@ -447,8 +437,7 @@ describe("enforceIngressAcl — fail-closed on resolutionFailed verdict", () => 
     expect(result.resolvedMember).toBeNull();
     // Distinct from a stranger: no onboarding or guardian notification fires.
     expect(deliverReplyCalls.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
-    expect(findContactChannelCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("real unknown stranger (no resolutionFailed) still enters the stranger lane", async () => {
@@ -464,7 +453,7 @@ describe("enforceIngressAcl — fail-closed on resolutionFailed verdict", () => 
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     expect(result.resolvedMember).toBeNull();
     // Stranger-lane side effects fire, unlike the resolutionFailed deny.
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
     expect(deliverReplyCalls.length).toBe(1);
   });
 });
@@ -491,7 +480,7 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
     expect(getObjectProperty(denyReply!.payload, "text")).toContain(
       "Alice Guardian",
     );
-    expect(guardianDeliveryCalls.length).toBe(0);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(1);
   });
 
   test("absent guardianDisplayName degrades to the default reference", async () => {
@@ -512,7 +501,7 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
     );
     expect(denyReply).toBeDefined();
     expect(getObjectProperty(denyReply!.payload, "text")).toContain("my human");
-    expect(guardianDeliveryCalls.length).toBe(0);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(1);
   });
 
   test("Slack verification DM uses the verdict's guardianDisplayName", async () => {
@@ -537,7 +526,7 @@ describe("enforceIngressAcl — deny copy names the guardian from the verdict", 
     );
     expect(dm).toBeDefined();
     expect(getObjectProperty(dm!.payload, "text")).toContain("Alice Guardian");
-    expect(guardianDeliveryCalls.length).toBe(0);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(1);
   });
 });
 
@@ -556,7 +545,7 @@ describe("enforceIngressAcl — fail-closed on malformed member verdict", () => 
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     expect(result.resolvedMember).toBeNull();
     expect(deliverReplyCalls.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("member identity + missing status → not_a_member deny even under strangers", async () => {
@@ -654,7 +643,7 @@ describe("enforceIngressAcl — keep-out suppresses re-engagement; a park re-fir
     expect(result.earlyResponse!.denied).toBe(true);
     expect(result.earlyResponse!.reason).toBe("member_revoked");
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("slack: a parked unverified member re-fires the self-verify challenge and notifies", async () => {
@@ -678,7 +667,7 @@ describe("enforceIngressAcl — keep-out suppresses re-engagement; a park re-fir
     expect(result.earlyResponse!.denied).toBe(true);
     expect(result.earlyResponse!.reason).toBe("verification_challenge_sent");
     expect(gatewaySessions.calls.create.length).toBe(1);
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
   });
 });
 
@@ -699,7 +688,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("not_a_member");
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(gatewaySessions.calls.create.length).toBe(0);
     // The deny reply still goes out so the click isn't a silent no-op.
     expect(deliverReplyCalls.length).toBe(1);
@@ -723,7 +712,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("a Slack unverified-member callback initiates no challenge and no access request", async () => {
@@ -748,11 +737,18 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("member_pending");
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
   });
 
   test("a callback inside the approval handshake window gets next-step copy, not a denial", async () => {
-    approvalHandshakeForTest = true;
+    guardian.seedRequest({
+      kind: "access_request",
+      status: "approved",
+      sourceConversationId:
+        "access-req-" + DAEMON_INTERNAL_ASSISTANT_ID + "-telegram-stranger-1",
+      sourceChannel: "telegram",
+      requesterExternalUserId: "stranger-1",
+    });
 
     const result = await enforceIngressAcl(
       makeParams({
@@ -769,7 +765,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("not_a_member");
-    expect(accessRequestCalls.length).toBe(0);
+    expect(accessRequests().length).toBe(0);
     expect(deliverReplyCalls.length).toBe(1);
     const payload = jsonObjectSchema.parse(deliverReplyCalls[0].payload);
     expect(payload.text).toContain("approved");
@@ -792,7 +788,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
     expect(result.earlyResponse).toBeDefined();
     expect(result.earlyResponse!.reason).toBe("verification_challenge_sent");
     expect(gatewaySessions.calls.create.length).toBe(1);
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
   });
 
   test("a Slack bot never receives the self-verify challenge — guardian is notified directly", async () => {
@@ -814,7 +810,7 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
     expect(result.earlyResponse).toBeDefined();
     // No verification session is minted — a bot cannot return a code.
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
   });
 
   test("an active session for the same sender suppresses a duplicate challenge", async () => {
@@ -884,8 +880,8 @@ describe("enforceIngressAcl — callback interactions never spawn stranger-lane 
       }),
     );
 
-    expect(accessRequestCalls.length).toBe(1);
-    expect(accessRequestCalls[0]).toMatchObject({
+    expect(accessRequests().length).toBe(1);
+    expect(accessRequests()[0]).toMatchObject({
       isBot: true,
       isStranger: true,
       isRestricted: true,
@@ -968,7 +964,7 @@ describe("enforceIngressAcl — gateway-unreachable deny branches degrade to a p
     // (guardian notified, canned reply delivered).
     expect(result.earlyResponse!.reason).toBe("not_a_member");
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
     expect(deliverReplyCalls.length).toBe(1);
   });
 
@@ -993,7 +989,7 @@ describe("enforceIngressAcl — gateway-unreachable deny branches degrade to a p
 
     expect(result.earlyResponse!.reason).toBe("member_pending");
     expect(gatewaySessions.calls.create.length).toBe(0);
-    expect(accessRequestCalls.length).toBe(1);
+    expect(accessRequests().length).toBe(1);
   });
 
   test("email stranger message: session reads throwing skips the challenge", async () => {

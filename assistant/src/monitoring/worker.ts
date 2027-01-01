@@ -15,6 +15,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 
 import { getConfig } from "../config/loader.js";
+import { runProfilerSweep } from "../daemon/profiler-run-store.js";
 import { resetDb } from "../persistence/db-connection.js";
 import { disableStreamSeqStamping } from "../runtime/assistant-stream-state.js";
 import { getMonitoringDataDir, getMonitoringPidPath } from "../util/layout.js";
@@ -45,10 +46,7 @@ import {
   type ResourceSamplerHandle,
   startResourceSampler,
 } from "./resource-sampler.js";
-import {
-  startWorkspaceGitHeartbeat,
-  type WorkspaceGitHeartbeatHandle,
-} from "./workspace-git-heartbeat.js";
+import { startWorkspaceGitHeartbeat } from "./workspace-git-heartbeat.js";
 
 const log = getLogger("monitoring-worker");
 
@@ -79,7 +77,7 @@ async function main(): Promise<void> {
   let sourceWatch: PluginSourceWatchHandle | null = null;
   let autoUpdate: PluginAutoUpdateHandle | null = null;
   let recovery: RecoveryHandle | null = null;
-  let workspaceGitHeartbeat: WorkspaceGitHeartbeatHandle | null = null;
+  let stopWorkspaceGitHeartbeat: (() => Promise<void>) | undefined;
   let logRetentionSweeper: LogRetentionSweeperHandle | null = null;
 
   let shuttingDown = false;
@@ -92,11 +90,11 @@ async function main(): Promise<void> {
     log.info({ signal }, "Resource monitor process shutting down");
     // Wait for in-flight git add/commit so SIGTERM does not leave index.lock.
     try {
-      await workspaceGitHeartbeat?.stop();
+      await stopWorkspaceGitHeartbeat?.();
     } catch (err) {
       log.warn({ err }, "Workspace git heartbeat shutdown failed (non-fatal)");
     }
-    workspaceGitHeartbeat = null;
+    stopWorkspaceGitHeartbeat = undefined;
     recovery?.stop();
     logRetentionSweeper?.stop();
     autoUpdate?.stop();
@@ -147,10 +145,30 @@ async function main(): Promise<void> {
   // Workspace git auto-commit safety net. Turn-boundary commits stay on
   // the daemon; this timer must not run there because large `git add` /
   // `git commit` work stalls the event loop.
-  workspaceGitHeartbeat = startWorkspaceGitHeartbeat();
+  stopWorkspaceGitHeartbeat = startWorkspaceGitHeartbeat();
   // Log retention rides the worker so the sweep never touches the daemon's
   // boot path (field feedback item 8).
   logRetentionSweeper = startLogRetentionSweeper(config.logFile);
+
+  // Profiler retention sweep — prune completed profiler runs to stay
+  // within configured byte-count, run-count, and free-space budgets.
+  // Runs on every startup and is safe to call from explicit cleanup routes.
+  try {
+    const sweepResult = runProfilerSweep();
+    if (sweepResult.prunedCount > 0 || sweepResult.activeRunOverBudget) {
+      log.info(
+        {
+          prunedCount: sweepResult.prunedCount,
+          freedBytes: sweepResult.freedBytes,
+          activeRunOverBudget: sweepResult.activeRunOverBudget,
+          remainingRuns: sweepResult.remainingRuns,
+        },
+        "Profiler retention sweep completed on startup",
+      );
+    }
+  } catch (err) {
+    log.warn({ err }, "Profiler retention sweep failed — continuing startup");
+  }
 
   process.on("SIGUSR1", () => {
     log.info("Received SIGUSR1 — refreshing database connections");

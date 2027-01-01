@@ -1,69 +1,35 @@
 import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+const embedCalls = useEmbeddingRequests({
+  failure: (probe) => (probe ? embedState.dimensionThrows : embedState.throws),
+  vectors: (inputs) => inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
+  dimension: () => (embedState.dimensionAvailable ? 4 : 1),
+});
+import {
   afterEach,
   beforeEach,
   describe,
   expect,
-  mock,
   setSystemTime,
   test,
 } from "bun:test";
 
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
 import { AssistantConfigSchema } from "../../../../config/schema.js";
 
-// Keep the real exports (e.g. getQdrantClient) so this partial mock is harmless
-// when section-dense-store's transitive imports pull them in; only
-// resolveQdrantUrl is stubbed to a fixed URL.
-const realQdrantClient =
-  await import("../../../../persistence/embeddings/qdrant-client.js");
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  ...realQdrantClient,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
-// Stub the shared embedding backend. Records the queries it was asked to embed
-// and returns one deterministic vector so `denseLane` can issue the search.
-// Keep the real exports (e.g. generateSparseEmbedding) so this partial mock is
-// harmless when section-dense-store's transitive imports pull them in; only
-// embedWithBackend is replaced.
-const realEmbeddingBackend =
-  await import("../../../../persistence/embeddings/embedding-backend.js");
 const embedState: {
-  calls: string[][];
   throws: Error | null;
   dimensionAvailable: boolean;
   dimensionThrows: Error | null;
 } = {
-  calls: [],
   throws: null,
   dimensionAvailable: true,
   dimensionThrows: null,
 };
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  ...realEmbeddingBackend,
-  isEmbeddingDimensionAvailable: async () => {
-    // Models the availability probe rejecting — e.g. a transient
-    // credential-store error surfacing through getProviderKeyAsync.
-    if (embedState.dimensionThrows) {
-      throw embedState.dimensionThrows;
-    }
-    return embedState.dimensionAvailable;
-  },
-  embedWithBackend: async (_config: unknown, inputs: string[]) => {
-    embedState.calls.push(inputs);
-    if (embedState.throws) {
-      throw embedState.throws;
-    }
-    return {
-      provider: "local",
-      model: "test-model",
-      vectors: inputs.map(() => [0.1, 0.2, 0.3, 0.4]),
-    };
-  },
-}));
 
-// Mock the @qdrant/js-client-rest client. The mock records the query params and
-// returns whatever section points the test programmed (in descending score
-// order, matching Qdrant's behavior).
+// Record Qdrant HTTP requests and supply per-test responses.
 type MockPoint = {
   payload: Record<string, unknown>;
   score?: number;
@@ -85,8 +51,7 @@ const state: {
   scrollThrows: null,
 };
 
-class MockQdrantClient {
-  constructor(_opts: unknown) {}
+class QdrantResponses {
   async query(name: string, params: { query: unknown; limit: number }) {
     state.queryCalls.push({
       collection: name,
@@ -109,37 +74,14 @@ class MockQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: MockQdrantClient,
-}));
+useQdrantRequests(new QdrantResponses());
 
-// In-memory stand-in for the memory checkpoints the section store's chunker
-// rebuild hold reads and writes. `throws` mirrors a checkpoint ledger the
-// process cannot read. The real module's other exports are kept so transitive
-// importers are unaffected.
-const realCheckpoints = {
-  ...(await import("../../../../persistence/checkpoints.js")),
-};
-const checkpointState: { values: Map<string, string>; throws: Error | null } = {
-  values: new Map<string, string>(),
-  throws: null,
-};
-mock.module("../../../../persistence/checkpoints.js", () => ({
-  ...realCheckpoints,
-  getMemoryCheckpoint: (key: string) => {
-    if (checkpointState.throws) {
-      throw checkpointState.throws;
-    }
-    return checkpointState.values.get(key) ?? null;
-  },
-  setMemoryCheckpoint: (key: string, value: string) => {
-    checkpointState.values.set(key, value);
-  },
-  deleteMemoryCheckpoint: (key: string) => {
-    checkpointState.values.delete(key);
-  },
-}));
-
+import { useCheckpoints } from "../../../../__tests__/helpers/checkpoints.js";
+import {
+  deleteMemoryCheckpoint,
+  getMemoryCheckpoint,
+} from "../../../../persistence/checkpoints.js";
+const ledger = useCheckpoints();
 const { denseLane, denseLaneScored, OVERSAMPLE } = await import("./dense.js");
 const {
   SECTION_COLLECTION,
@@ -153,7 +95,7 @@ const {
 } = await import("./section-dense-store.js");
 
 const CONFIG = AssistantConfigSchema.parse({
-  memory: { qdrant: { vectorSize: 4, onDisk: true } },
+  memory: { ...embeddingConfig, qdrant: { vectorSize: 4, onDisk: true } },
 });
 
 function point(article: string, ordinal: number, score: number): MockPoint {
@@ -161,7 +103,7 @@ function point(article: string, ordinal: number, score: number): MockPoint {
 }
 
 function resetState(): void {
-  embedState.calls.length = 0;
+  embedCalls.length = 0;
   embedState.throws = null;
   embedState.dimensionAvailable = true;
   embedState.dimensionThrows = null;
@@ -183,7 +125,7 @@ describe("memory v3 dense lane", () => {
     await denseLane(CONFIG, "some query", 5);
 
     // Embedded the query once.
-    expect(embedState.calls).toEqual([["some query"]]);
+    expect(embedCalls).toEqual([["some query"]]);
     // Oversampled the section search so dedupe still yields k articles.
     expect(state.queryCalls).toHaveLength(1);
     expect(state.queryCalls[0]!.collection).toBe(SECTION_COLLECTION);
@@ -257,20 +199,17 @@ describe("memory v3 dense lane", () => {
     const hits = await denseLane(CONFIG, "query", 5);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 
   test("a rejected availability probe degrades to [] without embedding", async () => {
-    // A transient credential-store error can reject the dimension preflight;
-    // the lane must still honor its `[]` contract so the orchestrator's
-    // unguarded Promise.all does not discard the sibling needle/reply lanes.
-    embedState.dimensionThrows = new Error("credential store unreachable");
+    embedState.dimensionThrows = new Error("probe failed");
 
     const hits = await denseLane(CONFIG, "query", 5);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -288,7 +227,7 @@ describe("memory v3 dense lane", () => {
     const hits = await denseLane(CONFIG, "query", 0);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 });
@@ -330,7 +269,7 @@ describe("denseLaneScored", () => {
     const hits = await denseLaneScored(CONFIG, "query", 0);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -340,17 +279,17 @@ describe("denseLaneScored", () => {
     const hits = await denseLaneScored(CONFIG, "query", 5);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 
   test("a rejected availability probe degrades to []", async () => {
-    embedState.dimensionThrows = new Error("credential store unreachable");
+    embedState.dimensionThrows = new Error("probe failed");
 
     const hits = await denseLaneScored(CONFIG, "query", 5);
 
     expect(hits).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -381,8 +320,6 @@ describe("denseLaneScored", () => {
 describe("memory v3 dense lane: chunker rebuild hold", () => {
   beforeEach(() => {
     resetState();
-    checkpointState.values.clear();
-    checkpointState.throws = null;
   });
   afterEach(() => {
     resetState();
@@ -393,17 +330,17 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
 
   test("a stale chunker version holds reads until the rebuild's high-water commits, then reads resume", async () => {
     state.points = [point("page-a", 0, 0.9)];
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     // The reset that forces the rebuild, the marker that outlives a restart,
     // and the version now on record.
-    expect(checkpointState.values.has(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY) !== null).toBe(
       false,
     );
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     // Already held: a later lane init in this process starts nothing new.
@@ -411,49 +348,47 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
 
     // Held: no hits, and no embed or search either.
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
-    expect(embedState.calls).toEqual([]);
+    expect(embedCalls).toEqual([]);
     expect(state.queryCalls).toHaveLength(0);
 
     // The clean full pass commits its high-water: the marker clears and
     // reads resume.
     commitSectionEmbedHighWater(1700000002000);
-    expect(checkpointState.values.get(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
       "1700000002000",
     );
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
     expect(await denseLane(CONFIG, "query", 5)).toEqual(HIT);
     expect(state.queryCalls).toHaveLength(1);
   });
 
   test("a restart between the reset and the rebuild resumes the hold from the marker, and another process's commit releases it on the next read", async () => {
     state.points = [point("page-a", 0, 0.9)];
-    checkpointState.values.set(
-      SECTION_CHUNKER_VERSION_KEY,
-      String(SECTION_CHUNKER_VERSION),
-    );
-    checkpointState.values.set(SECTION_REBUILD_PENDING_KEY, "1");
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, String(SECTION_CHUNKER_VERSION));
+    ledger.seed(SECTION_REBUILD_PENDING_KEY, "1");
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
 
     // The memory worker's pass completed: its commit cleared the marker.
-    checkpointState.values.delete(SECTION_REBUILD_PENDING_KEY);
+    deleteMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY);
     expect(await denseLane(CONFIG, "query", 5)).toEqual(HIT);
   });
 
   test("a matching version changes nothing: no hold, no checkpoint writes, reads proceed", async () => {
     state.points = [point("page-a", 0, 0.9)];
-    checkpointState.values.set(
-      SECTION_CHUNKER_VERSION_KEY,
-      String(SECTION_CHUNKER_VERSION),
-    );
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, String(SECTION_CHUNKER_VERSION));
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(false);
-    expect(checkpointState.values.get(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
       "1700000000000",
     );
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
     expect(await denseLane(CONFIG, "query", 5)).toEqual(HIT);
   });
 
@@ -461,10 +396,12 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
     state.points = [point("page-a", 0, 0.9)];
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(false);
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
     expect(await denseLane(CONFIG, "query", 5)).toEqual(HIT);
   });
 
@@ -476,8 +413,8 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
     // install whose passes never committed cleanly. Its points were built by
     // another chunker, so it is stale, not fresh.
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
@@ -489,19 +426,19 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
   test("a checkpoint ledger that cannot be read holds dense reads until a retried check completes", async () => {
     setSystemTime(new Date("2026-01-01T00:00:00Z"));
     state.points = [point("page-a", 0, 0.9)];
-    checkpointState.throws = new Error("no such table: memory_checkpoints");
+    ledger.disconnect();
 
     // An unreadable ledger cannot prove the stored ordinals are safe, so the
     // hold stays on. The read path retries the check once its cooldown has
     // elapsed, and a ledger that recovers with nothing pending releases it.
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
-    checkpointState.throws = null;
+    ledger.reconnect();
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
 
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await denseLane(CONFIG, "query", 5)).toEqual(HIT);
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
   });
@@ -520,7 +457,7 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
       await holdSectionDenseReadsUntilRebuilt(() => kicks.push(kicks.length)),
     ).toBe(true);
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
-    expect(checkpointState.values.size).toBe(0);
+    expect(ledger.writes()).toEqual([]);
     expect(kicks).toEqual([]);
 
     // Qdrant is back. The next read past the cooldown completes the
@@ -529,8 +466,8 @@ describe("memory v3 dense lane: chunker rebuild hold", () => {
     state.scrollThrows = null;
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await denseLane(CONFIG, "query", 5)).toEqual([]);
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     expect(kicks).toEqual([0]);

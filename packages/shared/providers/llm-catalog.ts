@@ -242,6 +242,7 @@ const VENDOR_BY_MODEL_ID: Record<string, string> = {
   "qwen/qwen3.5-flash-02-23": "alibaba",
   "qwen/qwen3.5-plus-02-15": "alibaba",
   "qwen3:4b": "alibaba",
+  "qwen3.5:4b": "alibaba",
   "thinkingmachines/inkling": "thinking-machines",
   "x-ai/grok-4.20": "xai",
   "x-ai/grok-4.3": "xai",
@@ -282,6 +283,8 @@ export interface ProviderCatalogEntry {
   displayName: string;
   models: CatalogModel[];
   defaultModel: string;
+  /** The user's selected model serves every profile on a single-model endpoint. */
+  useConfiguredModel?: boolean;
   apiKeyUrl?: string;
   apiKeyPlaceholder?: string;
   subtitle?: string;
@@ -1145,6 +1148,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   },
   {
     id: "ollama",
+    useConfiguredModel: true,
     displayName: "Ollama",
     models: [
       {
@@ -1158,6 +1162,17 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
         supportsThinking: true,
         supportsCaching: false,
         supportsVision: false,
+        supportsToolUse: true,
+      },
+      {
+        id: "qwen3.5:4b",
+        displayName: "Qwen3.5 4B",
+        contextWindowTokens: 262144,
+        defaultContextWindowTokens: 32768,
+        maxOutputTokens: 4096,
+        supportsThinking: true,
+        supportsCaching: false,
+        supportsVision: true,
         supportsToolUse: true,
       },
       {
@@ -2807,6 +2822,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   },
   {
     id: "openai-compatible",
+    useConfiguredModel: true,
     displayName: "OpenAI-compatible",
     subtitle:
       "Bring your own OpenAI-compatible endpoint (vLLM, LMStudio, Groq, Together, etc.).",
@@ -3137,6 +3153,20 @@ export function catalogModelSupportsText(
   )?.models.find((m) => m.id === modelId);
   return model?.supportsText !== false;
 }
+
+// ChatGPT routes subscriptions to OpenAI without its own catalog entry.
+function providerIds(entries: ProviderCatalogEntry[]): readonly string[] {
+  return [...entries.map(({ id }) => id), "chatgpt"];
+}
+
+export const KNOWN_LLM_PROVIDERS = providerIds(PROVIDER_CATALOG);
+
+/** Default profiles require a provider whose default model can respond in text. */
+export const DEFAULT_PROVIDER_IDS = providerIds(
+  PROVIDER_CATALOG.filter(({ id, defaultModel }) =>
+    catalogModelSupportsText(id, defaultModel),
+  ),
+);
 
 /** Check if a model ID is in the catalog for a given provider. */
 export function isModelInCatalog(provider: string, modelId: string): boolean {

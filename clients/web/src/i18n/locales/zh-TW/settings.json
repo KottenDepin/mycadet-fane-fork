@@ -1,9 +1,4 @@
 {
-  "advisorProfileRow": {
-    "chooseProfilePlaceholder": "選擇設定檔…",
-    "description": "當您的助理想要檢查方案或審查自己的工作時，它會諮詢此設定檔以獲得第二意見。",
-    "title": "顧問"
-  },
   "aiProviderPicker": {
     "defaultEntryMeta": "預設"
   },
@@ -457,7 +452,6 @@
     "emptySearch": "沒有符合您搜尋的動作。"
   },
   "overridesDetailPanel": {
-    "advisorSection": "建議",
     "bulkChange": "批次變更",
     "bulkChangeNoCandidatesTitle": "目前沒有動作使用設定檔",
     "bulkChangeUnsavedTitle": "請先儲存或重設您的變更",
@@ -845,8 +839,7 @@
       "batch": "檔案轉錄",
       "dictation": "聽寫",
       "liveVoice": "即時語音",
-      "telephony": "電話通話",
-      "watch": "監聽"
+      "telephony": "電話通話"
     },
     "title": "按功能"
   },
@@ -1314,6 +1307,10 @@
     "setupGuide": "設定指南",
     "waiting": "請在瀏覽器中完成 {name} 的登入。",
     "waitingCancel": "請在瀏覽器中完成 {name} 的登入。點擊取消。"
+  },
+  "desktopNotificationSettingsCard": {
+    "title": "系統通知",
+    "deniedDescription": "通知已被封鎖。請在系統設定中允許 Cadet 傳送通知。"
   },
   "browserNotificationSettingsCard": {
     "title": "瀏覽器通知",

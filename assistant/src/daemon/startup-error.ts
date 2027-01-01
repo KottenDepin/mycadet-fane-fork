@@ -1,9 +1,9 @@
 import { getErrorCode } from "../util/error-details.js";
 import { getObjectProperty } from "../util/object.js";
 /**
- * Structured startup error reporting for daemon processes.
+ * Structured startup error reporting for Assistant processes.
  *
- * When the daemon fails to start, the last line of stderr contains a
+ * When the Assistant fails to start, the last line of stderr contains a
  * machine-readable JSON object prefixed with `DAEMON_ERROR:` so that
  * consumers (e.g. the macOS app) can parse it reliably.
  */
@@ -116,7 +116,7 @@ function categorizeDaemonError(err: unknown): DaemonStartupError {
     };
   }
 
-  // Environment validation errors thrown by validateEnv() or its int() helper
+  // Environment validation errors thrown by loadEnv() or its int() helper
   if (
     message.startsWith("Invalid GATEWAY_PORT") ||
     message.startsWith("Invalid RUNTIME_HTTP_PORT") ||

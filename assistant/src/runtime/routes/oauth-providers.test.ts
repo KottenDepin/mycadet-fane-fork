@@ -1,109 +1,34 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
-
-const mockListProviders = mock(() => [
-  {
-    provider: "google",
-    displayLabel: "Google",
-    description: "Google OAuth provider",
-    dashboardUrl: "https://console.cloud.google.com/apis/credentials",
-    clientIdPlaceholder: null,
-    logoUrl: "https://cdn.simpleicons.org/google",
-    requiresClientSecret: 1,
-    cloudServiceConfigKey: "google-oauth",
-    authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-    tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-    refreshUrl: null,
-    tokenEndpointAuthMethod: "client_secret_post",
-    tokenExchangeBodyFormat: "form",
-    userinfoUrl: null,
-    baseUrl: null,
-    defaultScopes: "[]",
-    availableScopes: null,
-    scopeSeparator: null,
-    authorizeParams: null,
-
-    pingUrl: null,
-    pingMethod: null,
-    pingHeaders: null,
-    pingBody: null,
-    revokeUrl: null,
-    revokeBodyTemplate: null,
-    loopbackPort: null,
-    injectionTemplates: null,
-    appType: null,
-    setupNotes: null,
-    identityUrl: null,
-    identityMethod: null,
-    identityHeaders: null,
-    identityBody: null,
-    identityFormat: null,
-    identityOkField: null,
-    responseOkField: null,
-    identityResponsePaths: null,
-    createdAt: 1735689500000,
-    updatedAt: 1735689550000,
-  },
-  {
-    provider: "github",
-    displayLabel: "GitHub",
-    description: "GitHub OAuth provider",
-    dashboardUrl: "https://github.com/settings/developers",
-    clientIdPlaceholder: null,
-    logoUrl: null,
-    requiresClientSecret: 1,
-    cloudServiceConfigKey: null,
-    authorizeUrl: "https://github.com/login/oauth/authorize",
-    tokenExchangeUrl: "https://github.com/login/oauth/access_token",
-    refreshUrl: null,
-    tokenEndpointAuthMethod: "client_secret_post",
-    tokenExchangeBodyFormat: "form",
-    userinfoUrl: null,
-    baseUrl: null,
-    defaultScopes: "[]",
-    availableScopes: null,
-    scopeSeparator: null,
-    authorizeParams: null,
-
-    pingUrl: null,
-    pingMethod: null,
-    pingHeaders: null,
-    pingBody: null,
-    revokeUrl: null,
-    revokeBodyTemplate: null,
-    loopbackPort: null,
-    injectionTemplates: null,
-    appType: null,
-    setupNotes: null,
-    identityUrl: null,
-    identityMethod: null,
-    identityHeaders: null,
-    identityBody: null,
-    identityFormat: null,
-    identityOkField: null,
-    responseOkField: null,
-    identityResponsePaths: null,
-    createdAt: 1735689600000,
-    updatedAt: 1735689650000,
-  },
-]);
-
-const mockGetProvider = mock((provider: string) => {
-  const all = mockListProviders();
-  return all.find((p) => p.provider === provider) ?? undefined;
-});
-
-mock.module("../../oauth/oauth-store.js", () => ({
-  listProviders: mockListProviders,
-  getProvider: mockGetProvider,
-}));
-
+import { getDb } from "../../persistence/db-connection.js";
+import { initializeDb } from "../../persistence/db-init.js";
+import { oauthProviders } from "../../persistence/schema/oauth.js";
 import { NotFoundError } from "./errors.js";
 import { ROUTES } from "./oauth-providers.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
+
+await initializeDb();
+
+getDb()
+  .insert(oauthProviders)
+  .values([
+    {
+      provider: "custom",
+      displayLabel: "GitHub",
+      description: "GitHub OAuth provider",
+      dashboardUrl: "https://github.com/settings/developers",
+      requiresClientSecret: 1,
+      authorizeUrl: "https://github.com/login/oauth/authorize",
+      tokenExchangeUrl: "https://github.com/login/oauth/access_token",
+
+      createdAt: 1735689600000,
+      updatedAt: 1735689650000,
+    },
+  ])
+  .run();
 
 function getRoute(method: string, endpoint: string): RouteDefinition {
   const route = ROUTES.find(
@@ -157,9 +82,9 @@ describe("GET /v1/oauth/providers", () => {
       })
       .parse(body);
 
-    expect(providers).toHaveLength(2);
-    expect(providers[0]!.provider_key).toBe("google");
-    expect(providers[1]!.provider_key).toBe("github");
+    expect(providers.map((p) => p.provider_key)).toEqual(
+      expect.arrayContaining(["google", "github", "custom"]),
+    );
   });
 
   test("response shape matches serializeProviderSummary output (snake_case keys)", async () => {
@@ -207,8 +132,12 @@ describe("GET /v1/oauth/providers", () => {
       })
       .parse(body);
 
-    expect(providers[0]!.logo_url).toBe("https://cdn.simpleicons.org/google");
-    expect(providers[1]!.logo_url).toBeNull();
+    expect(providers.find((p) => p.provider_key === "google")?.logo_url).toBe(
+      "https://cdn.simpleicons.org/google",
+    );
+    expect(
+      providers.find((p) => p.provider_key === "custom")?.logo_url,
+    ).toBeNull();
   });
 });
 
@@ -254,4 +183,13 @@ describe("GET /v1/oauth/providers/:providerKey", () => {
       .parse(body);
     expect(error.code).toBe("NOT_FOUND");
   });
+});
+
+test("force deletion cannot cascade through a built-in provider", async () => {
+  await expect(
+    callRoute(getRoute("DELETE", "oauth/providers/:providerKey"), {
+      pathParams: { providerKey: "google" },
+      body: { force: true },
+    }),
+  ).rejects.toThrow(/Cannot delete built-in/);
 });

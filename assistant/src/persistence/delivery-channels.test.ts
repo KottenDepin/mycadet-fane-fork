@@ -10,71 +10,40 @@ import {
 
 import { z } from "zod";
 
+import {
+  approvalPrompt,
+  prepareChannelTurn,
+} from "../__tests__/helpers/channel-turn.js";
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import { setSecureKeyAsync } from "../security/secure-keys.js";
 import { getObjectProperty } from "../util/object.js";
 
-const _conversationMocks = new Map<string, unknown>();
-mock.module("../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => _conversationMocks.get(id),
-}));
+const registry = useConversationRegistry();
 
-// Mock render to return the raw content as text
-mock.module("../daemon/handlers/shared.js", () => ({
-  renderHistoryContent: (content: unknown) => ({
-    text: typeof content === "string" ? content : JSON.stringify(content),
-    toolCalls: [],
-    toolCallsBeforeText: false,
-    textSegments: [],
-    contentOrder: [],
-    surfaces: [],
-    thinkingSegments: [],
-  }),
-}));
-
-// The handler imports processMessage directly — provide a controllable mock so
-// background dispatch doesn't attempt a real agent loop (no LLM provider in tests).
-// Tests that need a custom processMessage can override via setTestProcessMessage().
-let _testProcessMessage: ((...args: unknown[]) => unknown) | undefined;
-
-function setTestProcessMessage(fn: (...args: any[]) => any): void {
-  _testProcessMessage = fn;
+import { useAnthropicRequests } from "../__tests__/helpers/anthropic-requests.js";
+const serve = useAnthropicRequests("approvalConversation");
+function approvalReply(decision: () => Record<string, unknown>) {
+  const requests: string[] = [];
+  serve(({ body }) => {
+    requests.push(JSON.stringify(body));
+    return [
+      {
+        type: "tool_use",
+        id: "decision",
+        name: "approval_decision",
+        input: decision(),
+      },
+    ];
+  });
+  return requests;
 }
-
-mock.module("../daemon/process-message.js", () => ({
-  // Only processMessage is imported by inbound-message-handler; stub the rest.
-  resolveTurnChannel: () => "telegram",
-  resolveTurnInterface: () => "telegram",
-  prepareConversationForMessage: async () => ({}),
-  processMessage: (...args: unknown[]) => {
-    if (_testProcessMessage) {
-      return _testProcessMessage(...args);
-    }
-    return Promise.resolve({ messageId: "mock-msg-1" });
-  },
-  processMessageInBackground: async () => ({ messageId: "mock-bg" }),
-}));
-
-// Approval generators require a configured LLM provider. Expose module-level
-// overrides so individual tests can inject custom generators (e.g. conversation
-// engine mocks) while defaulting to undefined for the plain-text matching path.
-let _testApprovalCopyGenerator: unknown = undefined;
-let _testApprovalConversationGenerator: unknown = undefined;
-
-function setTestApprovalConversationGenerator(gen: unknown): void {
-  _testApprovalConversationGenerator = gen;
-}
-
-mock.module("../daemon/approval-generators.js", () => ({
-  createApprovalCopyGenerator: () => _testApprovalCopyGenerator,
-  createApprovalConversationGenerator: () => _testApprovalConversationGenerator,
-}));
-
 import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
 import { handleChannelInbound } from "../__tests__/helpers/channel-test-adapter.js";
 import { createGuardianBinding } from "../__tests__/helpers/create-guardian-binding.js";
 import { resetGatewayAclStore } from "../__tests__/helpers/gateway-acl-store.js";
 import { bridgeState } from "../__tests__/helpers/gateway-guardian-requests-store-bridge.js";
-import { asConversation } from "../__tests__/helpers/mock-conversation.js";
 import { seedContactChannel } from "../__tests__/helpers/seed-contact-channel.js";
 import * as gatewayClient from "../runtime/gateway-client.js";
 import * as pendingInteractions from "../runtime/pending-interactions.js";
@@ -138,7 +107,7 @@ function resetTables(): void {
 
 /**
  * Register a pending confirmation in the pending-interactions tracker.
- * Returns the mock session so tests can assert on handleConfirmationResponse.
+ * Returns the confirmation handler so tests can check how the request resolved.
  */
 function registerPendingInteraction(
   requestId: string,
@@ -158,11 +127,10 @@ function registerPendingInteraction(
   },
 ): ReturnType<typeof mock> {
   const handleConfirmationResponse = mock(() => {});
-  const _mockSession = asConversation({
+  registry.register(conversationId, {
     handleConfirmationResponse,
     ensureActorScopedHistory: async () => {},
   });
-  _conversationMocks.set(conversationId, _mockSession);
 
   pendingInteractions.register(requestId, {
     conversationId,
@@ -212,8 +180,6 @@ function makeInboundRequest(overrides: Record<string, unknown> = {}): Request {
   });
 }
 
-const noopProcessMessage = mock(async () => ({ messageId: "msg-1" }));
-
 function ensureTestContact(): void {
   seedContactChannel({
     sourceChannel: "telegram",
@@ -234,10 +200,6 @@ function ensureTestContact(): void {
 beforeEach(() => {
   resetTables();
   ensureTestContact();
-  noopProcessMessage.mockClear();
-  _testProcessMessage = undefined;
-  _testApprovalCopyGenerator = undefined;
-  _testApprovalConversationGenerator = undefined;
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -257,7 +219,7 @@ describe("stale callback handling without matching pending approval", () => {
       callbackData: "apr:req-different:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     // Callback payloads without a matching pending approval are treated as
@@ -289,7 +251,7 @@ describe("inbound callback metadata triggers decision handling", () => {
 
     // Establish the conversation to get a conversationId mapping
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -309,7 +271,7 @@ describe("inbound callback metadata triggers decision handling", () => {
       callbackData: "apr:req-cb-1:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -328,7 +290,7 @@ describe("inbound callback metadata triggers decision handling", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -345,7 +307,7 @@ describe("inbound callback metadata triggers decision handling", () => {
       callbackData: "apr:req-cb-2:reject",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -373,13 +335,17 @@ describe("inbound text matching approval phrases triggers decision handling", ()
   });
 
   test('text "approve" triggers approve_once decision', async () => {
+    approvalReply(() => ({
+      disposition: "approve_once",
+      replyText: "Approved",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -392,7 +358,7 @@ describe("inbound text matching approval phrases triggers decision handling", ()
     );
 
     const req = makeInboundRequest({ content: "approve" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -406,10 +372,10 @@ describe("inbound text matching approval phrases triggers decision handling", ()
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 4. Non-decision messages during pending approval (no conversational engine)
+// 4. Non-decision messages during pending approval
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe("non-decision messages during pending approval (no conversational engine)", () => {
+describe("non-decision messages during pending approval", () => {
   beforeEach(() => {
     createGuardianBinding({
       channel: "telegram",
@@ -419,14 +385,18 @@ describe("non-decision messages during pending approval (no conversational engin
     });
   });
 
-  test("sends a status reply when message is not a decision and no conversational engine", async () => {
+  test("sends a status reply when message is not a decision", async () => {
+    approvalReply(() => ({
+      disposition: "keep_pending",
+      replyText: "You have a pending approval request.",
+    }));
     const replySpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -436,7 +406,7 @@ describe("non-decision messages during pending approval (no conversational engin
 
     // Send a message that is NOT a decision
     const req = makeInboundRequest({ content: "what is the weather?" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -465,7 +435,7 @@ describe("non-decision messages during pending approval (no conversational engin
 describe("messages without pending approval proceed normally", () => {
   test("proceeds to normal processing when no pending approval exists", async () => {
     const req = makeInboundRequest({ content: "hello world" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -474,7 +444,7 @@ describe("messages without pending approval proceed normally", () => {
 
   test('text "approve" is processed normally when no pending approval exists', async () => {
     const req = makeInboundRequest({ content: "approve" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -499,7 +469,7 @@ describe("empty content with callbackData bypasses validation", () => {
 
   test("rejects empty content without callbackData", async () => {
     const req = makeInboundRequest({ content: "" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     expect(res.status).toBe(400);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.error).toHaveProperty(
@@ -511,7 +481,7 @@ describe("empty content with callbackData bypasses validation", () => {
   test("allows empty content when callbackData is present", async () => {
     // Establish the conversation first
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -533,7 +503,7 @@ describe("empty content with callbackData bypasses validation", () => {
       callbackData: "apr:req-empty-1:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     expect(res.status).toBe(200);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.accepted).toBe(true);
@@ -548,7 +518,7 @@ describe("empty content with callbackData bypasses validation", () => {
   test("allows undefined content when callbackData is present", async () => {
     // Establish the conversation first
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -583,7 +553,7 @@ describe("empty content with callbackData bypasses validation", () => {
       body: JSON.stringify(reqBody),
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     expect(res.status).toBe(200);
     const resBody = jsonObjectSchema.parse(await res.json());
     expect(resBody.accepted).toBe(true);
@@ -613,7 +583,7 @@ describe("callback requestId validation", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -632,7 +602,7 @@ describe("callback requestId validation", () => {
       callbackData: "apr:stale-request-id:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -650,7 +620,7 @@ describe("callback requestId validation", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -668,7 +638,7 @@ describe("callback requestId validation", () => {
       callbackData: "apr:req-match:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -680,14 +650,18 @@ describe("callback requestId validation", () => {
     deliverSpy.mockRestore();
   });
 
-  test("plain-text decisions bypass requestId validation (no requestId in result)", async () => {
+  test("plain-text decisions apply to the sole pending request without a target ID", async () => {
+    approvalReply(() => ({
+      disposition: "approve_once",
+      replyText: "Approved",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -701,7 +675,7 @@ describe("callback requestId validation", () => {
 
     // Send plain text "yes" — no requestId in the parsed result
     const req = makeInboundRequest({ content: "yes" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -718,7 +692,7 @@ describe("callback requestId validation", () => {
 // 10. No immediate reply after approval decision
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe("no immediate reply after approval decision", () => {
+describe("approval decision acknowledgements", () => {
   beforeEach(() => {
     createGuardianBinding({
       channel: "telegram",
@@ -735,7 +709,7 @@ describe("no immediate reply after approval decision", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -752,7 +726,7 @@ describe("no immediate reply after approval decision", () => {
       callbackData: "apr:req-noreply-1:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.approval).toBe("decision_applied");
@@ -764,14 +738,18 @@ describe("no immediate reply after approval decision", () => {
     deliverSpy.mockRestore();
   });
 
-  test("plain-text decision also does not trigger immediate reply", async () => {
+  test("plain-text approval delivers the engine acknowledgement once", async () => {
+    approvalReply(() => ({
+      disposition: "approve_once",
+      replyText: "Approved",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -783,11 +761,12 @@ describe("no immediate reply after approval decision", () => {
 
     // Send a plain-text approval
     const req = makeInboundRequest({ content: "approve" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.approval).toBe("decision_applied");
-    expect(deliverSpy).not.toHaveBeenCalled();
+    expect(deliverSpy).toHaveBeenCalledTimes(1);
+    expect(deliverSpy.mock.calls[0]?.[1].text).toBe("Approved");
 
     deliverSpy.mockRestore();
   });
@@ -805,7 +784,7 @@ describe("stale callback handling", () => {
       callbackData: "apr:stale-req:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -820,7 +799,7 @@ describe("stale callback handling", () => {
       callbackData: "apr:stale-req:approve_once",
     });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -831,7 +810,7 @@ describe("stale callback handling", () => {
     // Regular text message (no callbackData) should proceed normally
     const req = makeInboundRequest({ content: "hello world" });
 
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -877,6 +856,10 @@ describe("plain-text channel approval decisions", () => {
   }
 
   test('plain-text "yes" triggers approve_once decision', async () => {
+    approvalReply(() => ({
+      disposition: "approve_once",
+      replyText: "Approved",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
@@ -884,7 +867,7 @@ describe("plain-text channel approval decisions", () => {
 
     // Establish the conversation
     const initReq = makePlainTextInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[events.length - 1]?.conversation_id;
@@ -897,7 +880,7 @@ describe("plain-text channel approval decisions", () => {
     );
 
     const req = makePlainTextInboundRequest({ content: "yes" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -910,13 +893,14 @@ describe("plain-text channel approval decisions", () => {
   });
 
   test('plain-text "no" triggers reject decision', async () => {
+    approvalReply(() => ({ disposition: "reject", replyText: "Rejected" }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
     ).mockResolvedValue({ ok: true });
 
     const initReq = makePlainTextInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[events.length - 1]?.conversation_id;
@@ -929,7 +913,7 @@ describe("plain-text channel approval decisions", () => {
     );
 
     const req = makePlainTextInboundRequest({ content: "no" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -942,6 +926,10 @@ describe("plain-text channel approval decisions", () => {
   });
 
   test("non-decision message during pending approval sends status reply", async () => {
+    approvalReply(() => ({
+      disposition: "keep_pending",
+      replyText: "You have a pending approval request.",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
@@ -952,7 +940,7 @@ describe("plain-text channel approval decisions", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makePlainTextInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[events.length - 1]?.conversation_id;
@@ -961,7 +949,7 @@ describe("plain-text channel approval decisions", () => {
     registerPendingInteraction("req-pt-3", conversationId!, "shell");
 
     const req = makePlainTextInboundRequest({ content: "what is happening?" });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1058,7 +1046,7 @@ describe("conversational approval engine — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1072,20 +1060,14 @@ describe("conversational approval engine — standard path", () => {
 
     deliverSpy.mockClear();
 
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    approvalReply(() => ({
       disposition: "keep_pending" as const,
       replyText:
         "There is a pending shell command. Would you like to approve or deny it?",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({ content: "what does this command do?" });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1116,7 +1098,7 @@ describe("conversational approval engine — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1130,19 +1112,13 @@ describe("conversational approval engine — standard path", () => {
 
     deliverSpy.mockClear();
 
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    approvalReply(() => ({
       disposition: "approve_once" as const,
       replyText: "Got it, approving the shell command.",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({ content: "yeah go ahead and run it" });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1163,7 +1139,7 @@ describe("conversational approval engine — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1177,19 +1153,13 @@ describe("conversational approval engine — standard path", () => {
 
     deliverSpy.mockClear();
 
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    approvalReply(() => ({
       disposition: "reject" as const,
       replyText: "No problem, I've cancelled the shell command.",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({ content: "nevermind, don't run that" });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1209,7 +1179,7 @@ describe("conversational approval engine — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1222,30 +1192,24 @@ describe("conversational approval engine — standard path", () => {
     );
 
     // Mock conversational engine — should NOT be called for callback buttons
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    const requests = approvalReply(() => ({
       disposition: "keep_pending" as const,
       replyText: "This should not be called",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({
       content: "",
       callbackData: "apr:req-conv-4:approve_once",
     });
 
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
     expect(body.approval).toBe("decision_applied");
 
     // The callback button should have been used directly, not the engine
-    expect(mockConversationGenerator).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
     expect(sessionMock).toHaveBeenCalledWith("req-conv-4", "allow", {
       decisionContext: undefined,
     });
@@ -1279,7 +1243,7 @@ describe("keep_pending remains conversational — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1291,19 +1255,13 @@ describe("keep_pending remains conversational — standard path", () => {
       "shell",
     );
 
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    approvalReply(() => ({
       disposition: "keep_pending" as const,
       replyText: "Before deciding, can you confirm the intent?",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({ content: "approve" });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1347,7 +1305,7 @@ describe("engine decision race condition — standard path", () => {
     ).mockResolvedValue({ ok: true });
 
     const initReq = makeInboundRequest({ content: "init" });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1359,22 +1317,16 @@ describe("engine decision race condition — standard path", () => {
 
     // Engine returns approve_once, but resolves the pending interaction
     // before handleChannelDecision is called (simulating race condition)
-    const mockConversationGenerator = mock(async (_ctx: unknown) => {
+    approvalReply(() => {
       pendingInteractions.resolvePendingInteraction("req-race-1");
       return {
         disposition: "approve_once" as const,
         replyText: "Approved! Running the command now.",
       };
     });
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     const req = makeInboundRequest({ content: "go ahead" });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1423,6 +1375,10 @@ describe("non-decision status reply for different channels", () => {
   });
 
   test("non-decision message on slack sends status reply", async () => {
+    approvalReply(() => ({
+      disposition: "keep_pending",
+      replyText: "You have a pending approval request.",
+    }));
     const deliverSpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
@@ -1433,7 +1389,7 @@ describe("non-decision status reply for different channels", () => {
       content: "init",
       sourceChannel: "slack",
     });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1446,7 +1402,7 @@ describe("non-decision status reply for different channels", () => {
       content: "what is happening?",
       sourceChannel: "slack",
     });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1467,6 +1423,10 @@ describe("non-decision status reply for different channels", () => {
   });
 
   test("non-decision message on telegram sends status reply", async () => {
+    approvalReply(() => ({
+      disposition: "keep_pending",
+      replyText: "You have a pending approval request.",
+    }));
     const replySpy = spyOn(
       gatewayClient,
       "deliverChannelReply",
@@ -1477,7 +1437,7 @@ describe("non-decision status reply for different channels", () => {
       content: "init",
       sourceChannel: "telegram",
     });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1490,7 +1450,7 @@ describe("non-decision status reply for different channels", () => {
       content: "what is happening?",
       sourceChannel: "telegram",
     });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1516,6 +1476,26 @@ describe("non-decision status reply for different channels", () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe("background channel processing approval prompts", () => {
+  beforeEach(async () => {
+    await setSecureKeyAsync("credential/telegram/bot_token", "test-token");
+    mockHttp().on("api.telegram.org", () =>
+      Response.json({ ok: true, result: { message_id: 123 } }),
+    );
+  });
+  function expectApproval(requestId: string) {
+    expect(approvalPrompt()).toMatchObject({
+      chat_id: "chat-123",
+      reply_markup: {
+        inline_keyboard: expect.arrayContaining([
+          expect.arrayContaining([
+            expect.objectContaining({
+              callback_data: expect.stringContaining("apr:" + requestId + ":"),
+            }),
+          ]),
+        ]),
+      },
+    });
+  }
   test("marks guardian channel turns interactive and delivers approval prompt when confirmation is pending", async () => {
     // Set up a guardian binding so the sender is recognized as a guardian
     createGuardianBinding({
@@ -1525,30 +1505,7 @@ describe("background channel processing approval prompts", () => {
       guardianPrincipalId: "telegram-user-default",
     });
 
-    const deliverPromptSpy = spyOn(
-      gatewayClient,
-      "deliverApprovalPrompt",
-    ).mockResolvedValue({ ok: true });
-    const processCalls: Array<{ options?: Record<string, unknown> }> = [];
-
-    const processMessage = mock(
-      async (
-        conversationId: string,
-        _content: string,
-        options?: Record<string, unknown>,
-      ) => {
-        processCalls.push({ options });
-
-        registerPendingInteraction("req-bg-1", conversationId, "host_bash", {
-          input: { command: "ls -la" },
-          riskLevel: "medium",
-        });
-
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        return { messageId: "msg-bg-1" };
-      },
-    );
-
+    const readTurn = prepareChannelTurn("req-bg-1");
     const req = makeInboundRequest({
       content: "run ls",
       sourceChannel: "telegram",
@@ -1556,26 +1513,14 @@ describe("background channel processing approval prompts", () => {
       externalMessageId: "msg-bg-1",
     });
 
-    setTestProcessMessage(processMessage);
     const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.accepted).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    const turn = await readTurn(body.eventId);
+    expect(turn.isInteractive).toBe(true);
 
-    expect(processCalls.length).toBeGreaterThan(0);
-    expect(processCalls[0].options?.isInteractive).toBe(true);
-
-    expect(deliverPromptSpy).toHaveBeenCalled();
-    const approvalMeta: { requestId?: string } | undefined =
-      deliverPromptSpy.mock.calls[0]?.[3];
-    expect(approvalMeta?.requestId).toBe("req-bg-1");
-    // Telegram's chat is already one-to-one, so the prompt stays where the
-    // turn is. Slack, where it does not, is covered in
-    // guardian-prompt-notice-privacy.test.ts.
-    expect(deliverPromptSpy.mock.calls[0]?.[1]).toBe("chat-123");
-
-    deliverPromptSpy.mockRestore();
+    expectApproval("req-bg-1");
   });
 
   test("guardian prompt delivery still works when binding ID formatting differs from sender ID", async () => {
@@ -1588,35 +1533,7 @@ describe("background channel processing approval prompts", () => {
       guardianPrincipalId: "  telegram-user-default  ",
     });
 
-    const deliverPromptSpy = spyOn(
-      gatewayClient,
-      "deliverApprovalPrompt",
-    ).mockResolvedValue({ ok: true });
-    const processCalls: Array<{ options?: Record<string, unknown> }> = [];
-
-    const processMessage = mock(
-      async (
-        conversationId: string,
-        _content: string,
-        options?: Record<string, unknown>,
-      ) => {
-        processCalls.push({ options });
-
-        registerPendingInteraction(
-          "req-bg-format-1",
-          conversationId,
-          "host_bash",
-          {
-            input: { command: "ls -la" },
-            riskLevel: "medium",
-          },
-        );
-
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        return { messageId: "msg-bg-format-1" };
-      },
-    );
-
+    const readTurn = prepareChannelTurn("req-bg-format-1");
     const req = makeInboundRequest({
       content: "run ls",
       sourceChannel: "telegram",
@@ -1624,18 +1541,13 @@ describe("background channel processing approval prompts", () => {
       externalMessageId: "msg-bg-format-1",
     });
 
-    setTestProcessMessage(processMessage);
     const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.accepted).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 400));
-
-    expect(processCalls.length).toBeGreaterThan(0);
-    expect(processCalls[0].options?.isInteractive).toBe(true);
-    expect(deliverPromptSpy).toHaveBeenCalled();
-
-    deliverPromptSpy.mockRestore();
+    const turn = await readTurn(body.eventId);
+    expect(turn.isInteractive).toBe(true);
+    expectApproval("req-bg-format-1");
   });
 
   test("trusted-contact channel turns with resolvable guardian route are interactive", async () => {
@@ -1649,20 +1561,7 @@ describe("background channel processing approval prompts", () => {
       guardianPrincipalId: "guardian-user-other",
     });
 
-    const processCalls: Array<{ options?: Record<string, unknown> }> = [];
-
-    const processMessage = mock(
-      async (
-        _conversationId: string,
-        _content: string,
-        options?: Record<string, unknown>,
-      ) => {
-        processCalls.push({ options });
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return { messageId: "msg-ng-1" };
-      },
-    );
-
+    const readTurn = prepareChannelTurn();
     const req = makeInboundRequest({
       content: "run something",
       sourceChannel: "telegram",
@@ -1670,52 +1569,19 @@ describe("background channel processing approval prompts", () => {
       externalMessageId: "msg-ng-1",
     });
 
-    setTestProcessMessage(processMessage);
     const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.accepted).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
-    expect(processCalls.length).toBeGreaterThan(0);
+    const turn = await readTurn(body.eventId);
     // Trusted contacts with a resolvable guardian route should be interactive
     // so approval prompts can be routed to the guardian for decision.
-    expect(processCalls[0].options?.isInteractive).toBe(true);
+    expect(turn.isInteractive).toBe(true);
   });
 
   test("unverified channel turns never broadcast approval prompts", async () => {
     // No guardian binding is created, so the sender resolves to unverified_channel.
-    const deliverPromptSpy = spyOn(
-      gatewayClient,
-      "deliverApprovalPrompt",
-    ).mockResolvedValue({ ok: true });
-    const processCalls: Array<{ options?: Record<string, unknown> }> = [];
-
-    const processMessage = mock(
-      async (
-        conversationId: string,
-        _content: string,
-        options?: Record<string, unknown>,
-      ) => {
-        processCalls.push({ options });
-
-        // Simulate a pending confirmation becoming visible while background
-        // processing is running. Unverified actors must still not receive it.
-        registerPendingInteraction(
-          "req-bg-unverified-1",
-          conversationId,
-          "host_bash",
-          {
-            input: { command: "ls -la" },
-            riskLevel: "medium",
-          },
-        );
-
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        return { messageId: "msg-bg-unverified-1" };
-      },
-    );
-
+    const readTurn = prepareChannelTurn("req-bg-unverified-1");
     const req = makeInboundRequest({
       content: "run ls",
       sourceChannel: "telegram",
@@ -1723,18 +1589,13 @@ describe("background channel processing approval prompts", () => {
       externalMessageId: "msg-bg-unverified-1",
     });
 
-    setTestProcessMessage(processMessage);
     const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
     expect(body.accepted).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 400));
-
-    expect(processCalls.length).toBeGreaterThan(0);
-    expect(processCalls[0].options?.isInteractive).toBe(false);
-    expect(deliverPromptSpy).not.toHaveBeenCalled();
-
-    deliverPromptSpy.mockRestore();
+    const turn = await readTurn(body.eventId);
+    expect(turn.isInteractive).toBe(false);
+    expect(approvalPrompt()).toBeUndefined();
   });
 });
 
@@ -1745,7 +1606,6 @@ describe("background channel processing approval prompts", () => {
 describe("NL approval routing via destination-scoped guardian requests", () => {
   beforeEach(() => {
     resetTables();
-    noopProcessMessage.mockClear();
   });
 
   test('guardian plain-text "yes" fails closed for tool_approval with no guardianExternalUserId', async () => {
@@ -1796,7 +1656,7 @@ describe("NL approval routing via destination-scoped guardian requests", () => {
       content: "yes",
       externalMessageId: `msg-nl-approve-${Date.now()}`,
     });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1847,7 +1707,7 @@ describe("NL approval routing via destination-scoped guardian requests", () => {
       content: "approve",
       externalMessageId: `msg-nl-mismatch-${Date.now()}`,
     });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1897,7 +1757,7 @@ describe("trusted-contact self-approval blocked before guardian approval row exi
       conversationExternalId: "tc-selfapproval-chat",
       actorExternalId: "tc-selfapproval-user",
     });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1917,11 +1777,10 @@ describe("trusted-contact self-approval blocked before guardian approval row exi
 
     // The conversational engine would normally classify "yes" as approve_once,
     // but the guard should intercept before the engine runs.
-    const mockConversationGenerator = mock(async (_ctx: unknown) => ({
+    approvalReply(() => ({
       disposition: "approve_once" as const,
       replyText: "Approved!",
     }));
-    setTestApprovalConversationGenerator(mockConversationGenerator);
 
     // Trusted contact sends "yes" to try to self-approve
     const req = makeInboundRequest({
@@ -1929,12 +1788,7 @@ describe("trusted-contact self-approval blocked before guardian approval row exi
       conversationExternalId: "tc-selfapproval-chat",
       actorExternalId: "tc-selfapproval-user",
     });
-    const res = await handleChannelInbound(
-      req,
-      noopProcessMessage,
-      "self",
-      undefined,
-    );
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);
@@ -1962,7 +1816,7 @@ describe("trusted-contact self-approval blocked before guardian approval row exi
       conversationExternalId: "tc-selfapproval-chat",
       actorExternalId: "tc-selfapproval-user",
     });
-    await handleChannelInbound(initReq, noopProcessMessage);
+    await handleChannelInbound(initReq);
 
     const events = getInboundEvents();
     const conversationId = events[0]?.conversation_id;
@@ -1984,7 +1838,7 @@ describe("trusted-contact self-approval blocked before guardian approval row exi
       conversationExternalId: "tc-selfapproval-chat",
       actorExternalId: "tc-selfapproval-user",
     });
-    const res = await handleChannelInbound(req, noopProcessMessage);
+    const res = await handleChannelInbound(req);
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(body.accepted).toBe(true);

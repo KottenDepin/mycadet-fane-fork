@@ -5,7 +5,7 @@
  * `assistant notifications send`: an `assistant.share` signal on the
  * `assistant_tool` channel carrying a `requestedMessage`. The decision engine
  * passes that message through verbatim, so sending costs no classifier call,
- * and the notification lands in the guardian's inbox and home feed.
+ * and the notification lands in the guardian's inbox and notification inbox.
  *
  * The calling plugin is taken from the execution context, so a hook, tool, or
  * route handler can call this but module scope cannot. Dedupe keys are
@@ -14,7 +14,7 @@
  * The notification pipeline is loaded on first use, not imported statically:
  * it reaches the persistence graph, and a static edge from plugin-api into
  * that graph breaks plugin suites that partial-mock a module in it (see
- * `import-graph-partial-mock.test.ts`).
+ * `index.test.ts`).
  */
 
 import type { Urgency } from "../notifications/urgency.js";

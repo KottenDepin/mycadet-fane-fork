@@ -1,6 +1,6 @@
 import type pino from "pino";
 
-import { isToolResultOnlyUserMessage } from "../conversations/message-consolidation.js";
+import { isTurnStart } from "../conversations/message-consolidation.js";
 import {
   getAttentionStateByConversationIds,
   hasUnseenLatestAssistantMessage,
@@ -16,7 +16,6 @@ import {
 import { isReplaceableTitle } from "../persistence/conversation-title-placeholders.js";
 import {
   isEchoSuppressedUserMessage,
-  isStandaloneAssistantMessage,
   resolveConversationKind,
 } from "../persistence/conversation-types.js";
 import { getSubagentRecordById } from "../persistence/subagent-store.js";
@@ -31,13 +30,14 @@ import {
   resolveCompletionVisibleInSourceNow,
 } from "./resolve-visible-in-source.js";
 import {
+  childDeliveredResult,
   collectRunRows,
   deliveredThroughMessagingTool,
-  resolveLatestRunRow,
+  isRunOutput,
   resolveRunResult,
+  RESULT_EVENT_NAMES,
 } from "./result-output.js";
 
-const RESULT_EVENT_NAMES = ["assistant.share", "activity.complete"] as const;
 const COMPLETION_HISTORY_LIMIT = 200;
 
 interface CompletedWork {
@@ -134,7 +134,7 @@ function* completionCandidates(
           foundTrigger = true;
           previousResult = resultInCurrentTurn ? result : undefined;
         } else {
-          if (row.role === "user" && !isToolResultOnlyUserMessage(row)) {
+          if (isTurnStart(row)) {
             return;
           }
           if (row.id === result?.id) {
@@ -143,13 +143,10 @@ function* completionCandidates(
           continue;
         }
       }
-      if (
-        row.role === "assistant" &&
-        !isStandaloneAssistantMessage(row.role, row.metadata)
-      ) {
+      if (isRunOutput(row)) {
         previousResult ??= row;
         sharedTurn = undefined;
-      } else if (row.role === "user" && !isToolResultOnlyUserMessage(row)) {
+      } else if (isTurnStart(row)) {
         if (!isInternalTurnTrigger(row)) {
           return;
         }
@@ -184,26 +181,6 @@ function* completionCandidates(
     }
     beforeMessageId = history[0].id;
   }
-}
-
-function childDeliveredResult(work: CompletedWork): boolean {
-  const childId = work.childConversationId;
-  if (!childId) {
-    return false;
-  }
-  if (
-    hasNotifiedSourceContextSince(childId, work.startedAt, RESULT_EVENT_NAMES)
-  ) {
-    return true;
-  }
-  const latest = resolveLatestRunRow(childId, work.startedAt);
-  return (
-    latest !== undefined &&
-    deliveredThroughMessagingTool(
-      childId,
-      collectRunRows(latest, childId, work.startedAt),
-    )
-  );
 }
 
 function canNotifyConversation(
@@ -289,11 +266,7 @@ export async function emitBackgroundResultNotification(params: {
         trigger: successfulTrigger,
         turnTrigger,
       } = candidate;
-      if (
-        result.role !== "assistant" ||
-        result.finalized !== 1 ||
-        isStandaloneAssistantMessage(result.role, result.metadata)
-      ) {
+      if (!isRunOutput(result) || result.finalized !== 1) {
         continue;
       }
       if (
@@ -310,7 +283,7 @@ export async function emitBackgroundResultNotification(params: {
       ) {
         return;
       }
-      if (childDeliveredResult(work)) {
+      if (childDeliveredResult(work.childConversationId, work.startedAt)) {
         continue;
       }
       const rows = collectRunRows(

@@ -1,7 +1,7 @@
 name: Build Chrome Extension
 
 # Manually triggered build of the Chrome extension against a target branch.
-# Mirrors the build-chrome-extension job in release.yml and produces the same
+# Mirrors the build-chrome-extension job in release.yaml and produces the same
 # two artifacts (chrome-extension-crx, chrome-extension-zip) for download from
 # the workflow run page.
 
@@ -28,12 +28,18 @@ concurrency:
   group: build-chrome-extension-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-chrome-extension:
+    environment: ${{ inputs.environment == 'production' && 'production' || 'dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -41,7 +47,7 @@ jobs:
           bun-version: '1.3.11'
 
       - name: Install Chrome for CRX signing
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1.7.3
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: stable
 
@@ -71,7 +77,7 @@ jobs:
 
       - name: Write CRX signing key
         env:
-          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+          CRX_PRIVATE_KEY: ${{ inputs.environment == 'production' && secrets.CRX_PRIVATE_KEY || '' }}
         run: |
           if [ -n "$CRX_PRIVATE_KEY" ]; then
             echo "$CRX_PRIVATE_KEY" > clients/chrome-extension/privatekey.pem
@@ -108,14 +114,14 @@ jobs:
 
       - name: Upload extension CRX
         if: hashFiles('clients/chrome-extension/cadet-browser-relay.crx') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chrome-extension-crx
           path: clients/chrome-extension/cadet-browser-relay.crx
           retention-days: 90
 
       - name: Upload extension zip
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chrome-extension-zip
           path: clients/chrome-extension/cadet-browser-relay.zip

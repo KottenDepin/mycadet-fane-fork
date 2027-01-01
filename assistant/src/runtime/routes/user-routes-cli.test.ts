@@ -13,13 +13,12 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { setIngressPublicBaseUrl } from "../../config/env.js";
-import { setDbReady } from "../../daemon/daemon-readiness.js";
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
 import {
   getWorkspacePluginsDir,
   getWorkspaceRoutesDir,
 } from "../../util/layout.js";
-import { RuntimeHttpServer } from "../http-server.js";
+import { requestRuntime } from "../__tests__/runtime-request.js";
 import { BadRequestError } from "./errors.js";
 import { ROUTES } from "./user-routes-cli.js";
 
@@ -47,6 +46,8 @@ function writePluginRoute(plugin: string, relPath: string): void {
 function disablePlugin(plugin: string): void {
   writeFileSync(join(getWorkspacePluginsDir(), plugin, ".disabled"), "");
 }
+
+useCompletedMigrations();
 
 beforeEach(() => {
   mkdirSync(getWorkspaceRoutesDir(), { recursive: true });
@@ -110,6 +111,9 @@ describe("routes list", () => {
 
     expect(paths).toContain("/x/plugins/demo/status");
     expect(paths).toContain("/x/ping");
+    expect(paths).not.toContain(
+      "/x/plugins/default-cloud-hosted/reengage.test",
+    );
     expect(paths).not.toContain("/x/plugins/demo/status.test");
     expect(paths).not.toContain("/x/plugins/demo/__tests__/helpers");
     expect(paths).not.toContain("/x/plugins/demo/__tests__/status.test");
@@ -192,23 +196,8 @@ describe("routes inspect", () => {
 });
 
 describe("public URL", () => {
-  let server: RuntimeHttpServer;
-
-  beforeEach(async () => {
-    setDbReady(true);
-    server = new RuntimeHttpServer({ port: 0 });
-    await server.start();
-    setIngressPublicBaseUrl(`http://127.0.0.1:${server.actualPort}`);
-  });
-
-  afterEach(async () => {
-    setIngressPublicBaseUrl(undefined);
-    await server.stop();
-  });
-
   test("both spellings of the namespace serve the route", async () => {
     writeWorkspaceRoute("ping.ts");
-    const origin = `http://127.0.0.1:${server.actualPort}`;
     const headers = {
       "x-cadet-subject": "actor:self:test-principal",
       "x-cadet-principal-type": "actor",
@@ -219,7 +208,7 @@ describe("public URL", () => {
     // identically, trailing slash or not — the bare form is what clients
     // and docs naturally write, and list/inspect report it as routePath.
     for (const path of ["/x/ping", "/x/ping/", "/v1/x/ping", "/v1/x/ping/"]) {
-      const res = await fetch(`${origin}${path}`, { headers });
+      const res = await requestRuntime(path, { headers });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true });
     }
@@ -227,7 +216,6 @@ describe("public URL", () => {
 
   test("a bare path that names no route 404s naturally", async () => {
     writeWorkspaceRoute("ping.ts");
-    const origin = `http://127.0.0.1:${server.actualPort}`;
     const headers = {
       "x-cadet-subject": "actor:self:test-principal",
       "x-cadet-principal-type": "actor",
@@ -236,7 +224,7 @@ describe("public URL", () => {
 
     // Bare paths match the route table under their own name; this one names
     // nothing, so it 404s in the matcher rather than being refused up front.
-    const res = await fetch(`${origin}/user-routes-cli-probe`, { headers });
+    const res = await requestRuntime("/user-routes-cli-probe", { headers });
     expect(res.status).toBe(404);
   });
 });

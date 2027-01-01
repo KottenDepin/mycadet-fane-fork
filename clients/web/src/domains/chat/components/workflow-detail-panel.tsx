@@ -3,6 +3,7 @@ import {
   ArrowUpFromLine,
   ChevronLeft,
   ChevronRight,
+  Play,
   Users,
   Workflow,
 } from "lucide-react";
@@ -25,11 +26,11 @@ import {
   WorkflowStatusBadge,
 } from "@/domains/chat/components/workflow-status-badge";
 import { WorkflowSubagentRow } from "@/domains/chat/components/workflow-subagent-row";
-import type { WorkflowEntry } from "@/domains/chat/workflow-store";
+import { useWorkflowStore, type WorkflowEntry } from "@/domains/chat/workflow-store";
 import { subagentTraits } from "@/utils/avatar-subagent";
 import { isActiveStatus } from "@/utils/workflow-status";
 import { useBundledAvatarComponents } from "@/utils/use-bundled-avatar-components";
-import { Button, Typography } from "@mycadet/design-library";
+import { Button, toast, Typography } from "@mycadet/design-library";
 import { useTranslation } from "@/i18n";
 
 // ---------------------------------------------------------------------------
@@ -61,21 +62,31 @@ export function WorkflowDetailPanel({
   const components = useBundledAvatarComponents();
   const sortedLeaves = [...entry.leaves.values()].sort((a, b) => a.seq - b.seq);
 
+  // The run being resumed, so a second click cannot send a second request.
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const handleResume = async () => {
+    setResumingRunId(entry.runId);
+    try {
+      const outcome = await useWorkflowStore.getState().resumeRun(entry.runId);
+      if (outcome === "needs_approval") {
+        toast.info(t("workflowDetailPanel.resumeNeedsApproval"));
+      } else if (outcome === "failed") {
+        toast.error(t("workflowDetailPanel.resumeFailed"));
+      }
+    } finally {
+      setResumingRunId((id) => (id === entry.runId ? null : id));
+    }
+  };
+
   // Which leaf's nested detail is open (its `seq`), or `null` for the list view.
   const [selectedLeafSeq, setSelectedLeafSeq] = useState<number | null>(null);
 
-  // Reset to the list when the run changes — the panel instance is reused
-  // across runs (no `key`), so a detail opened for one run must not leak onto
-  // the next.
   const [prevRunId, setPrevRunId] = useState(entry.runId);
   if (prevRunId !== entry.runId) {
     setPrevRunId(entry.runId);
     setSelectedLeafSeq(null);
   }
 
-  // The selected leaf, or `undefined` when nothing is selected or the seq no
-  // longer exists (defensive — every view below gates on this, so a vanished
-  // leaf falls back to the list).
   const selectedLeaf =
     selectedLeafSeq != null ? entry.leaves.get(selectedLeafSeq) : undefined;
   const selectedTraits = selectedLeaf
@@ -93,10 +104,6 @@ export function WorkflowDetailPanel({
     : "";
   const headerTitle = selectedLeaf ? detailTitle : title;
 
-  // Reconcile leaves against the journal once on open (while live) and
-  // again when the run reaches a terminal state — a `final` fetch flips
-  // any leaf left stuck "running" by a dropped SSE event. The store
-  // dedups per `(runId, phase)`, so the repeat on re-render is cheap.
   const journalPhase = isRunning ? "live" : "final";
   useEffect(() => {
     onRequestJournal?.(entry.runId);
@@ -187,6 +194,16 @@ export function WorkflowDetailPanel({
             onStop={() => onStop(entry.runId)}
             ariaLabel={t("workflowDetailPanel.stopWorkflow")}
           />
+        ) : entry.status === "interrupted" ? (
+          <Button
+            variant="outlined"
+            leftIcon={<Play />}
+            onClick={() => void handleResume()}
+            disabled={resumingRunId === entry.runId}
+            className="shrink-0"
+          >
+            {t("workflowDetailPanel.resume")}
+          </Button>
         ) : undefined
       }
       closeLabel={t("workflowDetailPanel.closeDetail")}

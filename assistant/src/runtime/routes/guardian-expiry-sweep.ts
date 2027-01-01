@@ -1,8 +1,8 @@
 /**
  * Guardian request expiry sweep.
  *
- * Each round reads a bounded batch of pending requests past their
- * `expiresAt` and, per request, runs the expiry side effects (withdrawing
+ * Each round handles a bounded batch of requests past their deadline or
+ * orphaned by an assistant restart. It runs the expiry side effects (withdrawing
  * the approval cards on every surface, notifying the requester, releasing
  * any in-memory pending interaction), and only then confirms with the
  * gateway's per-request expire CAS. The status flip is the receipt that the
@@ -10,9 +10,8 @@
  * response, a timeout, or a crash at any point leaves the row pending and
  * past-deadline, so the next round lists it again and re-runs its fan-out.
  *
- * That order is safe because every decision path checks `expiresAt` before
- * any write: a past-deadline row is undecidable while it waits for its
- * fan-out. The cost is at-least-once side effects: a round that dies
+ * Before committing a decision, the assistant rejects requests past their
+ * deadline and interactions from earlier processes. A round that dies
  * between the notice and the CAS re-notifies the requester next round,
  * which is the correct trade against silently losing the withdrawal and the
  * notice, since a stale card is an actionable control on every surface that
@@ -27,14 +26,18 @@
  */
 
 import type { GuardianRequestWire } from "@mycadet/gateway-client";
+import type { StopTask } from "@mycadet/shared/lifecycle";
 
 import { withdrawGuardianRequestCards } from "../../approvals/guardian-card-withdrawal.js";
 import { notifyExpiredGuardianRequest } from "../../approvals/guardian-expiry-notifier.js";
+import { assistantStartedAt } from "../../approvals/guardian-request-expiry.js";
 import {
   expireGuardianRequest,
   listExpiredPendingGuardianRequests,
 } from "../../channels/gateway-guardian-requests.js";
+import { startPeriodicSweep } from "../../daemon/periodic-sweep.js";
 import { reconcileGuardianFeedProjections } from "../../notifications/guardian-feed-projection.js";
+import { canRunDatabaseStartupTasks } from "../../persistence/db-startup.js";
 import { getLogger } from "../../util/logger.js";
 
 const log = getLogger("guardian-expiry-sweep");
@@ -48,21 +51,15 @@ const SWEEP_INTERVAL_MS = 60_000;
  */
 const SWEEP_BATCH_LIMIT = 50;
 
-/** Timer handle for the sweep so it can be stopped in tests and shutdown. */
-let sweepTimer: ReturnType<typeof setInterval> | null = null;
-
-/** Guard against overlapping sweeps. */
-let sweepInProgress = false;
-
 /**
- * Run one expiry sweep round: read a bounded batch of past-deadline pending
+ * Run one expiry sweep round: read a bounded batch of expired or orphaned
  * requests, run each one's side effects, then confirm each with the
  * gateway's per-request expire CAS (a concurrent decision that wins the
  * race is never overwritten; the CAS requires `pending`). Returns the
  * count of requests whose full cycle completed.
  */
 export async function runGuardianExpirySweep(): Promise<number> {
-  // Converge the home-feed projection against canonical state on the
+  // Converge the notification-inbox projection against canonical state on the
   // same cadence: backfill items for pending requests that lost (or
   // predate) theirs, and receipt any item still actionable for a
   // terminal request. Never blocks expiry.
@@ -72,7 +69,10 @@ export async function runGuardianExpirySweep(): Promise<number> {
 
   let stale: GuardianRequestWire[];
   try {
-    stale = await listExpiredPendingGuardianRequests(SWEEP_BATCH_LIMIT);
+    stale = await listExpiredPendingGuardianRequests(
+      SWEEP_BATCH_LIMIT,
+      assistantStartedAt,
+    );
   } catch (err) {
     log.warn(
       { err },
@@ -154,36 +154,9 @@ export async function runGuardianExpirySweep(): Promise<number> {
   return expiredCount;
 }
 
-/**
- * Start the periodic guardian expiry sweep. Idempotent — calling it
- * multiple times reuses the same timer.
- */
-export function startGuardianExpirySweep(): void {
-  if (sweepTimer) {
+export function startGuardianExpirySweep(): StopTask | void {
+  if (!canRunDatabaseStartupTasks()) {
     return;
   }
-  sweepTimer = setInterval(() => {
-    if (sweepInProgress) {
-      return;
-    }
-    sweepInProgress = true;
-    void runGuardianExpirySweep()
-      .catch((err) => {
-        log.error({ err }, "Guardian expiry sweep failed");
-      })
-      .finally(() => {
-        sweepInProgress = false;
-      });
-  }, SWEEP_INTERVAL_MS);
-}
-
-/**
- * Stop the periodic guardian expiry sweep. Used in tests and shutdown.
- */
-export function stopGuardianExpirySweep(): void {
-  if (sweepTimer) {
-    clearInterval(sweepTimer);
-    sweepTimer = null;
-  }
-  sweepInProgress = false;
+  return startPeriodicSweep(SWEEP_INTERVAL_MS, runGuardianExpirySweep);
 }

@@ -1,3 +1,10 @@
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { useOAuthConnections } from "../../__tests__/helpers/oauth-connections.js";
+const { seedProvider, app, connect } = useOAuthConnections();
+beforeEach(() => {
+  seedProvider("stripe_link", "https://api.link.com");
+  seedProvider("google", "https://www.googleapis.com");
+});
 /**
  * Wire-level tests for the OAuth passthrough proxy route.
  *
@@ -5,121 +12,53 @@
  * fidelity guarantees: the provider sees the path, query, headers, and bytes
  * the caller wrote, minus the daemon's own credential, and the caller sees the
  * provider's status, headers, and bytes back. Requests run through the real
- * HTTP adapter so the injected `x-cadet-*` headers and the raw-body path are
+ * HTTP router so the injected `x-cadet-*` headers and the raw-body path are
  * exercised rather than simulated.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { z } from "zod";
 
-import type {
-  OAuthConnection,
-  OAuthConnectionRequest,
-  OAuthConnectionResponse,
-} from "../../oauth/connection.js";
-import { decodeOAuthResponseBytes } from "../../oauth/connection.js";
-import { resolveScopeProfile } from "../auth/scopes.js";
-import type { AuthContext } from "../auth/types.js";
-import { routeDefinitionsToHTTPRoutes } from "./http-adapter.js";
+import type { OAuthConnectionResponse } from "../../oauth/connection.js";
+import { getDb } from "../../persistence/db-connection.js";
+import { oauthConnections } from "../../persistence/schema/oauth.js";
+import { inProcessServer } from "../__tests__/runtime-request.js";
+import { dispatchMatchedRoute } from "../http-router.js";
 import type { RouteHandlerArgs } from "./types.js";
 
-// ── Connection doubles ──────────────────────────────────────────────────────
-
-let captured: OAuthConnectionRequest | undefined;
+let captured:
+  | {
+      url: URL;
+      headers: Record<string, string>;
+      body: unknown;
+      method: string;
+      signal?: AbortSignal | null;
+      redirect?: string;
+    }
+  | undefined;
 let upstream: OAuthConnectionResponse;
 let upstreamBytes: Buffer | undefined;
 let requestError: unknown;
-
-async function serve(
-  req: OAuthConnectionRequest,
-): Promise<OAuthConnectionResponse> {
-  captured = req;
-  if (requestError) {
-    throw requestError;
-  }
-  if (upstreamBytes) {
-    // Same branch `UserOAuthConnection.buildResponse` takes: raw bytes only
-    // when the caller asked for them, otherwise the decoded value.
-    return {
-      ...upstream,
-      body: req.rawResponseBody
-        ? upstreamBytes
-        : decodeOAuthResponseBytes(
-            upstreamBytes,
-            upstream.headers["content-type"] ?? "",
-          ),
-    };
-  }
-  return upstream;
+let attempts = 0;
+let restore: () => void;
+function account(provider: string, email: string, token: string) {
+  const id = provider + email;
+  app(provider, id, id);
+  connect(
+    {
+      provider,
+      id,
+      oauthAppId: id,
+      accountInfo: email,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    token,
+  );
 }
-
-const userConnection: OAuthConnection = {
-  id: "conn-user",
-  provider: "stripe_link",
-  accountInfo: null,
-  request: serve,
-  async withToken() {
-    throw new Error("the proxy never unwraps the raw token");
-  },
-};
-
-// ── Module mocks ────────────────────────────────────────────────────────────
-
-const providerLookups: string[] = [];
-mock.module("../../oauth/oauth-store.js", () => ({
-  getProvider: (provider: string) => {
-    providerLookups.push(provider);
-    if (provider === "stripe_link") {
-      return { provider, baseUrl: "https://api.link.com" };
-    }
-    if (provider === "google") {
-      return { provider, baseUrl: "https://www.googleapis.com" };
-    }
-    return undefined;
-  },
-}));
-
-interface ResolverCall {
-  provider: string;
-  options: { account?: string } | undefined;
-}
-const resolverCalls: ResolverCall[] = [];
-let resolverError: unknown;
-let resolution: {
-  connection: OAuthConnection;
-  ambiguous: boolean;
-  allAccounts: string[];
-};
-
-mock.module("../../oauth/connection-resolver.js", () => ({
-  resolveOAuthConnectionWithMeta: async (
-    provider: string,
-    options?: { account?: string },
-  ) => {
-    resolverCalls.push({ provider, options });
-    if (resolverError) {
-      throw resolverError;
-    }
-    return resolution;
-  },
-}));
-
-// Spread the real module so the rest of the import graph keeps its env
-// readers; only the two auth-bypass readings are pinned. They move
-// independently: DISABLE_HTTP_AUTH is set on any host, the cloud-managed
-// bypass only on a vembda pod.
-let httpAuthDisabled = false;
-let cloudAuthBypass = false;
-const env = await import("../../config/env.js");
-mock.module("../../config/env.js", () => ({
-  ...env,
-  isHttpAuthDisabled: () => httpAuthDisabled,
-  isCloudAuthBypassActive: () => cloudAuthBypass,
-}));
-
+afterEach(() => restore());
 const { handleOAuthProxy, ROUTES } = await import("./oauth-proxy-routes.js");
-const HTTP_ROUTES = routeDefinitionsToHTTPRoutes(ROUTES);
 
 // ── Harness ─────────────────────────────────────────────────────────────────
 
@@ -129,19 +68,7 @@ const PINNED_SUBJECT = "local:self:oauth-proxy.stripe_link@user%40example.com";
 /** Wire segment the pinned grant's base URL carries. */
 const PINNED_SEGMENT = "stripe_link@user%40example.com";
 
-function buildAuthContext(subject: string): AuthContext {
-  return {
-    subject,
-    principalType: "local",
-    assistantId: "self",
-    conversationId: subject.slice("local:self:".length),
-    scopeProfile: "oauth_proxy_v1",
-    scopes: resolveScopeProfile("oauth_proxy_v1"),
-    policyEpoch: 0,
-  };
-}
-
-let lastRequest: Request | undefined;
+useCompletedMigrations();
 
 async function callProxy(params: {
   method?: string;
@@ -163,7 +90,15 @@ async function callProxy(params: {
   // route answers with its own 400.
   const suffix = path === "" ? "" : `/${path}`;
 
-  const init: RequestInit = { method, headers: params.headers ?? {} };
+  const init: RequestInit = {
+    method,
+    headers: {
+      ...params.headers,
+      "x-cadet-subject": params.subject ?? SUBJECT,
+      "x-cadet-principal-type": "local",
+      "x-cadet-scope-profile": "oauth_proxy_v1",
+    },
+  };
   if (params.body !== undefined) {
     init.body = params.body;
   }
@@ -174,28 +109,23 @@ async function callProxy(params: {
     `http://daemon.local/v1/oauth/proxy/${segment}${suffix}${params.search ?? ""}`,
     init,
   );
-  lastRequest = req;
 
-  const httpRoute = HTTP_ROUTES.find((route) => route.method === method);
+  const httpRoute = ROUTES.find((route) => route.method === method);
   if (!httpRoute) {
     throw new Error(`No proxy route registered for ${method}`);
   }
 
-  // Path params exactly as the router derives them: the whole captured group,
-  // percent-decoded.
   const url = new URL(req.url);
-  const pieces = url.pathname.split("/");
-
-  return await httpRoute.handler({
+  const response = await dispatchMatchedRoute({
+    server: inProcessServer,
+    match: { route: httpRoute, captures: { provider: segment, path } },
     req,
     url,
-    // The proxy handler never touches `server`.
-    authContext: buildAuthContext(params.subject ?? SUBJECT),
-    params: {
-      provider: decodeURIComponent(pieces[4]),
-      path: decodeURIComponent(pieces.slice(5).join("/")),
-    },
   });
+  if (!response) {
+    throw new Error("Expected a proxy response");
+  }
+  return response;
 }
 
 const errorEnvelopeSchema = z.looseObject({
@@ -221,14 +151,14 @@ function rawUrlStub(pathname: string, search = ""): URL {
   return url;
 }
 
-function requireBuffer(body: OAuthConnectionRequest["body"]): Buffer {
+function requireBuffer(body: unknown): Buffer {
   if (!Buffer.isBuffer(body)) {
     throw new Error("Expected the connection to receive a Buffer body");
   }
   return body;
 }
 
-function requireCaptured(): OAuthConnectionRequest {
+function requireCaptured() {
   if (!captured) {
     throw new Error("The connection was never called");
   }
@@ -236,19 +166,46 @@ function requireCaptured(): OAuthConnectionRequest {
 }
 
 beforeEach(() => {
-  httpAuthDisabled = false;
-  cloudAuthBypass = false;
   captured = undefined;
   upstreamBytes = undefined;
   requestError = undefined;
-  resolverError = undefined;
-  resolverCalls.length = 0;
-  providerLookups.length = 0;
-  resolution = {
-    connection: userConnection,
-    ambiguous: false,
-    allAccounts: ["user@example.com"],
-  };
+  attempts = 0;
+  account("stripe_link", "user@example.com", "grant-token");
+  account("google", "user@example.com", "google-token");
+  const wire = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(
+      async (input: RequestInfo | URL, options?: RequestInit) => {
+        attempts++;
+        captured = {
+          url: new URL(input instanceof Request ? input.url : String(input)),
+          method: options?.method ?? "GET",
+          headers: Object.fromEntries(new Headers(options?.headers)),
+          body: options?.body,
+          signal: options?.signal,
+          redirect: options?.redirect,
+        };
+        if (requestError) {
+          throw requestError;
+        }
+        const { status, body, headers } = upstream;
+        const data =
+          upstreamBytes ??
+          (body instanceof Uint8Array || typeof body === "string"
+            ? body
+            : JSON.stringify(body));
+        return new Response(
+          [204, 205, 304].includes(status)
+            ? null
+            : typeof data === "string"
+              ? data
+              : Uint8Array.from(data),
+          { headers, status },
+        );
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  );
+  restore = () => wire.mockRestore();
   upstream = {
     status: 200,
     headers: { "content-type": "application/json" },
@@ -268,28 +225,24 @@ describe("path and query fidelity", () => {
     expect(response.status).toBe(200);
     const req = requireCaptured();
     expect(req.method).toBe("GET");
-    expect(req.path).toBe("/v1/a%2Fb/items/");
-    expect(req.query).toEqual({ x: ["1", "2"], q: "a b" });
+    expect(req.url.pathname).toBe("/v1/a%2Fb/items/");
+    expect(req.url.search).toBe("?x=1&x=2&q=a%20b");
     expect(req.body).toBeUndefined();
-    // The connection's own base is the only host ever targeted.
-    expect(req.baseUrl).toBeUndefined();
+    expect(req.url.origin).toBe("https://api.link.com");
   });
 
   test("omits query entirely when the caller sent none", async () => {
     await callProxy({});
     const req = requireCaptured();
-    expect(req.query).toBeUndefined();
-    expect(req.rawQuery).toBe("");
+    expect(req.url.search).toBe("");
   });
 
-  test("hands the connection the query bytes alongside the parsed form", async () => {
+  test("preserves the exact query bytes sent to the provider", async () => {
     await callProxy({ search: "?a=1&b=2&a=3&q=x%20y&flag" });
 
     const req = requireCaptured();
     // Byte-exact for a provider that signs the query it receives.
-    expect(req.rawQuery).toBe("?a=1&b=2&a=3&q=x%20y&flag");
-    // The parsed form is all a cloud connection can send.
-    expect(req.query).toEqual({ a: ["1", "3"], b: "2", q: "x y", flag: "" });
+    expect(req.url.search).toBe("?a=1&b=2&a=3&q=x%20y&flag");
   });
 
   test("normalizes an inner dot segment", async () => {
@@ -299,7 +252,7 @@ describe("path and query fidelity", () => {
       rawUrl: rawUrlStub("/v1/oauth/proxy/stripe_link/v1/a/../b"),
     });
 
-    expect(requireCaptured().path).toBe("/v1/b");
+    expect(requireCaptured().url.pathname).toBe("/v1/b");
   });
 });
 
@@ -335,16 +288,11 @@ describe("method passthrough", () => {
 
 describe("write safety", () => {
   for (const method of ["POST", "PATCH"]) {
-    test(`a proxied ${method} asks for a single attempt`, async () => {
-      await callProxy({ method, body: "{}" });
-      expect(requireCaptured().singleAttempt).toBe(true);
-    });
-  }
-
-  for (const method of ["GET", "PUT", "DELETE"]) {
-    test(`a proxied ${method} keeps its retries`, async () => {
-      await callProxy({ method });
-      expect(requireCaptured().singleAttempt).toBe(false);
+    test(`a failed ${method} is never replayed`, async () => {
+      upstream.status = 503;
+      const response = await callProxy({ method, body: "{}" });
+      expect(response.status).toBe(503);
+      expect(attempts).toBe(1);
     });
   }
 });
@@ -414,13 +362,10 @@ describe("body passthrough", () => {
 
     expect(response.status).toBe(200);
     const req = requireCaptured();
-    expect(req.path).toBe("/upload/gmail/v1/users/me/drafts");
-    expect(req.query).toEqual({ uploadType: "media" });
-    expect(req.rawQuery).toBe("?uploadType=media");
-    expect(req.baseUrl).toBeUndefined();
+    expect(req.url.pathname).toBe("/upload/gmail/v1/users/me/drafts");
+    expect(req.url.search).toBe("?uploadType=media");
     expect(req.headers?.["content-type"]).toBe("message/rfc822");
     expect(requireBuffer(req.body).toString("utf8")).toBe(rfc822);
-    expect(providerLookups).toContain("google");
   });
 
   test("forwards a Gmail multipart/related upload with the boundary intact", async () => {
@@ -446,8 +391,8 @@ describe("body passthrough", () => {
     });
 
     const req = requireCaptured();
-    expect(req.path).toBe("/upload/gmail/v1/users/me/drafts");
-    expect(req.query).toEqual({ uploadType: "multipart" });
+    expect(req.url.pathname).toBe("/upload/gmail/v1/users/me/drafts");
+    expect(req.url.search).toBe("?uploadType=multipart");
     expect(req.headers?.["content-type"]).toBe(contentType);
     expect(requireBuffer(req.body).toString("utf8")).toBe(body);
   });
@@ -468,7 +413,6 @@ describe("header handling", () => {
         cookie: "session=abc",
         "x-forwarded-for": "203.0.113.9",
         "x-trace-id": "trace-123",
-        "x-cadet-subject": "local:self:spoofed",
         "user-agent": "link-cli/1.0",
         accept: "application/json",
         "content-type": "application/json",
@@ -477,7 +421,6 @@ describe("header handling", () => {
 
     const headers = requireCaptured().headers ?? {};
     for (const stripped of [
-      "authorization",
       "host",
       "content-length",
       "accept-encoding",
@@ -489,6 +432,7 @@ describe("header handling", () => {
     ]) {
       expect(headers[stripped]).toBeUndefined();
     }
+    expect(headers.authorization).toBe("Bearer grant-token");
     expect(headers["user-agent"]).toBe("link-cli/1.0");
     expect(headers.accept).toBe("application/json");
   });
@@ -561,7 +505,6 @@ describe("response emission", () => {
 
     const response = await callProxy({});
 
-    expect(requireCaptured().rawResponseBody).toBe(true);
     const emitted = Buffer.from(await response.arrayBuffer());
     expect(emitted.equals(raw)).toBe(true);
   });
@@ -578,7 +521,7 @@ describe("response emission", () => {
 
     const response = await callProxy({ method: "POST", body: "{}" });
 
-    expect(requireCaptured().manualRedirect).toBe(true);
+    expect(requireCaptured().redirect).toBe("manual");
     expect(response.status).toBe(302);
     // The target moves off `location` so no client auto-follows it back to the
     // provider carrying the proxy grant as its bearer token.
@@ -588,8 +531,8 @@ describe("response emission", () => {
     );
   });
 
-  test("emits a 204 with no body through the route adapter", async () => {
-    // The adapter's own null-body short-circuit reads the route's declared
+  test("emits a 204 with no body through the router", async () => {
+    // The router's own null-body short-circuit reads the route's declared
     // status, which is 200 here, so a provider 204 has to survive the
     // handler-supplied-response branch instead.
     upstream = {
@@ -622,11 +565,7 @@ describe("response emission", () => {
 
 describe("connection selection", () => {
   test("refuses to pick when several accounts match", async () => {
-    resolution = {
-      connection: userConnection,
-      ambiguous: true,
-      allAccounts: ["a@example.com", "b@example.com"],
-    };
+    account("stripe_link", "other@example.com", "second-token");
 
     const response = await callProxy({});
 
@@ -635,8 +574,8 @@ describe("connection selection", () => {
     // The grant holder is a third party, so the accounts are named only at
     // mint time. Here the caller is told to mint a grant pinned to one.
     expect(error.details).toEqual({ provider: "stripe_link" });
-    expect(error.message).not.toContain("a@example.com");
-    expect(error.message).not.toContain("b@example.com");
+    expect(error.message).not.toContain("user@example.com");
+    expect(error.message).not.toContain("other@example.com");
     expect(captured).toBeUndefined();
   });
 });
@@ -654,11 +593,11 @@ describe("failure mapping", () => {
     const { error } = await envelope(response);
     expect(error.code).toBe("NOT_FOUND");
     expect(error.message).toContain("nope");
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
   });
 
   test("an unresolvable connection is a 424 that names the reconnect command", async () => {
-    resolverError = new Error("No active stripe_link connection");
+    getDb().delete(oauthConnections).run();
 
     const response = await callProxy({});
 
@@ -670,9 +609,7 @@ describe("failure mapping", () => {
   });
 
   test("a dead credential is a 424", async () => {
-    requestError = Object.assign(new Error("token expired"), {
-      name: "TokenExpiredError",
-    });
+    upstream.status = 401;
 
     const response = await callProxy({});
 
@@ -697,8 +634,7 @@ describe("grant binding", () => {
   ): Promise<void> {
     expect(response.status).toBe(403);
     expect((await envelope(response)).error.code).toBe("FORBIDDEN");
-    expect(resolverCalls).toHaveLength(0);
-    expect(providerLookups).toHaveLength(0);
+    expect(attempts).toBe(0);
     expect(captured).toBeUndefined();
   }
 
@@ -717,9 +653,7 @@ describe("grant binding", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(resolverCalls).toEqual([
-      { provider: "stripe_link", options: { account: "user@example.com" } },
-    ]);
+    expect(requireCaptured().headers.authorization).toBe("Bearer grant-token");
   });
 
   test("a pinned grant cannot be rewritten onto another account", async () => {
@@ -743,9 +677,7 @@ describe("grant binding", () => {
     const response = await callProxy({ subject: SUBJECT });
 
     expect(response.status).toBe(200);
-    expect(resolverCalls).toEqual([
-      { provider: "stripe_link", options: undefined },
-    ]);
+    expect(requireCaptured().headers.authorization).toBe("Bearer grant-token");
   });
 
   test("an unpinned grant cannot name an account of its own", async () => {
@@ -766,26 +698,7 @@ describe("grant binding", () => {
     const { error } = await envelope(response);
     expect(error.code).toBe("BAD_REQUEST");
     expect(error.message).toContain("Invalid OAuth proxy provider key");
-    expect(resolverCalls).toHaveLength(0);
-  });
-
-  test("a cloud-managed pod skips the comparison it has no subject for", async () => {
-    // The pod's daemon discards the token and synthesizes a context, so the
-    // grant's subject never reaches the handler.
-    httpAuthDisabled = true;
-    cloudAuthBypass = true;
-
-    const response = await callProxy({ subject: "actor:self:dev-bypass" });
-
-    expect(response.status).toBe(200);
-  });
-
-  test("DISABLE_HTTP_AUTH off a cloud pod still binds the grant", async () => {
-    httpAuthDisabled = true;
-
-    const response = await callProxy({ subject: "actor:self:dev-bypass" });
-
-    await expectRefusedBeforeResolution(response);
+    expect(attempts).toBe(0);
   });
 });
 
@@ -794,7 +707,7 @@ describe("path safety", () => {
     const response = await callProxy({ path: "/evil.example/x" });
 
     expect(response.status).toBe(400);
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
   });
 
   test("a root-escaping dot segment is refused before resolution", async () => {
@@ -805,7 +718,7 @@ describe("path safety", () => {
         rawUrl: rawUrlStub("/v1/oauth/proxy/stripe_link/../../etc"),
       }),
     ).rejects.toMatchObject({ statusCode: 400 });
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
   });
 
   test("a provider segment with no API path after it is a 400", async () => {
@@ -815,7 +728,7 @@ describe("path safety", () => {
     const { error } = await envelope(response);
     expect(error.code).toBe("BAD_REQUEST");
     expect(error.message).toContain("A provider API path is required");
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
   });
 });
 
@@ -832,7 +745,7 @@ describe("transport guard", () => {
       statusCode: 421,
       code: "BINARY_UNSUPPORTED_OVER_IPC",
     });
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
     expect(captured).toBeUndefined();
   });
 
@@ -850,7 +763,7 @@ describe("transport guard", () => {
       statusCode: 421,
       code: "BINARY_UNSUPPORTED_OVER_IPC",
     });
-    expect(resolverCalls).toHaveLength(0);
+    expect(attempts).toBe(0);
     expect(captured).toBeUndefined();
   });
 
@@ -869,6 +782,7 @@ describe("cancellation", () => {
 
     await callProxy({ signal: controller.signal });
 
-    expect(requireCaptured().signal).toBe(lastRequest?.signal);
+    controller.abort();
+    expect(requireCaptured().signal?.aborted).toBe(true);
   });
 });

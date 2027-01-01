@@ -1,13 +1,4 @@
-/**
- * Shared route definitions served by BOTH the HTTP server and the IPC server.
- *
- * Routes listed here are registered in the HTTP router (via buildRouteTable)
- * and exposed as IPC methods on the AssistantIpcServer.
- *
- * Over time, routes will migrate from their HTTP-only or IPC-only homes
- * into this shared array.
- */
-
+/** Runtime routes. Only request/response handlers participate in IPC and OpenAPI. */
 import { ROUTES as MEMORY_EVAL_ROUTES } from "../../plugins/defaults/memory/src/memory-eval-routes.js";
 import { ROUTES as MEMORY_GRAPH_ROUTES } from "../../plugins/defaults/memory/src/memory-graph-routes.js";
 import { ROUTES as MEMORY_INGEST_ROUTES } from "../../plugins/defaults/memory/src/memory-ingest-routes.js";
@@ -78,8 +69,6 @@ import { ROUTES as GROUP_ROUTES } from "./group-routes.js";
 import { ROUTES as GUARDIAN_ACTION_ROUTES } from "./guardian-action-routes.js";
 import { GUARDIAN_FORM_ROUTES } from "./guardian-form-routes.js";
 import { ROUTES as HEARTBEAT_ROUTES } from "./heartbeat-routes.js";
-import { ROUTES as HOME_FEED_ROUTES } from "./home-feed-routes.js";
-import { ROUTES as HOME_STATE_ROUTES } from "./home-state-routes.js";
 import { ROUTES as HOST_BASH_ROUTES } from "./host-bash-routes.js";
 import { ROUTES as HOST_BROWSER_ROUTES } from "./host-browser-routes.js";
 import { ROUTES as HOST_CU_ROUTES } from "./host-cu-routes.js";
@@ -222,8 +211,6 @@ export const ROUTES: RouteDefinition[] = [
   ...GROUP_ROUTES,
   ...GUARDIAN_ACTION_ROUTES,
   ...HEARTBEAT_ROUTES,
-  ...HOME_FEED_ROUTES,
-  ...HOME_STATE_ROUTES,
   ...IMAGE_GENERATION_ROUTES,
   ...HOST_BASH_ROUTES,
   ...HOST_BROWSER_ROUTES,

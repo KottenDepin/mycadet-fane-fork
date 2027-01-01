@@ -1,140 +1,78 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
+import type { GuardianDelivery } from "@mycadet/gateway-client";
+
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import {
+  clearSignals,
+  routingDecision,
+} from "../__tests__/helpers/notifications.js";
 import { saveRawConfig } from "../config/loader.js";
+import { invalidateGuardianDeliveryCache } from "../contacts/guardian-delivery-reader.js";
+import { getDb } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import { notificationEvents } from "../persistence/schema/notifications.js";
+import { createDecision } from "./decisions-store.js";
+import type { EmitSignalParams } from "./emit-signal.js";
+import type { NotificationSignal } from "./signal.js";
+import type { NotificationDecision } from "./types.js";
+import type { NotificationDeliveryResult } from "./types.js";
 import type { NotificationChannel } from "./types.js";
+
+function storedDecision() {
+  const row = routingDecision();
+  return {
+    ...row,
+    selectedChannels: row.channels,
+    validationResults: row.validationResults
+      ? JSON.parse(row.validationResults)
+      : null,
+  };
+}
 
 const evaluateSignalMock = mock();
 type EnforceRoutingIntent =
   typeof import("./decision-engine.js").enforceRoutingIntent;
 const enforceRoutingIntentMock = mock<EnforceRoutingIntent>();
-const updateDecisionMock = mock();
-const runDeterministicChecksMock = mock();
-const createEventMock = mock();
-const setEventDedupeKeyMock = mock();
 type DispatchDecision = typeof import("./runtime-dispatch.js").dispatchDecision;
 const dispatchDecisionMock = mock<DispatchDecision>();
-const isCloudClientConfiguredMock = mock();
-const writeHomeFeedItemForSignalMock = mock(
-  async (..._args: unknown[]) => null,
-);
+import { useCloudIdentity } from "../__tests__/helpers/cloud.js";
+const connectCloud = useCloudIdentity();
+import { readNotificationInbox } from "./inbox-store.js";
 
-mock.module("./home-feed-side-effect.js", () => ({
-  writeHomeFeedItemForSignal: (...args: unknown[]) =>
-    writeHomeFeedItemForSignalMock(...args),
-}));
-
-mock.module("../channels/config.js", () => ({
-  getDeliverableChannels: () => ["cadet", "telegram"],
-}));
+let gatewayGuardians: GuardianDelivery[] | null = null;
 
 // Guardian connectivity is resolved from the gateway pull. No active guardian
 // binding ⇒ binding-based channels (telegram) are not reported connected.
-// Guardian connectivity resolves solely from the gateway delivery; an empty
-// list ⇒ telegram stays disconnected.
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => [],
-  guardianForChannel: () => undefined,
-}));
+useGuardianDeliveryRequests(() => gatewayGuardians);
 
-mock.module("./adapters/macos.js", () => ({
-  CadetAdapter: class {
-    constructor(_broadcastFn: unknown) {}
-  },
-}));
-
-mock.module("./adapters/telegram.js", () => ({
-  TelegramAdapter: class {},
-}));
-
-mock.module("./broadcaster.js", () => ({
-  NotificationBroadcaster: class {
-    constructor(_adapters: unknown[]) {}
-    setOnConversationCreated(_fn: unknown) {}
-  },
-}));
-
-// Capture the real enforcement before the module mock below replaces it:
-// the single_channel interplay tests exercise the genuine cap logic against
-// the urgency force-add's channel ordering.
 const { enforceRoutingIntent: realEnforceRoutingIntent } =
   await import("./decision-engine.js");
 
-mock.module("./decision-engine.js", () => ({
-  evaluateSignal: (...args: unknown[]) => evaluateSignalMock(...args),
-  enforceRoutingIntent: (...args: Parameters<EnforceRoutingIntent>) =>
-    enforceRoutingIntentMock(...args),
-}));
-
-mock.module("./decisions-store.js", () => ({
-  updateDecision: (...args: unknown[]) => updateDecisionMock(...args),
-}));
-
-mock.module("./deterministic-checks.js", () => ({
-  runDeterministicChecks: (...args: unknown[]) =>
-    runDeterministicChecksMock(...args),
-  // emit-signal also imports checkSourceActiveSuppression for the pre-decision
-  // gate. Mirror its real signal-only contract here so the gate behaves under
-  // the mock without depending on bun's export-merge semantics. The real
-  // implementation is unit-tested in
-  // notifications/__tests__/deterministic-checks.test.ts.
-  checkSourceActiveSuppression: (signal: {
-    attentionHints: { visibleInSourceNow?: boolean };
-  }) =>
-    signal.attentionHints.visibleInSourceNow
-      ? {
-          passed: false,
-          reason:
-            "Source-active suppression: user is already viewing the source context",
-        }
-      : { passed: true },
-}));
-
-mock.module("./events-store.js", () => ({
-  createEvent: (...args: unknown[]) => createEventMock(...args),
-  setEventDedupeKey: (...args: unknown[]) => setEventDedupeKeyMock(...args),
-}));
-
-mock.module("./runtime-dispatch.js", () => ({
-  dispatchDecision: (...args: Parameters<DispatchDecision>) =>
-    dispatchDecisionMock(...args),
-}));
-
-mock.module("../cloud/client.js", () => ({
-  // The adapter import graph needs the class symbol; nothing in these tests
-  // dispatches through it.
-  CadetCloudClient: class {
-    static async create(): Promise<null> {
-      return null;
-    }
-  },
-  isCloudClientConfigured: isCloudClientConfiguredMock,
-}));
-
 import {
   classifyNotificationReceipt,
-  emitNotificationSignal,
+  emitNotificationSignal as emit,
+  getConnectedChannels,
 } from "./emit-signal.js";
 
+beforeAll(async () => {
+  await initializeDb();
+});
 beforeEach(() => {
+  clearSignals();
+  gatewayGuardians = [];
   saveRawConfig({});
-  writeHomeFeedItemForSignalMock.mockClear();
+
   evaluateSignalMock.mockReset();
   enforceRoutingIntentMock.mockReset();
-  updateDecisionMock.mockReset();
-  runDeterministicChecksMock.mockReset();
-  createEventMock.mockReset();
-  setEventDedupeKeyMock.mockReset();
   dispatchDecisionMock.mockReset();
-  isCloudClientConfiguredMock.mockReset();
 
-  createEventMock.mockReturnValue({ id: "evt-1" });
-  runDeterministicChecksMock.mockResolvedValue({ passed: true });
   dispatchDecisionMock.mockResolvedValue({
     dispatched: true,
     reason: "ok",
     deliveryResults: [],
   });
-  isCloudClientConfiguredMock.mockResolvedValue(true);
+  connectCloud();
   enforceRoutingIntentMock.mockImplementation((decision) => decision);
 });
 
@@ -165,12 +103,10 @@ describe("emitNotificationSignal chat reply preference", () => {
         fallbackUsed: false,
         persistedDecisionId: "decision-1",
       };
-      evaluateSignalMock.mockResolvedValue(decision);
       enforceRoutingIntentMock.mockReturnValue(decision);
-      runDeterministicChecksMock.mockImplementation(async () => {
-        await Promise.resolve();
+      evaluateSignalMock.mockImplementation(async () => {
         saveRawConfig({ notifications: { newMessageEnabled: enabled } });
-        return { passed: true };
+        return decision;
       });
       const result = await emitNotificationSignal({
         sourceEventName: "chat.assistant_reply",
@@ -184,21 +120,19 @@ describe("emitNotificationSignal chat reply preference", () => {
         },
         routingIntent: "all_channels",
       });
-      expect(runDeterministicChecksMock.mock.calls[0]?.[1]).toMatchObject({
-        selectedChannels: decision.selectedChannels,
-      });
+
       expect(result.selectedChannels).toEqual(selectedChannels);
       expect(result.dispatched).toBe(true);
       expect(dispatchDecisionMock.mock.calls[0]?.[1]).toMatchObject({
         shouldNotify: true,
         selectedChannels,
       });
-      expect(writeHomeFeedItemForSignalMock).toHaveBeenCalledTimes(1);
-      expect(writeHomeFeedItemForSignalMock.mock.calls[0]?.[1]).toMatchObject({
-        shouldNotify: true,
-        selectedChannels,
-      });
-      expect(updateDecisionMock).not.toHaveBeenCalled();
+      expect(
+        readNotificationInbox().items.find(
+          (item) => item.id === "notif:" + result.signalId,
+        ),
+      ).toMatchObject({ title: "Answer", summary: "The result is ready." });
+      expect(storedDecision().validationResults).toBeNull();
     },
   );
 
@@ -232,7 +166,7 @@ describe("emitNotificationSignal chat reply preference", () => {
       },
     });
     expect(result.selectedChannels).toEqual(["cadet", "platform"]);
-    expect(updateDecisionMock).not.toHaveBeenCalled();
+    expect(storedDecision().validationResults).toBeNull();
   });
 });
 
@@ -275,8 +209,7 @@ describe("emitNotificationSignal routing intent re-persistence", () => {
     });
 
     expect(result.dispatched).toBe(true);
-    expect(updateDecisionMock).toHaveBeenCalledTimes(1);
-    expect(updateDecisionMock).toHaveBeenCalledWith("dec-1", {
+    expect(storedDecision()).toMatchObject({
       selectedChannels: ["cadet", "telegram"],
       reasoningSummary: `${preDecision.reasoningSummary} [routing_intent=all_channels enforced: cadet, telegram]`,
       validationResults: {
@@ -320,7 +253,7 @@ describe("emitNotificationSignal routing intent re-persistence", () => {
       routingIntent: "single_channel",
     });
 
-    expect(updateDecisionMock).not.toHaveBeenCalled();
+    expect(storedDecision().validationResults).toBeNull();
   });
 
   test("excludes unverified binding channels from connected channel candidates", async () => {
@@ -359,7 +292,7 @@ describe("emitNotificationSignal routing intent re-persistence", () => {
     expect(evaluateSignalMock).toHaveBeenCalled();
     const callArgs = evaluateSignalMock.mock.calls[0];
     expect(callArgs).toBeDefined();
-    expect(callArgs?.[1]).toEqual(["cadet"]);
+    expect(callArgs?.[1]).toEqual(["cadet", "platform"]);
   });
 });
 
@@ -380,9 +313,8 @@ describe("emitNotificationSignal source-active pre-gate", () => {
 
     // The event row is still persisted (audit trail), but the signal
     // short-circuits before the LLM-backed decision stage and never dispatches.
-    expect(createEventMock).toHaveBeenCalledTimes(1);
+    expect(getDb().select().from(notificationEvents).all()).toHaveLength(1);
     expect(evaluateSignalMock).not.toHaveBeenCalled();
-    expect(runDeterministicChecksMock).not.toHaveBeenCalled();
     expect(dispatchDecisionMock).not.toHaveBeenCalled();
     expect(result.dispatched).toBe(false);
     expect(result.reason).toContain("Source-active suppression");
@@ -571,12 +503,9 @@ describe("access-request cadet floor", () => {
     expect(dispatched.selectedChannels).toContain("cadet");
     expect(dispatched.selectedChannels).toContain("telegram");
     // The floor's change is re-persisted alongside enforcement's.
-    expect(updateDecisionMock).toHaveBeenCalledWith(
-      "dec-ar-2",
-      expect.objectContaining({
-        selectedChannels: expect.arrayContaining(["cadet", "telegram"]),
-      }),
-    );
+    expect(storedDecision()).toMatchObject({
+      selectedChannels: expect.arrayContaining(["cadet", "telegram"]),
+    });
   });
 
   test("does not rescue suppressed non-access-request signals", async () => {
@@ -666,8 +595,7 @@ describe("high/critical urgency channel force", () => {
     // The identity enforcement mock leaves the decision unchanged, so only
     // the urgency force-add differs from the evaluated decision. The stored
     // row must still be synced to the dispatched channels.
-    expect(updateDecisionMock).toHaveBeenCalledTimes(1);
-    expect(updateDecisionMock).toHaveBeenCalledWith("dec-urg-1", {
+    expect(storedDecision()).toMatchObject({
       selectedChannels: ["cadet", "telegram", "platform"],
       reasoningSummary:
         "LLM selected telegram only (cadet, platform forced: high urgency)",
@@ -703,11 +631,13 @@ describe("high/critical urgency channel force", () => {
     const dispatched = dispatchDecisionMock.mock.calls[0][1];
     expect(dispatched.selectedChannels).toEqual(["cadet", "platform"]);
     expect(dispatched.reasoningSummary).not.toContain("forced");
-    expect(updateDecisionMock).not.toHaveBeenCalled();
+    expect(storedDecision().validationResults).toBeNull();
   });
 
   test("leaves medium and low urgency selections untouched", async () => {
+    gatewayGuardians = [gatewayBinding("telegram", "123")];
     for (const urgency of ["medium", "low"] as const) {
+      clearSignals();
       dispatchDecisionMock.mockClear();
       evaluateSignalMock.mockResolvedValue(makeDecision({}));
 
@@ -733,6 +663,7 @@ describe("high/critical urgency channel force", () => {
   });
 
   test("routing-intent enforcement runs after the force-add and can cap channels", async () => {
+    gatewayGuardians = [gatewayBinding("telegram", "123")];
     evaluateSignalMock.mockResolvedValue(makeDecision({}));
     // single_channel enforcement caps the selection to the source channel.
     enforceRoutingIntentMock.mockImplementation((decision) => ({
@@ -767,7 +698,7 @@ describe("high/critical urgency channel force", () => {
   });
 
   test("forces only cadet when the cloud client is not configured", async () => {
-    isCloudClientConfiguredMock.mockResolvedValue(false);
+    connectCloud(null);
     evaluateSignalMock.mockResolvedValue(makeDecision({}));
 
     await emitWithUrgency("high");
@@ -893,7 +824,10 @@ describe("exclusive channelAllowlist policy", () => {
         isAsyncBackground: false,
         visibleInSourceNow: false,
       },
-      contextPayload: { channelAllowlist: ["cadet"] },
+      contextPayload: {
+        requestedMessage: "cadet only",
+        channelAllowlist: ["cadet"],
+      },
     });
 
     const dispatched = dispatchDecisionMock.mock.calls[0][1];
@@ -959,3 +893,242 @@ describe("classifyNotificationReceipt", () => {
     ).toBe("unknown");
   });
 });
+
+function gatewayBinding(
+  channelType: string,
+  externalChatId: string,
+): GuardianDelivery {
+  return {
+    channelType,
+    contactId: "c1",
+    address: "addr",
+    externalChatId,
+    status: "active",
+  };
+}
+
+describe("getConnectedChannels gateway connectivity", () => {
+  test("marks telegram connected from a gateway binding", async () => {
+    gatewayGuardians = [gatewayBinding("telegram", "123")];
+
+    expect(await getConnectedChannels()).toContain("telegram");
+  });
+
+  test("marks telegram disconnected when the gateway is unreachable (null)", async () => {
+    gatewayGuardians = null;
+
+    expect(await getConnectedChannels()).not.toContain("telegram");
+  });
+
+  test("marks telegram disconnected when the gateway has no binding", async () => {
+    gatewayGuardians = [];
+
+    expect(await getConnectedChannels()).not.toContain("telegram");
+  });
+
+  test("only marks slack connected for D-prefixed (DM) chat IDs", async () => {
+    gatewayGuardians = [gatewayBinding("slack", "C-public")];
+    expect(await getConnectedChannels()).not.toContain("slack");
+
+    gatewayGuardians = [gatewayBinding("slack", "D-dm")];
+    invalidateGuardianDeliveryCache();
+    expect(await getConnectedChannels()).toContain("slack");
+  });
+
+  test("marks discord connected from a verified guardian binding", async () => {
+    gatewayGuardians = [gatewayBinding("discord", "999888777666555444")];
+    expect(await getConnectedChannels()).toContain("discord");
+  });
+
+  test("marks discord disconnected when the gateway has no binding", async () => {
+    gatewayGuardians = [];
+    expect(await getConnectedChannels()).not.toContain("discord");
+  });
+
+  test("always reports cadet and platform connected", async () => {
+    gatewayGuardians = null;
+
+    const connected = await getConnectedChannels();
+    expect(connected).toContain("cadet");
+    expect(connected).toContain("platform");
+  });
+});
+
+/**
+ * Regression tests for what a failed emit leaves behind in the events store.
+ *
+ * `createEvent` claims the producer's dedupe key as its first pipeline step.
+ * A failure after that point releases the claim, so the retry is not
+ * short-circuited as "deduplicated at event store level" by an emit that
+ * never reached a verdict. A completed emit keeps its claim so real
+ * duplicates still collapse.
+ *
+ * A failure that already reached a channel keeps its claim too: the retry
+ * would broadcast under a fresh decision id, and delivery dedupe is keyed to
+ * the decision, so every channel that already went out would go out twice.
+ *
+ * The events store, its DB, and the deterministic checks are the real ones;
+ * only the decision engine, the dispatch step, and the adapter graph around
+ * them are stubbed.
+ */
+
+describe("emitNotificationSignal dedupe claim on failure", () => {
+  const DEDUPE_KEY = "schedule-definition-error:plugin:news/digest:2026-01-01";
+
+  function emit() {
+    const params: EmitSignalParams<string> = {
+      sourceEventName: "schedule.definition_error",
+      sourceChannel: "scheduler",
+      sourceContextId: "plugin:news/digest",
+      dedupeKey: DEDUPE_KEY,
+      contextPayload: { pluginName: "news", scheduleName: "digest" },
+      attentionHints: {
+        requiresAction: false,
+        urgency: "medium",
+        isAsyncBackground: true,
+        visibleInSourceNow: false,
+      },
+    };
+    return emitNotificationSignal(params);
+  }
+
+  /**
+   * Stub one dispatch as a broadcast that settles the given channels and then
+   * throws on a later channel's prep. What already happened leaves the
+   * broadcast through the results sink; the return value dies with the throw.
+   */
+  function throwAfterChannels(...settled: NotificationDeliveryResult[]): void {
+    dispatchDecisionMock.mockImplementationOnce(
+      async (
+        _signal: unknown,
+        _decision: unknown,
+        _broadcaster: unknown,
+        options,
+      ) => {
+        options?.resultsSink?.push(...settled);
+        throw new Error("conversation pairing failed for a later channel");
+      },
+    );
+  }
+
+  beforeEach(() => {
+    connectCloud(null);
+    evaluateSignalMock.mockResolvedValue({
+      shouldNotify: true,
+      selectedChannels: ["cadet"],
+      reasoningSummary: "deliver",
+      renderedCopy: {
+        cadet: {
+          title: "Plugin schedule error",
+          body: "digest failed to load",
+        },
+      },
+      dedupeKey: DEDUPE_KEY,
+      confidence: 0.9,
+      fallbackUsed: false,
+    });
+
+    dispatchDecisionMock.mockReset();
+    dispatchDecisionMock.mockResolvedValue({
+      dispatched: true,
+      reason: "Dispatched to 1/1 channels",
+      deliveryResults: [],
+    });
+  });
+
+  test("a retry after a mid-pipeline failure dispatches", async () => {
+    dispatchDecisionMock.mockRejectedValueOnce(new Error("transient outage"));
+
+    const failed = await emit();
+    expect(failed.pipelineFailed).toBe(true);
+    expect(failed.dispatched).toBe(false);
+
+    const retried = await emit();
+    expect(retried.pipelineFailed).toBe(false);
+    expect(retried.deduplicated).toBe(false);
+    expect(retried.dispatched).toBe(true);
+
+    // The failed attempt keeps its row for the audit trail; only its claim on
+    // the dedupe key is released.
+    const rows = getDb().select().from(notificationEvents).all();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.id === failed.signalId)?.dedupeKey).toBeNull();
+    expect(rows.find((r) => r.id === retried.signalId)?.dedupeKey).toBe(
+      DEDUPE_KEY,
+    );
+  });
+
+  // "sent" is a completed channel delivery; "pending" is the cloud push
+  // that passed its outcome deadline and is still in flight. Both are
+  // side effects a retry would repeat.
+  for (const status of ["sent", "pending"] as const) {
+    test(`a failure after a ${status} channel keeps its dedupe key`, async () => {
+      throwAfterChannels({
+        channel: "cadet",
+        destination: "cadet",
+        status,
+      });
+
+      const partial = await emit();
+      expect(partial.pipelineFailed).toBe(true);
+
+      const retried = await emit();
+      expect(retried.deduplicated).toBe(true);
+      expect(retried.dispatched).toBe(false);
+      expect(dispatchDecisionMock).toHaveBeenCalledTimes(1);
+
+      const rows = getDb().select().from(notificationEvents).all();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.dedupeKey).toBe(DEDUPE_KEY);
+    });
+  }
+
+  test("a failure after only skipped and failed channels releases its key", async () => {
+    throwAfterChannels(
+      { channel: "slack", destination: "slack", status: "skipped" },
+      { channel: "telegram", destination: "telegram", status: "failed" },
+    );
+
+    const failed = await emit();
+    expect(failed.pipelineFailed).toBe(true);
+
+    const retried = await emit();
+    expect(retried.deduplicated).toBe(false);
+    expect(retried.dispatched).toBe(true);
+  });
+
+  test("a completed emit keeps its dedupe key, so a repeat is deduplicated", async () => {
+    const first = await emit();
+    expect(first.dispatched).toBe(true);
+
+    const second = await emit();
+    expect(second.deduplicated).toBe(true);
+    expect(second.dispatched).toBe(false);
+    expect(second.pipelineFailed).toBe(false);
+    expect(dispatchDecisionMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+function emitNotificationSignal<T extends string>(params: EmitSignalParams<T>) {
+  return emit(params, {
+    evaluateSignal: async (
+      signal: NotificationSignal,
+      channels: NotificationChannel[],
+    ) => {
+      const decision: NotificationDecision = await evaluateSignalMock(
+        signal,
+        channels,
+      );
+      if (decision?.persistedDecisionId) {
+        createDecision({
+          ...decision,
+          id: decision.persistedDecisionId,
+          notificationEventId: signal.signalId,
+        });
+      }
+      return decision;
+    },
+    enforceRoutingIntent: enforceRoutingIntentMock,
+    dispatchDecision: dispatchDecisionMock,
+  });
+}

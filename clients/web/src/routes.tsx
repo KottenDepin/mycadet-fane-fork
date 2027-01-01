@@ -9,7 +9,7 @@ import { useEffect } from "react";
 import { RootLayout } from "@/root-layout";
 import { ChatLayout } from "@/domains/chat/chat-layout";
 import { ChatPage } from "@/domains/chat/chat-page";
-import { NotificationsBell } from "@/domains/home/components/notifications-bell";
+import { NotificationsBell } from "@/domains/notifications/components/notifications-bell";
 import { NotFound } from "@/components/not-found";
 import { RouteErrorBoundary } from "@/components/route-error-boundary";
 import { RootHydrateFallback } from "@/components/root-hydrate-fallback";
@@ -30,13 +30,6 @@ function McpSettingsRedirect() {
   return <Navigate to={`${routes.settings.integrations}?tab=mcp`} replace />;
 }
 
-/**
- * The bare `/assistant/conversations` route — a conversations URL with no id
- * is a new chat. Mounting ChatPage here left its bootstrap forever resolving
- * a conversation from a null id, so this does exactly what the new-chat
- * entry does instead: mint a draft and replace into it, leaving no
- * conversation to load.
- */
 function NewConversationRoute() {
   const navigate = useNavigate();
   useEffect(() => {
@@ -61,8 +54,8 @@ function AdvancedSettingsRedirect() {
 }
 
 /**
- * ChatLayout with its cross-domain header chrome injected. The bell is home
- * domain (it renders the home feed), the suggestions pill is activation
+ * ChatLayout with its cross-domain header chrome injected. The bell is in the notifications
+ * domain, the suggestions pill is activation
  * domain, and the layout is chat domain, so the composition happens here at
  * the route level and no domain imports another (see STYLE_GUIDE.md, Shared UI
  * components).
@@ -78,37 +71,7 @@ function ChatLayoutRoute() {
   );
 }
 
-// Route tree — no basename when served at the root; a served prefix (the
-// remote-gateway's public path, the cloud artifact's versioned path) becomes
-// the router basename so URLs such as `/assistant-123/assistant/pair` or
-// `/web/<version>/assistant/pair` match the same `/assistant/*` route tree.
-// To view the full hierarchy at a glance:
-//   grep -n 'path:' clients/web/src/routes.tsx
-//
-// Non-critical route groups use the object-based `lazy` property so Vite
-// splits them into separate chunks that are fetched on first navigation.
-// The router resolves each lazy property before transitioning, so the
-// previous route stays visible while the new chunk downloads — no flash.
-//
-// References:
-// - React Router data mode routing: https://reactrouter.com/start/data/routing
-// - React Router route object: https://reactrouter.com/start/data/route-object
-// - React Router lazy (data mode): https://reactrouter.com/start/data/custom#3-lazy-loading
-// - React Router error boundaries: https://reactrouter.com/how-to/error-boundary
-// - React Router middleware: https://reactrouter.com/how-to/middleware
-// Exported separately from `router` so the route tree can be asserted in
-// tests: `createBrowserRouter` consumes `Component`, so structural checks
-// (e.g. "the OAuth popup pages are NOT under AccountLayout") must run against
-// these raw definitions.
 export const routeTree = [
-  // The account route FILE is nuked — the provider tier, the OAuth popup
-  // relay, and the assistant chooser all live in the app bundle now (the
-  // chooser's screen is deleted; the shell's SPA fallback hands the path to
-  // the app bundle's chooser), so their paths fall through to the NotFound
-  // splat like the rest of the nuked auth pages.
-  // Bundle confirmation — standalone page rendered inside the Electron
-  // bundle-confirmation BrowserWindow. No auth required so bundles can
-  // be opened before the user logs in. Same sibling pattern as About.
   {
     path: "/assistant/bundle/confirm",
     ErrorBoundary: RouteErrorBoundary,
@@ -121,11 +84,6 @@ export const routeTree = [
     },
   },
 
-  // One-time credential entry — public page opened from a single-use
-  // credential-request link. Kept OUTSIDE the auth-protected tree (same
-  // sibling pattern as /assistant/pair) because the recipient of the link
-  // may have no Cadet session at all; the single-use token, sent in the
-  // request body, is the only authorization the gateway needs.
   {
     path: "/assistant/credentials/enter",
     ErrorBoundary: RouteErrorBoundary,
@@ -138,11 +96,6 @@ export const routeTree = [
     },
   },
 
-  // Theme stage — deterministic compositions of the app's themeable
-  // surfaces, rendered inside a hidden Electron BrowserWindow and
-  // screenshotted for the `assistant ui snapshot` flow. Unauthenticated
-  // and API-free (theme tokens arrive URL-encoded). Same sibling pattern
-  // as About.
   {
     path: "/assistant/theme-stage/:view",
     ErrorBoundary: RouteErrorBoundary,
@@ -153,10 +106,6 @@ export const routeTree = [
     },
   },
 
-  // Quick Input — lightweight input panel rendered inside the Electron
-  // quick input BrowserWindow (a frameless, always-on-top panel invoked
-  // via Cmd+Shift+/). Same pattern as About: sibling of `/assistant`,
-  // outside auth middleware and RootLayout for fast load.
   {
     path: "/assistant/quick-input",
     ErrorBoundary: RouteErrorBoundary,
@@ -167,9 +116,6 @@ export const routeTree = [
     },
   },
 
-  // Command palette — focused floating Electron BrowserWindow opened by
-  // the app menu's Cmd/Ctrl+K accelerator. Standalone and unauthenticated
-  // so it does not depend on ChatLayout being mounted in the main window.
   {
     path: "/assistant/floating/command-palette",
     ErrorBoundary: RouteErrorBoundary,
@@ -210,7 +156,7 @@ export const routeTree = [
     },
   },
 
-  // The frame around what a watch session reads: a display, or the window
+  // The frame around a screen share: a display, or the window
   // the user picked. Its own click-through window the size of that surface,
   // opened, moved and closed by the shell with the session; standalone for
   // the reason the companion surface is.
@@ -271,11 +217,6 @@ export const routeTree = [
     },
   },
 
-  // Dictation overlay — live transcription pill rendered inside the
-  // Electron dictation overlay BrowserWindow (a floating panel pinned
-  // top-center of the screen while push-to-talk dictation is active).
-  // Same pattern as Quick Input: sibling of `/assistant`,
-  // outside auth middleware and RootLayout for fast load.
   {
     path: "/assistant/floating/dictation-overlay",
     ErrorBoundary: RouteErrorBoundary,
@@ -301,7 +242,6 @@ export const routeTree = [
     },
   },
 
-  // Assistant routes — auth-protected app with layout
   {
     path: "/assistant",
     ErrorBoundary: RouteErrorBoundary,
@@ -311,15 +251,8 @@ export const routeTree = [
       {
         ErrorBoundary: RouteErrorBoundary,
         children: [
-          // Settings and logs assume the resolved assistant the serving
-          // shell loaded web with — route components read a non-null
-          // assistantId via useActiveAssistantId().
           {
             children: [
-              // Settings routes — full-screen overlay panel (no ChatLayout sidebar).
-              // SidebarShell provides its own layout with back-arrow, sidebar nav,
-              // and content area — the main app sidebar is intentionally hidden.
-              // Lazy-loaded: visited occasionally, heavy deps (Stripe, schedules, voice).
               {
                 path: "settings",
                 lazy: {
@@ -478,9 +411,6 @@ export const routeTree = [
                 ],
               },
 
-              // Logs routes — full-screen overlay panel (like SettingsLayout).
-              // LogsLayout reuses SidebarShell for visual consistency.
-              // Lazy-loaded: analytics-only.
               {
                 path: "logs",
                 lazy: {
@@ -573,14 +503,11 @@ export const routeTree = [
                     path: "home",
                     lazy: {
                       Component: () =>
-                        import("@/domains/home/activity-redirect-page").then(
+                        import("@/domains/notifications/activity-redirect-page").then(
                           (m) => m.ActivityRedirectPage,
                         ),
                     },
                   },
-                  // Everything below assumes the resolved assistant the
-                  // serving shell loaded web with — route components rely on
-                  // a non-null assistantId via useActiveAssistantId().
                   {
                     children: [
                       {

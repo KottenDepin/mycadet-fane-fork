@@ -1,3 +1,10 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { z } from "zod";
+
+import { useCredentialRecords } from "../../__tests__/helpers/credential-records.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+import { useTestEnv } from "../../__tests__/helpers/test-env.js";
 /**
  * Tests for the Connect Claude OAuth routes.
  *
@@ -8,68 +15,29 @@
  * controllable completion so we can flip it to resolved (connected) or rejected
  * (error) without real network.
  *
- * The cloud (manual) path: with `getIsContainerized()` mocked true + the flag on,
+ * The cloud (manual) path: with IS_CONTAINERIZED=true and the flag on,
  * `start` returns `mode: "manual"` with the manual redirect URI, and `exchange`
  * stores the token from a pasted `code#state` (or a raw code + state). With the
  * flag off it fails closed. `exchangeCodeForTokens` is mocked so no real network
  * is hit.
  */
-
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-import type { z } from "zod";
-
-import type { OAuth2FlowResult } from "../../security/oauth2.js";
-import type { RouteHandlerArgs } from "./types.js";
-
 // ---------------------------------------------------------------------------
 // Mocks — wired BEFORE importing the module under test.
 // ---------------------------------------------------------------------------
-
-const actualOauth2 = await import("../../security/oauth2.js");
-// Default implementation delegates to the real loopback flow; individual tests
-// override it with `mockImplementationOnce` to inject a controllable completion.
-const prepareOAuth2FlowMock = mock(actualOauth2.prepareOAuth2Flow);
-// The manual path exchanges the pasted code directly; mock it so no network is
-// hit and assert the args the handler passes.
-const exchangeCodeForTokensMock = mock<
-  typeof actualOauth2.exchangeCodeForTokens
->(async () => ({
-  tokens: {
-    accessToken: "sk-ant-oat-manual",
-    refreshToken: "refresh-manual",
-    expiresIn: 3600,
-  },
-  grantedScopes: ["user:inference"],
-  rawTokenResponse: {},
-}));
-mock.module("../../security/oauth2.js", () => ({
-  ...actualOauth2,
-  prepareOAuth2Flow: prepareOAuth2FlowMock,
-  exchangeCodeForTokens: exchangeCodeForTokensMock,
-}));
-
+import { mockHttp } from "../../__tests__/requests-mock.js";
+import {
+  ACP_OAUTH_EXPIRES_AT_FIELD,
+  ACP_OAUTH_REFRESH_TOKEN_FIELD,
+  ACP_OAUTH_TOKEN_FIELD,
+  ACP_SERVICE,
+} from "../../acp/acp-credentials.js";
+import { credentialKey } from "../../security/credential-key.js";
+import type { RouteHandlerArgs } from "./types.js";
 const actualClaudeOauth = await import("../../acp/acp-claude-oauth.js");
 const { CLAUDE_MANUAL_REDIRECT_URI, CLAUDE_OAUTH_CONFIG } = actualClaudeOauth;
-const storeAcpClaudeTokenMock = mock(async (_tokens: unknown) => {});
-// The connect-status route reads token presence; mock it so the route test
-// doesn't reach real secure storage.
-const hasAcpClaudeTokenMock = mock(async () => false);
-mock.module("../../acp/acp-claude-oauth.js", () => ({
-  ...actualClaudeOauth,
-  storeAcpClaudeToken: storeAcpClaudeTokenMock,
-  hasAcpClaudeToken: hasAcpClaudeTokenMock,
-}));
-
-// Host detection: default false (local/loopback) so the loopback tests are
-// unaffected; the cloud tests flip it to true.
-const actualEnvRegistry = await import("../../config/env-registry.js");
-const getIsContainerizedMock = mock(() => false);
-mock.module("../../config/env-registry.js", () => ({
-  ...actualEnvRegistry,
-  getIsContainerized: getIsContainerizedMock,
-}));
-
+useCredentialRecords();
+const accessKey = credentialKey(ACP_SERVICE, ACP_OAUTH_TOKEN_FIELD);
+let keys: Record<string, string>;
 const {
   ROUTES,
   claudeAuthStartResponseSchema,
@@ -118,33 +86,43 @@ async function waitForStatus(
   throw new Error(`status for ${state} never reached ${target}`);
 }
 
-/** Build a controllable `prepareOAuth2Flow` result for one start call. */
-function deferredFlow(state: string): {
-  resolve: (r: OAuth2FlowResult) => void;
-  reject: (e: Error) => void;
-} {
-  let resolve!: (r: OAuth2FlowResult) => void;
-  let reject!: (e: Error) => void;
-  const completion = new Promise<OAuth2FlowResult>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  prepareOAuth2FlowMock.mockImplementationOnce(async () => ({
-    authorizeUrl: `${CLAUDE_OAUTH_CONFIG.authorizeUrl}?state=${state}`,
-    state,
-    completion,
-  }));
-  return { resolve, reject };
+useTestEnv("IS_CONTAINERIZED");
+const browserFetch = globalThis.fetch;
+let rejectExchange = false;
+const exchanges = () =>
+  mockHttp()
+    .calls()
+    .filter((c) => c.url === CLAUDE_OAUTH_CONFIG.tokenExchangeUrl);
+async function redirect(state: string, authUrl: string, code: string) {
+  const callback = new URL(new URL(authUrl).searchParams.get("redirect_uri")!);
+  callback.searchParams.set("state", state);
+  callback.searchParams.set("code", code);
+  await browserFetch(callback).catch(() =>
+    browserFetch(callback.href.replace("//localhost:", "//[::1]:")),
+  );
 }
 
 beforeEach(() => {
-  prepareOAuth2FlowMock.mockClear();
-  exchangeCodeForTokensMock.mockClear();
-  storeAcpClaudeTokenMock.mockClear();
-  // Reset host to its default (local/loopback); cloud tests flip it on.
-  getIsContainerizedMock.mockReturnValue(false);
-  hasAcpClaudeTokenMock.mockClear();
-  hasAcpClaudeTokenMock.mockResolvedValue(false);
+  rejectExchange = false;
+  mockHttp().on(CLAUDE_OAUTH_CONFIG.tokenExchangeUrl, ({ body }) => {
+    if (rejectExchange) {
+      return Response.json(
+        { error: "invalid_grant", error_description: "token exchange failed" },
+        { status: 400 },
+      );
+    }
+    const manual =
+      z.object({ redirect_uri: z.string() }).parse(body).redirect_uri ===
+      CLAUDE_MANUAL_REDIRECT_URI;
+    return {
+      access_token: manual ? "sk-ant-oat-manual" : "sk-ant-oat-access",
+      refresh_token: manual ? "refresh-manual" : "refresh-xyz",
+      expires_in: 3600,
+      scope: "user:inference",
+      token_type: "Bearer",
+    };
+  });
+  keys = useMemorySecureKeys();
 });
 
 // ---------------------------------------------------------------------------
@@ -182,7 +160,7 @@ describe("acp_claude_auth_start", () => {
     // file's event loop alive and slowing CI. Driving the callback with an
     // `error` settles + closes the server without any token exchange; awaiting
     // the errored status guarantees cleanup ran before the test returns.
-    await fetch(
+    await browserFetch(
       `${redirectUri}?state=${encodeURIComponent(result.state)}&error=connect_test_cleanup`,
     );
     await waitForStatus(result.state, "error");
@@ -191,7 +169,6 @@ describe("acp_claude_auth_start", () => {
   test("client `preferManual` forces the manual path on a non-containerized host", async () => {
     // A browser remote from a self-hosted (non-containerized) assistant can't
     // reach its loopback, so it opts into the manual paste flow.
-    getIsContainerizedMock.mockReturnValue(false);
 
     const result = await startAuth({
       body: { preferManual: true },
@@ -202,7 +179,7 @@ describe("acp_claude_auth_start", () => {
       CLAUDE_MANUAL_REDIRECT_URI,
     );
     // Manual path never binds a loopback.
-    expect(prepareOAuth2FlowMock).not.toHaveBeenCalled();
+    expect(exchanges()).toHaveLength(0);
   });
 });
 
@@ -212,46 +189,33 @@ describe("acp_claude_auth_start", () => {
 
 describe("loopback capture", () => {
   test("stores the token and flips status pending -> connected", async () => {
-    const state = "connect-state-1";
-    const flow = deferredFlow(state);
-
-    const result = await startAuth();
-    expect(result.state).toBe(state);
+    const { state, authorize_url } = await startAuth();
     // Before the redirect is captured, the flow is pending.
     expect(getStatus(state).status).toBe("pending");
 
-    flow.resolve({
-      tokens: {
-        accessToken: "sk-ant-oat-access",
-        refreshToken: "refresh-xyz",
-        expiresIn: 3600,
-      },
-      grantedScopes: ["user:inference"],
-      rawTokenResponse: {},
-    });
+    await redirect(state, authorize_url, "abc");
 
     const status = await waitForStatus(state, "connected");
     expect(status).toEqual({ status: "connected" });
 
-    expect(storeAcpClaudeTokenMock).toHaveBeenCalledTimes(1);
-    expect(storeAcpClaudeTokenMock).toHaveBeenCalledWith({
-      accessToken: "sk-ant-oat-access",
-      refreshToken: "refresh-xyz",
-      expiresIn: 3600,
-    });
+    expect(keys[accessKey]).toBe("sk-ant-oat-access");
+    expect(
+      keys[credentialKey(ACP_SERVICE, ACP_OAUTH_REFRESH_TOKEN_FIELD)],
+    ).toBe("refresh-xyz");
+    expect(
+      Number(keys[credentialKey(ACP_SERVICE, ACP_OAUTH_EXPIRES_AT_FIELD)]),
+    ).toBeGreaterThan(Date.now());
   });
 
   test("flips status to error when the exchange fails", async () => {
-    const state = "connect-state-2";
-    const flow = deferredFlow(state);
-
-    await startHandler({});
-    flow.reject(new Error("token exchange failed"));
+    rejectExchange = true;
+    const { state, authorize_url } = await startAuth();
+    await redirect(state, authorize_url, "bad");
 
     const status = await waitForStatus(state, "error");
     expect(status.status).toBe("error");
     expect(status.error).toContain("token exchange failed");
-    expect(storeAcpClaudeTokenMock).not.toHaveBeenCalled();
+    expect(keys[accessKey]).toBeUndefined();
   });
 });
 
@@ -261,12 +225,11 @@ describe("loopback capture", () => {
 
 describe("acp_claude_auth_connected", () => {
   test("reports connected:true when a token is present", async () => {
-    hasAcpClaudeTokenMock.mockResolvedValue(true);
+    keys[accessKey] = "sk-ant-oat-test";
     expect(await connectedHandler({})).toEqual({ connected: true });
   });
 
   test("reports connected:false when no token is stored", async () => {
-    hasAcpClaudeTokenMock.mockResolvedValue(false);
     expect(await connectedHandler({})).toEqual({ connected: false });
   });
 });
@@ -289,7 +252,7 @@ describe("acp_claude_auth_status", () => {
 
 describe("acp_claude_auth_start (cloud/manual)", () => {
   test("containerized host returns mode:manual with the manual redirect URI", async () => {
-    getIsContainerizedMock.mockReturnValue(true);
+    process.env.IS_CONTAINERIZED = "true";
 
     const result = await startAuth();
 
@@ -309,7 +272,7 @@ describe("acp_claude_auth_start (cloud/manual)", () => {
     expect(url.searchParams.get("code")).toBe("true");
 
     // The manual path must not bind a loopback.
-    expect(prepareOAuth2FlowMock).not.toHaveBeenCalled();
+    expect(exchanges()).toHaveLength(0);
     // Tracked as pending so a subsequent status poll doesn't 404.
     expect(getStatus(result.state).status).toBe("pending");
   });
@@ -322,7 +285,7 @@ describe("acp_claude_auth_start (cloud/manual)", () => {
 describe("acp_claude_auth_exchange", () => {
   /** Start a manual flow and return its state. */
   async function startManual(): Promise<string> {
-    getIsContainerizedMock.mockReturnValue(true);
+    process.env.IS_CONTAINERIZED = "true";
     const result = await startAuth();
     return result.state;
   }
@@ -335,17 +298,19 @@ describe("acp_claude_auth_exchange", () => {
     });
 
     expect(res).toHaveProperty("ok", true);
-    expect(exchangeCodeForTokensMock).toHaveBeenCalledTimes(1);
-    const call = exchangeCodeForTokensMock.mock.calls[0];
+    expect(exchanges()).toHaveLength(1);
+    const call = z.looseObject({ code: z.string() }).parse(exchanges()[0].body);
     // Exchanged with the code portion + the manual redirect URI.
-    expect(call[1]).toBe("auth-code-123");
-    expect(call[2]).toBe(CLAUDE_MANUAL_REDIRECT_URI);
-    expect(call[3]).toBeTruthy(); // PKCE verifier from the start call
-    expect(storeAcpClaudeTokenMock).toHaveBeenCalledWith({
-      accessToken: "sk-ant-oat-manual",
-      refreshToken: "refresh-manual",
-      expiresIn: 3600,
-    });
+    expect(call.code).toBe("auth-code-123");
+    expect(call.redirect_uri).toBe(CLAUDE_MANUAL_REDIRECT_URI);
+    expect(call.code_verifier).toBeTruthy(); // PKCE verifier from the start call
+    expect(keys[accessKey]).toBe("sk-ant-oat-manual");
+    expect(
+      keys[credentialKey(ACP_SERVICE, ACP_OAUTH_REFRESH_TOKEN_FIELD)],
+    ).toBe("refresh-manual");
+    expect(
+      Number(keys[credentialKey(ACP_SERVICE, ACP_OAUTH_EXPIRES_AT_FIELD)]),
+    ).toBeGreaterThan(Date.now());
 
     // The pending entry is consumed — a second exchange fails.
     await expect(
@@ -361,13 +326,15 @@ describe("acp_claude_auth_exchange", () => {
     });
 
     expect(res).toHaveProperty("ok", true);
-    const call = exchangeCodeForTokensMock.mock.calls[0];
-    expect(call[1]).toBe("raw-code-xyz");
-    expect(storeAcpClaudeTokenMock).toHaveBeenCalledWith({
-      accessToken: "sk-ant-oat-manual",
-      refreshToken: "refresh-manual",
-      expiresIn: 3600,
-    });
+    const call = z.looseObject({ code: z.string() }).parse(exchanges()[0].body);
+    expect(call.code).toBe("raw-code-xyz");
+    expect(keys[accessKey]).toBe("sk-ant-oat-manual");
+    expect(
+      keys[credentialKey(ACP_SERVICE, ACP_OAUTH_REFRESH_TOKEN_FIELD)],
+    ).toBe("refresh-manual");
+    expect(
+      Number(keys[credentialKey(ACP_SERVICE, ACP_OAUTH_EXPIRES_AT_FIELD)]),
+    ).toBeGreaterThan(Date.now());
   });
 
   test("malformed paste (no `#`, no state) is rejected", async () => {
@@ -376,14 +343,14 @@ describe("acp_claude_auth_exchange", () => {
     await expect(
       exchangeHandler({ body: { code: "no-hash-no-state", state: "" } }),
     ).rejects.toThrow(/code#state|malformed/i);
-    expect(exchangeCodeForTokensMock).not.toHaveBeenCalled();
+    expect(exchanges()).toHaveLength(0);
   });
 
   test("unknown state is rejected cleanly", async () => {
     await expect(
       exchangeHandler({ body: { code: "some-code#never-started", state: "" } }),
     ).rejects.toThrow(/invalid or expired/i);
-    expect(exchangeCodeForTokensMock).not.toHaveBeenCalled();
+    expect(exchanges()).toHaveLength(0);
   });
 
   test("expired state is rejected cleanly", async () => {
@@ -398,14 +365,12 @@ describe("acp_claude_auth_exchange", () => {
     } finally {
       Date.now = realNow;
     }
-    expect(exchangeCodeForTokensMock).not.toHaveBeenCalled();
+    expect(exchanges()).toHaveLength(0);
   });
 
   test("exchange failure yields a 400 (not 500) and the flow is not left pending", async () => {
     const state = await startManual();
-    exchangeCodeForTokensMock.mockImplementationOnce(async () => {
-      throw new Error("token endpoint rejected the code");
-    });
+    rejectExchange = true;
 
     let thrown: unknown;
     try {
@@ -417,6 +382,6 @@ describe("acp_claude_auth_exchange", () => {
 
     // The flow is marked errored (not left pending) and the token is not stored.
     expect(getStatus(state).status).toBe("error");
-    expect(storeAcpClaudeTokenMock).not.toHaveBeenCalled();
+    expect(keys[accessKey]).toBeUndefined();
   });
 });

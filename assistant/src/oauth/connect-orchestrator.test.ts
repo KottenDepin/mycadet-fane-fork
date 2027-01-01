@@ -1,142 +1,64 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+useMemorySecureKeys();
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
-// ---------------------------------------------------------------------------
-// Mocks — must be set up BEFORE importing the module under test
-// ---------------------------------------------------------------------------
+import { getDb } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import { oauthProviders } from "../persistence/schema/oauth.js";
 
+await initializeDb();
+
+// ---------------------------------------------------------------------------
 // Track calls to prepareOAuth2Flow and startOAuth2Flow
-let lastPrepareArgs: { config: unknown; options: unknown } | null = null;
+let lastPrepareArgs: {
+  config: OAuth2Config;
+  options?: OAuth2FlowOptions;
+} | null = null;
 let lastStartArgs: {
-  config: unknown;
-  callbacks: unknown;
-  options: unknown;
+  config: OAuth2Config;
+  callbacks: OAuth2FlowCallbacks;
+  options?: OAuth2FlowOptions;
 } | null = null;
 
-let mockPrepareResult: {
-  authorizeUrl: string;
-  state: string;
-  completion: Promise<{
-    tokens: { accessToken: string; refreshToken?: string };
-    grantedScopes: string[];
-    rawTokenResponse: Record<string, unknown>;
-  }>;
-} = {
-  authorizeUrl: "https://provider.example.com/authorize?prepared",
-  state: "mock-state-123",
-  completion: new Promise(() => {}), // never resolves by default
-};
+import type {
+  OAuth2Config,
+  OAuth2FlowCallbacks,
+  OAuth2FlowOptions,
+} from "../security/oauth2.js";
+function orchestrateOAuthConnect(options: OAuthConnectOptions) {
+  return connect(options, {
+    async prepareOAuth2Flow(config, options) {
+      lastPrepareArgs = { config, options };
+      return {
+        authorizeUrl: "https://provider.example.com/authorize?prepared",
+        state: "mock-state-123",
+        completion: new Promise<never>(() => {}),
+      };
+    },
+    async startOAuth2Flow(config, callbacks, options) {
+      lastStartArgs = { config, callbacks, options };
+      return {
+        tokens: { accessToken: "mock-access-token" },
+        grantedScopes: ["read", "write"],
+        rawTokenResponse: { access_token: "mock-access-token" },
+      };
+    },
+  });
+}
+type ProviderRow = typeof oauthProviders.$inferInsert;
+function seedProvider(row: ProviderRow) {
+  getDb().insert(oauthProviders).values(row).run();
+}
 
-let mockStartResult: {
-  tokens: { accessToken: string; refreshToken?: string };
-  grantedScopes: string[];
-  rawTokenResponse: Record<string, unknown>;
-} = {
-  tokens: { accessToken: "mock-access-token" },
-  grantedScopes: ["read", "write"],
-  rawTokenResponse: { access_token: "mock-access-token" },
-};
-
-mock.module("../security/oauth2.js", () => ({
-  prepareOAuth2Flow: async (config: unknown, options: unknown) => {
-    lastPrepareArgs = { config, options };
-    return mockPrepareResult;
-  },
-  startOAuth2Flow: async (
-    config: unknown,
-    callbacks: unknown,
-    options: unknown,
-  ) => {
-    lastStartArgs = { config, callbacks, options };
-    return mockStartResult;
-  },
-}));
-
-// Mock identity verifier — returns a stable account identifier
-let mockIdentityResult: string | undefined = "user@example.com";
-
-mock.module("./identity-verifier.js", () => ({
-  verifyIdentity: async () => mockIdentityResult,
-}));
-
-// Mock token persistence — just returns the accountInfo
-mock.module("./token-persistence.js", () => ({
-  storeOAuth2Tokens: async (params: { parsedAccountIdentifier?: string }) => ({
-    accountInfo: params.parsedAccountIdentifier ?? undefined,
-  }),
-}));
-
-// No scope policy mock needed — scope validation has been removed.
-// The orchestrator uses requestedScopes directly or falls back to defaultScopes.
-
-// Provider store mock — configurable per test
-type ProviderRow = {
-  provider: string;
-  authorizeUrl: string;
-  tokenExchangeUrl: string;
-  refreshUrl: string | null;
-  tokenEndpointAuthMethod: string;
-  tokenExchangeBodyFormat: string;
-  userinfoUrl: string | null;
-  baseUrl: string | null;
-  defaultScopes: string;
-  availableScopes: string | null;
-  scopeSeparator: string;
-  authorizeParams: string | null;
-  pingUrl: string | null;
-  pingMethod: string | null;
-  pingHeaders: string | null;
-  pingBody: string | null;
-  revokeUrl: string | null;
-  revokeBodyTemplate: string | null;
-  cloudServiceConfigKey: string | null;
-  displayLabel: string | null;
-  description: string | null;
-  dashboardUrl: string | null;
-  clientIdPlaceholder: string | null;
-  requiresClientSecret: number;
-  loopbackPort: number | null;
-  injectionTemplates: string | null;
-  appType: string | null;
-  setupNotes: string | null;
-  identityUrl: string | null;
-  identityMethod: string | null;
-  identityHeaders: string | null;
-  identityBody: string | null;
-  identityResponsePaths: string | null;
-  identityFormat: string | null;
-  identityOkField: string | null;
-  responseOkField: string | null;
-  featureFlag: string | null;
-  createdAt: number;
-  updatedAt: number;
-};
-
-let mockProviderStore: Record<string, ProviderRow> = {};
-
-mock.module("./oauth-store.js", () => ({
-  getProvider: (key: string) => mockProviderStore[key],
-}));
-
-// Ingress mock — for gateway transport validation. The orchestrator passes
-// the real loaded config (seeded via setConfig below) into getPublicBaseUrl.
-mock.module("../inbound/public-ingress-urls.js", () => ({
-  getPublicBaseUrl: (config?: { ingress?: { publicBaseUrl?: string } }) => {
-    const url = config?.ingress?.publicBaseUrl ?? "";
-    if (!url) {
-      throw new Error("No public base URL configured.");
-    }
-    return url;
-  },
-}));
-
-// ---------------------------------------------------------------------------
-// Import module under test AFTER mocks are in place
 // ---------------------------------------------------------------------------
 
 import { setConfig } from "../__tests__/helpers/set-config.js";
-import { orchestrateOAuthConnect } from "./connect-orchestrator.js";
+import {
+  type OAuthConnectOptions,
+  orchestrateOAuthConnect as connect,
+} from "./connect-orchestrator.js";
 
 /** Seed `ingress.publicBaseUrl` in the real workspace config. */
 function setPublicBaseUrl(url: string): void {
@@ -169,7 +91,7 @@ function makeProviderRow(
     pingBody: null,
     revokeUrl: null,
     revokeBodyTemplate: null,
-    cloudServiceConfigKey: null,
+
     displayLabel: null,
     description: null,
     dashboardUrl: null,
@@ -187,7 +109,7 @@ function makeProviderRow(
     identityFormat: null,
     identityOkField: null,
     responseOkField: null,
-    featureFlag: null,
+
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -195,24 +117,6 @@ function makeProviderRow(
 }
 
 // Shared provider definitions used across tests
-const GOOGLE_PROVIDER = makeProviderRow({
-  provider: "google",
-  authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-  tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-  loopbackPort: 17332,
-  displayLabel: "Google",
-});
-
-const OUTLOOK_PROVIDER = makeProviderRow({
-  provider: "outlook",
-  authorizeUrl:
-    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-  tokenExchangeUrl:
-    "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-  loopbackPort: 17334,
-  displayLabel: "Outlook",
-});
-
 // ---------------------------------------------------------------------------
 // Reset state between tests
 // ---------------------------------------------------------------------------
@@ -221,19 +125,8 @@ beforeEach(() => {
   lastPrepareArgs = null;
   lastStartArgs = null;
   setPublicBaseUrl("");
-  mockIdentityResult = "user@example.com";
-  mockProviderStore = {};
-  mockPrepareResult = {
-    authorizeUrl: "https://provider.example.com/authorize?prepared",
-    state: "mock-state-123",
-    completion: new Promise(() => {}),
-  };
 
-  mockStartResult = {
-    tokens: { accessToken: "mock-access-token" },
-    grantedScopes: ["read", "write"],
-    rawTokenResponse: { access_token: "mock-access-token" },
-  };
+  getDb().delete(oauthProviders).run();
 });
 
 // ---------------------------------------------------------------------------
@@ -247,8 +140,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("deferred (non-interactive) flow", () => {
     test('callbackTransport: "loopback" → passes loopback options to prepareOAuth2Flow', async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -266,12 +157,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(lastPrepareArgs).not.toBeNull();
       expect(lastPrepareArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test('callbackTransport: "gateway" → passes gateway options to prepareOAuth2Flow', async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
       setPublicBaseUrl("https://gw.example.com");
 
       const result = await orchestrateOAuthConnect({
@@ -294,8 +184,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("callbackTransport omitted → defaults to loopback", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -312,12 +200,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(lastPrepareArgs).not.toBeNull();
       expect(lastPrepareArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test("gateway without ingress configured → returns error", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
       setPublicBaseUrl(""); // no ingress
 
       const result = await orchestrateOAuthConnect({
@@ -335,7 +222,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("loopback without ingress configured → succeeds", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
       setPublicBaseUrl(""); // no ingress
 
       const result = await orchestrateOAuthConnect({
@@ -359,8 +245,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("interactive flow", () => {
     test('callbackTransport: "loopback" → passes loopback options to startOAuth2Flow', async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -378,13 +262,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(lastStartArgs).not.toBeNull();
       expect(lastStartArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test('callbackTransport: "gateway" → passes gateway options to startOAuth2Flow', async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -406,8 +288,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("callbackTransport omitted → defaults to loopback", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -425,7 +305,7 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(lastStartArgs).not.toBeNull();
       expect(lastStartArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
   });
@@ -436,8 +316,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("provider x transport matrix", () => {
     test("Google + loopback → loopback transport with Google loopbackPort", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -447,12 +325,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
       expect(lastPrepareArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test("Google + gateway → gateway transport", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
       setPublicBaseUrl("https://gw.example.com");
 
       await orchestrateOAuthConnect({
@@ -468,8 +345,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("Outlook + loopback → loopback transport with Outlook loopbackPort", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "outlook",
         clientId: "client-id",
@@ -484,7 +359,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("Outlook + gateway → gateway transport", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
       setPublicBaseUrl("https://gw.example.com");
 
       await orchestrateOAuthConnect({
@@ -500,8 +374,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("Google + loopback (interactive) → loopback transport", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -512,13 +384,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
       expect(lastStartArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test("Google + gateway (interactive) → gateway transport", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -533,8 +403,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("Outlook + loopback (interactive) → loopback transport with Outlook loopbackPort", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "outlook",
         clientId: "client-id",
@@ -550,8 +418,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("Outlook + gateway (interactive) → gateway transport", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "outlook",
         clientId: "client-id",
@@ -572,8 +438,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("backward compatibility", () => {
     test("missing callbackTransport defaults to loopback (deferred, Google)", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -583,13 +447,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(result.success).toBe(true);
       expect(lastPrepareArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test("missing callbackTransport defaults to loopback (deferred, Outlook)", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "outlook",
         clientId: "client-id",
@@ -604,8 +466,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("missing callbackTransport defaults to loopback (interactive, Google)", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -616,13 +476,11 @@ describe("orchestrateOAuthConnect — transport selection", () => {
       expect(result.success).toBe(true);
       expect(lastStartArgs!.options).toEqual({
         callbackTransport: "loopback",
-        loopbackPort: 17332,
+        loopbackPort: 17321,
       });
     });
 
     test("missing callbackTransport defaults to loopback (interactive, Outlook)", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
-
       const result = await orchestrateOAuthConnect({
         service: "outlook",
         clientId: "client-id",
@@ -644,7 +502,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("error cases", () => {
     test("gateway without ingress (deferred, Google) → returns error", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
       setPublicBaseUrl("");
 
       const result = await orchestrateOAuthConnect({
@@ -664,7 +521,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("gateway without ingress (deferred, Outlook) → returns error", async () => {
-      mockProviderStore["outlook"] = OUTLOOK_PROVIDER;
       setPublicBaseUrl("");
 
       const result = await orchestrateOAuthConnect({
@@ -707,10 +563,12 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("provider without loopbackPort", () => {
     test("loopback transport passes undefined loopbackPort when provider has none", async () => {
-      mockProviderStore["custom"] = makeProviderRow({
-        provider: "custom",
-        loopbackPort: null, // no fixed port
-      });
+      seedProvider(
+        makeProviderRow({
+          provider: "custom",
+          loopbackPort: null, // no fixed port
+        }),
+      );
 
       await orchestrateOAuthConnect({
         service: "custom",
@@ -732,13 +590,15 @@ describe("orchestrateOAuthConnect — transport selection", () => {
 
   describe("scope separator propagation", () => {
     test("comma separator from providerRow propagates to oauthConfig (deferred)", async () => {
-      mockProviderStore["linear"] = makeProviderRow({
-        provider: "linear",
-        scopeSeparator: ",",
-      });
+      seedProvider(
+        makeProviderRow({
+          provider: "custom-linear",
+          scopeSeparator: ",",
+        }),
+      );
 
       await orchestrateOAuthConnect({
-        service: "linear",
+        service: "custom-linear",
         clientId: "client-id",
         isInteractive: false,
         callbackTransport: "loopback",
@@ -752,8 +612,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("space separator (default) from providerRow propagates to oauthConfig (deferred)", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",
@@ -769,13 +627,15 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("comma separator from providerRow propagates to oauthConfig (interactive)", async () => {
-      mockProviderStore["linear"] = makeProviderRow({
-        provider: "linear",
-        scopeSeparator: ",",
-      });
+      seedProvider(
+        makeProviderRow({
+          provider: "custom-linear",
+          scopeSeparator: ",",
+        }),
+      );
 
       await orchestrateOAuthConnect({
-        service: "linear",
+        service: "custom-linear",
         clientId: "client-id",
         isInteractive: true,
         callbackTransport: "loopback",
@@ -790,8 +650,6 @@ describe("orchestrateOAuthConnect — transport selection", () => {
     });
 
     test("space separator from providerRow propagates to oauthConfig (interactive)", async () => {
-      mockProviderStore["google"] = GOOGLE_PROVIDER;
-
       await orchestrateOAuthConnect({
         service: "google",
         clientId: "client-id",

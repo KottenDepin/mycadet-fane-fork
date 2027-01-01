@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { ResourcePressureStatusChangedEventSchema } from "../api/events/resource-pressure-status-changed.js";
 import { ResourcePressureStatus } from "../api/events/resource-pressure-status-changed.js";
@@ -14,37 +14,9 @@ setBroadcastOverrideForTesting((message: unknown) => {
 });
 setHubPublishOverrideForTesting(() => {});
 
-// Default readers report no container accounting, so tests that exercise the
-// default samplers see both signals unavailable. Individual tests override
-// the mutable values to exercise other default-sampler paths.
-let mockedCpuCores = 0;
-let mockedCachedCpuPercentOrNull: number | null = null;
-
-mock.module("../util/container-cpu-sampler.js", () => ({
-  getCachedContainerCpuPercent: () => mockedCachedCpuPercentOrNull ?? 0,
-  getCachedContainerCpuPercentOrNull: () => mockedCachedCpuPercentOrNull,
-  getAverageContainerCpuPercentOrNull: (_windowMs: number) =>
-    mockedCachedCpuPercentOrNull,
-}));
-
-mock.module("../util/cgroup-cpu.js", () => ({
-  getContainerCpuCores: () => mockedCpuCores,
-}));
-
-let mockedMemoryLimitBytes: number | null = null;
-let mockedMemoryUsageBytes: number | null = null;
-let mockedMemoryStat: {
-  inactiveFileBytes: number | null;
-  slabReclaimableBytes: number | null;
-} | null = null;
-
-mock.module("../util/cgroup-memory.js", () => ({
-  getContainerMemoryLimitBytes: () => mockedMemoryLimitBytes,
-  getContainerMemoryUsageBytes: () => mockedMemoryUsageBytes,
-  getContainerMemoryStat: () => mockedMemoryStat,
-}));
-
+import { __resetContainerCpuSamplerForTests } from "../util/container-cpu-sampler.js";
 const {
+  memoryPressureSample,
   RESOURCE_PRESSURE_CLEAR_CONSECUTIVE_SAMPLES,
   RESOURCE_PRESSURE_ENTER_SAMPLES,
   RESOURCE_PRESSURE_WINDOW_SAMPLES,
@@ -99,11 +71,8 @@ const originalIsPlatform = process.env.IS_CLOUD;
 beforeEach(() => {
   __resetResourcePressureGuardForTests();
   broadcasts.length = 0;
-  mockedCpuCores = 0;
-  mockedCachedCpuPercentOrNull = null;
-  mockedMemoryLimitBytes = null;
-  mockedMemoryUsageBytes = null;
-  mockedMemoryStat = null;
+  __resetContainerCpuSamplerForTests();
+
   process.env.IS_CLOUD = "true";
 });
 
@@ -281,12 +250,10 @@ describe("resource pressure guard", () => {
     expect(broadcasts.length).toBe(2);
   });
 
-  test("missing memory limit and zero CPU cores yield unknown, never elevated", () => {
+  test("missing memory limit and unavailable CPU samples yield unknown, never elevated", () => {
     let status: ResourcePressureStatus | null = null;
     for (let i = 0; i < RESOURCE_PRESSURE_WINDOW_SAMPLES + 5; i += 1) {
-      // No injected samplers: the mocked default readers report zero cores
-      // and a null memory limit.
-      status = evaluateResourcePressureNow();
+      status = evaluateResourcePressureNow({ sampleMemory: () => null });
       expect(status.state).toBe("unknown");
       expect(status.cpuElevated).toBe(false);
       expect(status.memoryElevated).toBe(false);
@@ -303,11 +270,11 @@ describe("resource pressure guard", () => {
     // Usage and limit are readable but memory.stat is not (cgroups v1, or
     // missing v2 counters): the working set is unknowable, so the signal
     // must read unavailable instead of assuming zero reclaimable cache.
-    mockedMemoryLimitBytes = 1000;
-    mockedMemoryUsageBytes = 950;
-    mockedMemoryStat = null;
+    let mockedMemoryStat: Parameters<typeof memoryPressureSample>[2] = null;
+    const sampleMemory = () =>
+      memoryPressureSample(1000, 950, mockedMemoryStat);
 
-    let status = evaluateResourcePressureNow();
+    let status = evaluateResourcePressureNow({ sampleMemory });
     expect(status.state).toBe("unknown");
     expect(status.memoryPercent).toBeNull();
 
@@ -315,31 +282,25 @@ describe("resource pressure guard", () => {
     // it the readily-reclaimable split is unknowable even when slab counters
     // parse.
     mockedMemoryStat = { inactiveFileBytes: null, slabReclaimableBytes: 100 };
-    status = evaluateResourcePressureNow();
+    status = evaluateResourcePressureNow({ sampleMemory });
     expect(status.memoryPercent).toBeNull();
 
     // Only inactive file pages and reclaimable slab leave the working set;
     // active file pages remain counted.
     mockedMemoryStat = { inactiveFileBytes: 300, slabReclaimableBytes: 100 };
-    status = evaluateResourcePressureNow();
+    status = evaluateResourcePressureNow({ sampleMemory });
     expect(status.state).toBe("ok");
     expect(status.memoryPercent).toBe(55);
   });
 
   test("the default CPU sampler is unavailable until the rolling sampler warms up", () => {
-    // Cores are known but the rolling sampler has not computed a delta yet:
-    // the default sampler must report the signal unavailable rather than
-    // feed a genuine-looking 0% into the window.
-    mockedCpuCores = 4;
-
-    let status = evaluateResourcePressureNow();
+    let status = evaluateResourcePressureNow({ sampleMemory: () => null });
     expect(status.state).toBe("unknown");
     expect(status.cpuPercent).toBeNull();
     expect(status.cpuElevated).toBe(false);
 
     // The first computed delta makes the signal available.
-    mockedCachedCpuPercentOrNull = 42;
-    status = evaluateResourcePressureNow();
+    status = evaluateCpu(42);
     expect(status.state).toBe("ok");
     expect(status.cpuPercent).toBe(42);
   });

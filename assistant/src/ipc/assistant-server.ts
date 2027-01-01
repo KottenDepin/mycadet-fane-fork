@@ -43,10 +43,10 @@ import {
 } from "@mycadet/ipc-server-utils";
 
 import {
-  getDbMigrationReadiness,
+  getDbMigrationReport,
   isDbMigrationGateBypassed,
+  isShuttingDown,
 } from "../daemon/daemon-readiness.js";
-import { findLocalGuardianPrincipalIdFromStore } from "../runtime/local-actor-identity.js";
 import { RouteError } from "../runtime/routes/errors.js";
 import { ROUTES } from "../runtime/routes/index.js";
 import type {
@@ -392,9 +392,9 @@ export class AssistantIpcServer {
     // asynchronously during startup, so the IPC server can be answering before
     // the schema exists; dispatching a handler that calls getDb()/getSqlite()
     // would hit a "no such table" error.
-    const migrationGate = buildDbMigrationGateResponse(req.method, req.id);
-    if (migrationGate) {
-      this.sendResponse(socket, reader, migrationGate);
+    const readinessGate = buildReadinessGateResponse(req.method, req.id);
+    if (readinessGate) {
+      this.sendResponse(socket, reader, readinessGate);
       return;
     }
 
@@ -632,25 +632,6 @@ export class AssistantIpcServer {
 // ---------------------------------------------------------------------------
 
 /**
- * Resolve an IPC caller's identity headers, the IPC counterpart to what the
- * HTTP adapter derives from the verified `AuthContext`:
- * `x-cadet-principal-type` and a synthetic `x-cadet-actor-principal-id` for
- * the local guardian. Handlers read the resolved identity from `headers` (the
- * single source of truth across both transports); they never trust the request
- * body.
- *
- * Principal type comes from the gateway-forwarded `x-cadet-principal-type`,
- * else `svc_gateway` for a gateway-proxied request (marked by
- * `x-cadet-proxy-server: ipc`, which a direct CLI never sends), else `local`.
- * Routes that elevate trust gate on `local`, so a remote caller arriving with
- * no verified principal must resolve to `svc_gateway`, never `local`.
- *
- * `x-cadet-subject` and `rawUrl` are dropped: this transport verifies no
- * subject, and the wire-exact URL is the HTTP adapter's to set. Both are
- * spoofable by anything that reaches the socket, and a handler that reads
- * either treats absence as the fail-closed case.
- */
-/**
  * Build the IPC response envelope for a handler error. Extracted from the
  * server class so tests can assert envelope shaping without instantiating
  * the server (which would bind the live daemon socket).
@@ -727,20 +708,28 @@ export function planIpcResult(
 }
 
 /**
- * Build the DB-migration readiness gate response for an IPC method, or `null`
+ * Build the daemon readiness gate response for an IPC method, or `null`
  * when the method may proceed. Extracted from the server class so tests can
  * exercise the gate without instantiating the server.
  */
-export function buildDbMigrationGateResponse(
+export function buildReadinessGateResponse(
   method: string,
   id: string,
 ): IpcResponse | null {
+  if (isShuttingDown() && method !== "$cancel") {
+    return {
+      id,
+      statusCode: 503,
+      errorCode: "DAEMON_SHUTTING_DOWN",
+      error: "Assistant is shutting down",
+    };
+  }
   // `$cancel` only aborts an in-flight request and never reads the DB.
   if (method === "$cancel" || isDbMigrationGateBypassed(method)) {
     return null;
   }
-  const readiness = getDbMigrationReadiness();
-  if (readiness.ready) {
+  const readiness = getDbMigrationReport();
+  if (readiness.state === "ready") {
     return null;
   }
   return {
@@ -766,32 +755,10 @@ export function injectLocalActorHeader(
   };
   delete headers["x-cadet-subject"];
 
-  // Fill the local guardian's actor id for direct callers that lack one.
-  // Defensive: the lookup queries the contacts table, which may not exist on a
-  // very early boot path or in test fixtures without a DB — a failure must not
-  // block dispatch, so routes requiring the header fail-closed on their own.
-  if (!headers["x-cadet-actor-principal-id"]) {
-    try {
-      const localActor = findLocalGuardianPrincipalIdFromStore();
-      if (localActor) {
-        headers["x-cadet-actor-principal-id"] = localActor;
-      }
-    } catch (err) {
-      log.debug(
-        { err },
-        "failed to resolve local actor principal for IPC header injection",
-      );
-    }
-  }
-
   const sanitized: RouteHandlerArgs = { ...args, headers };
   delete sanitized.rawUrl;
   return sanitized;
 }
-
-// ── Process-level singleton ───────────────────────────────────────────────
-
-let instance: AssistantIpcServer | null = null;
 
 function isEaddrInUse(err: unknown): boolean {
   return (
@@ -811,8 +778,8 @@ function isEaddrInUse(err: unknown): boolean {
  * background jobs hit the shared database. Any other bind failure is non-fatal
  * — startup continues with degraded CLI connectivity.
  */
-export async function startCliIpcServer(): Promise<void> {
-  instance = new AssistantIpcServer();
+export async function startCliIpcServer(): Promise<() => void> {
+  const instance = new AssistantIpcServer();
   try {
     await instance.start();
   } catch (err) {
@@ -828,10 +795,5 @@ export async function startCliIpcServer(): Promise<void> {
       "CLI IPC server failed to start — continuing startup with degraded CLI connectivity",
     );
   }
-}
-
-/** Stop the CLI IPC server during daemon shutdown. */
-export function stopCliIpcServer(): void {
-  instance?.stop();
-  instance = null;
+  return () => instance.stop();
 }

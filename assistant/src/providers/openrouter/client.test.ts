@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { beforeEach } from "bun:test";
 
+import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { mockHttp } from "../../__tests__/requests-mock.js";
 import { getObjectProperty } from "../../util/object.js";
+import type { Message } from "../types.js";
 import {
   extractOnlyList,
   OpenRouterProvider,
@@ -288,5 +292,151 @@ describe("OpenRouter provider.only plumbing", () => {
         reasoning: { enabled: true, effort: "high", summary: "detailed" },
       });
     });
+  });
+});
+
+/**
+ * Routing of OpenRouter `openai/*` models with explicit prompt caching onto
+ * the Responses transport: flagged models hit `/responses` with cache params,
+ * attribution headers, and `provider.only` pass-through; unflagged and
+ * native-web-search traffic stays on chat completions.
+ */
+
+// ---------------------------------------------------------------------------
+function chatCalls() {
+  return mockHttp()
+    .calls()
+    .filter((c) => c.url.endsWith("/chat/completions"))
+    .map((c) => jsonObjectSchema.parse(c.body));
+}
+function responsesCalls() {
+  return mockHttp()
+    .calls()
+    .filter((c) => c.url.endsWith("/responses"))
+    .map((c) => jsonObjectSchema.parse(c.body));
+}
+function userMsg(text: string): Message {
+  return { role: "user", content: [{ type: "text", text }] };
+}
+
+beforeEach(() => {
+  mockHttp().on("openrouter.ai/api/v1/", ({ url, body }) => {
+    const model = jsonObjectSchema.parse(body).model;
+    const events = url.endsWith("/responses")
+      ? [
+          { type: "response.output_text.delta", delta: "ok" },
+          {
+            type: "response.completed",
+            response: {
+              model,
+              status: "completed",
+              output: [],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          },
+        ]
+      : [
+          {
+            choices: [{ delta: { content: "ok" }, finish_reason: "stop" }],
+            model,
+            usage: { prompt_tokens: 1, completion_tokens: 1 },
+          },
+        ];
+    return new Response(
+      events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  });
+});
+
+describe("OpenRouter Responses transport routing", () => {
+  test("flagged openai/* model routes to /responses with cache params", async () => {
+    const provider = new OpenRouterProvider("sk-or-test", "openai/gpt-5.6-sol");
+    await provider.sendMessage([userMsg("hi")], {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    expect(chatCalls()).toHaveLength(0);
+    expect(responsesCalls()).toHaveLength(1);
+    const params = responsesCalls()[0];
+    expect(params.model).toBe("openai/gpt-5.6-sol");
+    expect(params.prompt_cache_options).toEqual({ mode: "explicit" });
+    expect(params.prompt_cache_key).toBe("conv-1");
+    expect(JSON.stringify(params.input)).toContain("prompt_cache_breakpoint");
+    // The delegate targets OpenRouter, not api.openai.com.
+    expect(mockHttp().lastCall()?.url).toBe(
+      "https://openrouter.ai/api/v1/responses",
+    );
+  });
+
+  test("sends OpenRouter app-attribution headers on /responses requests", async () => {
+    const provider = new OpenRouterProvider(
+      "sk-or-test",
+      "openai/gpt-5.6-luna",
+    );
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(responsesCalls()).toHaveLength(1);
+    expect(
+      Object.fromEntries(new Headers(mockHttp().lastCall()?.headers)),
+    ).toEqual(
+      expect.objectContaining({
+        "http-referer": "https://mycadet.ai",
+        "x-openrouter-title": "Cadet",
+      }),
+    );
+  });
+
+  test("openrouter.only becomes provider.only on the /responses body", async () => {
+    const provider = new OpenRouterProvider(
+      "sk-or-test",
+      "openai/gpt-5.6-terra",
+    );
+    await provider.sendMessage([userMsg("hi")], {
+      config: { openrouter: { only: ["OpenAI"] } },
+    });
+
+    expect(responsesCalls()).toHaveLength(1);
+    expect(responsesCalls()[0].provider).toEqual({ only: ["OpenAI"] });
+  });
+
+  test("model override onto a flagged model routes to /responses", async () => {
+    const provider = new OpenRouterProvider("sk-or-test", "x-ai/grok-4.20");
+    await provider.sendMessage([userMsg("hi")], {
+      config: { model: "openai/gpt-5.6-luna" },
+    });
+
+    expect(chatCalls()).toHaveLength(0);
+    expect(responsesCalls()).toHaveLength(1);
+    expect(responsesCalls()[0].model).toBe("openai/gpt-5.6-luna");
+  });
+
+  test("unflagged models stay on chat completions", async () => {
+    const provider = new OpenRouterProvider("sk-or-test", "x-ai/grok-4.20");
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(responsesCalls()).toHaveLength(0);
+    expect(chatCalls()).toHaveLength(1);
+    expect(chatCalls()[0].model).toBe("x-ai/grok-4.20");
+  });
+
+  test("unflagged openai/* models stay on chat completions", async () => {
+    const provider = new OpenRouterProvider("sk-or-test", "openai/gpt-5.5");
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(responsesCalls()).toHaveLength(0);
+    expect(chatCalls()).toHaveLength(1);
+  });
+
+  test("native web search keeps flagged models on chat completions", async () => {
+    const provider = new OpenRouterProvider(
+      "sk-or-test",
+      "openai/gpt-5.6-sol",
+      { useNativeWebSearch: true },
+    );
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(responsesCalls()).toHaveLength(0);
+    expect(chatCalls()).toHaveLength(1);
   });
 });

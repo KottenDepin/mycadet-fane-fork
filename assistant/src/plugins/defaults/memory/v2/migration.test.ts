@@ -1,3 +1,21 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import type {
+  Message,
+  Provider,
+  SendMessageOptions,
+} from "@mycadet/plugin-api";
+
+import {
+  queuedJobs,
+  useMemoryJobQueue,
+} from "../../../../__tests__/helpers/memory-job-queue.js";
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
+
+const { openQueue } = useMemoryJobQueue();
+function enqueuedJobs() {
+  return queuedJobs().map(({ type, payload }) => ({ type, payload }));
+}
 /**
  * Tests for `assistant/src/memory/v2/migration.ts`.
  *
@@ -23,53 +41,9 @@
  * Sample content uses generic placeholders (Alice, Bob, user@example.com).
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-
-import type {
-  Message,
-  Provider,
-  SendMessageOptions,
-} from "@mycadet/plugin-api";
-
-// -- Mocks that must be installed before importing the module under test ---
-//
-// Order matters: every `mock.module` here runs before the migration module is
-// imported below, so its top-level `getLogger`/`getConfiguredProvider`/
-// `enqueueMemoryJob` references resolve to our stubs. Reversing the order
-// lets the real implementations leak through.
-// `runMemoryV2Migration` enqueues jobs, which in turn touches the live DB.
-// We intercept the enqueue calls so the test doesn't need to wire up the
-// full migration runner / data-dir scaffolding just to count enqueues. The
-// stubs record every (type, payload) pair for assertion.
-const enqueuedJobs: Array<{ type: string; payload: Record<string, unknown> }> =
-  [];
-mock.module("../../../../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: (type: string, payload: Record<string, unknown>) => {
-    enqueuedJobs.push({ type, payload });
-    return `job-${enqueuedJobs.length}`;
-  },
-  upsertEmbedConceptPageJob: (payload: { slug: string }) => {
-    enqueuedJobs.push({
-      type: "embed_concept_page",
-      payload: { slug: payload.slug },
-    });
-    return `job-${enqueuedJobs.length}`;
-  },
-}));
-
-// `getConfiguredProvider` is invoked when the runner is called without an
-// explicit `provider` arg. Our top-level runner test always passes a stub
-// provider, but the safety net mock keeps any accidental real-call from
-// reaching the network — and lets us add a "no provider configured" test.
-let providerStub: Provider | null = null;
-// Spread the real module so the memory code under test keeps every other
-// plugin-API export (`safeStringSlice` among them); only the provider lookup
-// is stubbed.
-const realPluginApi = await import("@mycadet/plugin-api");
-mock.module("@mycadet/plugin-api", () => ({
-  ...realPluginApi,
-  getConfiguredProvider: async () => providerStub,
-}));
+import { useAnthropicRequests } from "../../../../__tests__/helpers/anthropic-requests.js";
+useWorkspaceDatabase();
+const serve = useAnthropicRequests("memoryV2Migration");
 
 import {
   existsSync,
@@ -94,9 +68,6 @@ import { schema } from "../../../../persistence/schema/index.js";
 // safe to declare alongside the dynamic value import below.
 import type { Cluster, V1Edge, V1Item } from "./migration.js";
 
-// Dynamic import — runs *after* the mock.module calls above so the migration
-// module's transitive references to logger / jobs-store / @mycadet/plugin-api
-// resolve to our stubs (matches the pattern used in `qdrant.test.ts`).
 const {
   clusterByTopic,
   collapseEdges,
@@ -165,8 +136,7 @@ beforeEach(() => {
     );
   `);
 
-  enqueuedJobs.length = 0;
-  providerStub = null;
+  openQueue();
 });
 
 afterEach(() => {
@@ -633,7 +603,7 @@ describe("collapseEdges", () => {
 describe("enqueueEmbeds", () => {
   test("enqueues one embed_concept_page job per slug", () => {
     expect(enqueueEmbeds(["alice", "bob", "carol"])).toBe(3);
-    expect(enqueuedJobs).toEqual([
+    expect(enqueuedJobs()).toEqual([
       { type: "embed_concept_page", payload: { slug: "alice" } },
       { type: "embed_concept_page", payload: { slug: "bob" } },
       { type: "embed_concept_page", payload: { slug: "carol" } },
@@ -642,7 +612,7 @@ describe("enqueueEmbeds", () => {
 
   test("empty list is a no-op", () => {
     expect(enqueueEmbeds([])).toBe(0);
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
   });
 });
 
@@ -713,8 +683,8 @@ describe("runMemoryV2Migration", () => {
 
     // -- Embed jobs enqueued (one per page). No rebuild-edges follow-up:
     //    the migration writes outgoing edges directly into page frontmatter. --
-    expect(enqueuedJobs.length).toBe(3);
-    const embedJobs = enqueuedJobs.filter(
+    expect(enqueuedJobs().length).toBe(3);
+    const embedJobs = enqueuedJobs().filter(
       (j) => j.type === "embed_concept_page",
     );
     expect(embedJobs.length).toBe(3);
@@ -859,7 +829,7 @@ describe("runMemoryV2Migration", () => {
 
   test("throws when no provider is available and none is configured", async () => {
     insertNode(database, { content: "fact" });
-    providerStub = null;
+
     await expect(
       runMemoryV2Migration({ workspaceDir, database }),
     ).rejects.toThrow(/memoryV2Migration provider unavailable/);
@@ -867,7 +837,7 @@ describe("runMemoryV2Migration", () => {
 
   test("uses getConfiguredProvider when no provider is passed", async () => {
     insertNode(database, { content: "fact" });
-    providerStub = buildStubProvider("body from configured provider");
+    serve(() => [{ type: "text", text: "body from configured provider" }]);
     const result = await runMemoryV2Migration({ workspaceDir, database });
     expect(result.pagesCreated).toBe(1);
     const conceptDir = join(workspaceDir, "memory", "concepts");
@@ -913,7 +883,7 @@ describe("runMemoryV2Migration", () => {
     expect(result.sentinelWritten).toBe(true);
     // No rebuild-edges follow-up — outgoing edges live directly in page
     // frontmatter, so a workspace with no pages has nothing to rebuild.
-    expect(enqueuedJobs).toEqual([]);
+    expect(enqueuedJobs()).toEqual([]);
   });
 });
 

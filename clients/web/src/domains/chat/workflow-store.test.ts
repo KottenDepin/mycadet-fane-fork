@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { WorkflowJournalResponse } from "@mycadet/assistant-api";
 
 import type {
   FetchWorkflowRunResult,
   WorkflowRunRow,
 } from "@/domains/chat/fetch-workflow-run";
+import { useResolvedAssistantStore } from "@/stores/resolved-assistant-store";
 
 // Stub the journal fetch so fetchJournalIfNeeded is exercised without a
 // network boundary. The mock is reassigned per-test via `journalImpl`.
@@ -134,7 +135,6 @@ describe("applyProgress", () => {
     getState().applyProgress({ runId: "wf-msg", message: "halfway there" });
     expect(getState().byId["wf-msg"]!.message).toBe("halfway there");
 
-    // A phase-only event carries no message — the prior log line is retained.
     getState().applyProgress({ runId: "wf-msg", phase: "executing" });
     const entry = getState().byId["wf-msg"]!;
     expect(entry.phase).toBe("executing");
@@ -258,8 +258,6 @@ describe("leaf lifecycle", () => {
     // Still consistent with the progress count.
     expect(getState().byId["wf-as"]!.agentsSpawned).toBe(2);
 
-    // A second batch spawns before the next progress event arrives — the Agents
-    // metric must reflect the new leaves immediately, not stay stale at 2.
     getState().leafStarted({ runId: "wf-as", seq: 2 });
     getState().leafStarted({ runId: "wf-as", seq: 3 });
     expect(getState().byId["wf-as"]!.agentsSpawned).toBe(4);
@@ -379,11 +377,6 @@ describe("leaf lifecycle", () => {
   });
 
   it("counts a backfilled leaf's tokens in the per-leaf sum so a later finish adds correctly", () => {
-    // The journal backfill folds leaf 0's usage into the run aggregate AND now
-    // attributes it to the leaf (100 input). Previously the leaf carried no
-    // tokens, so a later leaf 1's finish recomputed the per-leaf sum as 30 and
-    // max(100, 30) stuck at 100 — undercounting leaf 1. With per-leaf tokens on
-    // the backfilled leaf, the sum is 100 + 30 = 130.
     getState().backfillFromJournal("wf-uc", {
       runId: "wf-uc",
       inputTokens: 100,
@@ -739,6 +732,142 @@ describe("backfillFromJournal", () => {
 });
 
 // ---------------------------------------------------------------------------
+// resumeRun / reconcileActiveRuns
+// ---------------------------------------------------------------------------
+
+describe("resumeRun", () => {
+  const originalFetch = globalThis.fetch;
+  let requests: Request[] = [];
+
+  function respondWith(status: number, body: unknown) {
+    const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(new Request(input, init));
+      return Response.json(body, { status });
+    };
+    globalThis.fetch = Object.assign(respond, {
+      preconnect: originalFetch.preconnect,
+    });
+  }
+
+  function startInterruptedRun(): void {
+    getState().startRun({ runId: "wf-int", timestamp: NOW });
+    getState().completeRun({
+      runId: "wf-int",
+      status: "interrupted",
+      agentsSpawned: 2,
+      inputTokens: 10,
+      outputTokens: 5,
+    });
+  }
+
+  beforeEach(() => {
+    requests = [];
+    useResolvedAssistantStore.getState().setAssistantId("asst-1");
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    useResolvedAssistantStore.getState().resetAssistant();
+  });
+
+  it("shows the run as running and lets its journal be fetched again at the end", async () => {
+    startInterruptedRun();
+    journalImpl = async (_assistantId, runId) => ({ runId, leaves: [] });
+    await getState().fetchJournalIfNeeded("asst-1", "wf-int");
+    respondWith(200, { ok: true, runId: "wf-int" });
+
+    expect(await getState().resumeRun("wf-int")).toBe("resumed");
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toContain("/workflows/runs/wf-int/resume");
+    const entry = getState().byId["wf-int"]!;
+    expect(entry.status).toBe("running");
+    expect(entry.agentsSpawned).toBe(2);
+    expect(getState().fetchedAt.has("wf-int:final")).toBe(false);
+  });
+
+  it("does not bring a run back into view after a conversation switch", async () => {
+    startInterruptedRun();
+    respondWith(200, { ok: true, runId: "wf-int" });
+    const pending = getState().resumeRun("wf-int");
+    getState().reset();
+    expect(await pending).toBe("resumed");
+    expect(getState().byId["wf-int"]).toBeUndefined();
+  });
+
+  it.each([
+    [403, "needs_approval"],
+    [409, "failed"],
+    [500, "failed"],
+  ] as const)("a %i leaves the run interrupted", async (status, outcome) => {
+    startInterruptedRun();
+    respondWith(status, { error: { message: "no" } });
+
+    expect(await getState().resumeRun("wf-int")).toBe(outcome);
+    expect(getState().byId["wf-int"]!.status).toBe("interrupted");
+  });
+});
+
+describe("reconcileActiveRuns", () => {
+  it("settles a run that a restart interrupted, leaving live ones running", async () => {
+    getState().startRun({ runId: "wf-cut", timestamp: NOW });
+    getState().leafStarted({ runId: "wf-cut", seq: 0 });
+    getState().startRun({ runId: "wf-live", timestamp: NOW });
+    getState().startRun({ runId: "wf-unreachable", timestamp: NOW });
+    runImpl = async (_assistantId, id) =>
+      id === "wf-unreachable"
+        ? null
+        : makeRunRow({
+            id,
+            status: id === "wf-cut" ? "interrupted" : "running",
+          });
+
+    await getState().reconcileActiveRuns("asst-1");
+
+    expect(getState().byId["wf-cut"]!.status).toBe("interrupted");
+    expect(getState().byId["wf-cut"]!.leaves.get(0)!.status).toBe("cancelled");
+    expect(getState().byId["wf-live"]!.status).toBe("running");
+    expect(getState().byId["wf-unreachable"]!.status).toBe("running");
+  });
+
+  it("reads nothing when no run is active", async () => {
+    let calls = 0;
+    runImpl = async () => {
+      calls += 1;
+      return null;
+    };
+    getState().startRun({ runId: "wf-done", timestamp: NOW });
+    getState().completeRun({
+      runId: "wf-done",
+      status: "completed",
+      agentsSpawned: 1,
+      inputTokens: 0,
+      outputTokens: 0,
+    });
+
+    await getState().reconcileActiveRuns("asst-1");
+    expect(calls).toBe(0);
+  });
+
+  it("does not overwrite a status that arrived while the row was being read", async () => {
+    getState().startRun({ runId: "wf-race", timestamp: NOW });
+    runImpl = async (_assistantId, id) => {
+      getState().completeRun({
+        runId: id,
+        status: "completed",
+        agentsSpawned: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+      });
+      return makeRunRow({ id, status: "interrupted" });
+    };
+
+    await getState().reconcileActiveRuns("asst-1");
+    expect(getState().byId["wf-race"]!.status).toBe("completed");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // fetchJournalIfNeeded
 // ---------------------------------------------------------------------------
 
@@ -773,7 +902,6 @@ describe("fetchJournalIfNeeded", () => {
     await getState().fetchJournalIfNeeded("asst-1", "wf-phase");
     expect(calls).toBe(1);
 
-    // Run finishes — a fresh `:final` key allows one more reconcile.
     getState().completeRun({
       runId: "wf-phase",
       status: "completed",
@@ -933,7 +1061,6 @@ describe("hydrateRunIfNeeded", () => {
     expect(getState().hydratedRunIds.has("wf-404")).toBe(true);
     // Recorded as not-found so the transcript un-suppresses its chip.
     expect(getState().notFoundRunIds.has("wf-404")).toBe(true);
-    // A 404 is not a transient failure — the retryable marker stays empty.
     expect(getState().hydrationFailedRunIds.has("wf-404")).toBe(false);
   });
 

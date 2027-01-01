@@ -1,11 +1,18 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 
+import { captureBroadcasts } from "../__tests__/helpers/capture-broadcasts.js";
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
 import type {
   Message,
   Provider,
   ProviderResponse,
 } from "../providers/types.js";
-import type { updateConversationTitle } from "./conversation-crud.js";
+import {
+  getConversation,
+  updateConversationTitle,
+} from "./conversation-crud.js";
 
 const TITLE_TOOL_NAME = "record_conversation_title";
 
@@ -53,10 +60,6 @@ function promptText(message: Message): string {
   return block.text;
 }
 
-const mockGetConversation = mock((_conversationId: string) => ({
-  title: "Generating title...",
-  isAutoTitle: 1,
-}));
 type TitleTestRow = {
   role: string;
   content: string;
@@ -64,61 +67,21 @@ type TitleTestRow = {
   metadata?: string;
 };
 
-const mockGetMessages = mock((): TitleTestRow[] => [
-  { role: "user", content: "first message" },
-  { role: "assistant", content: "first reply" },
-  { role: "user", content: "follow-up" },
-]);
-const mockUpdateConversationTitle = mock<typeof updateConversationTitle>(
-  () => {},
-);
-const mockGetConfiguredProvider = mock(async () => null);
-
-mock.module("./conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  getConversation: mockGetConversation,
-  // The service reads a bounded tail; the fixture fits any window.
-  getConversationMessageTail: mock((_conversationId: string, _limit: number) =>
-    mockGetMessages(),
-  ),
-  getMessages: mockGetMessages,
-  updateConversationTitle: mockUpdateConversationTitle,
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
-// The title service imports `getConfiguredProvider` plus the pure response
-// helpers (`createTimeout`, `userMessage`, `extractToolUse`, `extractAllText`)
-// from this module. Replacing the module means we must re-provide working
-// implementations of those helpers — they are stubbed here to mirror the real
-// behavior the service depends on.
-mock.module("../providers/provider-send-message.js", () => ({
-  getConfiguredProvider: mockGetConfiguredProvider,
-  createTimeout: () => ({
-    signal: new AbortController().signal,
-    cleanup: () => {},
-  }),
-  userMessage: (text: string): Message => ({
-    role: "user",
-    content: [{ type: "text", text }],
-  }),
-  extractToolUse: (response: { content?: Array<{ type: string }> }) =>
-    response?.content?.find((b) => b.type === "tool_use"),
-  extractAllText: (response: {
-    content?: Array<{ type: string; text?: string }>;
-  }) =>
-    (response?.content ?? [])
-      .filter((b) => b.type === "text")
-      .map((b) => b.text ?? "")
-      .join(" "),
-}));
-
-const mockPublishConversationTitleChanged = mock(
-  (_conversationId: string, _title: string) => {},
-);
-mock.module("../runtime/sync/resource-sync-events.js", () => ({
-  publishConversationTitleChanged: mockPublishConversationTitleChanged,
-}));
+useWorkspaceDatabase();
+useMemorySecureKeys();
+function history(rows: TitleTestRow[]) {
+  seedHistory(
+    "conv-1",
+    rows.map((row, i) => ({ ...row, id: "title-" + i })),
+  );
+  updateConversationTitle("conv-1", "Generating title...", 1);
+}
+const titles: Array<{ conversationId: string; title: string }> = [];
+captureBroadcasts((event) => {
+  if (event.type === "conversation_title_updated") {
+    titles.push({ conversationId: event.conversationId, title: event.title });
+  }
+});
 
 import { MESSAGE_KEYS } from "../i18n/index.js";
 import {
@@ -132,21 +95,14 @@ import {
 
 describe("conversation-title-service", () => {
   beforeEach(() => {
-    mockGetConversation.mockClear();
-    mockGetConversation.mockImplementation((_conversationId: string) => ({
-      title: "Generating title...",
-      isAutoTitle: 1,
-    }));
-    mockGetMessages.mockClear();
-    mockGetMessages.mockImplementation(() => [
+    seedHistory("conv-2", []);
+    history([
       { role: "user", content: "first message" },
       { role: "assistant", content: "first reply" },
       { role: "user", content: "follow-up" },
     ]);
-    mockUpdateConversationTitle.mockClear();
-    mockGetConfiguredProvider.mockClear();
-    mockGetConfiguredProvider.mockImplementation(async () => null);
-    mockPublishConversationTitleChanged.mockClear();
+
+    titles.length = 0;
   });
 
   test("forces the title tool and persists the extracted title", async () => {
@@ -171,21 +127,20 @@ describe("conversation-title-service", () => {
     expect(options?.tools?.[0].name).toBe(TITLE_TOOL_NAME);
     expect(options?.systemPrompt).toContain("conversation titles");
 
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      "Project kickoff",
-      AUTO_TITLE_LLM,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: "Project kickoff",
+      isAutoTitle: AUTO_TITLE_LLM,
+    });
     // Emit is service-native: persisting a title broadcasts the update so
     // every title origin (agent loop, bootstrap, voice) updates clients live.
-    expect(mockPublishConversationTitleChanged).toHaveBeenCalledWith(
-      "conv-1",
-      "Project kickoff",
-    );
+    expect(titles).toContainEqual({
+      conversationId: "conv-1",
+      title: "Project kickoff",
+    });
   });
 
   test("regeneration extracts text from JSON content blocks", async () => {
-    mockGetMessages.mockReturnValueOnce([
+    history([
       {
         role: "user",
         content: JSON.stringify([
@@ -221,7 +176,7 @@ describe("conversation-title-service", () => {
   });
 
   test("regeneration extracts text from tool_result content blocks", async () => {
-    mockGetMessages.mockReturnValueOnce([
+    history([
       {
         role: "user",
         content: JSON.stringify([
@@ -273,18 +228,14 @@ describe("conversation-title-service", () => {
       type: "tool",
       name: TITLE_TOOL_NAME,
     });
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      "Project kickoff",
-      AUTO_TITLE_LLM,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: "Project kickoff",
+      isAutoTitle: AUTO_TITLE_LLM,
+    });
   });
 
   test("fallback retry skips regeneration after a successful initial title", async () => {
-    mockGetConversation.mockReturnValueOnce({
-      title: "Project kickoff",
-      isAutoTitle: 1,
-    });
+    updateConversationTitle("conv-1", "Project kickoff", 1);
 
     const provider = makeProvider();
 
@@ -296,7 +247,7 @@ describe("conversation-title-service", () => {
 
     expect(result).toEqual({ title: "Project kickoff", updated: false });
     expect(provider.sendMessage).not.toHaveBeenCalled();
-    expect(mockUpdateConversationTitle).not.toHaveBeenCalled();
+    expect(titles).toEqual([]);
   });
 
   test("rejects meta-failure outputs like 'Missing Context' and uses fallback", async () => {
@@ -309,11 +260,10 @@ describe("conversation-title-service", () => {
     });
 
     expect(result.title).toBe(MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED);
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
-      AUTO_TITLE_DETERMINISTIC,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
+      isAutoTitle: AUTO_TITLE_DETERMINISTIC,
+    });
   });
 
   test.each([
@@ -361,11 +311,10 @@ describe("conversation-title-service", () => {
     });
 
     expect(result.title).toBe(MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED);
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
-      AUTO_TITLE_DETERMINISTIC,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
+      isAutoTitle: AUTO_TITLE_DETERMINISTIC,
+    });
   });
 
   test.each([
@@ -391,11 +340,10 @@ describe("conversation-title-service", () => {
     });
 
     expect(result).toEqual({ title: good, updated: true });
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      good,
-      AUTO_TITLE_LLM,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: good,
+      isAutoTitle: AUTO_TITLE_LLM,
+    });
   });
 
   test("falls back to response text when the model skips the forced tool", async () => {
@@ -426,7 +374,7 @@ describe("conversation-title-service", () => {
   });
 
   test("regeneration skips LLM call when recent messages have no extractable text", async () => {
-    mockGetMessages.mockReturnValueOnce([
+    history([
       {
         role: "assistant",
         content: JSON.stringify([
@@ -437,9 +385,12 @@ describe("conversation-title-service", () => {
         role: "user",
         content: JSON.stringify([
           {
-            type: "tool_result",
-            tool_use_id: "toolu_1",
-            content: [{ type: "image", source: {} }],
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: "image/png",
+              data: "aGVsbG8=",
+            },
           },
         ]),
       },
@@ -451,10 +402,7 @@ describe("conversation-title-service", () => {
       },
     ]);
 
-    mockGetConversation.mockReturnValueOnce({
-      title: "Existing Title",
-      isAutoTitle: 1,
-    });
+    updateConversationTitle("conv-1", "Existing Title", 1);
 
     const provider = makeProvider();
 
@@ -464,7 +412,7 @@ describe("conversation-title-service", () => {
     });
 
     expect(provider.sendMessage).not.toHaveBeenCalled();
-    expect(mockUpdateConversationTitle).not.toHaveBeenCalled();
+    expect(titles).toEqual([]);
     expect(result).toEqual({ title: "Existing Title", updated: false });
   });
 
@@ -478,10 +426,11 @@ describe("conversation-title-service", () => {
       // A background conversation carries a deterministic bootstrap title
       // naming its job. A follow-up with no text to title from must leave it
       // alone rather than have the model invent an unrelated topic.
-      mockGetConversation.mockImplementation(() => ({
-        title: "Memory consolidation",
-        isAutoTitle: AUTO_TITLE_DETERMINISTIC,
-      }));
+      updateConversationTitle(
+        "conv-1",
+        "Memory consolidation",
+        AUTO_TITLE_DETERMINISTIC,
+      );
 
       const provider = makeProvider();
 
@@ -492,8 +441,7 @@ describe("conversation-title-service", () => {
       });
 
       expect(provider.sendMessage).not.toHaveBeenCalled();
-      expect(mockUpdateConversationTitle).not.toHaveBeenCalled();
-      expect(mockPublishConversationTitleChanged).not.toHaveBeenCalled();
+      expect(titles).toEqual([]);
       expect(result).toEqual({
         title: "Memory consolidation",
         updated: false,
@@ -518,21 +466,21 @@ describe("conversation-title-service", () => {
       title: MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
       updated: true,
     });
-    expect(mockUpdateConversationTitle).toHaveBeenCalledWith(
-      "conv-1",
-      MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
-      AUTO_TITLE_DETERMINISTIC,
-    );
+    expect(getConversation("conv-1")).toMatchObject({
+      title: MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
+      isAutoTitle: AUTO_TITLE_DETERMINISTIC,
+    });
   });
 
   test("keeps a background job's deterministic title when the model declines", async () => {
     // The model answered with prose the normalizer rejects, so there is no
     // generated title. Settling for the untitled fallback would name the
     // job's work less well than the bootstrap title already does.
-    mockGetConversation.mockImplementation(() => ({
-      title: "Memory consolidation",
-      isAutoTitle: AUTO_TITLE_DETERMINISTIC,
-    }));
+    updateConversationTitle(
+      "conv-1",
+      "Memory consolidation",
+      AUTO_TITLE_DETERMINISTIC,
+    );
 
     const provider = makeProvider(async () =>
       textResponse("I need to generate a title for this conversation"),
@@ -545,7 +493,7 @@ describe("conversation-title-service", () => {
     });
 
     expect(provider.sendMessage).toHaveBeenCalledTimes(1);
-    expect(mockUpdateConversationTitle).not.toHaveBeenCalled();
+    expect(titles).toEqual([]);
     expect(result).toEqual({ title: "Memory consolidation", updated: false });
   });
 
@@ -656,17 +604,10 @@ describe("conversation-title-service", () => {
 
     // Both calls went through — failure didn't break the chain.
     expect(provider.sendMessage).toHaveBeenCalledTimes(2);
-    const firstUpdate = mockUpdateConversationTitle.mock.calls.find(
-      (c) => c[0] === "conv-1",
-    );
-    expect(firstUpdate).toEqual([
-      "conv-1",
-      MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
-      AUTO_TITLE_DETERMINISTIC,
-    ]);
-    const secondUpdate = mockUpdateConversationTitle.mock.calls.find(
-      (c) => c[0] === "conv-2" && c[1] === "Recovery Title",
-    );
-    expect(secondUpdate).toBeTruthy();
+    expect(getConversation("conv-1")).toMatchObject({
+      title: MESSAGE_KEYS.CONVERSATION_TITLE_UNTITLED,
+      isAutoTitle: AUTO_TITLE_DETERMINISTIC,
+    });
+    expect(getConversation("conv-2")?.title).toBe("Recovery Title");
   });
 });

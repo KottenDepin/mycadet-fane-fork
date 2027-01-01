@@ -1,3 +1,9 @@
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+useMemorySecureKeys();
 /**
  * Tests for GuardianWaitController — the transport-agnostic access-request
  * wait orchestrator.
@@ -18,71 +24,28 @@ import {
   describe,
   expect,
   jest,
-  mock,
   spyOn,
   test,
 } from "bun:test";
 
-// ── Module mocks (must come before source imports) ───────────────────
+import { useGuardianRequests } from "../__tests__/guardian-gateway-sim.js";
 
-// Gateway guardian-request client — in-memory map driven by tests.
-const guardianRequests = new Map<
-  string,
-  Pick<GuardianRequestWire, "id" | "status">
->();
-// Spread the actual module so transitive importers of names this
-// factory does not stub keep resolving (a partial factory breaks at
-// import time when the graph gains a new named import).
-const actualGatewayGuardianRequests =
-  await import("../channels/gateway-guardian-requests.js");
-mock.module("../channels/gateway-guardian-requests.js", () => ({
-  ...actualGatewayGuardianRequests,
-  getGuardianRequestOrNull: async (id: string) =>
-    guardianRequests.get(id) ?? null,
-}));
-
-// Callback handoff helper dependencies — cut the real notification graph.
-mock.module("../contacts/contact-store.js", () => ({
-  findContactChannel: () => null,
-}));
-mock.module("../runtime/member-verdict-cache.js", () => ({
-  getCachedMemberAcl: () => null,
-}));
-
-let emitSignalCalls: Array<Record<string, unknown>> = [];
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: (params: Record<string, unknown>) => {
-    emitSignalCalls.push(params);
-    return Promise.resolve();
-  },
-}));
-
-// call-store — access-request-wait's heartbeat helper records events here.
-let storeEvents: Array<{
-  eventType: string;
-  payload?: Record<string, unknown>;
-}> = [];
-mock.module("./call-store.js", () => ({
-  recordCallEvent: (
-    _callSessionId: string,
-    eventType: string,
-    payload?: Record<string, unknown>,
-  ) => {
-    storeEvents.push({ eventType, payload });
-  },
-}));
-
-// ── Source imports (after mocks) ─────────────────────────────────────
+const sim = useGuardianRequests();
 
 import type { GuardianRequestWire } from "@mycadet/gateway-client";
 
 import { setConfig } from "../__tests__/helpers/set-config.js";
+import { getOrCreateConversation } from "../persistence/conversation-key-store.js";
+import { initializeDb } from "../persistence/db-init.js";
+import { createCallSession, getCallEvents } from "./call-store.js";
 import {
   GuardianWaitController,
   type GuardianWaitControllerDeps,
   type GuardianWaitResolutionContext,
   IN_WAIT_REPLY_COOLDOWN_MS,
 } from "./guardian-wait-controller.js";
+
+await initializeDb();
 
 // Seed the intervals the wait controller reads from config. All values sit at
 // or near the schema minimums so fake-timer advances stay small; polling and
@@ -99,7 +62,7 @@ function seedWaitIntervals(): void {
 
 // ── Fixtures ─────────────────────────────────────────────────────────
 
-const CALL_SESSION_ID = "call-session-1";
+let sessionId: string;
 const REQUEST_ID = "req-1";
 const START_PARAMS = {
   requestId: REQUEST_ID,
@@ -112,11 +75,16 @@ const START_PARAMS = {
 // cooldown window (lastInWaitReplyAt initializes to 0, matching the relay).
 let nowValue = 1_000_000;
 
+// The controller runs on fake timers. Yield to socket I/O without advancing its clock.
+async function waitForGateway(done: () => boolean) {
+  for (let i = 0; i < 10000 && !done(); i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  expect(done()).toBe(true);
+}
+
 function seedRequest(status: GuardianRequestWire["status"]): void {
-  guardianRequests.set(REQUEST_ID, {
-    id: REQUEST_ID,
-    status,
-  });
+  sim.seedRequest({ kind: "access_request", id: REQUEST_ID, status });
 }
 
 function createController(overrides?: Partial<GuardianWaitControllerDeps>) {
@@ -155,7 +123,7 @@ function createController(overrides?: Partial<GuardianWaitControllerDeps>) {
     ...overrides,
   };
 
-  const controller = new GuardianWaitController(CALL_SESSION_ID, deps);
+  const controller = new GuardianWaitController(sessionId, deps);
   return {
     controller,
     spoken,
@@ -178,9 +146,14 @@ function optIntoCallback(controller: GuardianWaitController): void {
 beforeEach(() => {
   jest.useFakeTimers();
   nowValue = 1_000_000;
-  guardianRequests.clear();
-  emitSignalCalls = [];
-  storeEvents = [];
+  clearSignals();
+
+  sessionId = createCallSession({
+    conversationId: getOrCreateConversation("waiting").conversationId,
+    provider: "twilio",
+    fromNumber: "+15551234567",
+    toNumber: "+15559876543",
+  }).id;
   seedWaitIntervals();
 });
 
@@ -219,7 +192,7 @@ describe("GuardianWaitController", () => {
   });
 
   describe("resolution", () => {
-    test("approval: poll observes approved and fires onApproved once", () => {
+    test("approval: poll observes approved and fires onApproved once", async () => {
       seedRequest("pending");
       const { controller, approvals, denials, timeouts } = createController();
       controller.start(START_PARAMS);
@@ -229,6 +202,7 @@ describe("GuardianWaitController", () => {
 
       seedRequest("approved");
       jest.advanceTimersByTime(50);
+      await waitForGateway(() => controller.getState() === "resolved");
 
       expect(approvals).toHaveLength(1);
       expect(approvals[0]).toEqual({
@@ -248,13 +222,14 @@ describe("GuardianWaitController", () => {
       expect(approvals).toHaveLength(1);
     });
 
-    test("denial: poll observes denied and fires onDenied once", () => {
+    test("denial: poll observes denied and fires onDenied once", async () => {
       seedRequest("pending");
       const { controller, approvals, denials, timeouts } = createController();
       controller.start(START_PARAMS);
 
       seedRequest("denied");
       jest.advanceTimersByTime(50);
+      await waitForGateway(() => controller.getState() === "resolved");
 
       expect(denials).toHaveLength(1);
       expect(approvals).toHaveLength(0);
@@ -282,16 +257,17 @@ describe("GuardianWaitController", () => {
       expect(controller.getResolution()).toBe("timeout");
 
       // Timeout without opt-in emits no callback handoff.
-      expect(emitSignalCalls).toHaveLength(0);
+      expect(recordedSignals()).toHaveLength(0);
     });
 
-    test("heartbeats and speech stop after resolution", () => {
+    test("heartbeats and speech stop after resolution", async () => {
       seedRequest("pending");
       const { controller, spoken } = createController();
       controller.start(START_PARAMS);
 
       seedRequest("approved");
       jest.advanceTimersByTime(50);
+      await waitForGateway(() => controller.getState() === "resolved");
       const spokenAtResolution = spoken.length;
 
       jest.advanceTimersByTime(10_000);
@@ -317,7 +293,7 @@ describe("GuardianWaitController", () => {
         "Still waiting to hear back from Alice. Thank you for your patience.",
       );
       expect(
-        storeEvents.filter(
+        getCallEvents(sessionId).filter(
           (e) => e.eventType === "voice_guardian_wait_heartbeat_sent",
         ),
       ).toHaveLength(1);
@@ -509,7 +485,7 @@ describe("GuardianWaitController", () => {
   });
 
   describe("callback handoff exactly-once", () => {
-    test("timeout after opt-in emits the handoff once, before onTimeout", () => {
+    test("timeout after opt-in emits the handoff once, before onTimeout", async () => {
       seedRequest("pending");
       const { controller, timeouts } = createController({
         consultTimeoutMs: 2000,
@@ -518,15 +494,16 @@ describe("GuardianWaitController", () => {
       optIntoCallback(controller);
 
       jest.advanceTimersByTime(2000);
-      expect(emitSignalCalls).toHaveLength(1);
-      expect(emitSignalCalls[0].dedupeKey).toBe(
+      await waitForGateway(() => recordedSignals().length > 0);
+      expect(recordedSignals()).toHaveLength(1);
+      expect(recordedSignals()[0].dedupeKey).toBe(
         `access-request-callback-handoff:${REQUEST_ID}`,
       );
       expect(timeouts).toHaveLength(1);
       expect(timeouts[0].callbackOptIn).toBe(true);
     });
 
-    test("disconnect racing timeout does not emit a second handoff", () => {
+    test("disconnect racing timeout does not emit a second handoff", async () => {
       seedRequest("pending");
       const { controller, timeouts } = createController({
         consultTimeoutMs: 2000,
@@ -535,11 +512,12 @@ describe("GuardianWaitController", () => {
       optIntoCallback(controller);
 
       jest.advanceTimersByTime(2000);
-      expect(emitSignalCalls).toHaveLength(1);
+      await waitForGateway(() => recordedSignals().length > 0);
+      expect(recordedSignals()).toHaveLength(1);
 
       // Transport closes right after the timeout resolved the wait.
       controller.dispose("transport_closed");
-      expect(emitSignalCalls).toHaveLength(1);
+      expect(recordedSignals()).toHaveLength(1);
       expect(timeouts).toHaveLength(1);
     });
 
@@ -552,19 +530,17 @@ describe("GuardianWaitController", () => {
       optIntoCallback(controller);
 
       controller.dispose("transport_closed");
-      // The handoff enriches from an async gateway read before emitting.
-      for (let i = 0; i < 5; i++) {
-        await Promise.resolve();
-      }
-      expect(emitSignalCalls).toHaveLength(1);
-      expect(emitSignalCalls[0].contextPayload).toMatchObject({
+      // Let the pending gateway read settle without advancing the fake timeout.
+      await waitForGateway(() => recordedSignals().length > 0);
+      expect(recordedSignals()).toHaveLength(1);
+      expect(recordedSignals()[0].contextPayload).toMatchObject({
         reason: "transport_closed",
         callbackOptIn: true,
         callerName: "Bob",
       });
 
       jest.advanceTimersByTime(10_000);
-      expect(emitSignalCalls).toHaveLength(1);
+      expect(recordedSignals()).toHaveLength(1);
       expect(timeouts).toHaveLength(0);
     });
 
@@ -574,7 +550,7 @@ describe("GuardianWaitController", () => {
       controller.start(START_PARAMS);
 
       controller.dispose("transport_closed");
-      expect(emitSignalCalls).toHaveLength(0);
+      expect(recordedSignals()).toHaveLength(0);
     });
 
     test("plain teardown never emits the handoff", () => {
@@ -584,7 +560,7 @@ describe("GuardianWaitController", () => {
       optIntoCallback(controller);
 
       controller.dispose();
-      expect(emitSignalCalls).toHaveLength(0);
+      expect(recordedSignals()).toHaveLength(0);
     });
   });
 
@@ -605,24 +581,25 @@ describe("GuardianWaitController", () => {
       expect(denials).toHaveLength(0);
       expect(timeouts).toHaveLength(0);
       expect(
-        storeEvents.filter(
+        getCallEvents(sessionId).filter(
           (e) => e.eventType === "voice_guardian_wait_heartbeat_sent",
         ),
       ).toHaveLength(0);
     });
 
-    test("is idempotent and preserves a reached resolution", () => {
+    test("is idempotent and preserves a reached resolution", async () => {
       seedRequest("approved");
       const { controller, approvals } = createController();
       controller.start(START_PARAMS);
       jest.advanceTimersByTime(50);
+      await waitForGateway(() => controller.getState() === "resolved");
       expect(approvals).toHaveLength(1);
 
       controller.dispose();
       controller.dispose("transport_closed");
       expect(controller.getState()).toBe("resolved");
       expect(controller.getResolution()).toBe("approved");
-      expect(emitSignalCalls).toHaveLength(0);
+      expect(recordedSignals()).toHaveLength(0);
     });
   });
 });

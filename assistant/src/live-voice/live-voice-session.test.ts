@@ -1,18 +1,30 @@
 import { describe, expect, mock, test } from "bun:test";
-import { afterAll, beforeAll, beforeEach } from "bun:test";
+import { beforeAll, beforeEach } from "bun:test";
 
 import { TrustClass } from "@mycadet/gateway-client";
 
+import { useAnthropicRequests } from "../__tests__/helpers/anthropic-requests.js";
+import { useCompletedMigrations } from "../__tests__/helpers/completed-migrations.js";
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
 import type {
   VoiceTurnCallbacks,
   VoiceTurnOptions,
 } from "../calls/voice-session-bridge.js";
+import { setConversation } from "../daemon/conversation-registry.js";
+import { getOrCreateConversation } from "../daemon/conversation-store.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
+import {
+  addMessage,
+  createConversation,
+} from "../persistence/conversation-crud.js";
 import type { Message } from "../providers/types.js";
 import type {
   StreamingTranscriber,
   SttStreamServerEvent,
 } from "../stt/types.js";
+import { getSubagentManager } from "../subagent/manager.js";
 import {
   LiveVoiceSession,
   type LiveVoiceTtsStreamer,
@@ -1220,22 +1232,6 @@ describe("LiveVoiceSession spoken session controls", () => {
   });
 });
 
-let forkMocksActive = false;
-
-// Snapshotted into plain objects NOW, before the stubs register — a module
-// namespace is a live view, so reading the real export after the stub installs
-// would resolve back to the stub (infinite recursion).
-const realConversationStoreModule = {
-  ...(await import("../daemon/conversation-store.js")),
-};
-const realLocalActorIdentityModule = {
-  ...(await import("../runtime/local-actor-identity.js")),
-};
-const realLocalPrincipalTrustModule = {
-  ...(await import("../runtime/local-principal-trust.js")),
-};
-const realSubagentModule = { ...(await import("../subagent/manager.js")) };
-
 const PARENT_CONVERSATION_ID = "conversation-fork-parent";
 const GUARDIAN_PRINCIPAL_ID = "principal-guardian-1";
 
@@ -1245,7 +1241,7 @@ function textMessage(text: string): Message {
 
 /** What a trusted `loadFromDb` puts into the parent's in-memory history. */
 const HYDRATED_MESSAGES: Message[] = [
-  textMessage("persisted-turn"),
+  { role: "user", content: [{ type: "text", text: "persisted-turn" }] },
   textMessage("memory-block"),
 ];
 
@@ -1303,69 +1299,33 @@ class FakeParentConversation {
 /** The conversation `getOrCreateConversation` hands back. */
 let parentConversation: FakeParentConversation;
 /** `undefined` models an assistant with no local guardian binding. */
+
 let guardianPrincipalId: string | undefined;
-/** Trust class the local principal resolver returns for that guardian. */
-let resolvedTrustClass: TrustClass;
-/** Configs passed to `spawnAndAwait`, in call order. */
-let spawnConfigs: { trustContext?: TrustContext; parentMessages?: Message[] }[];
+let forkMessages: string;
 
-mock.module("../daemon/conversation-store.js", () => ({
-  ...realConversationStoreModule,
-  getOrCreateConversation: async (conversationId: string) =>
-    forkMocksActive
-      ? asConversation(parentConversation)
-      : realConversationStoreModule.getOrCreateConversation(conversationId),
-}));
-
-mock.module("../runtime/local-actor-identity.js", () => ({
-  ...realLocalActorIdentityModule,
-  findLocalGuardianPrincipalId: async () =>
-    forkMocksActive
-      ? guardianPrincipalId
-      : realLocalActorIdentityModule.findLocalGuardianPrincipalId(),
-}));
-
-mock.module("../runtime/local-principal-trust.js", () => ({
-  ...realLocalPrincipalTrustModule,
-  resolveLocalPrincipalTrustContext: async (
-    input: Parameters<
-      typeof realLocalPrincipalTrustModule.resolveLocalPrincipalTrustContext
-    >[0],
-  ) => {
-    if (!forkMocksActive) {
-      return realLocalPrincipalTrustModule.resolveLocalPrincipalTrustContext(
-        input,
-      );
-    }
-    return {
-      sourceChannel: "cadet",
-      trustClass: resolvedTrustClass,
-      guardianPrincipalId: input.actorPrincipalId,
-    } satisfies TrustContext;
-  },
-}));
-
-mock.module("../subagent/manager.js", () => ({
-  ...realSubagentModule,
-  getSubagentManager: () =>
-    forkMocksActive
-      ? {
-          spawnAndAwait: async (config: {
-            trustContext?: TrustContext;
-            parentMessages?: Message[];
-          }) => {
-            spawnConfigs.push(config);
-            return "continuation answer";
-          },
-        }
-      : realSubagentModule.getSubagentManager(),
-}));
+useGuardianDeliveryRequests(() =>
+  guardianPrincipalId
+    ? [
+        {
+          channelType: "cadet",
+          contactId: "guardian",
+          address: guardianPrincipalId,
+          principalId: guardianPrincipalId,
+          status: "active",
+        },
+      ]
+    : [],
+);
 
 import { asConversation } from "../__tests__/helpers/mock-conversation.js";
 import { initializeDb } from "../persistence/db-init.js";
-import { defaultSpawnBackgroundContinuation } from "./live-voice-session.js";
+import {
+  defaultSpawnBackgroundContinuation,
+  resolveLocalLiveVoiceIdentity,
+} from "./live-voice-session.js";
 
 async function spawnContinuation(): Promise<string> {
+  setConversation(PARENT_CONVERSATION_ID, asConversation(parentConversation));
   return await defaultSpawnBackgroundContinuation({
     parentConversationId: PARENT_CONVERSATION_ID,
     objective: "finish the interrupted build",
@@ -1375,20 +1335,83 @@ async function spawnContinuation(): Promise<string> {
 }
 
 describe("duplex continuation fork-parent hydration", () => {
+  useCompletedMigrations();
+  const serve = useAnthropicRequests("mainAgent");
+  useConversationRegistry();
   beforeAll(async () => {
     await initializeDb();
-    forkMocksActive = true;
-  });
-
-  afterAll(() => {
-    forkMocksActive = false;
   });
 
   beforeEach(() => {
     parentConversation = new FakeParentConversation();
     guardianPrincipalId = GUARDIAN_PRINCIPAL_ID;
-    resolvedTrustClass = "guardian";
-    spawnConfigs = [];
+    forkMessages = "";
+    setConfig("memory", { enabled: false });
+    serve((req) => {
+      if (
+        !req.body ||
+        typeof req.body !== "object" ||
+        !("messages" in req.body)
+      ) {
+        throw new Error("Expected provider messages");
+      }
+      forkMessages ||= JSON.stringify(req.body.messages);
+      return [{ type: "text", text: "continuation answer" }];
+    });
+  });
+
+  for (const guardian of [true, false]) {
+    test(
+      guardian
+        ? "includes the guardian turn in the first child request"
+        : "withholds a warm guardian turn when identity resolution fails",
+      async () => {
+        if (!guardian) {
+          guardianPrincipalId = undefined;
+        }
+        const { id } = createConversation();
+        await addMessage(id, "user", "private-turn-824", {
+          metadata: { provenanceTrustClass: "guardian" },
+          skipIndexing: true,
+        });
+        const parent = await getOrCreateConversation(id);
+        parent.setTrustContext({
+          trustClass: "guardian",
+          sourceChannel: "cadet",
+        });
+        await parent.ensureActorScopedHistory();
+        expect(JSON.stringify(parent.getMessages())).toContain(
+          "private-turn-824",
+        );
+        parent.setTrustContext(null);
+        expect(
+          (await resolveLocalLiveVoiceIdentity(id)).trustContext?.trustClass,
+        ).toBe(guardian ? "guardian" : undefined);
+        await defaultSpawnBackgroundContinuation({
+          parentConversationId: id,
+          objective: "finish the interrupted build",
+          label: "continuation",
+          signal: new AbortController().signal,
+        });
+        expect(forkMessages).toContain("finish the interrupted build");
+        expect(forkMessages.includes("private-turn-824")).toBe(guardian);
+      },
+    );
+  }
+  test("drops the inherited prefix when the child loses guardian trust", async () => {
+    const child = await getOrCreateConversation(createConversation().id);
+    child.setTrustContext({ trustClass: "guardian", sourceChannel: "cadet" });
+    child.injectInheritedContext(HYDRATED_MESSAGES, "guardian");
+    await child.ensureActorScopedHistory();
+    expect(child.getMessages()).toEqual(HYDRATED_MESSAGES);
+    child.setTrustContext(null);
+    await child.ensureActorScopedHistory();
+    expect(child.getMessages()).toEqual([]);
+  });
+  test("rejects a guardian snapshot when the child starts without guardian trust", async () => {
+    const child = await getOrCreateConversation(createConversation().id);
+    child.injectInheritedContext(HYDRATED_MESSAGES, "guardian");
+    expect(child.getMessages()).toEqual([]);
   });
 
   test("loads a cold parent under the resolved guardian trust", async () => {
@@ -1401,7 +1424,8 @@ describe("duplex continuation fork-parent hydration", () => {
     expect(parentConversation.loadTrustContexts[0]?.trustClass).toBe(
       "guardian",
     );
-    expect(spawnConfigs[0]?.parentMessages).toEqual(HYDRATED_MESSAGES);
+    expect(forkMessages).toContain("persisted-turn");
+    expect(forkMessages).toContain("memory-block");
   });
 
   test("restores the parent's prior trust context after the load", async () => {
@@ -1440,7 +1464,8 @@ describe("duplex continuation fork-parent hydration", () => {
     expect(parentConversation.loadTrustContexts[0]?.trustClass).toBe(
       "guardian",
     );
-    expect(spawnConfigs[0]?.parentMessages).toEqual(HYDRATED_MESSAGES);
+    expect(forkMessages).toContain("persisted-turn");
+    expect(forkMessages).toContain("memory-block");
   });
 
   test("leaves an already-guardian-scoped warm parent alone", async () => {
@@ -1452,7 +1477,8 @@ describe("duplex continuation fork-parent hydration", () => {
     await spawnContinuation();
 
     expect(parentConversation.loadTrustContexts).toHaveLength(0);
-    expect(spawnConfigs[0]?.parentMessages).toEqual([textMessage("warm")]);
+    expect(forkMessages).toContain("warm");
+    expect(forkMessages).not.toContain("persisted-turn");
   });
 
   test("hydrates unstamped when no guardian trust resolves", async () => {
@@ -1463,16 +1489,76 @@ describe("duplex continuation fork-parent hydration", () => {
     // Fail-closed by design: with no guardian binding there is nothing to stamp,
     // so the continuation runs as `unknown` exactly as an unstamped turn does.
     expect(parentConversation.loadTrustContexts).toEqual([undefined]);
+    const child = getSubagentManager()
+      .getChildrenOf(PARENT_CONVERSATION_ID)
+      .at(-1);
+    expect(child).toBeDefined();
+    expect(child?.config.trustContext).toBeUndefined();
     expect(parentConversation.trustContext).toBeUndefined();
-    expect(spawnConfigs[0]?.trustContext).toBeUndefined();
+    expect(forkMessages).toContain("finish the interrupted build");
   });
 
-  test("does not stamp a non-guardian resolution", async () => {
-    resolvedTrustClass = "unknown";
+  test("does not stamp a principal different from the bound guardian", async () => {
+    const identity = await resolveLocalLiveVoiceIdentity(
+      PARENT_CONVERSATION_ID,
+      { principalId: "different" },
+    );
+    expect(identity.trustContext).toBeUndefined();
+    expect(identity.actorPrincipalId).toBe("different");
+  });
+});
+/**
+ * What a turn is stamped with, given what the gateway admitted.
+ *
+ * The two answers fail apart on purpose. A socket the gateway admitted
+ * without naming a guardian still has a cached binding to say what the turn
+ * may DO, and nothing to say whose desktop it may reach.
+ */
+describe("live voice turn identity", () => {
+  beforeEach(() => {
+    guardianPrincipalId = "principal-cached";
+  });
 
-    await spawnContinuation();
+  test("stamps the guardian the gateway admitted", async () => {
+    const identity = await resolveLocalLiveVoiceIdentity("conv-1", {
+      principalId: "principal-admitted",
+    });
 
-    expect(parentConversation.loadTrustContexts).toEqual([undefined]);
-    expect(spawnConfigs[0]?.trustContext).toBeUndefined();
+    expect(identity.actorPrincipalId).toBe("principal-admitted");
+    expect(identity.trustContext).toBeUndefined();
+  });
+
+  /**
+   * The whole point of failing closed. Stamping the cached principal here
+   * risks reaching another user's desktop; stamping nothing costs this
+   * session its host proxies and nothing else.
+   */
+  test("leaves the actor unset when the gateway named no guardian", async () => {
+    const identity = await resolveLocalLiveVoiceIdentity("conv-2", {
+      principalId: undefined,
+    });
+
+    expect(identity.actorPrincipalId).toBeUndefined();
+  });
+
+  /**
+   * The call still runs in that state: trust is answered from the cached
+   * binding, so the turn keeps the capabilities it always had and only the
+   * host proxies go quiet.
+   */
+  test("still answers trust when the actor is left unset", async () => {
+    const identity = await resolveLocalLiveVoiceIdentity("conv-3", {
+      principalId: undefined,
+    });
+
+    expect(identity.trustContext?.trustClass).toBe("guardian");
+  });
+
+  /** The background continuation asks nothing and uses only the trust answer. */
+  test("a caller with no session read is answered from the cache", async () => {
+    const identity = await resolveLocalLiveVoiceIdentity("conv-4");
+
+    expect(identity.actorPrincipalId).toBe("principal-cached");
+    expect(identity.trustContext?.trustClass).toBe("guardian");
   });
 });

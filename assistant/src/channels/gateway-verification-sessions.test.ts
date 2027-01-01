@@ -7,7 +7,6 @@
  * generic failure), and shape parity with the daemon session-service
  * results.
  */
-
 import { createHash } from "node:crypto";
 import {
   afterAll,
@@ -15,29 +14,22 @@ import {
   beforeEach,
   describe,
   expect,
-  mock,
   test,
 } from "bun:test";
 
 import type { VerificationSessionWire } from "@mycadet/gateway-client";
 import { z } from "zod";
 
-type IpcCall = { method: string; params?: Record<string, unknown> };
+import { deriveGuardianDeliveries } from "../__tests__/helpers/derive-guardian-delivery.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useTwilioCalls } from "../__tests__/helpers/twilio-calls.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 
-let ipcCalls: IpcCall[] = [];
 let ipcResponse: unknown;
 let ipcError: Error | null = null;
 
-const ipcCallPersistentMock = mock(
-  async (method: string, params?: Record<string, unknown>) => {
-    ipcCalls.push({ method, params });
-    if (ipcError) {
-      throw ipcError;
-    }
-    return ipcResponse;
-  },
-);
-const actualGatewayClient = await import("../ipc/gateway-client.js");
 let channelGuardianSuiteActive = false;
 
 async function channelGuardianIpc(
@@ -78,18 +70,18 @@ async function channelGuardianIpc(
   };
 }
 
-mock.module("../ipc/gateway-client.js", () => ({
-  ...actualGatewayClient,
-  ipcCallPersistent: async (
-    method: string,
-    params?: Record<string, unknown>,
-  ) => {
-    if (channelGuardianSuiteActive) {
-      return channelGuardianIpc(method, params);
-    }
-    return ipcCallPersistentMock(method, params);
-  },
-}));
+const gateway = useGatewayRequests();
+beforeEach(() => {
+  gateway.on(
+    /^(verification_sessions_|mark_channel_revoked$)/,
+    ({ method, params }) => {
+      if (channelGuardianSuiteActive) {
+        return channelGuardianIpc(method, params);
+      }
+      return ipcError ?? ipcResponse;
+    },
+  );
+});
 
 const client = await import("./gateway-verification-sessions.js");
 const { composeApprovalMessage } =
@@ -131,7 +123,6 @@ const GENERIC_VERIFY_FAILED = composeApprovalMessage({
 });
 
 beforeEach(() => {
-  ipcCalls = [];
   ipcResponse = undefined;
   ipcError = null;
 });
@@ -151,7 +142,7 @@ describe("createInboundVerificationSession", () => {
       "conv-xyz",
     );
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_create_inbound",
         params: { channel: "telegram", sourceConversationId: "conv-xyz" },
@@ -204,8 +195,10 @@ describe("createOutboundSession", () => {
       verificationPurpose: "guardian",
     });
 
-    expect(ipcCalls[0]?.method).toBe("verification_sessions_create_outbound");
-    expect(ipcCalls[0]?.params).toEqual({
+    expect(gateway.calls()[0]?.method).toBe(
+      "verification_sessions_create_outbound",
+    );
+    expect(gateway.calls()[0]?.params).toEqual({
       channel: "phone",
       expectedPhoneE164: "+15555550123",
       destinationAddress: "+15555550123",
@@ -253,8 +246,10 @@ describe("createOutboundSessionConditional", () => {
       ifNoneActiveForExternalUserId: "user-1",
     });
 
-    expect(ipcCalls[0]?.method).toBe("verification_sessions_create_outbound");
-    expect(ipcCalls[0]?.params).toEqual({
+    expect(gateway.calls()[0]?.method).toBe(
+      "verification_sessions_create_outbound",
+    );
+    expect(gateway.calls()[0]?.params).toEqual({
       channel: "telegram",
       requireSourceSessionPending: "bootstrap-1",
       ifNoneActiveForExternalUserId: "user-1",
@@ -297,7 +292,7 @@ describe("session lookups", () => {
 
     const result = await client.getPendingSession("telegram");
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_get_pending",
         params: { channel: "telegram" },
@@ -319,7 +314,7 @@ describe("session lookups", () => {
     });
     ipcResponse = session;
     expect(await client.findActiveSession("phone")).toEqual(session);
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "verification_sessions_find_active",
       params: { channel: "phone" },
     });
@@ -360,7 +355,7 @@ describe("resolveBootstrapToken", () => {
       "raw-deep-link-token",
     );
 
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_resolve_bootstrap",
         params: { channel: "telegram", token: "raw-deep-link-token" },
@@ -381,7 +376,7 @@ describe("session mutations", () => {
   test("bindSessionIdentity sends identity fields and resolves on ok", async () => {
     ipcResponse = { ok: true };
     await client.bindSessionIdentity("sess-1", "user-123", "chat-456");
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_bind_identity",
         params: {
@@ -399,8 +394,10 @@ describe("session mutations", () => {
       consumedByExternalUserId: "user-123",
       consumedByChatId: "chat-456",
     });
-    expect(ipcCalls[0]?.method).toBe("verification_sessions_update_status");
-    expect(ipcCalls[0]?.params).toEqual({
+    expect(gateway.calls()[0]?.method).toBe(
+      "verification_sessions_update_status",
+    );
+    expect(gateway.calls()[0]?.params).toEqual({
       sessionId: "sess-1",
       status: "consumed",
       consumedByExternalUserId: "user-123",
@@ -411,7 +408,7 @@ describe("session mutations", () => {
   test("updateSessionStatus works without extra fields", async () => {
     ipcResponse = { ok: true };
     await client.updateSessionStatus("sess-1", "revoked");
-    expect(ipcCalls[0]?.params).toEqual({
+    expect(gateway.calls()[0]?.params).toEqual({
       sessionId: "sess-1",
       status: "revoked",
       consumedByExternalUserId: undefined,
@@ -422,7 +419,7 @@ describe("session mutations", () => {
   test("updateSessionDelivery sends delivery tracking fields", async () => {
     ipcResponse = { ok: true };
     await client.updateSessionDelivery("sess-1", 1_700_000_100_000, 2, null);
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_update_delivery",
         params: {
@@ -438,7 +435,7 @@ describe("session mutations", () => {
   test("revokePendingSessions sends the channel", async () => {
     ipcResponse = { ok: true };
     await client.revokePendingSessions("phone");
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_revoke_pending",
         params: { channel: "phone" },
@@ -480,7 +477,7 @@ describe("countRecentSendsToDestination", () => {
       60_000,
     );
     expect(count).toBe(3);
-    expect(ipcCalls).toEqual([
+    expect(gateway.calls()).toEqual([
       {
         method: "verification_sessions_count_recent_sends",
         params: {
@@ -518,7 +515,7 @@ describe("validateAndConsumeVerification", () => {
         "+15555550123",
       ),
     ).toEqual({ success: true, verificationType: "guardian" });
-    expect(ipcCalls[0]).toEqual({
+    expect(gateway.calls()[0]).toEqual({
       method: "verification_sessions_validate_consume",
       params: {
         channel: "phone",
@@ -581,6 +578,7 @@ import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
 import { createGuardianBinding } from "../__tests__/helpers/create-guardian-binding.js";
 import { resetGatewayAclStore } from "../__tests__/helpers/gateway-acl-store.js";
 import { revokeChannelsByType } from "../__tests__/helpers/seed-contact-channel.js";
+import { useTelegramRequests } from "../__tests__/helpers/telegram-requests.js";
 import {
   bindSessionIdentity as serviceBindSessionIdentity,
   getRateLimitState,
@@ -623,106 +621,24 @@ import {
   updateSessionStatus as serviceUpdateSessionStatus,
   validateAndConsumeVerification,
 } from "./gateway-verification-sessions.js";
+const telegramDeliverCalls: Array<{ chatId: string; text: string }> = [];
+useTelegramRequests(async (method, body) => {
+  if (method === "sendMessage") {
+    telegramDeliverCalls.push({
+      chatId: String(body.chat_id),
+      text: String(body.text),
+    });
+  }
+  return { message_id: telegramDeliverCalls.length };
+});
 
-process.env.DISABLE_HTTP_AUTH = "true";
-
-// Telegram bot username mock — production code now reads from config via getTelegramBotUsername()
-let mockBotUsername: string | undefined = "test_bot";
-const actualBotUsername = await import("../telegram/bot-username.js");
-const realGetTelegramBotUsername = actualBotUsername.getTelegramBotUsername;
-mock.module("../telegram/bot-username.js", () => ({
-  ...actualBotUsername,
-  getTelegramBotUsername: () =>
-    channelGuardianSuiteActive ? mockBotUsername : realGetTelegramBotUsername(),
-}));
-
-// Call domain mock — outbound voice verification calls are fire-and-forget.
-const voiceCallInitCalls: Array<{
-  phoneNumber: string;
-  verificationSessionId: string;
-  assistantId?: string;
-}> = [];
-const actualCallDomain = await import("../calls/call-domain.js");
-const realStartVerificationCall = actualCallDomain.startVerificationCall;
-mock.module("../calls/call-domain.js", () => ({
-  ...actualCallDomain,
-  startVerificationCall: async (input: {
-    phoneNumber: string;
-    verificationSessionId: string;
-    assistantId?: string;
-  }) => {
-    if (!channelGuardianSuiteActive) {
-      return realStartVerificationCall(input);
-    }
-    voiceCallInitCalls.push(input);
-    return { ok: true, callSessionId: "mock-call-session", callSid: "CA-mock" };
-  },
-}));
-
-// Track Telegram deliveries via mock of the direct send module
-const telegramDeliverCalls: Array<{
-  chatId: string;
-  text: string;
-  assistantId?: string;
-}> = [];
-const actualTelegramSend =
-  await import("../messaging/providers/telegram-bot/send.js");
-const realSendTelegramReply = actualTelegramSend.sendTelegramReply;
-mock.module("../messaging/providers/telegram-bot/send.js", () => ({
-  ...actualTelegramSend,
-  sendTelegramReply: async (chatId: string, text: string) => {
-    if (!channelGuardianSuiteActive) {
-      return realSendTelegramReply(chatId, text);
-    }
-    telegramDeliverCalls.push({ chatId, text });
-    return { messageIds: [] };
-  },
-  sendTelegramAttachments: async () => ({
-    allFailed: false,
-    failureCount: 0,
-    totalCount: 0,
-  }),
-  sendTelegramTypingIndicator: async () => true,
-}));
 // Gateway relay mock — the revoke path relays the ACL downgrade over IPC and
 // validates the response; return a well-formed mark_channel_revoked result.
 // The gateway owns the revoke and dual-writes the local assistant row to
 // "revoked"; mirror that dual-write here so guardian-resolution reads under
 // test observe the downgrade (the assistant-side teardown is now a no-op shim).
 
-// Guardian-delivery reader mock — the inbound challenge guard reads guardian
-// existence from the gateway. Derive the list from the local binding state so
-// the gateway-backed presence guard mirrors the DB the rest of the test sets up.
-const resolveGuardianList = async (input?: { channelTypes?: string[] }) => {
-  const { deriveGuardianDeliveries } =
-    await import("../__tests__/helpers/derive-guardian-delivery.js");
-  return deriveGuardianDeliveries({ channelTypes: input?.channelTypes ?? [] });
-};
-
-const actualDeliveryReader =
-  await import("../contacts/guardian-delivery-reader.js");
-const realGetGuardianDelivery = actualDeliveryReader.getGuardianDelivery;
-const realGetGuardianDeliveryFresh =
-  actualDeliveryReader.getGuardianDeliveryFresh;
-const realGuardianForChannel = actualDeliveryReader.guardianForChannel;
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  ...actualDeliveryReader,
-  getGuardianDelivery: (input?: { channelTypes?: string[] }) =>
-    channelGuardianSuiteActive
-      ? resolveGuardianList(input)
-      : realGetGuardianDelivery(input),
-  getGuardianDeliveryFresh: (input?: { channelTypes?: string[] }) =>
-    channelGuardianSuiteActive
-      ? resolveGuardianList(input)
-      : realGetGuardianDeliveryFresh(input),
-  guardianForChannel: (
-    list: Parameters<typeof realGuardianForChannel>[0],
-    channelType: string,
-  ) =>
-    channelGuardianSuiteActive
-      ? list.find((g) => g.channelType === channelType && g.status === "active")
-      : realGuardianForChannel(list, channelType),
-}));
+useGuardianDeliveryRequests(() => deriveGuardianDeliveries());
 
 await initializeDb();
 
@@ -738,8 +654,8 @@ function resetTables(): void {
   db.run("DELETE FROM external_conversation_bindings");
   resetGatewayAclStore();
   telegramDeliverCalls.length = 0;
-  voiceCallInitCalls.length = 0;
-  mockBotUsername = "test_bot";
+
+  setConfig("telegram", { botUsername: "test_bot" });
 }
 
 /**
@@ -2431,6 +2347,7 @@ describe("channel guardian", () => {
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe("outbound voice verification", () => {
+    const calls = useTwilioCalls();
     beforeEach(() => {
       resetTables();
     });
@@ -2663,12 +2580,11 @@ describe("channel guardian", () => {
       expect(session!.destinationAddress).toBe("+15551234567");
 
       // Allow fire-and-forget voice call delivery to complete
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      // Verify voice call was initiated to the normalized number
-      expect(voiceCallInitCalls.length).toBeGreaterThanOrEqual(1);
-      const lastCall = voiceCallInitCalls[voiceCallInitCalls.length - 1];
-      expect(lastCall.phoneNumber).toBe("+15551234567");
+      await waitFor(() => calls().some((row) => !!row.providerCallSid), {
+        timeoutMs: 3000,
+      });
+      const lastCall = calls().at(-1)!;
+      expect(lastCall.toNumber).toBe("+15551234567");
     });
 
     test("cancel_session succeeds even when no active session (idempotent)", async () => {
@@ -2759,7 +2675,7 @@ describe("channel guardian", () => {
     });
 
     test("start_outbound for telegram without bot username fails", async () => {
-      mockBotUsername = undefined;
+      setConfig("telegram", {});
 
       const resp = await startOutbound({
         channel: "telegram",
@@ -3049,6 +2965,7 @@ describe("channel guardian", () => {
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe("outbound voice verification", () => {
+    const calls = useTwilioCalls();
     beforeEach(() => {
       resetTables();
     });
@@ -3077,12 +2994,11 @@ describe("channel guardian", () => {
       expect(session!.destinationAddress).toBe("+15551234567");
 
       // Allow the fire-and-forget call initiation to complete
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      // Verify the call was initiated
-      expect(voiceCallInitCalls.length).toBeGreaterThanOrEqual(1);
-      const lastCall = voiceCallInitCalls[voiceCallInitCalls.length - 1];
-      expect(lastCall.phoneNumber).toBe("+15551234567");
+      await waitFor(() => calls().some((row) => !!row.providerCallSid), {
+        timeoutMs: 3000,
+      });
+      const lastCall = calls().at(-1)!;
+      expect(lastCall.toNumber).toBe("+15551234567");
       expect(lastCall.verificationSessionId).toBe(resp!.verificationSessionId!);
     });
 
@@ -3115,12 +3031,11 @@ describe("channel guardian", () => {
       expect(session!.destinationAddress).toBe("+15551234567");
 
       // Allow fire-and-forget call initiation to complete
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      // Verify the call was initiated with the normalized number
-      expect(voiceCallInitCalls.length).toBeGreaterThanOrEqual(1);
-      const lastCall = voiceCallInitCalls[voiceCallInitCalls.length - 1];
-      expect(lastCall.phoneNumber).toBe("+15551234567");
+      await waitFor(() => calls().some((row) => !!row.providerCallSid), {
+        timeoutMs: 3000,
+      });
+      const lastCall = calls().at(-1)!;
+      expect(lastCall.toNumber).toBe("+15551234567");
     });
 
     test("start_outbound for voice rejects when binding exists (rebind=false)", async () => {

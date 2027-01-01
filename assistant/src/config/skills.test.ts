@@ -1,46 +1,40 @@
+import * as childProcess from "node:child_process";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+import { afterAll, spyOn } from "bun:test";
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
-import { z } from "zod";
-
+import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
+import { makeTar } from "../__tests__/helpers/tar-fixtures.js";
+import { getDefaultPluginSkillRoots } from "../plugins/defaults/main.js";
+import { getWorkspacePluginsDir } from "../util/layout.js";
 import type { SkillSummary } from "./skills.js";
 
 const TEST_DIR = process.env.CADET_WORKSPACE_DIR!;
 
-const noopLogger = {
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  debug: () => {},
-  trace: () => {},
-  fatal: () => {},
-  child: () => noopLogger,
-};
-
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const realLogger = require("../util/logger.js");
-mock.module("../util/logger.js", () => ({
-  ...realLogger,
-  getLogger: () => noopLogger,
-  getCliLogger: () => noopLogger,
-  truncateForLog: (v: string) => v,
-  initLogger: () => {},
-  pruneOldLogFiles: () => 0,
-}));
-
 const {
+  discoverDefaultPluginResidentSkills,
+  discoverPluginResidentSkills,
+  mergePluginResidentSkills,
   filterSkillsByEnabledPlugins,
   loadSkillCatalog,
   loadSkillBySelector,
   resolveSkillSelector,
 } = await import("./skills.js");
+
+const { SKILL_DEPENDENCY_INSTALL_ARGS, installSkillLocally } =
+  await import("../skills/catalog-install.js");
+const { installExternalSkill } = await import("../skills/skillssh-registry.js");
 
 /** Return only user-installed skills — the workspace source. Bundled skills and
  * plugin-resident skills (e.g. the documents plugin's document-editor) ship with
@@ -353,42 +347,47 @@ describe("plugin-resident skills", () => {
   });
 
   test("warns when a plugin directory is missing package.json", () => {
-    const warnings: unknown[][] = [];
-    const originalWarn = noopLogger.warn;
-    noopLogger.warn = (...args: unknown[]) => {
-      warnings.push(args);
-    };
-    try {
-      writePluginSkill(
-        "the-force",
-        "software-engineering",
-        "Software Engineering",
-        "Engineering workflow",
-        "body",
-        { withPackageJson: false },
-      );
+    writePluginSkill(
+      "the-force",
+      "software-engineering",
+      "Software Engineering",
+      "Engineering workflow",
+      "body",
+      { withPackageJson: false },
+    );
 
-      const skill = loadSkillCatalog().find(
-        (s) => s.id === "software-engineering",
-      );
-      expect(skill).toBeUndefined();
-
-      const warnedForDir = warnings.some(
-        (args) =>
-          typeof args[0] === "object" &&
-          args[0] !== null &&
-          "pluginDir" in args[0] &&
-          z
-            .looseObject({ pluginDir: z.string() })
-            .parse(args[0])
-            .pluginDir.endsWith("the-force") &&
-          typeof args[1] === "string" &&
-          args[1].includes("missing package.json"),
-      );
-      expect(warnedForDir).toBe(true);
-    } finally {
-      noopLogger.warn = originalWarn;
-    }
+    // The test logger reads its level on first use. Isolate that setting
+    // and collect its structured stderr without changing the suite's logger.
+    const result = Bun.spawnSync({
+      cmd: [
+        process.execPath,
+        "-e",
+        'import { loadSkillCatalog } from "./skills.ts"; console.log(JSON.stringify(loadSkillCatalog().map(skill => skill.id)));',
+      ],
+      cwd: import.meta.dir,
+      env: {
+        ...process.env,
+        BUN_TEST: "1",
+        CADET_TEST_LOG_LEVEL: "warn",
+        CADET_WORKSPACE_DIR: TEST_DIR,
+      },
+    });
+    const stderr = result.stderr.toString();
+    expect(result.exitCode, stderr).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).not.toContain(
+      "software-engineering",
+    );
+    const warnings = stderr
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(warnings).toContainEqual(
+      expect.objectContaining({
+        level: 40,
+        pluginDir: join(pluginsDir, "the-force"),
+        msg: expect.stringContaining("missing package.json"),
+      }),
+    );
   });
 
   test("does not load resident skills from a plugin disabled via .disabled", () => {
@@ -822,5 +821,538 @@ describe("filterSkillsByEnabledPlugins", () => {
     filterSkillsByEnabledPlugins(skills, new Set(["a"]));
 
     expect(skills.map((s) => s.id)).toEqual(["from-a", "from-b"]);
+  });
+});
+
+// Emits `error` on the returned child so the dependency install's spawn
+// promise rejects with the injected failure.
+const spawnArgv: string[][] = [];
+const mockSpawn = mock((_cmd: string, args: string[] = []) => {
+  spawnArgv.push(args);
+  const child = new childProcess.ChildProcess();
+  queueMicrotask(() =>
+    child.emit("error", new Error("dependency install failed")),
+  );
+  return child;
+});
+
+const originalWorkspaceDir = process.env.CADET_WORKSPACE_DIR;
+const originalFetch = globalThis.fetch;
+
+let workspaceDir: string;
+
+function skillMarkdown(name: string, body: string): string {
+  return `---
+name: "${name}"
+description: "A test skill."
+---
+
+${body}
+`;
+}
+
+function writeInstalledSkill(skillId: string, name: string): void {
+  const skillDir = join(workspaceDir, "skills", skillId);
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(skillDir, "SKILL.md"), skillMarkdown(name, "Old body."));
+  writeFileSync(join(skillDir, "old.txt"), "keep me\n");
+}
+
+describe("staged skill installs", () => {
+  beforeEach(() => {
+    workspaceDir = mkdtempSync(join(tmpdir(), "skills-install-staging-"));
+    process.env.CADET_WORKSPACE_DIR = workspaceDir;
+    mkdirSync(join(workspaceDir, "skills"), { recursive: true });
+    mockSpawn.mockClear();
+    spawnArgv.length = 0;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalWorkspaceDir === undefined) {
+      delete process.env.CADET_WORKSPACE_DIR;
+    } else {
+      process.env.CADET_WORKSPACE_DIR = originalWorkspaceDir;
+    }
+    rmSync(workspaceDir, { recursive: true, force: true });
+  });
+
+  test("catalog dependency failure does not leave a discoverable fresh install", async () => {
+    const archive = gzipSync(
+      makeTar([
+        {
+          name: "SKILL.md",
+          content: skillMarkdown("Demo Skill", "New body."),
+        },
+        {
+          name: "package.json",
+          content: JSON.stringify({ dependencies: { example: "1.0.0" } }),
+        },
+      ]),
+    );
+    globalThis.fetch = fetchMock(mock(async () => new Response(archive)));
+
+    await expect(
+      installSkillLocally(
+        "demo-skill",
+        {
+          id: "demo-skill",
+          name: "Demo Skill",
+          description: "A test skill.",
+        },
+        false,
+      ),
+    ).rejects.toThrow("dependency install failed");
+
+    expect(mockSpawn).toHaveBeenCalled();
+    expect(spawnArgv[0]).toEqual([...SKILL_DEPENDENCY_INSTALL_ARGS]);
+
+    expect(
+      existsSync(join(workspaceDir, "skills", "demo-skill", "SKILL.md")),
+    ).toBe(false);
+    expect(loadSkillCatalog().some((skill) => skill.id === "demo-skill")).toBe(
+      false,
+    );
+  });
+
+  test("skills.sh overwrite dependency failure preserves the previous skill", async () => {
+    writeInstalledSkill("demo-skill", "Old Demo Skill");
+
+    globalThis.fetch = fetchMock(
+      mock(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/contents/skills/demo-skill")) {
+          return new Response(
+            JSON.stringify([
+              {
+                name: "SKILL.md",
+                type: "file",
+                download_url: "https://example.com/SKILL.md",
+              },
+              {
+                name: "package.json",
+                type: "file",
+                download_url: "https://example.com/package.json",
+              },
+              {
+                name: "new.txt",
+                type: "file",
+                download_url: "https://example.com/new.txt",
+              },
+            ]),
+          );
+        }
+        if (url.endsWith("/SKILL.md")) {
+          return new Response(skillMarkdown("New Demo Skill", "New body."));
+        }
+        if (url.endsWith("/package.json")) {
+          return new Response(
+            JSON.stringify({ dependencies: { example: "1.0.0" } }),
+          );
+        }
+        if (url.endsWith("/new.txt")) {
+          return new Response("new file\n");
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    await expect(
+      installExternalSkill("owner", "repo", "demo-skill", true),
+    ).rejects.toThrow("dependency install failed");
+
+    const skillDir = join(workspaceDir, "skills", "demo-skill");
+    expect(readFileSync(join(skillDir, "SKILL.md"), "utf-8")).toContain(
+      "Old Demo Skill",
+    );
+    expect(readFileSync(join(skillDir, "old.txt"), "utf-8")).toBe("keep me\n");
+    expect(existsSync(join(skillDir, "new.txt"))).toBe(false);
+    expect(
+      loadSkillCatalog().find((skill) => skill.id === "demo-skill")?.name,
+    ).toBe("Old Demo Skill");
+  });
+});
+
+const installer: {
+  spawn: (command: string, args: string[]) => childProcess.ChildProcess;
+} = childProcess;
+const spawnStub = spyOn(installer, "spawn").mockImplementation(mockSpawn);
+afterAll(() => spawnStub.mockRestore());
+
+const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
+const SKILL_PATH = resolve(REPO_ROOT, "skills", "slack-app-setup", "SKILL.md");
+
+const skillContent = readFileSync(SKILL_PATH, "utf-8");
+
+describe("slack-app-setup skill regression", () => {
+  test("uses the channel_setup wizard surface for token entry", () => {
+    expect(skillContent).toContain('surface_type: "channel_setup"');
+    expect(skillContent).toContain("ui_show");
+  });
+
+  test("forbids plaintext token collection in chat", () => {
+    expect(skillContent).toContain("Do NOT collect tokens in chat");
+    expect(skillContent).toContain(
+      "Do NOT ask the user to paste tokens into the conversation",
+    );
+  });
+
+  test("does not instruct the agent to reveal or manually store credentials", () => {
+    expect(skillContent).not.toContain(
+      "assistant credentials reveal --service slack_channel",
+    );
+    expect(skillContent).not.toContain("assistant config set slack.teamId");
+    expect(skillContent).not.toContain("assistant config set slack.teamName");
+    expect(skillContent).not.toContain("assistant config set slack.botUserId");
+    expect(skillContent).not.toContain(
+      "assistant config set slack.botUsername",
+    );
+  });
+
+  test("verifies on the wizard-closed auto-notify instead of manual confirmation", () => {
+    // Step 2 must promise the auto-notify rather than asking the user to
+    // report back...
+    expect(skillContent).toContain(
+      "The wizard will auto-notify me when you close it",
+    );
+    expect(skillContent).not.toContain("let me know when you're done");
+    // ...and Step 3 must trigger on the notification, keyed to the exact
+    // marker the web client sends on drawer close (see
+    // `clients/web/src/domains/chat/channel-setup-close-notify.ts`).
+    expect(skillContent).toContain("wizard-closed notification");
+    expect(skillContent).toContain(
+      "[User action on channel_setup surface: closed the slack setup wizard]",
+    );
+    // Phone-sized clients open the setup on the Contacts page, which cannot
+    // auto-notify on completion — the client signals the relocation with a
+    // hand-off marker and the skill must react by asking the user to report
+    // back instead of waiting for a wizard-closed notification.
+    expect(skillContent).toContain(
+      "[User action on channel_setup surface: moved the slack setup to the Contacts page]",
+    );
+    expect(skillContent).toContain("Hand-off notification");
+  });
+
+  test("retains the Settings clearing path", () => {
+    expect(skillContent).toContain(
+      "same Slack settings handler used by Settings",
+    );
+  });
+});
+
+const REPO_SKILLS_DIR = join(REPO_ROOT, "skills");
+
+describe("slack skill has no TOOLS.json (uses Web API via CLI)", () => {
+  const toolsPath = join(REPO_SKILLS_DIR, "slack", "TOOLS.json");
+
+  test("TOOLS.json does not exist", () => {
+    expect(() => readFileSync(toolsPath)).toThrow();
+  });
+});
+
+describe("slack skill SKILL.md", () => {
+  const skillMd = readFileSync(
+    join(REPO_SKILLS_DIR, "slack", "SKILL.md"),
+    "utf-8",
+  );
+
+  test("has correct frontmatter name", () => {
+    expect(skillMd).toContain("name: slack");
+  });
+
+  test("mentions privacy rules", () => {
+    expect(skillMd).toContain("is_private");
+    expect(skillMd).toContain("must NEVER be shared");
+  });
+});
+
+/**
+ * Tests for default-plugin resident skill discovery.
+ *
+ * A default plugin ships inside the assistant's own source tree
+ * (`plugins/defaults/<dir>/`) rather than under `<workspaceDir>/plugins/`, so
+ * its `skills/` directory is enumerated from the compiled-in tree. The walk
+ * takes its roots as an argument so these tests can drive it against a temp
+ * tree instead of adding fixture plugins to `src/`.
+ */
+
+let tempRoot: string;
+
+/**
+ * Create `<tempRoot>/<dirName>/skills/<id>/SKILL.md` for each skill and return
+ * the root descriptor the discovery walk consumes.
+ */
+function defaultPluginRoot(
+  dirName: string,
+  skills: Array<{ id: string; skillMd?: string }>,
+): { pluginName: string; skillsDir: string } {
+  const skillsDir = join(tempRoot, dirName, "skills");
+  for (const skill of skills) {
+    const skillDir = join(skillsDir, skill.id);
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      skill.skillMd ??
+        `---\nname: ${skill.id}\ndescription: Description for ${skill.id}.\n---\n\nBody for ${skill.id}.\n`,
+    );
+  }
+  return { pluginName: `default-${dirName}`, skillsDir };
+}
+
+/** Install a workspace plugin shipping the given skills. */
+function writeWorkspacePlugin(dirName: string, skillIds: string[]): void {
+  const pluginDir = join(getWorkspacePluginsDir(), dirName);
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "package.json"),
+    JSON.stringify({ name: dirName, version: "1.0.0" }),
+  );
+  for (const id of skillIds) {
+    const skillDir = join(pluginDir, "skills", id);
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      `---\nname: ${id}\ndescription: Workspace plugin copy of ${id}.\n---\n\nBody.\n`,
+    );
+  }
+}
+
+/** Write the `.disabled` sentinel the CLI writes for `pluginName`. */
+function disablePlugin(pluginName: string): void {
+  const dir = join(getWorkspacePluginsDir(), pluginName);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".disabled"), "");
+}
+
+describe("default plugin resident skills", () => {
+  beforeEach(() => {
+    const pluginsDir = getWorkspacePluginsDir();
+    if (existsSync(pluginsDir)) {
+      rmSync(pluginsDir, { recursive: true, force: true });
+    }
+    tempRoot = mkdtempSync(join(tmpdir(), "default-plugin-skills-"));
+  });
+
+  afterEach(() => {
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  test("surfaces a default plugin's resident skill, owned by its default- name", () => {
+    const root = defaultPluginRoot("fixture", [{ id: "qa-fixture-skill" }]);
+
+    const skills = discoverDefaultPluginResidentSkills([root]);
+
+    expect(skills).toHaveLength(1);
+    expect(skills[0]!.id).toBe("qa-fixture-skill");
+    expect(skills[0]!.source).toBe("plugin");
+    expect(skills[0]!.owner).toEqual({
+      kind: "plugin",
+      id: "default-fixture",
+    });
+    expect(skills[0]!.description).toBe("Description for qa-fixture-skill.");
+  });
+
+  test("hides a default plugin's skills when the plugin is disabled", () => {
+    const root = defaultPluginRoot("fixture", [{ id: "qa-fixture-skill" }]);
+    disablePlugin("default-fixture");
+
+    expect(discoverDefaultPluginResidentSkills([root])).toEqual([]);
+  });
+
+  test("an installed plugin's skill of the same id overrides the default one", () => {
+    const root = defaultPluginRoot("fixture", [
+      { id: "qa-shared-skill" },
+      { id: "qa-default-only" },
+    ]);
+    writeWorkspacePlugin("installed-fixture", ["qa-shared-skill"]);
+
+    // The installed side comes from the real zero-arg discovery (the shipped
+    // defaults tree contributes nothing), the default side from the fixture.
+    const skills = mergePluginResidentSkills(
+      discoverDefaultPluginResidentSkills([root]),
+      discoverPluginResidentSkills(),
+    );
+    const shared = skills.filter((skill) => skill.id === "qa-shared-skill");
+
+    expect(shared).toHaveLength(1);
+    expect(shared[0]!.owner).toEqual({
+      kind: "plugin",
+      id: "installed-fixture",
+    });
+    // The default plugin's other skills are unaffected by the override.
+    expect(
+      skills.find((skill) => skill.id === "qa-default-only")?.owner,
+    ).toEqual({ kind: "plugin", id: "default-fixture" });
+  });
+
+  test("skips a malformed SKILL.md and still surfaces its valid siblings", () => {
+    const root = defaultPluginRoot("fixture", [
+      { id: "qa-malformed-skill", skillMd: "No frontmatter here.\n" },
+      { id: "qa-missing-description", skillMd: "---\nname: x\n---\n\nBody.\n" },
+      { id: "qa-valid-skill" },
+    ]);
+
+    const skills = discoverDefaultPluginResidentSkills([root]);
+
+    expect(skills.map((skill) => skill.id)).toEqual(["qa-valid-skill"]);
+  });
+
+  test("getDefaultPluginSkillRoots reports the plugins that ship skills", () => {
+    // Every root it reports must be a `default-`-prefixed plugin name. The
+    // documents plugin ships the document-editor skill, so the set is no
+    // longer empty.
+    const roots = getDefaultPluginSkillRoots();
+    for (const root of roots) {
+      expect(root.pluginName).toMatch(/^default-[a-z0-9-]+$/);
+    }
+    expect(roots).toEqual([
+      {
+        pluginName: "default-documents",
+        skillsDir: expect.stringMatching(/defaults\/documents\/skills$/),
+      },
+    ]);
+  });
+});
+
+function writePlugin(
+  dirName: string,
+  packageName: string,
+  skills: Array<{ id: string; description: string }>,
+  opts: { disabled?: boolean; packageJson?: string | null } = {},
+): void {
+  const pluginDir = join(getWorkspacePluginsDir(), dirName);
+  mkdirSync(pluginDir, { recursive: true });
+
+  if (opts.packageJson === null) {
+    // Intentionally omit package.json.
+  } else {
+    writeFileSync(
+      join(pluginDir, "package.json"),
+      opts.packageJson ??
+        JSON.stringify({
+          name: packageName,
+          version: "1.0.0",
+          peerDependencies: { "@mycadet/plugin-api": "*" },
+        }),
+    );
+  }
+
+  if (opts.disabled) {
+    writeFileSync(join(pluginDir, ".disabled"), "");
+  }
+
+  for (const skill of skills) {
+    const skillDir = join(pluginDir, "skills", skill.id);
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      `---\nname: ${skill.id}\ndescription: ${skill.description}\n---\n\nBody for ${skill.id}.\n`,
+    );
+  }
+}
+
+function skillById(id: string) {
+  return loadSkillCatalog().find((s) => s.id === id);
+}
+
+describe("discoverPluginResidentSkills (via loadSkillCatalog)", () => {
+  beforeEach(() => {
+    const pluginsDir = getWorkspacePluginsDir();
+    if (existsSync(pluginsDir)) {
+      rmSync(pluginsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("surfaces a plugin skill when the install dir name differs from package.json name", () => {
+    // dir `mycadet` (GitHub path leaf) vs package `cognee-memory`:
+    // the exact cognee shape that was silently dropped before.
+    writePlugin("mycadet", "cognee-memory", [
+      {
+        id: "qa-cognee-sync",
+        description: "Sync session memory into the graph.",
+      },
+    ]);
+
+    const skill = skillById("qa-cognee-sync");
+    expect(skill).toBeDefined();
+    expect(skill!.source).toBe("plugin");
+    // Attribution is the install slug (directory name), which is the identity
+    // used by `plugins list` and per-conversation plugin scoping.
+    expect(skill!.owner).toEqual({ kind: "plugin", id: "mycadet" });
+  });
+
+  test("surfaces a plugin skill when dir name equals package.json name", () => {
+    writePlugin("demo-matched", "demo-matched", [
+      { id: "qa-matched-skill", description: "A matched-name plugin skill." },
+    ]);
+
+    const skill = skillById("qa-matched-skill");
+    expect(skill).toBeDefined();
+    expect(skill!.owner).toEqual({ kind: "plugin", id: "demo-matched" });
+  });
+
+  test("surfaces a skill from a standard-only plugin", () => {
+    const pluginDir = join(getWorkspacePluginsDir(), "standard-plugin");
+    const skillDir = join(pluginDir, "skills", "qa-standard-skill");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "standard-plugin",
+      }),
+    );
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: qa-standard-skill\ndescription: Standard skill.\n---\n\nBody.\n",
+    );
+
+    const skill = skillById("qa-standard-skill");
+
+    expect(skill?.owner).toEqual({ kind: "plugin", id: "standard-plugin" });
+  });
+
+  test("skips a plugin directory that has no package.json", () => {
+    writePlugin(
+      "no-manifest",
+      "unused",
+      [{ id: "qa-no-manifest-skill", description: "Should not surface." }],
+      { packageJson: null },
+    );
+
+    expect(skillById("qa-no-manifest-skill")).toBeUndefined();
+  });
+
+  test("skips a plugin directory whose package.json is unparseable", () => {
+    writePlugin(
+      "bad-manifest",
+      "unused",
+      [{ id: "qa-bad-manifest-skill", description: "Should not surface." }],
+      { packageJson: "{ not valid json" },
+    );
+
+    expect(skillById("qa-bad-manifest-skill")).toBeUndefined();
+  });
+
+  test("skips a plugin directory whose package.json has no name", () => {
+    writePlugin(
+      "nameless",
+      "unused",
+      [{ id: "qa-nameless-skill", description: "Should not surface." }],
+      { packageJson: JSON.stringify({ version: "1.0.0" }) },
+    );
+
+    expect(skillById("qa-nameless-skill")).toBeUndefined();
+  });
+
+  test("hides resident skills of a disabled plugin", () => {
+    writePlugin(
+      "disabled-plugin",
+      "disabled-pkg",
+      [{ id: "qa-disabled-skill", description: "Hidden while disabled." }],
+      { disabled: true },
+    );
+
+    expect(skillById("qa-disabled-skill")).toBeUndefined();
   });
 });

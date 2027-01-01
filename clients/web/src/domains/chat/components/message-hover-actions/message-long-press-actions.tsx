@@ -13,7 +13,7 @@ import { useTranslation } from "@/i18n";
 
 import type { MessageHoverActionsProps } from "@/domains/chat/components/message-hover-actions/message-hover-actions";
 import { useMessageReadAloudStore } from "@/domains/chat/message-read-aloud-store";
-import { messageCopyText } from "@/domains/chat/utils/message-plain-text";
+import { messagePlainText } from "@/domains/chat/utils/message-plain-text";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { BottomSheet, PanelItem } from "@mycadet/design-library";
 import { useActiveAssistantId } from "@/assistant/use-active-assistant-id";
@@ -25,16 +25,6 @@ type MessageLongPressActionsProps = MessageHoverActionsProps & {
   onOpenChange: (open: boolean) => void;
 };
 
-/**
- * Mobile-only action sheet for a message — the BottomSheet counterpart of
- * `MessageHoverActions`. Renders the same action set (Copy, Read aloud,
- * Open in Slack, Fork from here, Inspect) as `PanelItem` rows inside a
- * `BottomSheet`,
- * which is inherently mobile-only
- * (renders below 768px). Each action runs its callback and then dismisses the
- * sheet so the action's UI feedback (modals, toasts, navigation) doesn't fire
- * under a still-open sheet.
- */
 export function MessageLongPressActions({
   message,
   showTextActions = true,
@@ -54,7 +44,7 @@ export function MessageLongPressActions({
     readAloudMessageId === message.id &&
     readAloudStatus !== "idle";
 
-  const content = useMemo(() => messageCopyText(message), [message]);
+  const content = useMemo(() => messagePlainText(message), [message]);
 
   const { copy, copied: showCopied } = useCopyToClipboard({
     errorMessage: t("messageLongPressActions.copyFailed"),

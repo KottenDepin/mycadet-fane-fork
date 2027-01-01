@@ -1,6 +1,9 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
+import { useDevTools } from "../../__tests__/helpers/devtools.js";
+import { usePlaywrightLaunch } from "../../__tests__/helpers/playwright.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
+import { HostBrowserProxy } from "../../daemon/host-browser-proxy.js";
 import { CHROME_EXTENSION_INSTALL_HINT } from "../capability-offer.js";
 import { DESKTOP_APP_INSTALL_HINT } from "../capability-offer.js";
 import type { ToolContext } from "../types.js";
@@ -9,91 +12,32 @@ import {
   BROWSER_STATUS_MODE,
 } from "./browser-status-constants.js";
 import { CdpError } from "./cdp-client/errors.js";
-
-type ProbeOutcome = "ok" | "fail";
-
-const probeOutcomes: Record<string, ProbeOutcome> = {
-  [BROWSER_STATUS_MODE.EXTENSION]: "ok",
-  [BROWSER_STATUS_MODE.CDP_INSPECT]: "ok",
-  [BROWSER_STATUS_MODE.LOCAL]: "ok",
-};
-const probeErrors: Record<string, CdpError | null> = {
-  [BROWSER_STATUS_MODE.EXTENSION]: null,
-  [BROWSER_STATUS_MODE.CDP_INSPECT]: null,
-  [BROWSER_STATUS_MODE.LOCAL]: null,
-};
-
-const buildCandidateListMock = mock(
-  (_context: ToolContext): Array<{ kind: string; reason: string }> => [
-    { kind: BROWSER_STATUS_MODE.EXTENSION, reason: "mock" },
-    { kind: BROWSER_STATUS_MODE.CDP_INSPECT, reason: "mock" },
-    { kind: BROWSER_STATUS_MODE.LOCAL, reason: "mock" },
-  ],
-);
-
-const getCdpClientMock = mock(
-  (_context: ToolContext, options?: { mode?: string }) => {
-    const mode = options?.mode ?? "auto";
-    const outcome = probeOutcomes[mode];
+let failure: CdpError | null = null;
+useDevTools(() => ({ result: { result: { value: "complete" } } }));
+usePlaywrightLaunch(() => ({
+  on: () => {},
+  send: async () => ({ result: { value: "complete" } }),
+  detach: async () => {},
+}));
+afterEach(() => HostBrowserProxy.disposeInstance());
+function connectBrowser(extension = true) {
+  const proxy = HostBrowserProxy.instance;
+  proxy.request = async () => {
+    if (failure?.code === "transport_error") {
+      throw failure;
+    }
     return {
-      kind: mode,
-      conversationId: "test-conversation",
-      send: mock(async () => {
-        if (outcome === "fail") {
-          throw (
-            probeErrors[mode] ??
-            new CdpError("transport_error", `${mode} probe failed`)
-          );
-        }
-        return { result: { value: "complete" } };
-      }),
-      dispose: mock(() => {}),
+      isError: !!failure,
+      content: JSON.stringify(
+        failure
+          ? { message: failure.message }
+          : { result: { value: "complete" } },
+      ),
     };
-  },
-);
-
-mock.module("./cdp-client/factory.js", () => ({
-  buildCandidateList: buildCandidateListMock,
-  getCdpClient: getCdpClientMock,
-  isDesktopAutoCooldownActive: () => false,
-}));
-
-mock.module("./runtime-check.js", () => ({
-  checkBrowserRuntime: async () => ({
-    playwrightAvailable: true,
-    chromiumInstalled: true,
-    chromiumPath: "/tmp/chromium",
-    error: null,
-  }),
-}));
-
-mock.module("./browser-manager.js", () => ({
-  browserManager: {
-    getPreferredBackendKind: () => null,
-  },
-}));
-
-/** Mutable proxy returned by HostBrowserProxy.instance. */
-let mockSingletonProxy: {
-  isAvailable: () => boolean;
-  hasExtensionClient: () => boolean;
-  request: unknown;
-} | null = null;
-
-const unavailableFallback = {
-  isAvailable: () => false,
-  hasExtensionClient: () => false,
-  request: () => Promise.reject(new Error("no extension")),
-};
-
-mock.module("../../daemon/host-browser-proxy.js", () => ({
-  HostBrowserProxy: {
-    get instance() {
-      return mockSingletonProxy ?? unavailableFallback;
-    },
-  },
-}));
-
+  };
+  proxy.isAvailable = () => true;
+  proxy.hasExtensionClient = () => extension;
+}
 const { executeBrowserStatus } = await import("./browser-execution.js");
 
 function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
@@ -110,13 +54,7 @@ describe("executeBrowserStatus", () => {
     // Seed the cdp-inspect backend enabled for real; the status path reads
     // `hostBrowser.cdpInspect.enabled` when reporting mode diagnostics.
     setConfig("hostBrowser", { cdpInspect: { enabled: true } });
-    probeOutcomes[BROWSER_STATUS_MODE.EXTENSION] = "ok";
-    probeOutcomes[BROWSER_STATUS_MODE.CDP_INSPECT] = "ok";
-    probeOutcomes[BROWSER_STATUS_MODE.LOCAL] = "ok";
-    probeErrors[BROWSER_STATUS_MODE.EXTENSION] = null;
-    probeErrors[BROWSER_STATUS_MODE.CDP_INSPECT] = null;
-    probeErrors[BROWSER_STATUS_MODE.LOCAL] = null;
-    mockSingletonProxy = null;
+    failure = null;
   });
 
   test("reports extension preflight-unavailable when no host browser proxy is bound", async () => {
@@ -155,16 +93,8 @@ describe("executeBrowserStatus", () => {
   });
 
   test("reports extension as connected when probe fails on restricted chrome:// page", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
-    probeOutcomes[BROWSER_STATUS_MODE.EXTENSION] = "fail";
-    probeErrors[BROWSER_STATUS_MODE.EXTENSION] = new CdpError(
-      "cdp_error",
-      "Cannot access a chrome:// URL",
-    );
+    connectBrowser();
+    failure = new CdpError("cdp_error", "Cannot access a chrome:// URL");
 
     const result = await executeBrowserStatus({}, makeContext());
     expect(result.isError).toBe(false);
@@ -181,11 +111,7 @@ describe("executeBrowserStatus", () => {
   // ── macOS host-browser proxy mode tests ─────────────────────────────
 
   test("reports extension as available when singleton proxy is connected", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
+    connectBrowser();
     const result = await executeBrowserStatus(
       {},
       makeContext({
@@ -204,7 +130,6 @@ describe("executeBrowserStatus", () => {
   });
 
   test("reports extension unavailable when no Chrome Extension is connected", async () => {
-    // mockSingletonProxy = null → falls back to unavailableFallback (hasExtensionClient = false)
     const result = await executeBrowserStatus({}, makeContext());
     expect(result.isError).toBe(false);
     const payload = JSON.parse(result.content);
@@ -224,13 +149,8 @@ describe("executeBrowserStatus", () => {
   });
 
   test("probe failure diagnostics include remediation actions", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
-    probeOutcomes[BROWSER_STATUS_MODE.EXTENSION] = "fail";
-    probeErrors[BROWSER_STATUS_MODE.EXTENSION] = new CdpError(
+    connectBrowser();
+    failure = new CdpError(
       "transport_error",
       "transport disconnected before response",
     );
@@ -252,11 +172,7 @@ describe("executeBrowserStatus", () => {
   });
 
   test("recommendation order follows auto candidate precedence with available extension", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
+    connectBrowser();
     const result = await executeBrowserStatus({}, makeContext());
     expect(result.isError).toBe(false);
     const payload = JSON.parse(result.content);
@@ -278,16 +194,7 @@ describe("executeBrowserStatus", () => {
     // Bridge-only scenario: the auto candidate list leads with host-bridge,
     // which is not a pinnable status mode — recommendation must fall to the
     // first candidate that IS a checkable mode.
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => false,
-      request: () => {},
-    };
-    buildCandidateListMock.mockImplementationOnce((_context: ToolContext) => [
-      { kind: "host-bridge", reason: "mock bridge" },
-      { kind: BROWSER_STATUS_MODE.CDP_INSPECT, reason: "mock" },
-      { kind: BROWSER_STATUS_MODE.LOCAL, reason: "mock" },
-    ]);
+    connectBrowser(false);
 
     const result = await executeBrowserStatus({}, makeContext());
     expect(result.isError).toBe(false);
@@ -297,16 +204,8 @@ describe("executeBrowserStatus", () => {
   });
 
   test("restricted chrome:// page probe includes transport details", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
-    probeOutcomes[BROWSER_STATUS_MODE.EXTENSION] = "fail";
-    probeErrors[BROWSER_STATUS_MODE.EXTENSION] = new CdpError(
-      "cdp_error",
-      "Cannot access a chrome:// URL",
-    );
+    connectBrowser();
+    failure = new CdpError("cdp_error", "Cannot access a chrome:// URL");
 
     const result = await executeBrowserStatus({}, makeContext());
     expect(result.isError).toBe(false);
@@ -320,13 +219,8 @@ describe("executeBrowserStatus", () => {
   });
 
   test("reports extension as connected when probe fails on the Chrome Web Store / extensions gallery", async () => {
-    mockSingletonProxy = {
-      isAvailable: () => true,
-      hasExtensionClient: () => true,
-      request: () => {},
-    };
-    probeOutcomes[BROWSER_STATUS_MODE.EXTENSION] = "fail";
-    probeErrors[BROWSER_STATUS_MODE.EXTENSION] = new CdpError(
+    connectBrowser();
+    failure = new CdpError(
       "cdp_error",
       "The extensions gallery cannot be scripted.",
     );

@@ -1,62 +1,61 @@
-/**
- * The workspace git auto-commit heartbeat runs in the resource monitor
- * process, not on the daemon event loop. These tests cover the monitor-side
- * starter (registry wiring + stop) and a source guard so the timer is not
- * put back on the daemon.
- */
-
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { getWorkspaceDir } from "../util/layout.js";
 import {
   _resetGitServiceRegistry,
   getAllWorkspaceGitServices,
+  getWorkspaceGitService,
 } from "../workspace/git-service.js";
-import { _resetHeartbeatServiceForTests } from "../workspace/heartbeat-service.js";
 import { startWorkspaceGitHeartbeat } from "./workspace-git-heartbeat.js";
 
-const SRC_ROOT = join(import.meta.dir, "..");
-
 describe("workspace git heartbeat on the monitoring worker", () => {
-  afterEach(async () => {
-    await _resetHeartbeatServiceForTests();
+  const original = process.env.CADET_WORKSPACE_DIR;
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "cadet-monitor-heartbeat-"));
+    process.env.CADET_WORKSPACE_DIR = dir;
     _resetGitServiceRegistry();
   });
 
-  test("registers the default workspace before starting the timer", async () => {
-    await _resetHeartbeatServiceForTests();
-    _resetGitServiceRegistry();
-    const handle = startWorkspaceGitHeartbeat();
-    try {
-      expect(getAllWorkspaceGitServices().has(getWorkspaceDir())).toBe(true);
-    } finally {
-      await handle.stop();
+  afterEach(() => {
+    if (original === undefined) {
+      delete process.env.CADET_WORKSPACE_DIR;
+    } else {
+      process.env.CADET_WORKSPACE_DIR = original;
     }
-  });
-
-  test("stop is idempotent", async () => {
-    await _resetHeartbeatServiceForTests();
     _resetGitServiceRegistry();
-    const handle = startWorkspaceGitHeartbeat();
-    await handle.stop();
-    await handle.stop();
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  test("resource monitor starts the heartbeat and daemon lifecycle does not", () => {
-    const worker = readFileSync(join(SRC_ROOT, "monitoring/worker.ts"), "utf8");
-    const lifecycle = readFileSync(join(SRC_ROOT, "main.ts"), "utf8");
-    expect(worker).toContain("startWorkspaceGitHeartbeat(");
-    expect(worker).toContain("await workspaceGitHeartbeat?.stop()");
-    expect(lifecycle).not.toContain("startWorkspaceHeartbeatService");
+  test("registers the workspace and commits pending changes once on shutdown", async () => {
+    const stop = startWorkspaceGitHeartbeat();
+    try {
+      expect(getAllWorkspaceGitServices().has(dir)).toBe(true);
+      await getWorkspaceGitService(dir).ensureInitialized();
+      writeFileSync(join(dir, "session.txt"), "pending");
+    } finally {
+      await stop();
+    }
+
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    expect(git("show", "HEAD:session.txt")).toBe("pending");
+    expect(git("log", "-1", "--pretty=%B")).toContain("shutdown");
   });
 
-  test("daemon lifecycle does not stop the in-process heartbeat singleton", () => {
-    const shutdown = readFileSync(
-      join(SRC_ROOT, "daemon/shutdown-handlers.ts"),
-      "utf8",
-    );
-    expect(shutdown).not.toContain("stopWorkspaceHeartbeatService");
+  test("only the monitoring worker runs the workspace heartbeat", () => {
+    const source = (path: string) =>
+      readFileSync(join(import.meta.dir, "..", path), "utf8");
+    const worker = source("monitoring/worker.ts");
+    expect(worker.match(/startWorkspaceGitHeartbeat\(/g)).toHaveLength(1);
+    expect(worker).toContain("await stopWorkspaceGitHeartbeat?.()");
+    for (const file of ["main.ts", "daemon/shutdown-handlers.ts"]) {
+      expect(source(file)).not.toContain("workspace/heartbeat-service");
+      expect(source(file)).not.toContain("startWorkspaceGitHeartbeat");
+    }
   });
 });

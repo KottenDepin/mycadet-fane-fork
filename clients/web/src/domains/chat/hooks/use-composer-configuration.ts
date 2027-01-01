@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
+import { composerProfileCatalogOptions } from "@/domains/chat/utils/composer-configuration";
 import {
   composerGlobalThresholdOptions,
   initializeDraftComposerConfiguration,
@@ -8,7 +9,6 @@ import {
 import {
   composerSettingsGetOptions,
   configGetOptions,
-  inferenceProfilesGetOptions,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import type { ComposerSettingsGetResponse } from "@/generated/daemon/types.gen";
 import { useAssistantCapabilityQuery } from "@/hooks/use-assistant-capability";
@@ -23,13 +23,6 @@ const DEFAULT_PREFERENCES: ComposerPreferences = {
   lastAutonomy: null,
 };
 
-/**
- * use-composer-configuration — the composer configuration CONTEXT's chrome:
- * the menu's open state and the send gate. Owns only what the composer
- * itself needs — the open state shared by the attachment pickers, and
- * `readyForDraft`, which holds sends while a selection write is still
- * settling or a draft's configuration hasn't initialized.
- */
 export function useComposerConfiguration(
   assistantId: string,
   conversationId: string | undefined,
@@ -58,18 +51,17 @@ export function useComposerConfiguration(
     enabled: supportsPreferences,
   });
   const preferences = settings.data?.preferences ?? DEFAULT_PREFERENCES;
-  // Fane fork: the effective catalog, so a draft can be seeded with a
-  // remembered default profile on an own-key install. A failed fetch settles
-  // the query and the seed falls back to the stored profile map.
-  const supportsEffectiveCatalog = useSupportsInferenceProfiles();
-  const effectiveCatalog = useQuery({
-    ...inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
-    enabled: supportsEffectiveCatalog,
-    staleTime: 30_000,
+  const supportsCatalog = useSupportsInferenceProfiles();
+  const needsCatalog =
+    isDraft &&
+    supportsPreferences &&
+    supportsCatalog &&
+    !!preferences.lastModeId;
+  const catalog = useQuery({
+    ...composerProfileCatalogOptions(assistantId),
+    enabled: needsCatalog,
   });
-  const catalogSettled =
-    !supportsEffectiveCatalog || !effectiveCatalog.isPending;
-  const catalogProfiles = effectiveCatalog.data?.profiles;
+  const waitingForCatalog = needsCatalog && catalog.isPending;
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -85,7 +77,7 @@ export function useComposerConfiguration(
       !config.isSuccess ||
       !globalThreshold.isSuccess ||
       !capabilityKnown ||
-      !catalogSettled ||
+      waitingForCatalog ||
       (supportsPreferences && !settings.isSuccess)
     ) {
       return;
@@ -95,7 +87,7 @@ export function useComposerConfiguration(
       config.data.llm,
       globalThreshold.data.interactive,
       supportsPreferences ? preferences : undefined,
-      catalogProfiles,
+      catalog.data?.profiles,
     );
   }, [
     id,
@@ -109,8 +101,8 @@ export function useComposerConfiguration(
     supportsPreferences,
     settings.isSuccess,
     preferences,
-    catalogSettled,
-    catalogProfiles,
+    waitingForCatalog,
+    catalog.data,
   ]);
 
   return {

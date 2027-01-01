@@ -1,36 +1,67 @@
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 
-import { jsonObjectSchema } from "../../../../../__tests__/helpers/json-object-schema.js";
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../../__tests__/helpers/embedding-requests.js";
+import {
+  qdrantFilterValues,
+  qdrantPointPayloads,
+  useMemoryCollection,
+} from "../../../../../__tests__/helpers/qdrant-requests.js";
+import { setConfig } from "../../../../../__tests__/helpers/set-config.js";
+import { initializeDb } from "../../../../../persistence/db-init.js";
+import { _resetQdrantBreaker } from "../../../../../persistence/embeddings/qdrant-circuit-breaker.js";
+import {
+  chunkPkbFile,
+  deletePkbFilePoints,
+  indexPkbFile,
+  scanPkbFiles,
+} from "./pkb-index.js";
 
-// Capture calls to embedAndUpsert so we can assert on targetType + payload.
-const embedAndUpsertCalls: Array<{
-  config: unknown;
-  targetType: string;
-  targetId: string;
-  input: unknown;
-  extraPayload: unknown;
-}> = [];
+beforeAll(async () => {
+  await initializeDb();
+}, 30000);
+const inputs = useEmbeddingRequests();
+const payloads: Record<string, unknown>[] = [];
+beforeEach(() => {
+  setConfig("memory", embeddingConfig);
+  payloads.length = 0;
+});
 
-mock.module("../../../../../persistence/job-utils.js", () => ({
-  embedAndUpsert: async (
-    config: unknown,
-    targetType: string,
-    targetId: string,
-    input: unknown,
-    extraPayload: unknown,
-  ) => {
-    embedAndUpsertCalls.push({
-      config,
-      targetType,
-      targetId,
-      input,
-      extraPayload,
-    });
+useMemoryCollection({
+  upsert(_name, body) {
+    payloads.push(...qdrantPointPayloads(body));
   },
-}));
+  scroll(_name, body) {
+    const filter = qdrantFilterValues(body);
+    if (!filter.path) {
+      return { points: [], next_page_offset: null };
+    }
+    qdrantScrollCalls.push({
+      targetType: filter.target_type!,
+      path: filter.path,
+    });
+    return { points: scrollReturnPoints, next_page_offset: null };
+  },
+  delete(_name, body) {
+    const filter = qdrantFilterValues(body);
+    if (filter.path) {
+      qdrantDeleteCalls.push({
+        targetType: filter.target_type!,
+        path: filter.path,
+      });
+    } else {
+      qdrantDeleteByTargetCalls.push({
+        targetType: filter.target_type!,
+        targetId: filter.target_id!,
+      });
+    }
+  },
+});
 
 // Track Qdrant deletes by capturing the filter the client sends.
 const qdrantDeleteCalls: Array<{
@@ -44,7 +75,7 @@ const qdrantDeleteByTargetCalls: Array<{
   targetId: string;
 }> = [];
 
-// Points the mocked scroll will return on the next call. Tests mutate this
+// Points the scroll request will return on the next call. Tests mutate this
 // to simulate pre-existing PKB chunks on disk.
 let scrollReturnPoints: Array<{
   id: string;
@@ -55,45 +86,7 @@ const qdrantScrollCalls: Array<{
   path?: string;
 }> = [];
 
-mock.module("../../../../../persistence/embeddings/qdrant-client.js", () => ({
-  getQdrantClient: () => ({
-    deleteByTargetTypeAndPath: async (targetType: string, path: string) => {
-      qdrantDeleteCalls.push({ targetType, path });
-    },
-    deleteByTarget: async (targetType: string, targetId: string) => {
-      qdrantDeleteByTargetCalls.push({ targetType, targetId });
-    },
-    scrollByTargetType: async (
-      targetType: string,
-      options?: {
-        path?: string;
-        batchSize?: number;
-      },
-    ) => {
-      qdrantScrollCalls.push({
-        targetType,
-        path: options?.path,
-      });
-      return scrollReturnPoints;
-    },
-  }),
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
-// The circuit breaker is a thin wrapper; just call the function through.
-mock.module(
-  "../../../../../persistence/embeddings/qdrant-circuit-breaker.js",
-  () => ({
-    withQdrantBreaker: async <T>(fn: () => Promise<T>) => fn(),
-  }),
-);
-
-import {
-  chunkPkbFile,
-  deletePkbFilePoints,
-  indexPkbFile,
-  scanPkbFiles,
-} from "./pkb-index.js";
+beforeEach(_resetQdrantBreaker);
 
 describe("chunkPkbFile", () => {
   test("returns whole-file for small inputs", () => {
@@ -205,7 +198,6 @@ describe("scanPkbFiles", () => {
 
 describe("indexPkbFile", () => {
   beforeEach(() => {
-    embedAndUpsertCalls.length = 0;
     qdrantDeleteCalls.length = 0;
     qdrantDeleteByTargetCalls.length = 0;
     qdrantScrollCalls.length = 0;
@@ -219,12 +211,12 @@ describe("indexPkbFile", () => {
 
     await indexPkbFile(root, filePath);
 
-    expect(embedAndUpsertCalls).toHaveLength(1);
-    const call = embedAndUpsertCalls[0];
-    expect(call.targetType).toBe("pkb_file");
-    expect(call.targetId).toBe("doc.md#0");
-    expect(call.input).toEqual({ type: "text", text: "# hello\nworld" });
-    const payload = jsonObjectSchema.parse(call.extraPayload);
+    expect(payloads).toHaveLength(1);
+    const call = payloads[0];
+    expect(call.target_type).toBe("pkb_file");
+    expect(call.target_id).toBe("doc.md#0");
+    expect(inputs.flat()).toEqual(["# hello\nworld"]);
+    const payload = call;
     expect(payload.path).toBe("doc.md");
     expect(payload.chunk_index).toBe(0);
     expect(payload).not.toHaveProperty("memory_scope_id");
@@ -233,7 +225,7 @@ describe("indexPkbFile", () => {
     expect(payload.content_hash).toHaveProperty("length", 16);
   });
 
-  test("emits one embedAndUpsert call per chunk for a large file", async () => {
+  test("emits one point per chunk for a large file", async () => {
     const root = await mkdtemp(join(tmpdir(), "pkb-index-large-"));
     const filePath = join(root, "big.md");
     const content =
@@ -245,12 +237,10 @@ describe("indexPkbFile", () => {
 
     await indexPkbFile(root, filePath);
 
-    expect(embedAndUpsertCalls).toHaveLength(2);
-    expect(embedAndUpsertCalls[0].targetId).toBe("big.md#0");
-    expect(embedAndUpsertCalls[1].targetId).toBe("big.md#1");
-    expect(embedAndUpsertCalls.every((c) => c.targetType === "pkb_file")).toBe(
-      true,
-    );
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0].target_id).toBe("big.md#0");
+    expect(payloads[1].target_id).toBe("big.md#1");
+    expect(payloads.every((c) => c.target_type === "pkb_file")).toBe(true);
   });
 
   test("re-indexing the same path regenerates identical target ids so upsert replaces in place", async () => {
@@ -261,8 +251,8 @@ describe("indexPkbFile", () => {
     await indexPkbFile(root, filePath);
     await indexPkbFile(root, filePath);
 
-    expect(embedAndUpsertCalls).toHaveLength(2);
-    const ids = embedAndUpsertCalls.map((c) => c.targetId);
+    expect(payloads).toHaveLength(2);
+    const ids = payloads.map((c) => c.target_id);
     expect(ids).toEqual(["shared.md#0", "shared.md#0"]);
   });
 
@@ -304,8 +294,8 @@ describe("indexPkbFile", () => {
     await indexPkbFile(root, filePath);
 
     // Exactly one upsert for the surviving chunk.
-    expect(embedAndUpsertCalls).toHaveLength(1);
-    expect(embedAndUpsertCalls[0].targetId).toBe("shrinking.md#0");
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0].target_id).toBe("shrinking.md#0");
 
     // The pre-delete is gone; only the two stale chunks are removed.
     expect(qdrantDeleteCalls).toHaveLength(0);
@@ -326,7 +316,7 @@ describe("indexPkbFile", () => {
 
     await indexPkbFile(root, filePath);
 
-    expect(embedAndUpsertCalls).toHaveLength(1);
+    expect(payloads).toHaveLength(1);
     expect(qdrantDeleteByTargetCalls).toHaveLength(0);
   });
 });

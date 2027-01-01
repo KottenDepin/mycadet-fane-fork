@@ -1,3 +1,13 @@
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../__tests__/helpers/embedding-requests.js";
+import { mockHttp } from "../../__tests__/requests-mock.js";
+import {
+  _resetSkillMdMtimeStateForTests,
+  maybeRefreshSkillCapabilityMemoriesFromMtime,
+} from "../../daemon/skill-memory-refresh.js";
+useEmbeddingRequests();
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -7,67 +17,54 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from "bun:test";
 
 import { z } from "zod";
 
+import {
+  queuedJobs,
+  useMemoryJobQueue,
+} from "../../__tests__/helpers/memory-job-queue.js";
+import { useQdrantRequests } from "../../__tests__/helpers/qdrant-requests.js";
+import { setConfig } from "../../__tests__/helpers/set-config.js";
 import type { SkillSource } from "../../config/skills.js";
+import { loadSkillCatalog } from "../../config/skills.js";
+import { getMemorySqlite } from "../../persistence/db-connection.js";
+import {
+  _resetSkillStoreForTests,
+  getSkillCapability,
+  seedV2SkillEntries,
+} from "../../plugins/defaults/memory/substrate/skill-store.js";
+import {
+  readInstallMeta,
+  writeInstallMeta,
+} from "../../skills/install-meta.js";
+import { validateInputAgainstSchema } from "../../skills/validate-input.js";
+import type { ToolContext } from "../types.js";
+import { executeDeleteCloudSkill } from "./delete-cloud.js";
+import { skillLoadTool } from "./load.js";
+import { executeScaffoldCloudSkill } from "./scaffold-cloud.js";
 
 const TEST_DIR = process.env.CADET_WORKSPACE_DIR!;
-const mockRefreshSkillCapabilityMemories = mock(() => {});
 
-mock.module("../../daemon/skill-memory-refresh.js", () => ({
-  refreshSkillCapabilityMemories: mockRefreshSkillCapabilityMemories,
-}));
-
-// Receipt recorder: the executor's one side effect for a background
-// overwrite, captured at the job module's boundary so the tests read what
-// was recorded rather than standing up the memory job queue.
-import type * as ReceiptJob from "../../plugins/defaults/memory/skill-update-receipt-job.js";
-
-let recordedUpdates: Parameters<typeof ReceiptJob.recordSkillUpdate>[0][] = [];
-let recordUpdateFails = false;
-mock.module(
-  "../../plugins/defaults/memory/skill-update-receipt-job.js",
-  (): Partial<typeof ReceiptJob> => ({
-    recordSkillUpdate: (input) => {
-      recordedUpdates.push(input);
-      if (recordUpdateFails) {
-        throw new Error("memory database unavailable");
-      }
-    },
-  }),
-);
-
-// Skill-card enqueue recorder. Snapshot + override (rather than a full module
-// replacement) because other modules in this import graph (e.g. the cloud
-// store's capability seeding) import sibling jobs-store exports that must
-// keep working.
-import * as realJobsStore from "../../persistence/jobs-store.js";
-
-let skillCardJobUpserts: Array<{
-  payload: {
-    sourceConversationId: string;
-    runConversationId: string;
-  } & Record<string, unknown>;
-  runAfter: number | undefined;
-}> = [];
-let skillCardUpsertThrows = false;
-mock.module("../../persistence/jobs-store.js", () => ({
-  ...realJobsStore,
-  upsertSkillCardInsertJob: (
-    payload: {
-      sourceConversationId: string;
-      runConversationId: string;
-    } & Record<string, unknown>,
-    runAfter?: number,
-  ) => {
-    if (skillCardUpsertThrows) {
-      throw new Error("jobs db unavailable");
-    }
-    skillCardJobUpserts.push({ payload, runAfter });
-  },
-}));
+import { parseSkillUpdateReceiptPayload } from "../../persistence/jobs-store.js";
+function recordedUpdates() {
+  return queuedJobs().flatMap(
+    (job) => parseSkillUpdateReceiptPayload(job.payload)?.entries ?? [],
+  );
+}
+const { openQueue } = useMemoryJobQueue();
+function pendingCards() {
+  return queuedJobs().filter((job) => job.type === "skill_card_insert");
+}
 
 /**
  * Build the injected catalog seam for the ownership-backstop tests. Seeds the
@@ -79,15 +76,6 @@ mock.module("../../persistence/jobs-store.js", () => ({
 function catalogSeam(...entries: { id: string; source: SkillSource }[]) {
   return { loadCatalog: () => entries };
 }
-
-import { loadSkillCatalog } from "../../config/skills.js";
-import {
-  readInstallMeta,
-  writeInstallMeta,
-} from "../../skills/install-meta.js";
-import { validateInputAgainstSchema } from "../../skills/validate-input.js";
-import type { ToolContext } from "../types.js";
-import { executeScaffoldCloudSkill } from "./scaffold-cloud.js";
 
 /**
  * scaffold_cloud_skill requires activation hints. Tests that are not about
@@ -138,10 +126,8 @@ function readScaffoldToolEntry(): {
 
 beforeEach(() => {
   mkdirSync(join(TEST_DIR, "skills"), { recursive: true });
-  mockRefreshSkillCapabilityMemories.mockClear();
-  skillCardJobUpserts = [];
-  skillCardUpsertThrows = false;
-  recordedUpdates = [];
+  _resetSkillMdMtimeStateForTests();
+  openQueue();
 });
 
 afterEach(() => {
@@ -300,7 +286,7 @@ describe("scaffold_cloud_skill tool", () => {
     const skill = catalog.find((s) => s.id === "test-skill");
     expect(skill).toBeDefined();
     expect(skill!.name).toBe("Test Skill");
-    expect(mockRefreshSkillCapabilityMemories).toHaveBeenCalledTimes(1);
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(false);
   });
 
   test("accepts legacy add_to_index input without returning index metadata", async () => {
@@ -321,7 +307,7 @@ describe("scaffold_cloud_skill tool", () => {
     expect(parsed.created).toBe(true);
     expect(parsed).not.toHaveProperty("index_updated");
     expect(existsSync(join(TEST_DIR, "skills", "SKILLS.md"))).toBe(false);
-    expect(mockRefreshSkillCapabilityMemories).toHaveBeenCalledTimes(1);
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(false);
   });
 
   test("rejects duplicate unless overwrite=true", async () => {
@@ -826,7 +812,7 @@ describe("scaffold_cloud_skill tool", () => {
     );
     expect(existsSync(companionPath)).toBe(true);
     expect(readFileSync(companionPath, "utf-8")).toBe("# Failure modes\n");
-    expect(mockRefreshSkillCapabilityMemories).toHaveBeenCalledTimes(1);
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(false);
   });
 
   test("copies a companion file from an on-disk source via copy_from", async () => {
@@ -919,7 +905,7 @@ describe("scaffold_cloud_skill tool", () => {
       existsSync(join(TEST_DIR, "skills", "files-traversal", "SKILL.md")),
     ).toBe(false);
     expect(existsSync(join(TEST_DIR, "skills", "escape.md"))).toBe(false);
-    expect(mockRefreshSkillCapabilityMemories).not.toHaveBeenCalled();
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(true);
   });
 
   test("rejects malformed files input", async () => {
@@ -1330,7 +1316,7 @@ describe("scaffold_cloud_skill tool", () => {
     expect(
       existsSync(join(TEST_DIR, "skills", "deep-research", "SKILL.md")),
     ).toBe(false);
-    expect(mockRefreshSkillCapabilityMemories).not.toHaveBeenCalled();
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(true);
   });
 
   test("retrospective refuses to OVERWRITE a skill whose id is owned by a bundled skill", async () => {
@@ -1349,7 +1335,7 @@ describe("scaffold_cloud_skill tool", () => {
 
     expect(result.isError).toBe(true);
     expect(result.content).toContain("owned by a bundled skill");
-    expect(mockRefreshSkillCapabilityMemories).not.toHaveBeenCalled();
+    expect(maybeRefreshSkillCapabilityMemoriesFromMtime()).toBe(true);
   });
 
   test("retrospective refuses an id owned by a plugin skill", async () => {
@@ -1515,11 +1501,11 @@ describe("scaffold_cloud_skill tool", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(1);
+    expect(pendingCards()).toHaveLength(1);
     // The payload carries the executor's post-normalization values — the
     // same trimmed/newline-collapsed strings persisted to the frontmatter —
     // so the card links and labels the skill exactly as it exists on disk.
-    expect(skillCardJobUpserts[0]!.payload).toEqual({
+    expect(pendingCards()[0]!.payload).toEqual({
       sourceConversationId: "source-conv",
       runConversationId: "retro-run-conv",
       skills: [
@@ -1548,8 +1534,8 @@ describe("scaffold_cloud_skill tool", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(1);
-    const skills = skillCardJobUpserts[0]!.payload.skills;
+    expect(pendingCards()).toHaveLength(1);
+    const skills = pendingCards()[0]!.payload.skills;
     assert(Array.isArray(skills));
     const [skill] = skills;
     assert(skill && typeof skill === "object");
@@ -1595,7 +1581,7 @@ describe("scaffold_cloud_skill tool", () => {
         true,
       );
     }
-    expect(skillCardJobUpserts).toHaveLength(0);
+    expect(pendingCards()).toHaveLength(0);
   });
 
   test("retrospective overwrite of an EXISTING skill (a refinement) does not enqueue a card", async () => {
@@ -1611,8 +1597,8 @@ describe("scaffold_cloud_skill tool", () => {
       makeRetrospectiveContext({ conversationId: "retro-run-conv" }),
       lineageSeam(),
     );
-    expect(skillCardJobUpserts).toHaveLength(1);
-    skillCardJobUpserts = [];
+    expect(pendingCards()).toHaveLength(1);
+    openQueue();
 
     // Second pass: overwrite of the pre-existing skill — a refinement, no card.
     const result = await executeScaffoldCloudSkill(
@@ -1630,7 +1616,7 @@ describe("scaffold_cloud_skill tool", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(0);
+    expect(pendingCards()).toHaveLength(0);
   });
 
   test("retrospective overwrite:true on a skill that did NOT previously exist is still a create and enqueues", async () => {
@@ -1648,8 +1634,8 @@ describe("scaffold_cloud_skill tool", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(1);
-    expect(skillCardJobUpserts[0]!.payload.skills).toEqual([
+    expect(pendingCards()).toHaveLength(1);
+    expect(pendingCards()[0]!.payload.skills).toEqual([
       {
         skillId: "overwrite-fresh",
         name: "Overwrite Fresh",
@@ -1672,11 +1658,13 @@ describe("scaffold_cloud_skill tool", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(0);
+    expect(pendingCards()).toHaveLength(0);
   });
 
   test("a throwing enqueue never fails the scaffold — the skill is already created", async () => {
-    skillCardUpsertThrows = true;
+    getMemorySqlite()!.exec(
+      "CREATE TRIGGER reject_card BEFORE INSERT ON memory_jobs BEGIN SELECT RAISE(ABORT,'memory unavailable'); END",
+    );
 
     const result = await executeScaffoldCloudSkill(
       {
@@ -1697,7 +1685,7 @@ describe("scaffold_cloud_skill tool", () => {
     expect(installMetaFor("enqueue-throws")?.author).toBe("assistant");
   });
 
-  test("two creates in the same run enqueue one upsert per skill under the same run id (merge happens in the jobs store)", async () => {
+  test("two creates in the same run coalesce into one pending card", async () => {
     for (const skillId of ["run-skill-a", "run-skill-b"]) {
       const result = await executeScaffoldCloudSkill(
         {
@@ -1713,16 +1701,13 @@ describe("scaffold_cloud_skill tool", () => {
       expect(result.isError).toBe(false);
     }
 
-    // One upsert per created skill, all keyed to the same run + source — the
-    // jobs-store upsert coalesces them into a single pending payload (covered
-    // by jobs-store-skill-card-upsert.test.ts).
-    expect(skillCardJobUpserts).toHaveLength(2);
-    for (const upsert of skillCardJobUpserts) {
+    expect(pendingCards()).toHaveLength(1);
+    for (const upsert of pendingCards()) {
       expect(upsert.payload.sourceConversationId).toBe("source-conv");
       expect(upsert.payload.runConversationId).toBe("retro-run-conv");
     }
     expect(
-      skillCardJobUpserts.flatMap((u) =>
+      pendingCards().flatMap((u) =>
         z
           .array(z.looseObject({ skillId: z.string() }))
           .parse(u.payload.skills)
@@ -1756,9 +1741,7 @@ describe("background skill update notification", () => {
       installedAt: new Date().toISOString(),
       author: "assistant",
     });
-    skillCardJobUpserts = [];
-    recordedUpdates = [];
-    recordUpdateFails = false;
+    openQueue();
   }
 
   const lineage = () => ({
@@ -1791,7 +1774,7 @@ describe("background skill update notification", () => {
     expect(result.isError).toBe(false);
     // Nothing is announced here: the entry joins the pending receipt job,
     // which announces the burst once it has settled.
-    expect(recordedUpdates).toEqual([
+    expect(recordedUpdates()).toMatchObject([
       {
         // The producing tool call, so a re-executed call records nothing new.
         entryId: "retro-run-conv:toolu_1",
@@ -1824,8 +1807,8 @@ describe("background skill update notification", () => {
       );
     }
 
-    expect(recordedUpdates).toHaveLength(2);
-    const [first, second] = recordedUpdates;
+    expect(recordedUpdates()).toHaveLength(2);
+    const [first, second] = recordedUpdates();
     expect(first?.entryId.startsWith("retro-run-conv:")).toBe(true);
     expect(second?.entryId.startsWith("retro-run-conv:")).toBe(true);
     expect(first?.entryId).not.toBe(second?.entryId);
@@ -1833,7 +1816,9 @@ describe("background skill update notification", () => {
 
   test("a receipt that cannot be recorded is logged and counted, and the skill write stands", async () => {
     await seedAssistantSkill("weekly-export", "Old body.");
-    recordUpdateFails = true;
+    getMemorySqlite()!.exec(
+      "CREATE TRIGGER reject_receipt BEFORE INSERT ON memory_jobs WHEN NEW.type = 'skill_update_receipt' BEGIN SELECT RAISE(ABORT,'memory database unavailable'); END",
+    );
 
     const result = await executeScaffoldCloudSkill(
       {
@@ -1877,7 +1862,7 @@ describe("background skill update notification", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(recordedUpdates[0]?.changeSummary).toBe(
+    expect(recordedUpdates()[0]?.changeSummary).toBe(
       "Added the retry after an expired session and the export endpoint that held steady.",
     );
   });
@@ -1913,7 +1898,7 @@ describe("background skill update notification", () => {
         'Error: change_summary is required when updating an existing skill: pass one or two short sentences (under 200 characters) for the person who reads the "Skill updated" notice, naming what you changed and what in the trace prompted it (for example "Added the retry after an expired session and the export endpoint that held steady.").',
       );
       expect(readFileSync(skillFile, "utf-8")).toBe(before);
-      expect(recordedUpdates).toHaveLength(0);
+      expect(recordedUpdates()).toHaveLength(0);
     }
   });
 
@@ -1937,7 +1922,7 @@ describe("background skill update notification", () => {
     expect(result.isError).toBe(true);
     expect(result.content).toContain("Set overwrite=true to replace it.");
     expect(result.content).not.toContain("change_summary");
-    expect(recordedUpdates).toHaveLength(0);
+    expect(recordedUpdates()).toHaveLength(0);
   });
 
   test("the ownership backstop speaks before the change_summary requirement", async () => {
@@ -2013,7 +1998,7 @@ describe("background skill update notification", () => {
       lineage(),
     );
 
-    const body = String(recordedUpdates[0]?.changeSummary);
+    const body = String(recordedUpdates()[0]?.changeSummary);
     // Control characters go, horizontal whitespace collapses, blank-line runs
     // collapse to one paragraph break, and the whole thing is clamped to the
     // shared notification preview budget.
@@ -2044,7 +2029,7 @@ describe("background skill update notification", () => {
 
     expect(result.isError).toBe(true);
     expect(result.content).toBe("Error: change_summary must be a string");
-    expect(recordedUpdates).toHaveLength(0);
+    expect(recordedUpdates()).toHaveLength(0);
   });
 
   test("the registered tool's schema declares change_summary as an optional string", () => {
@@ -2095,8 +2080,8 @@ describe("background skill update notification", () => {
 
     // The run is an ephemeral fork; naming it as the source would have the
     // receipt job drop the entry once the fork is garbage collected.
-    expect(recordedUpdates).toHaveLength(1);
-    expect(recordedUpdates[0]).not.toHaveProperty("sourceConversationId");
+    expect(recordedUpdates()).toHaveLength(1);
+    expect(recordedUpdates()[0]).not.toHaveProperty("sourceConversationId");
   });
 
   test("a background CREATE gets the skill card instead, with no duplicate signal", async () => {
@@ -2113,8 +2098,8 @@ describe("background skill update notification", () => {
     );
 
     expect(result.isError).toBe(false);
-    expect(skillCardJobUpserts).toHaveLength(1);
-    expect(recordedUpdates).toHaveLength(0);
+    expect(pendingCards()).toHaveLength(1);
+    expect(recordedUpdates()).toHaveLength(0);
   });
 
   test("a user-directed overwrite records no receipt entry: it is not unattended work", async () => {
@@ -2128,7 +2113,6 @@ describe("background skill update notification", () => {
       },
       makeContext(),
     );
-    recordedUpdates = [];
 
     await executeScaffoldCloudSkill(
       {
@@ -2145,6 +2129,265 @@ describe("background skill update notification", () => {
     expect(
       readFileSync(join(TEST_DIR, "skills", "user-skill", "SKILL.md"), "utf-8"),
     ).toContain("V2.");
-    expect(recordedUpdates).toHaveLength(0);
+    expect(recordedUpdates()).toHaveLength(0);
   });
+});
+
+describe("managed skill lifecycle: scaffold → catalog → prompt → delete", () => {
+  const seedUpsertSlugs: string[] = [];
+  useQdrantRequests({
+    collectionExists: () => ({ exists: false }),
+    createCollection: () => true,
+    createPayloadIndex: () => true,
+    scroll: () => ({ points: [], next_page_offset: null }),
+    upsert(_name, body) {
+      const { points } = z
+        .object({
+          points: z.array(
+            z.object({ payload: z.object({ slug: z.string() }) }),
+          ),
+        })
+        .parse(body);
+      seedUpsertSlugs.push(...points.map((p) => p.payload.slug));
+    },
+  });
+
+  beforeAll(() => {
+    // Keep bundled skills out of the catalog so the lifecycle assertions only
+    // see the cloud skills these tests create (default `allowBundled: null`
+    // would load every bundled skill).
+    setConfig("skills", { allowBundled: [] });
+  });
+  beforeEach(() => {
+    seedUpsertSlugs.length = 0;
+    _resetSkillStoreForTests();
+  });
+
+  test("valid managed skill without SKILLS.md works across catalog, skill_load, and Memory V2 seeding", async () => {
+    const skillId = "e2e-custom-skill";
+    const skillSlug = `skills/${skillId}`;
+    const skillDir = join(TEST_DIR, "skills", skillId);
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      `---
+name: "E2E Custom Skill"
+description: "Exercises custom managed skill loading."
+metadata:
+  cadet:
+    activation-hints:
+      - user asks for custom lifecycle verification
+---
+
+Run the custom lifecycle verification procedure.
+`,
+      "utf-8",
+    );
+
+    expect(existsSync(join(TEST_DIR, "skills", "SKILLS.md"))).toBe(false);
+
+    const catalog = loadSkillCatalog();
+    const catalogSkill = catalog.find((s) => s.id === skillId);
+    expect(catalogSkill).toBeDefined();
+    expect(catalogSkill!.source).toBe("workspace");
+    expect(catalogSkill!.displayName).toBe("E2E Custom Skill");
+
+    const loadResult = await skillLoadTool.execute(
+      { skill: skillId },
+      makeContext(),
+    );
+    expect(loadResult.isError).not.toBe(true);
+    expect(loadResult.content).toContain("Skill: E2E Custom Skill");
+    expect(loadResult.content).toContain("ID: e2e-custom-skill");
+    expect(loadResult.content).toContain(
+      "Run the custom lifecycle verification procedure.",
+    );
+
+    await seedV2SkillEntries();
+
+    expect(seedUpsertSlugs).toContain(skillSlug);
+    const capability = getSkillCapability(skillSlug);
+    expect(capability).not.toBeNull();
+    expect(capability!.id).toBe("e2e-custom-skill");
+    expect(capability!.content).toContain('The "E2E Custom Skill" skill');
+    expect(capability!.content).toContain(
+      "Exercises custom managed skill loading.",
+    );
+    expect(capability!.content).toContain(
+      "Use when: user asks for custom lifecycle verification.",
+    );
+  }, 15_000);
+
+  test("full lifecycle: create skill, verify in catalog and prompt, then delete", async () => {
+    // Step 1: Scaffold a cloud skill
+    const scaffoldResult = await executeScaffoldCloudSkill(
+      {
+        skill_id: "lifecycle-test",
+        name: "Lifecycle Test",
+        description: "Integration test skill.",
+        body_markdown: "Run the lifecycle test procedure.",
+        activation_hints: HINTS,
+        emoji: "🧪",
+      },
+      makeContext(),
+    );
+
+    expect(scaffoldResult.isError).not.toBe(true);
+    const scaffoldData = JSON.parse(scaffoldResult.content);
+    expect(scaffoldData.created).toBe(true);
+    expect(scaffoldData).not.toHaveProperty("index_updated");
+
+    // Step 2: Verify SKILL.md was written
+    const skillDir = join(TEST_DIR, "skills", "lifecycle-test");
+    const skillMdPath = join(skillDir, "SKILL.md");
+    expect(existsSync(skillMdPath)).toBe(true);
+    const skillContent = readFileSync(skillMdPath, "utf-8");
+    expect(skillContent).toContain('name: "Lifecycle Test"');
+    expect(skillContent).toContain('description: "Integration test skill."');
+    expect(skillContent).toContain("Run the lifecycle test procedure.");
+
+    // Step 3: Verify skill appears in catalog
+    const catalog = loadSkillCatalog();
+    const found = catalog.find((s) => s.id === "lifecycle-test");
+    expect(found).toBeDefined();
+    expect(found!.name).toBe("Lifecycle Test");
+    expect(found!.description).toBe("Integration test skill.");
+    expect(existsSync(join(TEST_DIR, "skills", "SKILLS.md"))).toBe(false);
+
+    // Step 4: Delete the skill
+    const deleteResult = await executeDeleteCloudSkill(
+      {
+        skill_id: "lifecycle-test",
+      },
+      makeContext(),
+    );
+
+    expect(deleteResult.isError).not.toBe(true);
+    const deleteData = JSON.parse(deleteResult.content);
+    expect(deleteData.deleted).toBe(true);
+    expect(deleteData).not.toHaveProperty("index_updated");
+
+    // Step 5: Verify skill directory is gone from filesystem
+    expect(existsSync(skillDir)).toBe(false);
+
+    // Step 6: Verify skill no longer in catalog
+    const catalogAfter = loadSkillCatalog();
+    expect(catalogAfter.find((s) => s.id === "lifecycle-test")).toBeUndefined();
+    expect(existsSync(join(TEST_DIR, "skills", "SKILLS.md"))).toBe(false);
+  });
+
+  test("scaffold with overwrite replaces existing skill", async () => {
+    const ctx = makeContext();
+
+    // Create initial skill
+    await executeScaffoldCloudSkill(
+      {
+        skill_id: "overwrite-test",
+        name: "V1",
+        description: "Version 1.",
+        body_markdown: "Original body.",
+        activation_hints: HINTS,
+      },
+      ctx,
+    );
+
+    // Overwrite with updated content
+    const result = await executeScaffoldCloudSkill(
+      {
+        skill_id: "overwrite-test",
+        name: "V2",
+        description: "Version 2.",
+        body_markdown: "Updated body.",
+        activation_hints: HINTS,
+        overwrite: true,
+      },
+      ctx,
+    );
+
+    expect(result.isError).not.toBe(true);
+
+    const skillContent = readFileSync(
+      join(TEST_DIR, "skills", "overwrite-test", "SKILL.md"),
+      "utf-8",
+    );
+    expect(skillContent).toContain('name: "V2"');
+    expect(skillContent).toContain("Updated body.");
+    expect(skillContent).not.toContain("Original body.");
+
+    expect(existsSync(join(TEST_DIR, "skills", "SKILLS.md"))).toBe(false);
+
+    const catalog = loadSkillCatalog();
+    const skill = catalog.find((s) => s.id === "overwrite-test");
+    expect(skill).toBeDefined();
+    expect(skill!.name).toBe("V2");
+  });
+
+  test("delete non-existent skill returns error", async () => {
+    const result = await executeDeleteCloudSkill(
+      {
+        skill_id: "does-not-exist",
+      },
+      makeContext(),
+    );
+
+    expect(result.isError).toBe(true);
+  });
+
+  test("scaffold → skill_load chain: literal tool execution", async () => {
+    const ctx = makeContext();
+
+    // Step 1: Scaffold a skill directly
+    const scaffoldResult = await executeScaffoldCloudSkill(
+      {
+        skill_id: "chain-test",
+        name: "Chain Test",
+        description: "Created from scaffold.",
+        body_markdown:
+          "This skill was dynamically created.\n\nRun: `echo chain-test-ok`",
+        activation_hints: HINTS,
+      },
+      ctx,
+    );
+
+    expect(scaffoldResult.isError).not.toBe(true);
+    const scaffoldData = JSON.parse(scaffoldResult.content);
+    expect(scaffoldData.created).toBe(true);
+
+    // Step 2: Call skill_load tool to load the created skill
+    const loadResult = await skillLoadTool.execute(
+      { skill: "chain-test" },
+      ctx,
+    );
+    expect(loadResult.isError).not.toBe(true);
+    const loadContent = loadResult.content;
+    expect(loadContent).toContain("Skill: Chain Test");
+    expect(loadContent).toContain("ID: chain-test");
+    expect(loadContent).toContain("Description: Created from scaffold.");
+    expect(loadContent).toContain("dynamically created");
+    expect(loadContent).toContain("echo chain-test-ok");
+
+    // Step 3: Clean up
+    const deleteResult = await executeDeleteCloudSkill(
+      { skill_id: "chain-test" },
+      ctx,
+    );
+    expect(deleteResult.isError).not.toBe(true);
+
+    // Step 4: Verify skill_load returns error for deleted skill
+    const loadAfterDelete = await skillLoadTool.execute(
+      { skill: "chain-test" },
+      ctx,
+    );
+    expect(loadAfterDelete.isError).toBe(true);
+  }, 15_000);
+});
+
+beforeEach(() => {
+  setConfig("skills", { allowBundled: [] });
+  setConfig("memory", {
+    ...embeddingConfig,
+    v2: { enabled: false },
+    v3: { live: false },
+  });
+  mockHttp().on(/skills/, { skills: [] });
 });

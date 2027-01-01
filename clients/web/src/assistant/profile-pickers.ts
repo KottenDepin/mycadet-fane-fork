@@ -29,11 +29,6 @@ export interface ProfilePickerEntry {
   readonly model?: ProfileEntry["model"] | null;
   readonly mix?: ProfileEntry["mix"];
   readonly description?: ProfileEntry["description"];
-  /**
-   * Fane fork: a default profile (`balanced`, ...) whose body the assistant
-   * resolves from its code catalog rather than from the stored profile map.
-   */
-  readonly managed?: boolean;
 }
 
 /**

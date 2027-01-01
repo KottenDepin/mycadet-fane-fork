@@ -1,31 +1,35 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { DesktopAutomationLease } from "../../desktop/desktop-automation-lease.js";
 import type {
-  QuestionPromptOutcome,
   QuestionPromptParams,
   QuestionPromptResult,
 } from "../../permissions/question-prompter.js";
 import type { ToolContext } from "../types.js";
-
-// Stub the prompter at the module level. The tool instantiates
-// `new QuestionPrompter(...)` inside `execute()`, so every call goes
-// through this constructor — we record `prompt()` calls into a shared
-// `calls` array and rotate `nextResult` per test via `setNextResult`.
-//
-// `mock.module` is hoisted by bun before any static import of the tool
-// runs, so the import below sees the stubbed prompter even though
-// `askQuestionTool` captures the symbol at module-eval time.
-const finishDesktopHelp = mock(async (_resume: boolean) => {});
-const prepareDesktopHelp = mock(
-  async (_context: ToolContext) => finishDesktopHelp,
-);
+let lease: DesktopAutomationLease;
+let acquired = false;
+let released = false;
 let promptError: Error | undefined;
-mock.module("../../desktop/desktop-help.js", () => ({ prepareDesktopHelp }));
 
-const calls: QuestionPromptParams[] = [];
+import { setBroadcastOverrideForTesting } from "../../runtime/assistant-event-hub.js";
+import { get } from "../../runtime/pending-interactions.js";
+setBroadcastOverrideForTesting((event) => {
+  if (event.type !== "question_request") {
+    return;
+  }
+  calls.push(event);
+  const pending = get(event.requestId)!;
+  if (promptError) {
+    pending.rpcReject?.(promptError);
+  } else {
+    pending.rpcResolve?.(nextResult);
+  }
+});
+import type { QuestionRequestEvent } from "../../api/events/question-request.js";
+const calls: QuestionRequestEvent[] = [];
 let nextResult: QuestionPromptResult = {
   entries: [{ questionId: "q1", decision: "skipped" }],
   overall: "completed",
@@ -34,35 +38,34 @@ function setNextResult(result: QuestionPromptResult): void {
   nextResult = result;
 }
 
-mock.module("../../permissions/question-prompter.js", () => ({
-  QuestionPrompter: class {
-    async prompt(params: QuestionPromptParams): Promise<QuestionPromptOutcome> {
-      calls.push(params);
-      if (promptError) {
-        throw promptError;
-      }
-      // Mirror the real prompter: it mints the request id and assigns the
-      // per-question `q1..qN` ids, then returns them alongside the resolution.
-      return {
-        requestId: "req-stub",
-        questions: params.questions.map((q, i) => ({ id: `q${i + 1}`, ...q })),
-        ...nextResult,
-      };
-    }
-  },
-}));
+const {
+  executeAskQuestion,
+  askQuestionTool: definition,
+  formatQuestionsAsTextFallback,
+  toAnsweredQuestion,
+} = await import("./ask-question-tool.js");
 
-// Import after the mock so the tool's `import { QuestionPrompter }` binds
-// to the stub class above.
-const { askQuestionTool, formatQuestionsAsTextFallback, toAnsweredQuestion } =
-  await import("./ask-question-tool.js");
-
+const askQuestionTool = {
+  ...definition,
+  execute: (input: Record<string, unknown>, context: ToolContext) =>
+    executeAskQuestion(input, context, (ctx) => lease.reserveForHuman(ctx)),
+};
+afterEach(async () => {
+  if (lease.isActive) {
+    await lease.runBrowser(
+      makeContext(),
+      async () => ({ content: "", isError: false }),
+      true,
+    );
+  }
+});
 type PromptParams = QuestionPromptParams;
 
 function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
   return {
     workingDir: "/tmp",
     conversationId: "conv-1",
+    sourceActorPrincipalId: "guardian-1",
     trustClass: "guardian",
     toolUseId: "tu-1",
     ...overrides,
@@ -74,8 +77,24 @@ function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
 // `setNextResult()` before invoking `askQuestionTool.execute(...)`.
 beforeEach(() => {
   calls.length = 0;
-  prepareDesktopHelp.mockClear();
-  finishDesktopHelp.mockClear();
+  acquired = false;
+  released = false;
+  lease = new DesktopAutomationLease({
+    enabled: () => true,
+    ready: () => true,
+    notify: async () => {},
+    manager: () => ({
+      browser: { release: async () => {} },
+      acquireAutomationSlot: () => {
+        acquired = true;
+        return { ok: true };
+      },
+      releaseAutomationSlot: () => {
+        released = true;
+      },
+      ensureDesktopRunning: async () => {},
+    }),
+  });
   promptError = undefined;
   nextResult = {
     entries: [{ questionId: "q1", decision: "skipped" }],
@@ -354,11 +373,13 @@ describe("AskQuestionTool.execute", () => {
   test("propagates abort signal into the prompter", async () => {
     setNextResult(singleCompleted({ decision: "option", optionId: "a" }));
     const ac = new AbortController();
-    await askQuestionTool.execute(
+    ac.abort();
+    const result = await askQuestionTool.execute(
       validInput,
       makeContext({ signal: ac.signal }),
     );
-    expect(calls[0]?.signal).toBe(ac.signal);
+    expect(result.isError).toBe(true);
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -794,7 +815,7 @@ describe("answered-question record", () => {
     const result = await askQuestionTool.execute(validInput, makeContext());
 
     expect(result.answeredQuestion).toEqual({
-      requestId: "req-stub",
+      requestId: expect.any(String),
       questions: [{ id: "q1", ...singleQ }],
       responses: [{ questionId: "q1", decision: "option", optionId: "b" }],
       overall: "completed",
@@ -905,8 +926,8 @@ describe("virtual desktop help", () => {
       },
       makeContext(),
     );
-    expect(prepareDesktopHelp).toHaveBeenCalledTimes(1);
-    expect(finishDesktopHelp).toHaveBeenCalledWith(true);
+    expect(acquired).toBe(true);
+    expect(lease.isActive).toBe(true);
     expect(calls[0]?.questions[0]?.presentation).toBe("virtual_desktop");
     expect(result.content).toContain("fresh browser snapshot");
     expect(result.answeredQuestion?.responses[0]).toEqual({
@@ -931,7 +952,8 @@ describe("virtual desktop help", () => {
       },
       makeContext(),
     );
-    expect(finishDesktopHelp).toHaveBeenCalledWith(false);
+    expect(released).toBe(true);
+    expect(lease.isActive).toBe(false);
     expect(result.content).toContain("obstacle may still be present");
     expect(result.isError).toBe(false);
   });
@@ -947,7 +969,7 @@ describe("virtual desktop help", () => {
       },
       makeContext({ isInteractive: false }),
     );
-    expect(prepareDesktopHelp).not.toHaveBeenCalled();
+    expect(acquired).toBe(false);
     expect(calls).toHaveLength(0);
   });
 
@@ -1005,7 +1027,7 @@ test("desktop help does not park on a guardian channel without desktop controls"
   );
   expect(result.isError).toBe(true);
   expect(result.content).toContain("continue in the Cadet app");
-  expect(prepareDesktopHelp).not.toHaveBeenCalled();
+  expect(acquired).toBe(false);
   expect(calls).toHaveLength(0);
 });
 
@@ -1022,7 +1044,8 @@ for (const overall of ["closed", "timed_out", "aborted"] as const) {
       },
       makeContext(),
     );
-    expect(finishDesktopHelp).toHaveBeenCalledWith(false);
+    expect(released).toBe(true);
+    expect(lease.isActive).toBe(false);
   });
 }
 
@@ -1040,5 +1063,6 @@ test("desktop reservation ends when presenting the question throws", async () =>
       makeContext(),
     ),
   ).rejects.toThrow("delivery failed");
-  expect(finishDesktopHelp).toHaveBeenCalledWith(false);
+  expect(released).toBe(true);
+  expect(lease.isActive).toBe(false);
 });

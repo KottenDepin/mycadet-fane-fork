@@ -20,8 +20,7 @@ import { z } from "zod";
  * - Storing tokens on completion
  * - Running identity verifiers
  */
-import { emitPostConnectNudge } from "../home/post-connect-feed.js";
-import { invalidateAssistantSuggestedPromptsCache } from "../home/suggested-prompts-cache.js";
+import { emitPostConnectNudge } from "../notifications/post-connect-feed.js";
 import type { OAuth2Config } from "../security/oauth2.js";
 import {
   parseTokenEndpointAuthMethod,
@@ -103,6 +102,7 @@ export interface OAuthConnectOptions {
  */
 export async function orchestrateOAuthConnect(
   options: OAuthConnectOptions,
+  flow = { prepareOAuth2Flow, startOAuth2Flow },
 ): Promise<OAuthConnectResult> {
   log.info(
     {
@@ -119,7 +119,7 @@ export async function orchestrateOAuthConnect(
   if (!providerRow) {
     return {
       success: false,
-      error: `No OAuth provider registered for "${options.service}". Ensure the provider is seeded in the database.`,
+      error: `No OAuth provider registered for "${options.service}".`,
       safeError: true,
     };
   }
@@ -221,7 +221,7 @@ export async function orchestrateOAuthConnect(
         }
       }
 
-      const prepared = await prepareOAuth2Flow(
+      const prepared = await flow.prepareOAuth2Flow(
         oauthConfig,
         callbackTransport === "loopback"
           ? { callbackTransport, loopbackPort }
@@ -255,7 +255,6 @@ export async function orchestrateOAuthConnect(
               },
               "Deferred OAuth2 flow completed — tokens stored",
             );
-            invalidateAssistantSuggestedPromptsCache();
             void emitPostConnectNudge(options.service);
             options.onDeferredComplete?.({
               success: true,
@@ -314,42 +313,43 @@ export async function orchestrateOAuthConnect(
     "orchestrateOAuthConnect: entering interactive path",
   );
   try {
-    const { tokens, grantedScopes, rawTokenResponse } = await startOAuth2Flow(
-      oauthConfig,
-      {
-        openUrl: (url) => {
-          log.info(
-            { service: options.service, urlLength: url.length },
-            "orchestrateOAuthConnect: openUrl callback fired, delivering auth URL to client",
-          );
-          if (options.openUrl) {
-            log.info("orchestrateOAuthConnect: using options.openUrl");
-            options.openUrl(url);
-          } else if (options.sendToClient) {
+    const { tokens, grantedScopes, rawTokenResponse } =
+      await flow.startOAuth2Flow(
+        oauthConfig,
+        {
+          openUrl: (url) => {
             log.info(
-              "orchestrateOAuthConnect: using sendToClient with open_url event",
+              { service: options.service, urlLength: url.length },
+              "orchestrateOAuthConnect: openUrl callback fired, delivering auth URL to client",
             );
-            options.sendToClient({
-              type: "open_url",
-              url,
-              title: `Connect ${options.service}`,
-              ...(options.conversationId
-                ? { conversationId: options.conversationId }
-                : {}),
-            });
-          } else {
-            log.warn(
-              "orchestrateOAuthConnect: no openUrl or sendToClient available — auth URL will not reach the user",
-            );
-          }
+            if (options.openUrl) {
+              log.info("orchestrateOAuthConnect: using options.openUrl");
+              options.openUrl(url);
+            } else if (options.sendToClient) {
+              log.info(
+                "orchestrateOAuthConnect: using sendToClient with open_url event",
+              );
+              options.sendToClient({
+                type: "open_url",
+                url,
+                title: `Connect ${options.service}`,
+                ...(options.conversationId
+                  ? { conversationId: options.conversationId }
+                  : {}),
+              });
+            } else {
+              log.warn(
+                "orchestrateOAuthConnect: no openUrl or sendToClient available — auth URL will not reach the user",
+              );
+            }
+          },
         },
-      },
-      callbackTransport === "loopback"
-        ? { callbackTransport, loopbackPort }
-        : callbackTransport === "gateway"
-          ? { callbackTransport }
-          : undefined,
-    );
+        callbackTransport === "loopback"
+          ? { callbackTransport, loopbackPort }
+          : callbackTransport === "gateway"
+            ? { callbackTransport }
+            : undefined,
+      );
 
     log.info(
       { service: options.service, grantedScopeCount: grantedScopes.length },
@@ -382,7 +382,6 @@ export async function orchestrateOAuthConnect(
       "orchestrateOAuthConnect: tokens stored, connect complete",
     );
 
-    invalidateAssistantSuggestedPromptsCache();
     void emitPostConnectNudge(options.service);
 
     return {

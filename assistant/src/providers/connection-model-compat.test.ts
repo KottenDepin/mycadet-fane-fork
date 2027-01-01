@@ -1,3 +1,19 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+import { getDb } from "../persistence/db-connection.js";
+import { isConnectionCompatibleWithModel } from "./connection-model-compat.js";
+import { describeSubscriptionModelIncompatibility } from "./connection-model-compat.js";
+import type { Auth } from "./inference/auth.js";
+import {
+  createConnection,
+  type CreateConnectionInput as Connection,
+  deleteConnection,
+} from "./inference/connections.js";
+import { getConfiguredProvider } from "./provider-send-message.js";
+
 /**
  * Tests for the Codex-subscription model-compatibility gate on auto-resolved
  * provider connections.
@@ -14,13 +30,6 @@
  *      predicate as an additional `.find()` filter, plus the pinned-connection
  *      path which bypasses the gate entirely.
  */
-
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-import { setConfig } from "../__tests__/helpers/set-config.js";
-import { isConnectionCompatibleWithModel } from "./connection-model-compat.js";
-import { describeSubscriptionModelIncompatibility } from "./connection-model-compat.js";
-import type { Auth } from "./inference/auth.js";
 
 // ---------------------------------------------------------------------------
 // Pure predicate tests — no mocking required.
@@ -73,64 +82,22 @@ describe("isConnectionCompatibleWithModel", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Integration tests through `getConfiguredProvider` — module mocks below must
-// be declared before the import-under-test.
-// ---------------------------------------------------------------------------
-
-const mockDbSentinel = { __mock: "db" };
-mock.module("../persistence/db-connection.js", () => ({
-  getDb: () => mockDbSentinel,
-}));
-
-type Connection = {
-  name: string;
-  provider: string;
-  auth: { type: string; credential?: string };
-};
-
-// Ordered list the mocked `listConnections` returns. `.find()` walks it in
-// order, so insertion order is meaningful for these tests.
-let fakeConnectionList: Connection[] = [];
-const fakeConnectionsByName = new Map<string, Connection>();
-
-mock.module("./inference/connections.js", () => ({
-  getConnection: (_db: unknown, name: string) =>
-    fakeConnectionsByName.get(name) ?? null,
-  listConnections: (_db: unknown, filter?: { provider?: string }) =>
-    filter?.provider
-      ? fakeConnectionList.filter((c) => c.provider === filter.provider)
-      : fakeConnectionList,
-}));
-
-// Records the connection name handed to the resolver so tests can assert
-// which connection auto-resolution selected.
-const resolveProviderCalls: Connection[] = [];
-
-mock.module("./registry.js", () => ({
-  getProvider: (name: string) => {
-    throw new Error(`legacy getProvider should not be called: ${name}`);
-  },
-  initializeProviders: async () => {},
-  listProviders: () => [{ name: "stub" }],
-  resolveProviderFromConnection: async (connection: Connection) => {
-    resolveProviderCalls.push(connection);
-    return { name: connection.provider, tag: connection.name };
-  },
-}));
-
-import { getConfiguredProvider } from "./provider-send-message.js";
+// Integration tests through the real connection store.
+useWorkspaceDatabase();
 
 function registerConnections(connections: Connection[]): void {
-  fakeConnectionList = connections;
   for (const c of connections) {
-    fakeConnectionsByName.set(c.name, c);
+    expect(createConnection(getDb(), c).ok).toBe(true);
   }
 }
-
 function reset(): void {
-  resolveProviderCalls.length = 0;
-  fakeConnectionList = [];
-  fakeConnectionsByName.clear();
+  useMemorySecureKeys({
+    "credential/openai": "key",
+    "credential/openai-codex/access_token": "token",
+  });
+  for (const c of [OPENAI_KEY, OPENAI_CODEX]) {
+    deleteConnection(getDb(), c.name, { force: true });
+  }
   setConfig("llm", {});
 }
 
@@ -162,8 +129,7 @@ describe("auto-resolution skips oauth_subscription connections for non-Codex mod
     });
 
     expect(result).not.toBeNull();
-    expect(resolveProviderCalls.length).toBe(1);
-    expect(resolveProviderCalls[0].name).toBe("openai-key");
+    expect(result?.routeAttribution?.connectionName).toBe("openai-key");
   });
 
   test("Codex model can select the oauth_subscription connection", async () => {
@@ -175,8 +141,7 @@ describe("auto-resolution skips oauth_subscription connections for non-Codex mod
     });
 
     expect(result).not.toBeNull();
-    expect(resolveProviderCalls.length).toBe(1);
-    expect(resolveProviderCalls[0].name).toBe("openai-codex");
+    expect(result?.routeAttribution?.connectionName).toBe("openai-codex");
   });
 
   test("non-Codex model with only an oauth_subscription connection resolves to null (no misroute)", async () => {
@@ -191,7 +156,6 @@ describe("auto-resolution skips oauth_subscription connections for non-Codex mod
     });
 
     expect(result).toBeNull();
-    expect(resolveProviderCalls.length).toBe(0);
   });
 
   test("explicitly pinned oauth_subscription connection is used regardless of model", async () => {
@@ -213,8 +177,7 @@ describe("auto-resolution skips oauth_subscription connections for non-Codex mod
 
     // The pinned connection bypasses the auto-resolution gate entirely.
     expect(result).not.toBeNull();
-    expect(resolveProviderCalls.length).toBe(1);
-    expect(resolveProviderCalls[0].name).toBe("openai-codex");
+    expect(result?.routeAttribution?.connectionName).toBe("openai-codex");
   });
 });
 

@@ -1,3 +1,42 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+
+import { eq } from "drizzle-orm";
+
+import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
+import { setConfig } from "../../../__tests__/helpers/set-config.js";
+import {
+  type AssistantConfig,
+  AssistantConfigSchema,
+} from "../../../config/schema.js";
+import { _resetQdrantBreaker } from "../../../persistence/embeddings/qdrant-circuit-breaker.js";
+import {
+  claimMemoryJobs,
+  enqueueMemoryJob,
+} from "../../../persistence/jobs-store.js";
+import {
+  clearLifecycleQuiesce,
+  setLifecycleQuiesce,
+} from "../../../persistence/lifecycle-quiesce.js";
+
 /**
  * Tests for v1/v2 mutual exclusion in `maybeEnqueueGraphMaintenanceJobs`.
  *
@@ -19,33 +58,7 @@
  * Tests use a temp workspace pinned via `CADET_WORKSPACE_DIR` so the DB
  * lives under `tmpdir()` and `~/.cadet/` is never touched.
  */
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-} from "bun:test";
-import { mock } from "bun:test";
 
-import { eq } from "drizzle-orm";
-
-import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
-
-// Workspace pin must precede the `db` import below — the DB singleton
-// resolves its path at first call, so we need the env var set before
-// anything touches sqlite.
 let tmpWorkspace: string;
 let previousWorkspaceEnv: string | undefined;
 
@@ -72,45 +85,16 @@ const { memoryJobs } = (await import("../../../persistence/schema/index.js"))
 const { applyNestedDefaults } = await import("../../../config/loader.js");
 const { getMemoryCheckpoint, setMemoryCheckpoint, deleteMemoryCheckpoint } =
   await import("../../../persistence/checkpoints.js");
-const { maybeEnqueueGraphMaintenanceJobs, consolidationFailureBackoffMs } =
-  await import("./jobs-worker.js");
+const {
+  GRAPH_MAINTENANCE_CHECKPOINTS,
+  maybeEnqueueRetrospectiveSweepJob,
+  RETROSPECTIVE_SWEEP_CHECKPOINT,
+  maybeEnqueueGraphMaintenanceJobs,
+  consolidationFailureBackoffMs,
+} = await import("./jobs-worker.js");
 const { CONSOLIDATION_FAILURE_CHECKPOINT_KEY } =
   await import("./substrate/consolidation-job.js");
 const CONSOLIDATE_CHECKPOINT_KEY = "memory_v2_consolidate_last_run";
-
-const realJobsStore = await import("../../../persistence/jobs-store.js");
-const realProcessMessage = await import("../../../daemon/process-message.js");
-const realTitleService =
-  await import("../../../persistence/conversation-title-service.js");
-const realDbMaintenance =
-  await import("../../../persistence/db-maintenance.js");
-const realCleanupState =
-  await import("../../../persistence/cleanup-schedule-state.js");
-const realDiskGate =
-  await import("../../../daemon/disk-pressure-background-gate.js");
-const realPreFirstGate =
-  await import("../../../runtime/pre-first-message-gate.js");
-let workersMocked = false;
-let diskPressureSimulated = false;
-
-function gatedMockModule<M extends Record<string, unknown>>(
-  specifier: string,
-  real: M,
-  overrides: Record<string, unknown>,
-) {
-  mock.module(
-    specifier,
-    () =>
-      new Proxy(real, {
-        get(_target, prop: string) {
-          if (workersMocked && prop in overrides) {
-            return overrides[prop];
-          }
-          return real[prop];
-        },
-      }),
-  );
-}
 
 function buildConfig(overrides: {
   memoryEnabled?: boolean;
@@ -865,48 +849,52 @@ describe("maybeEnqueueGraphMaintenanceJobs — min buffer lines noop", () => {
   });
 });
 
-// Default the warm-pool gate to OPEN — these tests probe background-job
-// disk-pressure behavior, not the pre-first-message guard.
-
-const mockProcessMessage = mock(() => Promise.resolve({ messageId: "msg-1" }));
-
-const createdConversations: Array<{ conversationType: string }> = [];
-
-const mockFailStalledJobs = mock(() => 0);
-const mockClaimMemoryJobs = mock(() => []);
-
-const mockMaybeRunDbMaintenance = mock(() => {});
-const mockMaybeRunPassiveWalCheckpoint = mock(() => {});
-
-const { runMemoryJobsOnce } = await import("./jobs-worker.js");
+const { registerJobHandler, runMemoryJobsOnce } =
+  await import("./jobs-worker.js");
 const { WorkspaceHeartbeatService } =
   await import("../../../workspace/heartbeat-service.js");
 
+const jobsStore = await import("../../../persistence/jobs-store.js");
+const maintenance = await import("../../../persistence/db-maintenance.js");
+const diskGuard = await import("../../../daemon/disk-pressure-guard.js");
+const firstMessage = await import("../../../runtime/pre-first-message-gate.js");
+
 describe("background workers disk pressure gate", () => {
   beforeEach(() => {
-    workersMocked = true;
-    diskPressureSimulated = true;
-    mockProcessMessage.mockClear();
-    createdConversations.length = 0;
-    mockFailStalledJobs.mockClear();
-    mockClaimMemoryJobs.mockClear();
-    mockMaybeRunDbMaintenance.mockClear();
-    mockMaybeRunPassiveWalCheckpoint.mockClear();
+    spyOn(firstMessage, "hasReceivedUserMessage").mockReturnValue(true);
+    const status = diskGuard.getDiskPressureStatus();
+    spyOn(diskGuard, "getDiskPressureStatus").mockReturnValue({
+      ...status,
+      enabled: true,
+      state: "critical",
+      locked: true,
+      acknowledged: true,
+      overrideActive: false,
+      effectivelyLocked: true,
+      lockId: "disk-pressure-test",
+      usagePercent: 98,
+      thresholdPercent: 95,
+      blockedCapabilities: ["agent-turns", "background-work", "remote-ingress"],
+    });
   });
 
   afterEach(() => {
-    workersMocked = false;
-    diskPressureSimulated = false;
+    mock.restore();
   });
 
   test("memory jobs worker skips before claiming or maintenance writes", async () => {
+    const stalled = spyOn(jobsStore, "failStalledJobs");
+    const claim = spyOn(jobsStore, "claimMemoryJobs");
+    const maintain = spyOn(maintenance, "maybeRunDbMaintenance");
+    const checkpoint = spyOn(maintenance, "maybeRunPassiveWalCheckpoint");
+
     const processed = await runMemoryJobsOnce({ enableScheduledCleanup: true });
 
     expect(processed).toBe(0);
-    expect(mockFailStalledJobs).not.toHaveBeenCalled();
-    expect(mockClaimMemoryJobs).not.toHaveBeenCalled();
-    expect(mockMaybeRunDbMaintenance).not.toHaveBeenCalled();
-    expect(mockMaybeRunPassiveWalCheckpoint).not.toHaveBeenCalled();
+    expect(stalled).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(maintain).not.toHaveBeenCalled();
+    expect(checkpoint).not.toHaveBeenCalled();
   });
 
   test("workspace heartbeat skips auto-commit checks while locked", async () => {
@@ -920,120 +908,534 @@ describe("background workers disk pressure gate", () => {
   });
 });
 
-mock.module("../../../runtime/pre-first-message-gate.js", () => ({
-  ...realPreFirstGate,
-  hasReceivedUserMessage: () => true,
-  _resetPreFirstMessageGateCacheForTests: () => {},
-}));
-mock.module("../../../daemon/disk-pressure-background-gate.js", () => ({
-  ...realDiskGate,
-  checkDiskPressureBackgroundGate: () =>
-    diskPressureSimulated
-      ? ({
-          action: "skip",
-          reason: "disk_pressure",
-          blockedCapability: "background-work",
-          status: {
-            enabled: true,
-            state: "critical",
-            locked: true,
-            acknowledged: true,
-            overrideActive: false,
-            effectivelyLocked: true,
-            lockId: "disk-pressure-test",
-            usagePercent: 98,
-            thresholdPercent: 95,
-            path: "/",
-            lastCheckedAt: "2026-05-05T00:00:00.000Z",
-            blockedCapabilities: [
-              "agent-turns",
-              "background-work",
-              "remote-ingress",
-            ],
-            error: null,
-          },
-        } as const)
-      : realDiskGate.checkDiskPressureBackgroundGate(),
-  diskPressureBackgroundSkipLogFields: (
-    decision: Parameters<
-      typeof realDiskGate.diskPressureBackgroundSkipLogFields
-    >[0],
-  ) =>
-    diskPressureSimulated
-      ? ({
-          reason: "disk_pressure",
-          thresholdPercent: 95,
-          usagePercent: 98,
-          blockedCapability: "background-work",
-          lockId: "disk-pressure-test",
-          path: "/",
-        } as const)
-      : realDiskGate.diskPressureBackgroundSkipLogFields(decision),
-  shouldLogDiskPressureBackgroundSkip: (key: string, nowMs?: number) =>
-    diskPressureSimulated
-      ? true
-      : realDiskGate.shouldLogDiskPressureBackgroundSkip(
-          key,
-          nowMs ?? Date.now(),
-        ),
-}));
-gatedMockModule("../../../daemon/process-message.js", realProcessMessage, {
-  processMessage: mockProcessMessage,
-  processMessageInBackground: mock(() =>
-    Promise.resolve({ messageId: "msg-bg" }),
-  ),
-  resolveTurnChannel: () => "cadet",
-  resolveTurnInterface: () => "cadet",
+type CompletionRecord = {
+  type: string;
+  conversationId: string;
+  completedAt: number;
+};
+const completions: CompletionRecord[] = [];
+
+// Slow-lane handler: blocks for SLOW_DELAY_MS. The test asserts every fast
+// job completes before any slow job — a single 200ms window is plenty.
+const SLOW_DELAY_MS = 200;
+
+describe("memory jobs worker lane scheduling", () => {
+  beforeAll(() => {
+    setConfig("memory", {
+      v2: { enabled: false },
+      jobs: {
+        slowLlmConcurrency: 1,
+        fastConcurrency: 5,
+        embedConcurrency: 1,
+        workerConcurrency: 2,
+      },
+    });
+    registerJobHandler("graph_consolidate", async (job) => {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_DELAY_MS));
+      completions.push({
+        type: "graph_consolidate",
+        conversationId:
+          typeof job.payload.scopeId === "string" ? job.payload.scopeId : "",
+        completedAt: Date.now(),
+      });
+      return 0;
+    });
+    // Fake handlers for the types this test instruments — the registry is the
+    // injection seam, so no `mock.module` of the handler modules.
+    registerJobHandler("memory_v2_activation_recompute", async (job) => {
+      completions.push({
+        type: "memory_v2_activation_recompute",
+        conversationId:
+          typeof job.payload.scopeId === "string" ? job.payload.scopeId : "",
+        completedAt: Date.now(),
+      });
+      return 0;
+    });
+    registerJobHandler("memory_v2_migrate", async () => {});
+    registerJobHandler("memory_v2_reembed", async () => {});
+  });
+
+  beforeEach(() => {
+    completions.length = 0;
+    _resetQdrantBreaker();
+  });
+
+  test("fast lane completes before slow lane releases its slot", async () => {
+    // 5 slow `graph_consolidate` jobs across distinct scopes (so they would
+    // serialize behind a single shared pool) plus 5 fast
+    // `memory_v2_activation_recompute` jobs across distinct scopes.
+    for (let i = 0; i < 5; i++) {
+      enqueueMemoryJob("graph_consolidate", { scopeId: `slow-${i}` });
+    }
+    for (let i = 0; i < 5; i++) {
+      enqueueMemoryJob("memory_v2_activation_recompute", {
+        scopeId: `fast-${i}`,
+      });
+    }
+
+    await runMemoryJobsOnce();
+
+    const fastDone = completions.filter(
+      (c) => c.type === "memory_v2_activation_recompute",
+    );
+    const slowDone = completions.filter((c) => c.type === "graph_consolidate");
+
+    // Slow lane is capped at 1 in this test, so only 1 slow job ran in this
+    // tick. Fast lane has cap 2, but with 5 fast jobs it runs all 5 because
+    // each handler resolves on the next microtask.
+    expect(fastDone).toHaveLength(5);
+    expect(slowDone).toHaveLength(1);
+
+    // Head-of-line guarantee: every fast completion timestamp must precede
+    // the (single) slow completion timestamp. Under the old shared pool with
+    // workerConcurrency=2 and 1 slow slot occupied, this still held only if
+    // a fast slot freed up first — but with 2 slow jobs in flight (the old
+    // claim path would have claimed multiple slow jobs into the shared pool)
+    // both slots would be pinned for SLOW_DELAY_MS and fast work would queue
+    // behind. With the lane scheduler, fast work has its own pool.
+    const earliestSlow = Math.min(...slowDone.map((c) => c.completedAt));
+    for (const fast of fastDone) {
+      expect(fast.completedAt).toBeLessThan(earliestSlow);
+    }
+
+    // Sanity: exactly 1 of the 5 enqueued slow jobs reached `completed` (the
+    // slow lane's per-tick budget). The other 4 are still pending and will be
+    // picked up on subsequent ticks. (FIFO ordering inside the slow lane is
+    // covered separately in jobs-store-qdrant-breaker.test.ts.)
+    //
+    // Note: a sixth `graph_consolidate` row may also appear here — the
+    // `maybeEnqueueGraphMaintenanceJobs` tail of `runMemoryJobsOnce` enqueues
+    // its own maintenance job whose checkpoint is missing in this fresh DB.
+    // That row is irrelevant; we only care about the completed-vs-pending
+    // counts of jobs we explicitly seeded.
+    const completedSlow = countSlowByStatus("completed");
+    expect(completedSlow).toBe(1);
+  });
 });
-gatedMockModule(
-  "../../../persistence/conversation-title-service.js",
-  realTitleService,
-  {
-    GENERATING_TITLE: "Generating title...",
-    AUTO_TITLE_DETERMINISTIC: 2,
-    deriveDeterministicTitle: (context: { systemHint?: string }) =>
-      context.systemHint ?? "Untitled Conversation",
-    isReplaceableTitle: () => true,
-    queueGenerateConversationTitle: () => {},
-    queueRegenerateConversationTitle: () => {},
-  },
-);
-gatedMockModule("../../../persistence/jobs-store.js", realJobsStore, {
-  claimMemoryJobs: mockClaimMemoryJobs,
-  completeMemoryJob: mock(() => {}),
-  deferMemoryJob: mock(() => "deferred"),
-  EMBED_JOB_TYPES: [],
-  enqueueMemoryJob: mock(() => "job-1"),
-  enqueuePruneOldConversationsJob: mock(() => "job-prune-conv"),
-  enqueuePruneOldLlmRequestLogsJob: mock(() => "job-prune-llm"),
-  enqueuePruneOldToolInvocationsJob: mock(() => "job-prune-tool"),
-  failMemoryJob: mock(() => {}),
-  failStalledJobs: mockFailStalledJobs,
-  getMemoryJobCounts: mock(() => ({})),
-  hasActiveJobOfType: mock(() => false),
-  hasPendingJobOfType: mock(() => false),
-  isMemoryEnabled: () => true,
-  MEMORY_V2_CONSOLIDATION_JOB_TRIGGERS: {
-    automatic: "automatic",
-    manual: "manual",
-  },
-  MESSAGE_LEXICAL_JOB_TYPES: [],
-  rescheduleMemoryJob: mock(() => {}),
-  resetRunningJobsToPending: mock(() => 0),
-  upsertEmbedGraphNodeJob: mock(() => "job-embed-node"),
-  SLOW_LLM_JOB_TYPES: [],
-  upsertDebouncedJob: mock(() => "job-debounced"),
-  upsertMemoryRetrospectiveJob: mock(() => "job-memory-retrospective"),
+
+function countSlowByStatus(
+  status: "pending" | "running" | "completed",
+): number {
+  const db = getMemoryDb()!;
+  return db
+    .select()
+    .from(memoryJobs)
+    .where(eq(memoryJobs.type, "graph_consolidate"))
+    .all()
+    .filter((row) => row.status === status).length;
+}
+
+describe("maybeEnqueueGraphMaintenanceJobs — PKB filing/compaction", () => {
+  const FILING_KEY = GRAPH_MAINTENANCE_CHECKPOINTS.pkbFiling;
+  const COMPACTION_KEY = GRAPH_MAINTENANCE_CHECKPOINTS.pkbCompaction;
+
+  /** A checkpoint value far older than any PKB interval, so the job is due. */
+  function staleCheckpoint(nowMs: number): string {
+    return String(nowMs - 1000 * 60 * 60 * 1000);
+  }
+
+  function buildConfig(overrides: {
+    v2Enabled?: boolean;
+    filingEnabled?: boolean;
+    compactionEnabled?: boolean;
+    activeHoursStart?: number | null;
+    activeHoursEnd?: number | null;
+  }) {
+    const partial = applyNestedDefaults({});
+    if (overrides.v2Enabled !== undefined) {
+      partial.memory.v2.enabled = overrides.v2Enabled;
+    }
+    if (overrides.filingEnabled !== undefined) {
+      partial.filing.enabled = overrides.filingEnabled;
+    }
+    if (overrides.compactionEnabled !== undefined) {
+      partial.filing.compactionEnabled = overrides.compactionEnabled;
+    }
+    if (overrides.activeHoursStart !== undefined) {
+      partial.filing.activeHoursStart = overrides.activeHoursStart;
+    }
+    if (overrides.activeHoursEnd !== undefined) {
+      partial.filing.activeHoursEnd = overrides.activeHoursEnd;
+    }
+    return partial;
+  }
+
+  function writePkbBuffer(content: string): void {
+    const pkbDir = join(tmpWorkspace, "pkb");
+    mkdirSync(pkbDir, { recursive: true });
+    writeFileSync(join(pkbDir, "buffer.md"), content);
+  }
+
+  function removePkbBuffer(): void {
+    rmSync(join(tmpWorkspace, "pkb", "buffer.md"), { force: true });
+  }
+
+  beforeEach(removePkbBuffer);
+  test("first tick with no checkpoints: seeds both without enqueuing", () => {
+    const config = buildConfig({ v2Enabled: false });
+    writePkbBuffer("- a filable fact\n");
+
+    const now = Date.now();
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    // Nothing runs at boot — the first run lands a full interval after the
+    // schedule's first sighting of the job.
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(0);
+    expect(getMemoryCheckpoint(FILING_KEY)).toBe(String(now));
+    expect(getMemoryCheckpoint(COMPACTION_KEY)).toBe(String(now));
+  });
+
+  test("enqueues filing and compaction on stale checkpoints when v1 is active", () => {
+    const config = buildConfig({ v2Enabled: false });
+    writePkbBuffer("- a filable fact\n");
+
+    const now = Date.now();
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    setMemoryCheckpoint(COMPACTION_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(1);
+    // Compaction is skipped this tick — filing was just enqueued and both
+    // jobs rewrite the PKB tree, so the exclusion gate defers it. Its
+    // checkpoint is untouched, so the next tick picks it up.
+    expect(countPendingJobs("pkb_compaction")).toBe(0);
+    expect(getMemoryCheckpoint(FILING_KEY)).toBe(String(now));
+    expect(getMemoryCheckpoint(COMPACTION_KEY)).toBe(staleCheckpoint(now));
+  });
+
+  test("does not enqueue PKB jobs when memory v2 is active", () => {
+    const config = buildConfig({ v2Enabled: true });
+    writePkbBuffer("- a filable fact\n");
+
+    const now = Date.now();
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    setMemoryCheckpoint(COMPACTION_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(0);
+  });
+
+  test("does not enqueue before the interval has elapsed", () => {
+    const config = buildConfig({ v2Enabled: false });
+    writePkbBuffer("- a filable fact\n");
+
+    const now = Date.now();
+    // Default filing interval is 4h; stamp the checkpoint one minute ago.
+    setMemoryCheckpoint(FILING_KEY, String(now - 60_000));
+    setMemoryCheckpoint(COMPACTION_KEY, String(now - 60_000));
+
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(0);
+  });
+
+  test("respects the enabled flags independently", () => {
+    const config = buildConfig({
+      v2Enabled: false,
+      filingEnabled: false,
+      compactionEnabled: true,
+    });
+    writePkbBuffer("- a filable fact\n");
+
+    const now = Date.now();
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    setMemoryCheckpoint(COMPACTION_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(1);
+    expect(getMemoryCheckpoint(COMPACTION_KEY)).toBe(String(now));
+  });
+
+  test("outside active hours: skips but advances the checkpoint", () => {
+    const now = Date.now();
+    const hour = new Date(now).getHours();
+    const config = buildConfig({
+      v2Enabled: false,
+      // A two-hour window that does not include the current hour.
+      activeHoursStart: (hour + 2) % 24,
+      activeHoursEnd: (hour + 4) % 24,
+    });
+    writePkbBuffer("- a filable fact\n");
+
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    setMemoryCheckpoint(COMPACTION_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(0);
+    // Checkpoints advance so the next attempt lands a full interval later —
+    // the interval cadence, not a busy-retry against a closed window.
+    expect(getMemoryCheckpoint(FILING_KEY)).toBe(String(now));
+    expect(getMemoryCheckpoint(COMPACTION_KEY)).toBe(String(now));
+  });
+
+  test("filing with an empty buffer: skips but advances the checkpoint", () => {
+    const config = buildConfig({ v2Enabled: false, compactionEnabled: false });
+    // Comment-only buffer counts as empty (`_`-prefixed lines are the
+    // comment convention stripCommentLines removes).
+    writePkbBuffer("_ nothing filable here\n\n");
+
+    const now = Date.now();
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(getMemoryCheckpoint(FILING_KEY)).toBe(String(now));
+  });
+
+  test("an active PKB job defers both types without advancing checkpoints", () => {
+    const config = buildConfig({ v2Enabled: false });
+    writePkbBuffer("- a filable fact\n");
+    enqueueMemoryJob("pkb_compaction", {});
+
+    const now = Date.now();
+    setMemoryCheckpoint(FILING_KEY, staleCheckpoint(now));
+    setMemoryCheckpoint(COMPACTION_KEY, staleCheckpoint(now));
+    maybeEnqueueGraphMaintenanceJobs(config, now);
+
+    // Nothing new enqueued while the pending compaction holds the PKB tree.
+    expect(countPendingJobs("pkb_filing")).toBe(0);
+    expect(countPendingJobs("pkb_compaction")).toBe(1);
+    // Checkpoints untouched — the next worker tick retries.
+    expect(getMemoryCheckpoint(FILING_KEY)).toBe(staleCheckpoint(now));
+    expect(getMemoryCheckpoint(COMPACTION_KEY)).toBe(staleCheckpoint(now));
+  });
 });
-gatedMockModule("../../../persistence/db-maintenance.js", realDbMaintenance, {
-  maybeRunDbMaintenance: mockMaybeRunDbMaintenance,
-  maybeRunPassiveWalCheckpoint: mockMaybeRunPassiveWalCheckpoint,
+
+describe("maybeEnqueueRetrospectiveSweepJob", () => {
+  const SWEEP_INTERVAL_MS = 8 * 60 * 60 * 1000; // 8h default
+
+  function buildConfig(
+    overrides: { memoryEnabled?: boolean; retrospectiveEnabled?: boolean } = {},
+  ): AssistantConfig {
+    const config = AssistantConfigSchema.parse(applyNestedDefaults({}));
+    if (overrides.memoryEnabled !== undefined) {
+      config.memory.enabled = overrides.memoryEnabled;
+    }
+    if (overrides.retrospectiveEnabled !== undefined) {
+      config.memory.retrospective.enabled = overrides.retrospectiveEnabled;
+    }
+    return config;
+  }
+
+  function countSweepJobs(): number {
+    return getMemoryDb()!
+      .select()
+      .from(memoryJobs)
+      .where(eq(memoryJobs.type, "memory_retrospective_sweep"))
+      .all().length;
+  }
+
+  /** A checkpoint value older than the sweep interval, so the sweep is due. */
+  function staleCheckpoint(nowMs: number): string {
+    return String(nowMs - SWEEP_INTERVAL_MS - 60_000);
+  }
+
+  test("first tick with no checkpoint: seeds to now WITHOUT enqueuing", () => {
+    const now = Date.now();
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(buildConfig(), now);
+
+    expect(enqueued).toBe(false);
+    expect(countSweepJobs()).toBe(0);
+    expect(getMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT)).toBe(
+      String(now),
+    );
+  });
+
+  test("enqueues once the interval has elapsed and advances the checkpoint", () => {
+    const now = Date.now();
+    setMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT, staleCheckpoint(now));
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(buildConfig(), now);
+
+    expect(enqueued).toBe(true);
+    expect(countSweepJobs()).toBe(1);
+    expect(getMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT)).toBe(
+      String(now),
+    );
+  });
+
+  test("does not enqueue before the interval has elapsed", () => {
+    const now = Date.now();
+    setMemoryCheckpoint(
+      RETROSPECTIVE_SWEEP_CHECKPOINT,
+      String(now - SWEEP_INTERVAL_MS / 2),
+    );
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(buildConfig(), now);
+
+    expect(enqueued).toBe(false);
+    expect(countSweepJobs()).toBe(0);
+  });
+
+  test("does not enqueue when memory is disabled", () => {
+    const now = Date.now();
+    setMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT, staleCheckpoint(now));
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(
+      buildConfig({ memoryEnabled: false }),
+      now,
+    );
+
+    expect(enqueued).toBe(false);
+    expect(countSweepJobs()).toBe(0);
+  });
+
+  test("does not enqueue when retrospectives are disabled, and leaves the checkpoint alone", () => {
+    const now = Date.now();
+    const stale = staleCheckpoint(now);
+    setMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT, stale);
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(
+      buildConfig({ retrospectiveEnabled: false }),
+      now,
+    );
+
+    expect(enqueued).toBe(false);
+    expect(countSweepJobs()).toBe(0);
+    // Checkpoint untouched, so re-enabling sweeps on the next tick rather
+    // than waiting out another full interval.
+    expect(getMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT)).toBe(stale);
+
+    expect(maybeEnqueueRetrospectiveSweepJob(buildConfig(), now)).toBe(true);
+    expect(countSweepJobs()).toBe(1);
+  });
+
+  test("does not stack a second sweep while one is still in flight, but advances the checkpoint", () => {
+    const now = Date.now();
+    // A prior sweep is already pending.
+    enqueueMemoryJob("memory_retrospective_sweep", {});
+    setMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT, staleCheckpoint(now));
+
+    const enqueued = maybeEnqueueRetrospectiveSweepJob(buildConfig(), now);
+
+    expect(enqueued).toBe(false);
+    expect(countSweepJobs()).toBe(1); // no second copy
+    expect(getMemoryCheckpoint(RETROSPECTIVE_SWEEP_CHECKPOINT)).toBe(
+      String(now),
+    );
+  });
 });
-gatedMockModule(
-  "../../../persistence/cleanup-schedule-state.js",
-  realCleanupState,
-  {
-    getLastScheduledCleanupEnqueueMs: () => 0,
-    markScheduledCleanupEnqueued: mock(() => {}),
-  },
-);
+
+describe("memory job claim quiesce gate", () => {
+  const QUIESCE_KEY = "lifecycle:quiesce_until";
+  const ALL_LANES = { slowLlm: 1, fast: 1, embed: 1 };
+
+  function jobStatus(id: string): string | undefined {
+    return getMemoryDb()!
+      .select({ status: memoryJobs.status })
+      .from(memoryJobs)
+      .where(eq(memoryJobs.id, id))
+      .get()?.status;
+  }
+
+  beforeEach(() => {
+    clearLifecycleQuiesce();
+  });
+  afterEach(() => {
+    clearLifecycleQuiesce();
+  });
+  test("active lease: claimMemoryJobs claims nothing", () => {
+    const jobId = enqueueMemoryJob("index_message_lexical", {});
+    setLifecycleQuiesce(60_000);
+
+    const claimed = claimMemoryJobs(ALL_LANES);
+
+    expect(claimed).toHaveLength(0);
+    expect(jobStatus(jobId)).toBe("pending");
+  });
+
+  test("no lease: claiming is fully open (fail-open default)", () => {
+    const jobId = enqueueMemoryJob("index_message_lexical", {});
+
+    const claimed = claimMemoryJobs(ALL_LANES);
+
+    expect(claimed).toHaveLength(1);
+    expect(jobStatus(jobId)).toBe("running");
+  });
+
+  test("expired lease: claiming is open again (TTL fail-open)", () => {
+    setMemoryCheckpoint(QUIESCE_KEY, String(Date.now() - 1));
+    const jobId = enqueueMemoryJob("index_message_lexical", {});
+
+    const claimed = claimMemoryJobs(ALL_LANES);
+
+    expect(claimed).toHaveLength(1);
+    expect(jobStatus(jobId)).toBe("running");
+  });
+
+  test("worker tick under an active lease leaves the queue untouched", async () => {
+    const jobId = enqueueMemoryJob("index_message_lexical", {});
+    setLifecycleQuiesce(60_000);
+
+    const processed = await runMemoryJobsOnce();
+
+    expect(processed).toBe(0);
+    expect(jobStatus(jobId)).toBe("pending");
+  });
+});
+
+describe("runMemoryJobsOnce with memory disabled", () => {
+  function seedMemoryEnabled(enabled: boolean): void {
+    setConfig("memory", { enabled });
+  }
+
+  const processed: string[] = [];
+  beforeAll(() => {
+    registerJobHandler("index_message_lexical", async (job) => {
+      processed.push(job.type);
+    });
+    registerJobHandler("memory_v2_activation_recompute", async (job) => {
+      processed.push(job.type);
+    });
+  });
+  function jobStatuses(
+    type: (typeof memoryJobs.$inferSelect)["type"],
+  ): string[] {
+    return getMemoryDb()!
+      .select({ status: memoryJobs.status })
+      .from(memoryJobs)
+      .where(eq(memoryJobs.type, type))
+      .all()
+      .map((row) => row.status);
+  }
+
+  beforeEach(() => {
+    getMemoryDb()!.delete(memoryJobs).run();
+    processed.length = 0;
+    seedMemoryEnabled(false);
+  });
+
+  test("drains lexical jobs while leaving memory jobs pending", async () => {
+    enqueueMemoryJob("index_message_lexical", { messageId: "msg-1" });
+    // A fast-lane MEMORY job type: proves the restriction is by type, not
+    // just by zeroing the slow/embed lane budgets.
+    enqueueMemoryJob("memory_v2_activation_recompute", {});
+
+    const ran = await runMemoryJobsOnce();
+
+    expect(ran).toBe(1);
+    expect(processed).toEqual(["index_message_lexical"]);
+    expect(jobStatuses("index_message_lexical")).toEqual(["completed"]);
+    expect(jobStatuses("memory_v2_activation_recompute")).toEqual(["pending"]);
+  });
+
+  test("drains both once memory is re-enabled", async () => {
+    enqueueMemoryJob("index_message_lexical", { messageId: "msg-2" });
+    enqueueMemoryJob("memory_v2_activation_recompute", {});
+
+    seedMemoryEnabled(true);
+    const ran = await runMemoryJobsOnce();
+
+    expect(ran).toBe(2);
+    expect(jobStatuses("index_message_lexical")).toEqual(["completed"]);
+    expect(jobStatuses("memory_v2_activation_recompute")).toEqual([
+      "completed",
+    ]);
+  });
+});

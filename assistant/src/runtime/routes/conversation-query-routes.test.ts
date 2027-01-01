@@ -1,28 +1,90 @@
-import { readFileSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { asConversation } from "../../__tests__/helpers/mock-conversation.js";
+import { cacheProvider } from "../../__tests__/helpers/provider-connections.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
 import { waitFor } from "../../__tests__/helpers/wait-for.js";
+import type {
+  AssistantEvent,
+  AssistantEventEnvelope,
+} from "../../api/index.js";
 import { LlmContextResponseSchema } from "../../api/responses/llm-context-response.js";
+import {
+  getConfig,
+  invalidateConfigCache,
+  loadRawConfig,
+  setNestedValue,
+} from "../../config/loader.js";
+import { AssistantConfigSchema } from "../../config/schema.js";
+import { MessageQueue } from "../../daemon/conversation-queue-manager.js";
+import {
+  deleteConversation,
+  setConversation,
+} from "../../daemon/conversation-registry.js";
+import type { ConversationCreateType } from "../../persistence/conversation-types.js";
+import {
+  getDb,
+  getLogsDb,
+  getMemorySqlite,
+} from "../../persistence/db-connection.js";
+import { initializeDb } from "../../persistence/db-init.js";
+import { selectEmbeddingBackend } from "../../persistence/embeddings/embedding-backend.js";
+import {
+  conversationKeys,
+  conversations,
+  messages,
+} from "../../persistence/schema/conversations.js";
+import { providerConnections } from "../../persistence/schema/inference.js";
+import { llmRequestLogs } from "../../persistence/schema/infrastructure.js";
 import {
   sampleConcepts as sharedSampleConcepts,
   sampleConfig,
 } from "../../plugins/defaults/memory/__tests__/fixtures/memory-v2-activation-fixtures.js";
+import {
+  backfillMemoryV2ActivationMessageId,
+  type MemoryV2ConceptRowRecord,
+  recordMemoryV2ActivationLog,
+} from "../../plugins/defaults/memory/v2/activation-log-store.js";
+import { connectionProviders } from "../../providers/connection-provider-cache.js";
+import {
+  createConnection,
+  getConnection,
+} from "../../providers/inference/connections.js";
+import * as allowlistModule from "../../security/secret-allowlist.js";
 import { isPlainObject } from "../../util/object.js";
+import { assistantEventHub } from "../assistant-event-hub.js";
+import {
+  commitConfigWrite,
+  handleSetConfigByKey,
+  ROUTES,
+} from "./conversation-query-routes.js";
+import { BadRequestError } from "./errors.js";
+
+const localConfig = AssistantConfigSchema.parse({
+  memory: { embeddings: { provider: "local" } },
+});
+async function currentBackend() {
+  return (await selectEmbeddingBackend(localConfig)).backend;
+}
+let cachedBackend: Awaited<ReturnType<typeof currentBackend>>;
+useMemorySecureKeys();
 
 // In-memory source of truth for the workspace raw config. Tests assign or
 // mutate this, then `seedRawConfig()` mirrors it to the real config.json the
 // loader reads. Config-editing routes write back through the real
 // `saveRawConfig`, so persisted state is asserted via `loadRawConfig()`.
 let rawConfigFixture: Record<string, unknown> = {};
-// Counters so tests can assert that `commitConfigWrite` ran its post-write
-// side effects. Both downstream modules stay mocked. Each committed write
-// bumps them once; a guard-rejection leaves them at zero.
-let initializeProvidersCalls = 0;
-let clearEmbeddingBackendCacheCalls = 0;
 
 let seedMtimeSeq = 0;
 /** Write `rawConfigFixture` to the workspace config.json for the real loader. */
@@ -63,57 +125,6 @@ function fixtureProfiles(): Record<string, unknown> {
     requireFixtureObject(rawConfigFixture.llm).profiles,
   );
 }
-
-mock.module("../../providers/registry.js", () => ({
-  initializeProviders: async () => {
-    initializeProvidersCalls += 1;
-  },
-}));
-
-mock.module("../../persistence/embeddings/embedding-backend.js", () => ({
-  clearEmbeddingBackendCache: () => {
-    clearEmbeddingBackendCacheCalls += 1;
-  },
-}));
-
-import { spyOn } from "bun:test";
-
-import type { AssistantEventEnvelope } from "../../api/index.js";
-import {
-  getConfig,
-  invalidateConfigCache,
-  loadRawConfig,
-  setNestedValue,
-} from "../../config/loader.js";
-import { AssistantConfigSchema } from "../../config/schema.js";
-import type { ConversationCreateType } from "../../persistence/conversation-types.js";
-import {
-  getDb,
-  getLogsDb,
-  getMemorySqlite,
-} from "../../persistence/db-connection.js";
-import { initializeDb } from "../../persistence/db-init.js";
-import {
-  conversationKeys,
-  conversations,
-  messages,
-} from "../../persistence/schema/conversations.js";
-import { providerConnections } from "../../persistence/schema/inference.js";
-import { llmRequestLogs } from "../../persistence/schema/infrastructure.js";
-import {
-  backfillMemoryV2ActivationMessageId,
-  type MemoryV2ConceptRowRecord,
-  recordMemoryV2ActivationLog,
-} from "../../plugins/defaults/memory/v2/activation-log-store.js";
-import {
-  createConnection,
-  getConnection,
-} from "../../providers/inference/connections.js";
-import * as allowlistModule from "../../security/secret-allowlist.js";
-import { assistantEventHub } from "../assistant-event-hub.js";
-import { commitConfigWrite, ROUTES } from "./conversation-query-routes.js";
-import { handleSetConfigByKey } from "./conversation-query-routes.js";
-import { BadRequestError } from "./errors.js";
 
 // Local subset: this test only exercises a single concept row.
 const sampleConcepts: MemoryV2ConceptRowRecord[] = sharedSampleConcepts.slice(
@@ -825,9 +836,10 @@ describe("GET /v1/messages/:id/llm-context — synthetic call_site projection", 
 });
 
 describe("PUT /v1/config/llm/profiles/:name", () => {
-  beforeEach(() => {
-    initializeProvidersCalls = 0;
-    clearEmbeddingBackendCacheCalls = 0;
+  beforeEach(async () => {
+    cacheProvider();
+    cachedBackend = await currentBackend();
+    expect(cachedBackend).not.toBeNull();
     rawConfigFixture = {
       llm: {
         profiles: {
@@ -929,12 +941,6 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
     // across tests in this file, so a leaked openai-personal would otherwise
     // win the derivation.
     getDb().delete(providerConnections).run();
-    // The single Cadet Cloud connection serves managed-routable providers.
-    createConnection(getDb(), {
-      name: "cadet",
-      provider: "cadet",
-      auth: { type: "platform" },
-    });
     // Seed an existing binding so the test starts from a non-empty state.
     requireFixtureObject(fixtureProfiles().custom).provider_connection =
       "stale-openai";
@@ -968,11 +974,6 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
     createConnection(getDb(), {
       name: "openai-managed",
       provider: "openai",
-      auth: { type: "platform" },
-    });
-    createConnection(getDb(), {
-      name: "cadet",
-      provider: "cadet",
       auth: { type: "platform" },
     });
 
@@ -1115,7 +1116,7 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
     });
 
     // The full commit-time rejection matrix for invariant cloud profiles
-    // lives in src/__tests__/cloud-profile-guard.test.ts.
+    // lives in the cloud profile guard suite below.
 
     test("rejects provider edit on cloud profile with disallowed-keys error", async () => {
       // The handler is `async`, so synchronous BadRequest throws still
@@ -1143,8 +1144,8 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
       );
       // Reject path skips commitConfigWrite entirely — no provider reinit
       // or cache invalidation should fire on a guard rejection.
-      expect(initializeProvidersCalls).toBe(0);
-      expect(clearEmbeddingBackendCacheCalls).toBe(0);
+      expect(connectionProviders.has("cached")).toBe(true);
+      expect(await currentBackend()).toBe(cachedBackend);
     });
   });
 
@@ -1170,8 +1171,8 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
       });
 
       expect(result).toEqual({ ok: true });
-      expect(initializeProvidersCalls).toBe(1);
-      expect(clearEmbeddingBackendCacheCalls).toBe(1);
+      expect(connectionProviders.has("cached")).toBe(false);
+      expect(await currentBackend()).not.toBe(cachedBackend);
     });
 
     test("custom profile provider swap triggers provider reinit + cache invalidation", async () => {
@@ -1187,8 +1188,8 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
       });
 
       expect(result).toEqual({ ok: true });
-      expect(initializeProvidersCalls).toBe(1);
-      expect(clearEmbeddingBackendCacheCalls).toBe(1);
+      expect(connectionProviders.has("cached")).toBe(false);
+      expect(await currentBackend()).not.toBe(cachedBackend);
     });
   });
 });
@@ -1196,9 +1197,10 @@ describe("PUT /v1/config/llm/profiles/:name", () => {
 describe("PATCH /v1/config fallbackProfile write protection", () => {
   const patchRoute = ROUTES.find((r) => r.operationId === "config_patch")!;
 
-  beforeEach(() => {
-    initializeProvidersCalls = 0;
-    clearEmbeddingBackendCacheCalls = 0;
+  beforeEach(async () => {
+    cacheProvider();
+    cachedBackend = await currentBackend();
+    expect(cachedBackend).not.toBeNull();
     rawConfigFixture = {
       llm: {
         profiles: {
@@ -1217,7 +1219,7 @@ describe("PATCH /v1/config fallbackProfile write protection", () => {
       }),
     ).rejects.toThrow(/Automatic fallbacks are code-owned/);
     expect(persistedProfile("custom").fallbackProfile).toBeUndefined();
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 
   test("rejects a custom pointer at a cloud backup name", async () => {
@@ -1231,7 +1233,7 @@ describe("PATCH /v1/config fallbackProfile write protection", () => {
       }),
     ).rejects.toThrow(/Automatic fallbacks are code-owned/);
     expect(persistedProfile("custom").fallbackProfile).toBeUndefined();
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 });
 
@@ -1537,8 +1539,16 @@ describe("config GET serves profiles verbatim", () => {
     seedRawConfig();
   });
 
+  test("GET /v1/config resolves selection defaults without persisting them", async () => {
+    const before = structuredClone(rawConfigFixture);
+    expect(await configGetRoute.handler({})).toMatchObject({
+      llm: { activeProfile: "balanced" },
+    });
+    expect(rawConfigFixture).toEqual(before);
+  });
+
   test("GET /v1/config returns profile entries verbatim — no wire-only flags stamped", async () => {
-    // The response is the raw loaded config: managed-ness reads off the
+    // Managed-ness reads off the
     // entry's own `source`, and capabilities come from the profiles API
     // (`GET inference/profiles`), not from flags stamped here.
     const body = await configGetRoute.handler({});
@@ -1826,9 +1836,10 @@ describe("persisted chat settings", () => {
   const patchRoute = ROUTES.find((r) => r.operationId === "config_patch")!;
   const setRoute = ROUTES.find((r) => r.operationId === "config_set")!;
 
-  beforeEach(() => {
-    initializeProvidersCalls = 0;
-    clearEmbeddingBackendCacheCalls = 0;
+  beforeEach(async () => {
+    cacheProvider();
+    cachedBackend = await currentBackend();
+    expect(cachedBackend).not.toBeNull();
     rawConfigFixture = {
       conversations: {
         skipAutoRetitling: true,
@@ -1881,8 +1892,8 @@ describe("persisted chat settings", () => {
         // schema-canonical saves materialize defaults around what the user
         // set (the PATCH/SET writers heal the section, canonical rides).
         expect(loadRawConfig()).toMatchObject({ maxStepsPerSession: 100 });
-        expect(initializeProvidersCalls).toBe(1);
-        expect(clearEmbeddingBackendCacheCalls).toBe(1);
+        expect(connectionProviders.has("cached")).toBe(false);
+        expect(await currentBackend()).not.toBe(cachedBackend);
       },
     );
 
@@ -1926,8 +1937,8 @@ describe("persisted chat settings", () => {
         });
 
         expect(readFileSync(configPath, "utf-8")).toBe(originalBytes);
-        expect(initializeProvidersCalls).toBe(0);
-        expect(clearEmbeddingBackendCacheCalls).toBe(0);
+        expect(connectionProviders.has("cached")).toBe(true);
+        expect(await currentBackend()).toBe(cachedBackend);
       },
     );
   }
@@ -1994,8 +2005,8 @@ describe("persisted chat settings", () => {
       expect(getConfig().conversations.skipAutoRetitling).toBe(true);
       expect(getConfig().notifications.newMessageEnabled).toBe(false);
       expect(await getRoute.handler({})).toEqual(result);
-      expect(initializeProvidersCalls).toBe(1);
-      expect(clearEmbeddingBackendCacheCalls).toBe(1);
+      expect(connectionProviders.has("cached")).toBe(false);
+      expect(await currentBackend()).not.toBe(cachedBackend);
       await waitFor(() =>
         received.some((event) => event.message.type === "sync_changed"),
       );
@@ -2053,8 +2064,8 @@ describe("persisted chat settings", () => {
         statusCode: 400,
       });
       expect(loadRawConfig()).toEqual(original);
-      expect(initializeProvidersCalls).toBe(0);
-      expect(clearEmbeddingBackendCacheCalls).toBe(0);
+      expect(connectionProviders.has("cached")).toBe(true);
+      expect(await currentBackend()).toBe(cachedBackend);
     },
   );
 
@@ -2130,7 +2141,7 @@ describe("persisted chat settings", () => {
       setRoute.handler({ body: { path, value } }),
     ).rejects.toMatchObject({ statusCode: 400 });
     expect(loadRawConfig()).toEqual(original);
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 
   test("canonical config writes reject invalid settings", async () => {
@@ -2142,7 +2153,7 @@ describe("persisted chat settings", () => {
       ),
     ).rejects.toMatchObject({ statusCode: 400 });
     expect(loadRawConfig()).toEqual(original);
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 });
 
@@ -2185,7 +2196,7 @@ spyOn(allowlistModule, "validateAllowlistFile").mockImplementation(() => {
  * helpers/set-config.ts).
  */
 let mtimeSeq = 0;
-function seedRawConfigConfigSetRoute(config: Record<string, unknown>): void {
+function writeRawConfig(config: Record<string, unknown>): void {
   const path = join(process.env.CADET_WORKSPACE_DIR!, "config.json");
   writeFileSync(path, JSON.stringify(config));
   mtimeSeq += 1;
@@ -2215,7 +2226,7 @@ describe("config_set route - request validation", () => {
   });
 
   test("accepts body with explicit null value", async () => {
-    seedRawConfigConfigSetRoute({
+    writeRawConfig({
       heartbeat: { timezone: "America/New_York" },
     });
     const result = await configSetRoute.handler({
@@ -2246,7 +2257,7 @@ describe("config_set route - request validation", () => {
   });
 
   test("accepts a normal scalar set and writes to raw config", async () => {
-    seedRawConfigConfigSetRoute({});
+    writeRawConfig({});
     const result = await configSetRoute.handler({
       body: { path: "calls.enabled", value: true },
     });
@@ -2256,7 +2267,7 @@ describe("config_set route - request validation", () => {
   });
 
   test("preserves user profiles and custom settings when setting unrelated key", async () => {
-    seedRawConfigConfigSetRoute({
+    writeRawConfig({
       llm: {
         activeProfile: "my-custom-profile",
         profiles: {
@@ -2306,7 +2317,7 @@ describe("config_set route - request validation", () => {
   });
 
   test("preserves all top-level keys when setting a nested path", async () => {
-    seedRawConfigConfigSetRoute({
+    writeRawConfig({
       llm: { default: { provider: "anthropic" } },
       calls: { enabled: true },
       heartbeat: { activeHoursStart: 9, activeHoursEnd: 22 },
@@ -2367,5 +2378,1431 @@ describe("config_allowlist_validate route - error handling", () => {
     expect(result.exists).toBe(true);
     expect(result.errors).toHaveLength(1);
     expect(result.errors).toMatchObject([{ message: "Unterminated group" }]);
+  });
+});
+
+describe("MCP config secret boundary", () => {
+  let seededRawText = "";
+
+  function configJsonPath(): string {
+    return join(process.env.CADET_WORKSPACE_DIR!, "config.json");
+  }
+
+  function mcpJsonPath(): string {
+    return join(process.env.CADET_WORKSPACE_DIR!, "mcp.json");
+  }
+
+  function seedRawConfig(raw: Record<string, unknown>): void {
+    seededRawText = JSON.stringify(raw);
+    mkdirSync(process.env.CADET_WORKSPACE_DIR!, { recursive: true });
+    writeRawConfig(raw);
+  }
+
+  function seedWorkspaceMcp(document: unknown): void {
+    writeFileSync(mcpJsonPath(), JSON.stringify(document, null, 2) + "\n");
+  }
+
+  function committedRaw(): Record<string, unknown> | null {
+    const text = readFileSync(configJsonPath(), "utf8");
+    if (text === seededRawText) {
+      return null;
+    }
+    return jsonObjectSchema.parse(JSON.parse(text));
+  }
+
+  function findRoute(operationId: string) {
+    const route = ROUTES.find((r) => r.operationId === operationId);
+    if (!route) {
+      throw new Error(`Route not found: ${operationId}`);
+    }
+    return route;
+  }
+
+  const configGetRoute = findRoute("config_get");
+  const configPatchRoute = findRoute("config_patch");
+
+  beforeEach(() => {
+    seedRawConfig({});
+    rmSync(mcpJsonPath(), { force: true });
+  });
+
+  test("config_get serves no mcp subtree — workspace mcp.json headers never reach the config wire", () => {
+    seedWorkspaceMcp({
+      mcpServers: {
+        remote: {
+          type: "streamable-http",
+          url: "https://mcp.example.com",
+          headers: {
+            Authorization: "Bearer mcp-secret",
+            "X-API-Key": "mcp-api-secret",
+          },
+        },
+      },
+    });
+
+    const result = jsonObjectSchema.parse(configGetRoute.handler({}));
+
+    expect(JSON.stringify(result)).not.toContain("mcp-secret");
+    expect(JSON.stringify(result)).not.toContain("mcp-api-secret");
+    expect(result.mcp).toBeUndefined();
+  });
+
+  test("config_get drops leftover config.json mcp so its headers cannot leak", () => {
+    seedRawConfig({
+      mcp: {
+        servers: {
+          remote: {
+            transport: {
+              type: "streamable-http",
+              url: "https://mcp.example.com",
+              headers: { Authorization: "Bearer leftover-secret" },
+            },
+          },
+        },
+      },
+    });
+
+    const result = jsonObjectSchema.parse(configGetRoute.handler({}));
+
+    expect(JSON.stringify(result)).not.toContain("leftover-secret");
+    expect(result.mcp).toBeUndefined();
+  });
+
+  test("config_get ignores workspace mcp.json even when a server is named headers", () => {
+    seedWorkspaceMcp({
+      mcpServers: {
+        headers: {
+          type: "streamable-http",
+          url: "https://mcp.example.com",
+        },
+      },
+    });
+
+    const result = jsonObjectSchema.parse(configGetRoute.handler({}));
+
+    expect(result.mcp).toBeUndefined();
+  });
+
+  test("config_get ignores workspace mcp.json env vars (the MCP API serves them)", () => {
+    seedWorkspaceMcp({
+      mcpServers: {
+        local: {
+          type: "stdio",
+          command: "npx",
+          env: {
+            headers: "not-a-transport-header",
+          },
+        },
+      },
+    });
+
+    const result = jsonObjectSchema.parse(configGetRoute.handler({}));
+
+    expect(result.mcp).toBeUndefined();
+  });
+
+  test("config_patch strips MCP transport headers so generic writes cannot persist plaintext credentials", async () => {
+    const result = await configPatchRoute.handler({
+      body: {
+        mcp: {
+          servers: {
+            remote: {
+              transport: {
+                type: "streamable-http",
+                url: "https://mcp.example.com",
+                headers: { Authorization: "Bearer mcp-secret" },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    // `mcp` is not an AssistantConfigSchema key: the write's schema parse
+    // strips it, so the secret never reaches disk — and the response
+    // echoes no such subtree either.
+    expect(committedRaw()?.mcp).toBeUndefined();
+    expect(result).not.toHaveProperty("mcp");
+  });
+
+  test("config_patch strips mcp so a full-config round trip cannot write it back", async () => {
+    const result = await configPatchRoute.handler({
+      body: {
+        mcp: {
+          servers: {
+            headers: {
+              transport: {
+                type: "streamable-http",
+                url: "https://mcp.example.com",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    expect(committedRaw()?.mcp).toBeUndefined();
+    expect(result).not.toHaveProperty("mcp");
+  });
+
+  test("config_set drops MCP server writes", async () => {
+    const result = await configSetRoute.handler({
+      body: {
+        path: "mcp.servers",
+        value: {
+          remote: {
+            transport: {
+              type: "streamable-http",
+              url: "https://mcp.example.com",
+            },
+          },
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(committedRaw()?.mcp).toBeUndefined();
+  });
+
+  test("config_set drops direct MCP transport header paths", async () => {
+    const result = await configSetRoute.handler({
+      body: {
+        path: "mcp.servers.remote.transport.headers.Authorization",
+        value: "Bearer mcp-secret",
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(committedRaw()?.mcp).toBeUndefined();
+  });
+});
+
+/**
+ * Contract and authorization for deleting a queued message.
+ *
+ * Two things this pins:
+ *
+ * 1. **Terminal event.** A queued row that is cancelled never runs, so no
+ *    `message_dequeued` is ever coming for it. `message_queued_deleted` is the
+ *    only signal that closes it out, and it must reach the message's event
+ *    sink (the hub, for HTTP sends) rather than only the caller that issued
+ *    the DELETE.
+ * 2. **Scoping.** The removal is scoped both ways: to the named conversation's
+ *    own queue, and to the actor principal that enqueued the message. Every
+ *    subscriber sees every `message_queued` ack, so requestIds are not secrets
+ *    and cannot stand in for authorization. The caller identity is normalized
+ *    exactly as the send path normalizes it before recording
+ *    `sourceActorPrincipalId`, or the two disagree and a legitimate cancel is
+ *    refused.
+ */
+
+describe("queued message deletion", () => {
+  const registered: string[] = [];
+
+  interface QueuedFixture {
+    requestId: string;
+    clientMessageId?: string;
+    sourceActorPrincipalId?: string;
+    metadata?: Record<string, unknown>;
+  }
+
+  /**
+   * Register a live conversation holding `items`, and return the events its
+   * queued messages publish. The delete path reads the in-memory registry and
+   * touches no persistence, so a queue-only stand-in exercises the real code.
+   */
+  function seedConversation(
+    conversationId: string,
+    items: QueuedFixture[],
+  ): { events: AssistantEvent[]; queue: MessageQueue } {
+    const events: AssistantEvent[] = [];
+    const queue = new MessageQueue();
+    for (const item of items) {
+      queue.push({
+        content: `content for ${item.requestId}`,
+        attachments: [],
+        requestId: item.requestId,
+        onEvent: (event: AssistantEvent) => {
+          events.push(event);
+        },
+        sentAt: Date.now(),
+        clientMessageId: item.clientMessageId,
+        sourceActorPrincipalId: item.sourceActorPrincipalId,
+        metadata: item.metadata,
+      });
+    }
+    const conversation = {
+      conversationId,
+      queue,
+      removeQueuedMessage: (requestId: string) =>
+        queue.removeByRequestId(requestId),
+    };
+    setConversation(conversationId, asConversation(conversation));
+    registered.push(conversationId);
+    return { events, queue };
+  }
+
+  function dispatchDelete(args: {
+    conversationId: string;
+    requestId: string;
+    actorPrincipalId?: string;
+  }) {
+    return Promise.resolve(
+      deleteQueuedMessageRoute.handler({
+        pathParams: { id: args.requestId },
+        queryParams: { conversationId: args.conversationId },
+        headers:
+          args.actorPrincipalId !== undefined
+            ? { "x-cadet-actor-principal-id": args.actorPrincipalId }
+            : {},
+      }),
+    );
+  }
+
+  afterEach(() => {
+    for (const conversationId of registered.splice(0)) {
+      deleteConversation(conversationId);
+    }
+  });
+
+  describe("queued message delete: terminal event", () => {
+    test("a deleted queued message publishes message_queued_deleted with its nonce", async () => {
+      const { events, queue } = seedConversation("conv-delete-1", [
+        { requestId: "r1", clientMessageId: "nonce-1" },
+        { requestId: "r2" },
+      ]);
+
+      expect(
+        await dispatchDelete({
+          conversationId: "conv-delete-1",
+          requestId: "r1",
+        }),
+      ).toEqual({ ok: true, conversationId: "conv-delete-1", requestId: "r1" });
+
+      expect(events).toEqual([
+        {
+          type: "message_queued_deleted",
+          conversationId: "conv-delete-1",
+          requestId: "r1",
+          clientMessageId: "nonce-1",
+        },
+      ]);
+      // Only the named message left the queue.
+      expect(queue.length).toBe(1);
+      expect(queue.peek(0)?.requestId).toBe("r2");
+    });
+
+    test("the nonce is omitted when the sender minted none", async () => {
+      const { events } = seedConversation("conv-delete-2", [
+        { requestId: "r1" },
+      ]);
+
+      await dispatchDelete({
+        conversationId: "conv-delete-2",
+        requestId: "r1",
+      });
+
+      expect(events).toEqual([
+        {
+          type: "message_queued_deleted",
+          conversationId: "conv-delete-2",
+          requestId: "r1",
+        },
+      ]);
+    });
+
+    test("a hidden send is removed without publishing a terminal event", async () => {
+      const { events, queue } = seedConversation("conv-delete-3", [
+        { requestId: "r1", metadata: { hidden: true } },
+      ]);
+
+      await dispatchDelete({
+        conversationId: "conv-delete-3",
+        requestId: "r1",
+      });
+
+      // Hidden sends never got a queued ack and render no client row, so there
+      // is nothing to close out.
+      expect(events).toEqual([]);
+      expect(queue.length).toBe(0);
+    });
+
+    test("a delete that finds nothing publishes nothing", async () => {
+      const { events, queue } = seedConversation("conv-delete-4", [
+        { requestId: "r1" },
+      ]);
+
+      await expect(
+        dispatchDelete({
+          conversationId: "conv-delete-4",
+          requestId: "r-absent",
+        }),
+      ).rejects.toThrow("Queued message not found");
+      expect(events).toEqual([]);
+      expect(queue.length).toBe(1);
+    });
+  });
+
+  describe("queued message delete: conversation scoping", () => {
+    test("a requestId from another conversation does not delete across the boundary", async () => {
+      const owner = seedConversation("conv-scope-owner", [{ requestId: "r1" }]);
+      const bystander = seedConversation("conv-scope-bystander", [
+        { requestId: "r2" },
+      ]);
+
+      await expect(
+        dispatchDelete({
+          conversationId: "conv-scope-bystander",
+          requestId: "r1",
+        }),
+      ).rejects.toThrow("Queued message not found");
+
+      expect(owner.queue.length).toBe(1);
+      expect(bystander.queue.length).toBe(1);
+      expect(owner.events).toEqual([]);
+      expect(bystander.events).toEqual([]);
+    });
+
+    test("an unknown conversation is reported as such, not as a missing message", async () => {
+      await expect(
+        dispatchDelete({ conversationId: "conv-absent", requestId: "r1" }),
+      ).rejects.toThrow("Conversation not found");
+    });
+
+    test("conversationId is required", async () => {
+      await expect(
+        Promise.resolve(
+          deleteQueuedMessageRoute.handler({ pathParams: { id: "r1" } }),
+        ),
+      ).rejects.toThrow("Missing required parameter: conversationId");
+    });
+  });
+
+  describe("queued message delete: actor scoping", () => {
+    test("a different actor principal cannot cancel someone else's queued message", async () => {
+      const { events, queue } = seedConversation("conv-actor-1", [
+        { requestId: "r1", sourceActorPrincipalId: "actor-owner" },
+      ]);
+
+      await expect(
+        dispatchDelete({
+          conversationId: "conv-actor-1",
+          requestId: "r1",
+          actorPrincipalId: "actor-bystander",
+        }),
+      ).rejects.toThrow("sent by a different user");
+
+      // Left intact, and no terminal event went out: the row is still pending.
+      expect(queue.length).toBe(1);
+      expect(events).toEqual([]);
+    });
+
+    test("the enqueuing actor principal can cancel its own queued message", async () => {
+      const { events, queue } = seedConversation("conv-actor-2", [
+        { requestId: "r1", sourceActorPrincipalId: "actor-owner" },
+      ]);
+
+      await dispatchDelete({
+        conversationId: "conv-actor-2",
+        requestId: "r1",
+        actorPrincipalId: "actor-owner",
+      });
+
+      expect(queue.length).toBe(0);
+      expect(events.map((event) => event.type)).toEqual([
+        "message_queued_deleted",
+      ]);
+    });
+
+    test("a caller with no actor principal is the guardian by construction", async () => {
+      const { queue } = seedConversation("conv-actor-3", [
+        { requestId: "r1", sourceActorPrincipalId: "actor-owner" },
+      ]);
+
+      // Local/IPC and service principals carry no actorPrincipalId; the CLI
+      // must keep being able to cancel a queued message.
+      await dispatchDelete({ conversationId: "conv-actor-3", requestId: "r1" });
+
+      expect(queue.length).toBe(0);
+    });
+
+    test("a daemon-internal enqueue with no recorded requester stays cancellable", async () => {
+      const { queue } = seedConversation("conv-actor-4", [{ requestId: "r1" }]);
+
+      // Agent wakes, subagent notifications and surface actions have no
+      // enqueuing actor to compare against.
+      await dispatchDelete({
+        conversationId: "conv-actor-4",
+        requestId: "r1",
+        actorPrincipalId: "actor-bystander",
+      });
+
+      expect(queue.length).toBe(0);
+    });
+  });
+
+  describe("queued message delete: caller identity normalization", () => {
+    test("a padded principal still matches the recorded requester", async () => {
+      const { queue } = seedConversation("conv-normalize-1", [
+        { requestId: "r1", sourceActorPrincipalId: "actor-owner" },
+      ]);
+
+      // Sibling handlers in this layer all trim the header; without that the
+      // padded value is a distinct id and the owner's own cancel 403s.
+      await dispatchDelete({
+        conversationId: "conv-normalize-1",
+        requestId: "r1",
+        actorPrincipalId: "  actor-owner  ",
+      });
+
+      expect(queue.length).toBe(0);
+    });
+
+    test("a whitespace-only principal is treated as absent, not as an id", async () => {
+      const { queue } = seedConversation("conv-normalize-2", [
+        { requestId: "r1", sourceActorPrincipalId: "actor-owner" },
+      ]);
+
+      await dispatchDelete({
+        conversationId: "conv-normalize-2",
+        requestId: "r1",
+        actorPrincipalId: "   ",
+      });
+
+      expect(queue.length).toBe(0);
+    });
+  });
+});
+
+describe("cloud profile guard", () => {
+  let defaultRawConfig: ReturnType<typeof makeDefaultRawConfig>;
+  let seededRawText = "";
+  function seedGuardConfig(raw: Record<string, unknown>) {
+    rawConfigFixture = raw;
+    seedRawConfig();
+    seededRawText = JSON.stringify(raw);
+  }
+  /** The raw config a route commit persisted, or null when nothing was saved. */
+  function committedRaw(): Record<string, unknown> | null {
+    const text = readFileSync(
+      join(process.env.CADET_WORKSPACE_DIR!, "config.json"),
+      "utf8",
+    );
+    if (text === seededRawText) {
+      return null;
+    }
+    return jsonObjectSchema.parse(JSON.parse(text));
+  }
+
+  function makeDefaultRawConfig(): {
+    llm: { profiles: Record<string, Record<string, unknown>> };
+  } {
+    return {
+      llm: {
+        profiles: {
+          "quality-optimized": {
+            provider: "cadet",
+            model: "claude-sonnet-4-6",
+          },
+          balanced: {
+            provider: "cadet",
+            model: "claude-sonnet-4-6",
+          },
+          "cost-optimized": {
+            provider: "cadet",
+            model: "claude-sonnet-4-6",
+          },
+          "my-custom": { provider: "openai", model: "gpt-4o" },
+        },
+      },
+    };
+  }
+
+  const replaceRoute = ROUTES.find(
+    (r) => r.operationId === "config_llm_profiles_replace",
+  )!;
+
+  const patchRoute = ROUTES.find((r) => r.operationId === "config_patch")!;
+
+  const setRoute = ROUTES.find((r) => r.operationId === "config_set")!;
+
+  beforeEach(() => {
+    getDb().delete(providerConnections).run();
+    defaultRawConfig = makeDefaultRawConfig();
+    seedGuardConfig(defaultRawConfig);
+    cacheProvider();
+  });
+
+  function expectNothingCommitted(): void {
+    expect(committedRaw()).toBeNull();
+    expect(connectionProviders.has("cached")).toBe(true);
+  }
+
+  function expectOneCommitCycle(): void {
+    expect(committedRaw()).not.toBeNull();
+    expect(connectionProviders.has("cached")).toBe(false);
+  }
+
+  function savedLlm() {
+    return jsonObjectSchema.parse(jsonObjectSchema.parse(committedRaw()).llm);
+  }
+
+  function savedProfiles(): Record<string, unknown> {
+    const llm = savedLlm();
+    return jsonObjectSchema.parse(llm.profiles);
+  }
+
+  function savedProfile(name: string): Record<string, unknown> {
+    return jsonObjectSchema.parse(savedProfiles()[name]);
+  }
+
+  describe("partial default-provider config", () => {
+    for (const provider of ["cadet", "chatgpt"]) {
+      test(`timezone PATCH accepts a model-less ${provider} default`, async () => {
+        seedGuardConfig({ llm: { default: { provider } } });
+        await patchRoute.handler({
+          body: { ui: { userTimezone: "America/New_York" } },
+        });
+        const saved = z
+          .looseObject({
+            ui: z.looseObject({ userTimezone: z.string() }),
+            llm: z.looseObject({
+              default: z.looseObject({
+                provider: z.string(),
+                model: z.string().optional(),
+              }),
+            }),
+          })
+          .parse(committedRaw());
+        expect(saved.ui.userTimezone).toBe("America/New_York");
+        expect(saved.llm.default).toEqual({ provider });
+        expectOneCommitCycle();
+      });
+      test(`PATCH can select ${provider} as default without a model`, async () => {
+        seedGuardConfig({});
+        await patchRoute.handler({ body: { llm: { default: { provider } } } });
+        expect(
+          z
+            .looseObject({
+              llm: z.looseObject({
+                default: z.looseObject({ provider: z.string() }),
+              }),
+            })
+            .parse(committedRaw()).llm.default,
+        ).toEqual({ provider });
+      });
+    }
+    test("Zod rejects a default model with the wrong type", async () => {
+      await expect(
+        patchRoute.handler({
+          body: {
+            llm: { default: { provider: "cadet", model: 42 } },
+          },
+        }),
+      ).rejects.toThrow(/model|expected string/i);
+      expectNothingCommitted();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PUT /v1/config/llm/profiles/:name — replace inference profile
+  // ---------------------------------------------------------------------------
+
+  describe("PUT /v1/config/llm/profiles/:name — cloud profile guard", () => {
+    test("rejects provider/model edits to quality-optimized", async () => {
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "quality-optimized" },
+          body: { provider: "openai", model: "gpt-4o" },
+        }),
+      ).rejects.toThrow(
+        'Cannot edit cloud profile "quality-optimized" fields [provider, model]. ' +
+          "Cloud profiles are read-only (a disabled profile can be re-enabled); " +
+          "duplicate to a custom profile to customize.",
+      );
+    });
+
+    test("rejects edits to balanced", async () => {
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { provider: "openai", model: "gpt-4o" },
+        }),
+      ).rejects.toThrow(BadRequestError);
+    });
+
+    test("rejects edits to cost-optimized", async () => {
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "cost-optimized" },
+          body: { provider: "openai", model: "gpt-4o" },
+        }),
+      ).rejects.toThrow(BadRequestError);
+    });
+
+    test("allows edits to custom-balanced (user-owned)", async () => {
+      const result = await replaceRoute.handler({
+        pathParams: { name: "custom-balanced" },
+        body: { provider: "openai", model: "gpt-4o" },
+      });
+      expect(result).toEqual({ ok: true });
+      expect(committedRaw()).not.toBeNull();
+    });
+
+    test("allows edits to a user-defined profile", async () => {
+      const result = await replaceRoute.handler({
+        pathParams: { name: "my-custom" },
+        body: { provider: "openai", model: "gpt-4o" },
+      });
+      expect(result).toEqual({ ok: true });
+      expect(committedRaw()).not.toBeNull();
+    });
+
+    test("accepts routing identities on the replace path without deriving a connection", async () => {
+      const result = await replaceRoute.handler({
+        pathParams: { name: "my-custom" },
+        body: { provider: "cadet", model: "claude-opus-4-8" },
+      });
+      expect(result).toEqual({ ok: true });
+      expect(savedProfile("my-custom")).toMatchObject({
+        provider: "cadet",
+        model: "claude-opus-4-8",
+      });
+      expect(savedProfile("my-custom")?.provider_connection).toBeUndefined();
+    });
+
+    test("Zod rejects invalid fields in a replacement profile", async () => {
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "my-custom" },
+          body: { provider: "cadet", model: "claude-opus-4-8", maxTokens: 0 },
+        }),
+      ).rejects.toThrow(/expected number to be >0/);
+      expect(committedRaw()).toBeNull();
+    });
+
+    test("rejects a routing identity in a raw call-site fragment without a model", async () => {
+      await expect(
+        patchRoute.handler({
+          body: { llm: { callSites: { mainAgent: { provider: "chatgpt" } } } },
+        }),
+      ).rejects.toThrow(/requires an explicit model/);
+      expect(committedRaw()).toBeNull();
+    });
+
+    // -------------------------------------------------------------------------
+    // Null-as-clear sentinel: clients send `{ label: null }` or
+    // `{ status: null }` to clear a cloud profile's overrides back to the
+    // seed defaults. The Zod `ProfileEntry` schema accepts null for both
+    // fields. Every managed name is invariant, so on managed-source entries
+    // only the status clear is allowed (re-enable) — every other field is
+    // frozen at commit time.
+    // -------------------------------------------------------------------------
+
+    test("PUT { label: null } on a cloud profile is rejected (label is frozen)", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            balanced: {
+              provider: "cadet",
+              model: "claude-sonnet-4-6",
+              label: "My Custom Name",
+            },
+          },
+        },
+      });
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { label: null },
+        }),
+      ).rejects.toThrow('Cannot edit cloud profile "balanced" fields [label]');
+      expectNothingCommitted();
+    });
+
+    test("PUT on the code-owned latency profile is rejected, status re-enable included", async () => {
+      // Fast fronts live voice, so it takes no writes at all: the re-enable
+      // escape hatch the other cloud profiles keep would persist a stub that
+      // never governs what the name resolves to.
+      seedGuardConfig({ llm: { profiles: {} } });
+
+      for (const body of [
+        { label: "Zippy" },
+        { status: "active" as const },
+        { status: null },
+      ]) {
+        await expect(
+          replaceRoute.handler({
+            pathParams: { name: "latency-optimized" },
+            body,
+          }),
+        ).rejects.toThrow(
+          'Profile "latency-optimized" is code-owned and cannot be edited.',
+        );
+      }
+      expectNothingCommitted();
+    });
+
+    test("PUT on a cloud backup profile is rejected as code-owned", async () => {
+      // Backups are code-owned too, and they carry no on-disk entry, so the
+      // code-owned rejection has to win over the availability gate: reporting
+      // "not currently available" would be wrong for a profile the picker
+      // lists and the user can select.
+      seedGuardConfig({ llm: { profiles: {} } });
+
+      for (const name of [
+        "balanced-backup",
+        "quality-optimized-backup",
+        "cost-optimized-backup",
+        "latency-optimized-backup",
+      ]) {
+        for (const body of [
+          { label: "Zippy" },
+          { status: "active" as const },
+          { status: null },
+        ]) {
+          await expect(
+            replaceRoute.handler({ pathParams: { name }, body }),
+          ).rejects.toThrow(
+            `Profile "${name}" is code-owned and cannot be edited.`,
+          );
+        }
+      }
+      expectNothingCommitted();
+    });
+
+    test("PUT { status: null } on cloud profile clears status (back to active-by-absence)", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            "quality-optimized": {
+              provider: "cadet",
+              model: "claude-sonnet-4-6",
+              status: "disabled",
+            },
+          },
+        },
+      });
+      const result = await replaceRoute.handler({
+        pathParams: { name: "quality-optimized" },
+        body: { status: null },
+      });
+      expect(result).toEqual({ ok: true });
+      const profile = savedProfile("quality-optimized");
+      expect("status" in profile).toBe(false);
+      expect(profile.provider).toBe("cadet");
+      expect(profile.model).toBe("claude-sonnet-4-6");
+    });
+
+    test("PUT { topP } on a cloud profile is rejected (topP is frozen)", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            balanced: {
+              provider: "cadet",
+              model: "claude-sonnet-4-6",
+            },
+          },
+        },
+      });
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { topP: 0.9 },
+        }),
+      ).rejects.toThrow('Cannot edit cloud profile "balanced" fields [topP]');
+      expectNothingCommitted();
+    });
+
+    test("PUT { topP: null } on a cloud profile is rejected (frozen even when clearing)", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            balanced: {
+              provider: "cadet",
+              model: "claude-sonnet-4-6",
+              topP: 0.7,
+            },
+          },
+        },
+      });
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { topP: null },
+        }),
+      ).rejects.toThrow('Cannot edit cloud profile "balanced" fields [topP]');
+      expectNothingCommitted();
+    });
+
+    test("PUT { label: '' } on cloud profile still rejected by `.min(1)`", async () => {
+      // `.nullable()` only widens the type to accept null — empty strings
+      // still fail the min-length check, which is correct: an empty string
+      // would persist as a literal "" override, not the clear-to-seed
+      // intent. Clients must send `null` to clear.
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { label: "" },
+        }),
+      ).rejects.toThrow(BadRequestError);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PATCH /v1/config — cloud profile deletion guard
+  // ---------------------------------------------------------------------------
+
+  describe("PATCH /v1/config — cloud profile deletion guard", () => {
+    test("allows deletion of custom-balanced via null (user-owned)", async () => {
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { "custom-balanced": null } } },
+      });
+      expect(result).toHaveProperty("llm");
+    });
+
+    test("allows deletion of a user-defined profile via null", async () => {
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { "my-custom": null } } },
+      });
+      expect(result).toHaveProperty("llm");
+    });
+
+    test("allows non-profile config patches", async () => {
+      const result = await patchRoute.handler({
+        body: { someOtherKey: "value" },
+      });
+      expect(result).toHaveProperty("llm");
+    });
+
+    test("clears stale Tunnel ownership when manually patching public base URL", async () => {
+      seedGuardConfig({
+        ingress: {
+          publicBaseUrl: "https://stale-tunnel.example.test",
+          publicBaseUrlManagedBy: "tunnel",
+        },
+      });
+
+      const result = await patchRoute.handler({
+        body: {
+          ingress: { publicBaseUrl: "https://manual.example.test" },
+        },
+      });
+
+      expect(result).toHaveProperty("ingress");
+      const ingress = jsonObjectSchema.parse(
+        jsonObjectSchema.parse(committedRaw()).ingress,
+      );
+      expect(ingress.publicBaseUrl).toBe("https://manual.example.test");
+      expect(ingress.publicBaseUrlManagedBy).toBe("tunnel");
+      expect("lastTunnel" in ingress).toBe(false);
+      expect("pairingTunnel" in ingress).toBe(false);
+      expect("assistantId" in ingress).toBe(false);
+    });
+
+    test("allows patches that modify a cloud profile (non-null)", async () => {
+      const result = await patchRoute.handler({
+        body: {
+          llm: {
+            profiles: { "quality-optimized": { provider: "anthropic" } },
+          },
+        },
+      });
+      expect(result).toHaveProperty("llm");
+    });
+
+    test("allows deletion of a managed cloud entry via null (re-seeded on boot)", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            "jev-managed": {
+              provider: "cadet",
+              model: "claude-sonnet-4-6",
+            },
+          },
+        },
+      });
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { "jev-managed": null } } },
+      });
+      expect(result).toHaveProperty("llm");
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // commitConfigWrite — cloud-profile invariant guard
+  //
+  // Every cloud profile name (balanced, quality-optimized, cost-optimized,
+  // jev-managed) is read-only to every config-write route while its on-disk entry
+  // is managed-source; the only writable transition is re-enabling a disabled
+  // profile. A user-owned entry sharing a cloud name is not locked. Enforced
+  // point, so PATCH, SET, and PUT are all covered by the same checks.
+  // ---------------------------------------------------------------------------
+
+  describe("cloud-profile invariant guard — rejected writes", () => {
+    test("PATCH overwriting balanced with a string is rejected", async () => {
+      await expect(
+        patchRoute.handler({
+          body: { llm: { profiles: { balanced: "junk" } } },
+        }),
+      ).rejects.toThrow("expected object, received string");
+      expectNothingCommitted();
+    });
+
+    test("PATCH overwriting balanced with an array is rejected", async () => {
+      await expect(
+        patchRoute.handler({
+          body: { llm: { profiles: { balanced: ["disabled"] } } },
+        }),
+      ).rejects.toThrow("expected object, received array");
+      expectNothingCommitted();
+    });
+
+    // SET flows through the same commitConfigWrite guard as PATCH, so the
+    // per-field matrix above isn't repeated per route — one rejection per
+    // route proves the wiring. PUT rejects non-re-enable managed bodies at its
+    // own gate, before the commit guard.
+    test("PUT { status: 'disabled' } on balanced is rejected", async () => {
+      await expect(
+        replaceRoute.handler({
+          pathParams: { name: "balanced" },
+          body: { status: "disabled" },
+        }),
+      ).rejects.toThrow(
+        'Cannot edit cloud profile "balanced". Cloud profiles are read-only',
+      );
+      expectNothingCommitted();
+    });
+
+    test("PATCH { status: 'weird' } on balanced is rejected (junk status)", async () => {
+      await expect(
+        patchRoute.handler({
+          body: { llm: { profiles: { balanced: { status: "weird" } } } },
+        }),
+      ).rejects.toThrow("llm.profiles.balanced.status: Invalid option");
+      expectNothingCommitted();
+    });
+
+    test("SET llm.profiles.balanced.status = 123 is rejected (junk status)", async () => {
+      await expect(
+        setRoute.handler({
+          body: { path: "llm.profiles.balanced.status", value: 123 },
+        }),
+      ).rejects.toThrow("llm.profiles.balanced.status: Invalid option");
+      expectNothingCommitted();
+    });
+  });
+
+  describe("default-profile invariant guard — allowed writes", () => {
+    test("PATCH re-enables a disabled cloud profile (BYOK re-enable)", async () => {
+      defaultRawConfig.llm.profiles.balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { balanced: { status: "active" } } } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      expect(savedProfile("balanced").status).toBe("active");
+    });
+
+    test("PATCH { status: null } clears a disabled default back to active-by-absence", async () => {
+      defaultRawConfig.llm.profiles.balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { balanced: { status: null } } } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      expect(savedProfile("balanced").status ?? null).toBeNull();
+    });
+
+    test("PUT { status: 'active' } re-enables a disabled cloud profile", async () => {
+      defaultRawConfig.llm.profiles.balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await replaceRoute.handler({
+        pathParams: { name: "balanced" },
+        body: { status: "active" },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      expect(savedProfile("balanced").status).toBe("active");
+    });
+
+    test("SET llm.profiles.balanced.status = 'active' re-enables a disabled cloud profile", async () => {
+      defaultRawConfig.llm.profiles.balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await setRoute.handler({
+        body: { path: "llm.profiles.balanced.status", value: "active" },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      expect(savedProfile("balanced").status).toBe("active");
+    });
+
+    test("SET llm passes when the value carries the invariant profiles unchanged (incl. frozen topP override)", async () => {
+      defaultRawConfig.llm.profiles.balanced.topP = 0.7;
+      seedGuardConfig(defaultRawConfig);
+      const nextLlm = jsonObjectSchema.parse(
+        structuredClone(defaultRawConfig.llm),
+      );
+      nextLlm.activeProfile = "my-custom";
+      const result = await setRoute.handler({
+        body: { path: "llm", value: nextLlm },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      // The pre-existing topP override survives untouched.
+      expect(savedProfile("balanced").topP).toBe(0.7);
+      expect(savedLlm().activeProfile).toBe("my-custom");
+    });
+
+    test("PATCH deleting a user-sourced balanced entry is allowed (invariance is source-gated)", async () => {
+      // A `source: "user"` entry passes the cloud-deletion guard AND the
+      // invariant guard — both key on the on-disk entry's managed source, so
+      // a user-owned profile sharing a cloud name stays deletable.
+      defaultRawConfig.llm.profiles.balanced.source = "user";
+      seedGuardConfig(defaultRawConfig);
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { balanced: null } } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+    });
+
+    test("PUT full edits on a user-sourced balanced entry are allowed (invariance is source-gated)", async () => {
+      defaultRawConfig.llm.profiles["balanced"] = {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+      };
+      seedGuardConfig(defaultRawConfig);
+      const result = await replaceRoute.handler({
+        pathParams: { name: "balanced" },
+        body: { provider: "openai", model: "gpt-4o", topP: 0.5 },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect(profile.provider).toBe("openai");
+      expect(profile.model).toBe("gpt-4o");
+      expect(profile.topP).toBe(0.5);
+    });
+
+    test("PUT full edits on a custom profile remain allowed", async () => {
+      const result = await replaceRoute.handler({
+        pathParams: { name: "my-custom" },
+        body: { provider: "openai", model: "gpt-4o", maxTokens: 4096 },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      const profile = savedProfile("my-custom");
+      expect(profile.provider).toBe("openai");
+      expect(profile.model).toBe("gpt-4o");
+      expect(profile.maxTokens).toBe(4096);
+    });
+
+    test("PATCH non-profile llm writes are unaffected", async () => {
+      const result = await patchRoute.handler({
+        body: { llm: { activeProfile: "balanced" } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      expect(savedLlm().activeProfile).toBe("balanced");
+      // The invariant profiles are untouched by an unrelated llm write.
+      expect(savedProfile("balanced")).toEqual(
+        makeDefaultRawConfig().llm.profiles.balanced,
+      );
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Wire-only profile keys (`invariant`, `supportsVision`) are stamped onto
+  // config GET/PATCH responses but never persisted. Writes carrying them —
+  // e.g. a `config get` → `config set` round-trip — must succeed with the
+  // wire keys stripped, not 400 on phantom fields.
+  // ---------------------------------------------------------------------------
+
+  describe("wire-only profile keys are stripped from writes", () => {
+    test("PATCH re-enable carrying wire keys succeeds and persists neither key", async () => {
+      defaultRawConfig.llm.profiles.balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await patchRoute.handler({
+        body: {
+          llm: {
+            profiles: {
+              balanced: {
+                status: "active",
+                invariant: true,
+                supportsVision: true,
+              },
+            },
+          },
+        },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect(profile.status).toBe("active");
+      expect("invariant" in profile).toBe(false);
+      expect("supportsVision" in profile).toBe(false);
+    });
+
+    test("SET llm.profiles.balanced with a wire-shaped entry (GET round-trip) succeeds", async () => {
+      const entry = jsonObjectSchema.parse(
+        structuredClone(defaultRawConfig.llm.profiles.balanced),
+      );
+      entry.invariant = true;
+      entry.supportsVision = true;
+      const result = await setRoute.handler({
+        body: { path: "llm.profiles.balanced", value: entry },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect("invariant" in profile).toBe(false);
+      expect("supportsVision" in profile).toBe(false);
+      expect(profile.provider).toBe("cadet");
+      expect(profile.model).toBe("claude-sonnet-4-6");
+    });
+
+    test("SET of a wire-only leaf path never persists the key", async () => {
+      const result = await setRoute.handler({
+        body: { path: "llm.profiles.balanced.supportsVision", value: true },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      expect("supportsVision" in savedProfile("balanced")).toBe(false);
+    });
+
+    // -------------------------------------------------------------------------
+    // Stale wire-only keys on disk: configs written before the write-side strip
+    // existed can carry `supportsVision` under a cloud profile. The invariant
+    // guard ignores wire-only keys on both sides, so a GET → write round-trip
+    // (whose incoming copy is stripped) is not rejected for "removing" the
+    // stale key — and a full-entry SET drops it from disk.
+    // -------------------------------------------------------------------------
+
+    test("SET round-trip re-enabling a cloud profile with stale on-disk supportsVision succeeds and drops the stale key", async () => {
+      const balanced = defaultRawConfig.llm.profiles.balanced;
+      balanced.supportsVision = true; // stale pre-strip persistence
+      balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const entry = jsonObjectSchema.parse(structuredClone(balanced));
+      entry.invariant = true; // wire stamp from GET
+      entry.status = "active"; // legal re-enable
+      const result = await setRoute.handler({
+        body: { path: "llm.profiles.balanced", value: entry },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect(profile.status).toBe("active");
+      expect("supportsVision" in profile).toBe(false);
+      expect("invariant" in profile).toBe(false);
+      expect(profile.provider).toBe("cadet");
+      expect(profile.model).toBe("claude-sonnet-4-6");
+    });
+
+    test("pure no-op SET round-trip with stale on-disk supportsVision succeeds", async () => {
+      const balanced = defaultRawConfig.llm.profiles.balanced;
+      balanced.supportsVision = true; // stale pre-strip persistence
+      seedGuardConfig(defaultRawConfig);
+      const entry = jsonObjectSchema.parse(structuredClone(balanced));
+      entry.invariant = true; // wire stamp from GET
+      const result = await setRoute.handler({
+        body: { path: "llm.profiles.balanced", value: entry },
+      });
+      expect(result).toEqual({ ok: true });
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect("supportsVision" in profile).toBe(false);
+      expect("invariant" in profile).toBe(false);
+      expect(profile.provider).toBe("cadet");
+      expect(profile.model).toBe("claude-sonnet-4-6");
+    });
+
+    test("PATCH re-enable carrying wire keys succeeds when the on-disk entry has stale supportsVision", async () => {
+      const balanced = defaultRawConfig.llm.profiles.balanced;
+      balanced.supportsVision = true; // stale pre-strip persistence
+      balanced.status = "disabled";
+      seedGuardConfig(defaultRawConfig);
+      const result = await patchRoute.handler({
+        body: {
+          llm: {
+            profiles: {
+              balanced: {
+                status: "active",
+                invariant: true,
+                supportsVision: true,
+              },
+            },
+          },
+        },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      const profile = savedProfile("balanced");
+      expect(profile.status).toBe("active");
+      // The deep merge starts from the on-disk entry, so the stale key survives
+      // a PATCH (only a full-entry SET removes it) — but the write gains no
+      // `invariant` key and never 400s on the phantom-field diff.
+      expect("invariant" in profile).toBe(false);
+    });
+
+    test("PATCH with supportsVision on a custom profile does not persist it", async () => {
+      const result = await patchRoute.handler({
+        body: {
+          llm: {
+            profiles: {
+              "my-custom": { supportsVision: false, maxTokens: 2048 },
+            },
+          },
+        },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      const profile = savedProfile("my-custom");
+      expect("supportsVision" in profile).toBe(false);
+      expect(profile.maxTokens).toBe(2048);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Code-owned default profiles: wire round-trip and shadowing guards
+  // ---------------------------------------------------------------------------
+
+  const rawProfilesResponseSchema = z.object({
+    llm: z.looseObject({ profiles: z.record(z.string(), jsonObjectSchema) }),
+  });
+
+  const getRoute = ROUTES.find((r) => r.operationId === "config_get")!;
+
+  describe("code-owned default profiles — wire view and write normalization", () => {
+    test("GET serves thin stubs verbatim — materialization lives on the profiles API", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: { balanced: { status: "disabled" } },
+        },
+      });
+      const response = rawProfilesResponseSchema.parse(
+        await getRoute.handler({}),
+      );
+      const wireBalanced = response.llm.profiles.balanced;
+      expect(wireBalanced).toEqual({ status: "disabled" });
+      // Catalog-only defaults (no on-disk stub) do not appear at all — the
+      // profiles API's list serves their resolved bodies.
+      expect(response.llm.profiles["quality-optimized"]).toBeUndefined();
+    });
+
+    test("PUT status re-enable on an absent always-available default creates a thin managed stub", async () => {
+      seedGuardConfig({ llm: { profiles: {} } });
+      const result = await replaceRoute.handler({
+        pathParams: { name: "balanced" },
+        body: { status: "active" },
+      });
+      expect(result).toEqual({ ok: true });
+      expect(savedProfile("balanced")).toEqual({
+        status: "active",
+      });
+    });
+
+    test("an existing user-source shadow of a default name stays editable", async () => {
+      seedGuardConfig({
+        llm: {
+          profiles: {
+            balanced: { source: "user", provider: "openai", model: "gpt-4o" },
+          },
+        },
+      });
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: { balanced: { model: "gpt-5.4" } } } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      expect(savedProfile("balanced").model).toBe("gpt-5.4");
+    });
+  });
+
+  describe("code-owned default profiles — BYO default provider wire view", () => {
+    // With the llm.default blob set, the wire view must show the column of the
+    // intent × provider matrix that actually dispatches — not the cadet
+    // column — and the write path must echo-strip against that same view or an
+    // honest GET → write round-trip is rejected.
+    test("GET serves no catalog-only defaults — the profiles API materializes the column", async () => {
+      seedGuardConfig({
+        llm: { default: { provider: "anthropic" }, profiles: {} },
+      });
+      const response = rawProfilesResponseSchema.parse(
+        await getRoute.handler({}),
+      );
+      expect(response.llm.profiles).toEqual({});
+    });
+
+    test("GET → PATCH round-trip of the raw profiles is accepted on a BYO install too", async () => {
+      seedGuardConfig({
+        llm: {
+          default: { provider: "anthropic" },
+          profiles: { balanced: { status: "disabled" } },
+        },
+      });
+      const response = rawProfilesResponseSchema.parse(
+        await getRoute.handler({}),
+      );
+      const result = await patchRoute.handler({
+        body: { llm: { profiles: response.llm.profiles } },
+      });
+      expect(result).toHaveProperty("llm");
+      expectOneCommitCycle();
+      expect(savedProfile("balanced")).toEqual({
+        status: "disabled",
+      });
+      // No absent-default echoes exist to reduce — nothing else is written.
+      expect(savedProfiles()["quality-optimized"]).toBeUndefined();
+    });
+
+    test("GET → SET llm round-trip of the raw view is accepted and writes no stubs", async () => {
+      seedGuardConfig({
+        llm: { default: { provider: "anthropic" }, profiles: {} },
+      });
+      const response = rawProfilesResponseSchema.parse(
+        await getRoute.handler({}),
+      );
+      const result = await setRoute.handler({
+        body: { path: "llm", value: response.llm },
+      });
+      expect(result).toHaveProperty("ok");
+      // The raw response carries no materialized catalog bodies, so the
+      // catalog-only default stays catalog-only.
+      expect(savedProfiles().balanced).toBeUndefined();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PATCH /v1/config — legacy service-mode scrub
+  // ---------------------------------------------------------------------------
+
+  describe("PATCH /v1/config — provider-only services scrub legacy mode", () => {
+    test("a paired provider+mode write persists without the mode key", async () => {
+      // Web clients pair provider writes with `mode` so their saves stay valid
+      // on daemons whose schemas still carry it; the raw config must not
+      // resurrect the removed field on every save.
+      await patchRoute.handler({
+        body: {
+          services: {
+            "image-generation": { provider: "cadet", mode: "managed" },
+            "web-search": { provider: "brave", mode: "managed" },
+          },
+        },
+      });
+
+      const services = z
+        .record(z.string(), jsonObjectSchema)
+        .parse(jsonObjectSchema.parse(committedRaw()).services);
+      // The section schemas are closed: the parse strips the legacy `mode`
+      // key and materializes the section's defaults around the user's values.
+      expect("mode" in services["image-generation"]!).toBe(false);
+      expect(services["image-generation"]!.provider).toBe("cadet");
+      expect("mode" in services["web-search"]!).toBe(false);
+      expect(services["web-search"]!.provider).toBe("brave");
+    });
   });
 });

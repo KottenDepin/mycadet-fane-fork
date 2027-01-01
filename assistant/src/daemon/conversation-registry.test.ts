@@ -3,81 +3,41 @@
  * ancestor above it, nearest first, bounded by a depth cap and a visited set.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
-/**
- * Resident top-level conversations, mapped to the id they were forked from —
- * the eviction-managed store. A key absent from the map stands for a
- * conversation that is not resident there.
- */
-let residents = new Map<string, string | undefined>();
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
+import { useTestDatabases } from "../__tests__/helpers/test-database.js";
+import { getSqlite } from "../persistence/db-connection.js";
 
-/**
- * Resident subagent conversations, in the separate index `SubagentManager`
- * owns. A background subagent's id lives only here, never in `residents`.
- */
-let subagentResidents = new Map<string, string | undefined>();
+const registry = useConversationRegistry();
 
-mock.module("./conversation-registry.js", () => ({
-  findConversationOrSubagent: (id: string | undefined) => {
-    if (id === undefined) {
-      return undefined;
-    }
-    // Mirrors the registry: top-level store first, then the subagent index.
-    if (residents.has(id)) {
-      return { parentConversationId: residents.get(id) };
-    }
-    if (subagentResidents.has(id)) {
-      return { parentConversationId: subagentResidents.get(id) };
-    }
-    return undefined;
-  },
-  /** Present so a lookup through the top-level-only accessor fails loudly. */
-  findConversation: () => {
-    throw new Error(
-      "lineage must resolve through findConversationOrSubagent, not findConversation",
-    );
-  },
-}));
-
-/**
- * Durable `parent_conversation_id` rows, keyed by conversation id. Stands for
- * parentage that outlives residency in either in-memory index.
- */
-let persistedParents = new Map<string, string>();
-
-/** When set, every durable read fails — the degraded-database case. */
-let persistedReadFails = false;
-
-mock.module("../persistence/conversation-parent.js", () => ({
-  getPersistedParentConversationId: (id: string) => {
-    if (persistedReadFails) {
-      throw new Error("database unavailable");
-    }
-    return persistedParents.get(id);
-  },
-}));
+const open = useTestDatabases();
+function seedParent(id: string, parent: string) {
+  getSqlite().run(
+    "INSERT INTO conversations (id,parent_conversation_id) VALUES (?,?)",
+    [id, parent],
+  );
+}
 
 const { MAX_LINEAGE_DEPTH, resolveConversationLineage } =
   await import("./conversation-lineage.js");
 
 describe("resolveConversationLineage", () => {
   beforeEach(() => {
-    residents = new Map();
-    subagentResidents = new Map();
-    persistedParents = new Map();
-    persistedReadFails = false;
+    open("main").exec(
+      "CREATE TABLE conversations (id TEXT PRIMARY KEY,parent_conversation_id TEXT)",
+    );
   });
 
   test("a plain conversation is its own lineage", () => {
-    residents.set("conv-a", undefined);
+    registry.register("conv-a");
 
     expect(resolveConversationLineage("conv-a")).toEqual(["conv-a"]);
   });
 
   test("one fork level reaches the spawner", () => {
-    residents.set("conv-child", "conv-parent");
-    residents.set("conv-parent", undefined);
+    registry.register("conv-child", { parentConversationId: "conv-parent" });
+    registry.register("conv-parent");
 
     expect(resolveConversationLineage("conv-child")).toEqual([
       "conv-child",
@@ -86,9 +46,9 @@ describe("resolveConversationLineage", () => {
   });
 
   test("two fork levels are ordered nearest first", () => {
-    residents.set("conv-child", "conv-mid");
-    residents.set("conv-mid", "conv-root");
-    residents.set("conv-root", undefined);
+    registry.register("conv-child", { parentConversationId: "conv-mid" });
+    registry.register("conv-mid", { parentConversationId: "conv-root" });
+    registry.register("conv-root");
 
     expect(resolveConversationLineage("conv-child")).toEqual([
       "conv-child",
@@ -100,8 +60,10 @@ describe("resolveConversationLineage", () => {
   test("a background subagent id reaches its user-visible parent", () => {
     // The live-voice duplex continuation: the seed id is registered only in
     // the subagent index, never in the eviction-managed top-level store.
-    subagentResidents.set("conv-subagent", "conv-visible");
-    residents.set("conv-visible", undefined);
+    registry.registerSubagent("conv-subagent", {
+      parentConversationId: "conv-visible",
+    });
+    registry.register("conv-visible");
 
     expect(resolveConversationLineage("conv-subagent")).toEqual([
       "conv-subagent",
@@ -110,9 +72,13 @@ describe("resolveConversationLineage", () => {
   });
 
   test("nested subagents walk out of the subagent index into the store", () => {
-    subagentResidents.set("conv-inner", "conv-outer");
-    subagentResidents.set("conv-outer", "conv-visible");
-    residents.set("conv-visible", undefined);
+    registry.registerSubagent("conv-inner", {
+      parentConversationId: "conv-outer",
+    });
+    registry.registerSubagent("conv-outer", {
+      parentConversationId: "conv-visible",
+    });
+    registry.register("conv-visible");
 
     expect(resolveConversationLineage("conv-inner")).toEqual([
       "conv-inner",
@@ -126,7 +92,7 @@ describe("resolveConversationLineage", () => {
   });
 
   test("a non-resident ancestor with no durable parentage ends the walk", () => {
-    residents.set("conv-child", "conv-evicted");
+    registry.register("conv-child", { parentConversationId: "conv-evicted" });
 
     expect(resolveConversationLineage("conv-child")).toEqual([
       "conv-child",
@@ -140,8 +106,8 @@ describe("resolveConversationLineage", () => {
   // either point must still reach the user-visible thread.
 
   test("a seed dropped from the subagent index still reaches its parent", () => {
-    persistedParents.set("conv-terminal-subagent", "conv-visible");
-    residents.set("conv-visible", undefined);
+    seedParent("conv-terminal-subagent", "conv-visible");
+    registry.register("conv-visible");
 
     expect(resolveConversationLineage("conv-terminal-subagent")).toEqual([
       "conv-terminal-subagent",
@@ -150,8 +116,10 @@ describe("resolveConversationLineage", () => {
   });
 
   test("an ancestor resident only in the database is reached", () => {
-    subagentResidents.set("conv-inner", "conv-outer");
-    persistedParents.set("conv-outer", "conv-visible");
+    registry.registerSubagent("conv-inner", {
+      parentConversationId: "conv-outer",
+    });
+    seedParent("conv-outer", "conv-visible");
 
     expect(resolveConversationLineage("conv-inner")).toEqual([
       "conv-inner",
@@ -161,9 +129,11 @@ describe("resolveConversationLineage", () => {
   });
 
   test("the resident record wins over the durable column", () => {
-    subagentResidents.set("conv-fork", "conv-resident-parent");
-    persistedParents.set("conv-fork", "conv-stale-parent");
-    residents.set("conv-resident-parent", undefined);
+    registry.registerSubagent("conv-fork", {
+      parentConversationId: "conv-resident-parent",
+    });
+    seedParent("conv-fork", "conv-stale-parent");
+    registry.register("conv-resident-parent");
 
     expect(resolveConversationLineage("conv-fork")).toEqual([
       "conv-fork",
@@ -172,8 +142,10 @@ describe("resolveConversationLineage", () => {
   });
 
   test("a failing durable read degrades to the chain resolved so far", () => {
-    subagentResidents.set("conv-inner", "conv-outer");
-    persistedReadFails = true;
+    registry.registerSubagent("conv-inner", {
+      parentConversationId: "conv-outer",
+    });
+    getSqlite().exec("DROP TABLE conversations");
 
     expect(() => resolveConversationLineage("conv-inner")).not.toThrow();
     expect(resolveConversationLineage("conv-inner")).toEqual([
@@ -183,8 +155,8 @@ describe("resolveConversationLineage", () => {
   });
 
   test("a cycle spanning the durable column terminates", () => {
-    persistedParents.set("conv-a", "conv-b");
-    persistedParents.set("conv-b", "conv-a");
+    seedParent("conv-a", "conv-b");
+    seedParent("conv-b", "conv-a");
 
     expect(resolveConversationLineage("conv-a")).toEqual(["conv-a", "conv-b"]);
   });
@@ -197,7 +169,7 @@ describe("resolveConversationLineage", () => {
     for (const [i, id] of chain.entries()) {
       const parent = chain[i + 1];
       if (parent) {
-        persistedParents.set(id, parent);
+        seedParent(id, parent);
       }
     }
 
@@ -207,14 +179,14 @@ describe("resolveConversationLineage", () => {
   });
 
   test("a self-referential parent does not loop forever", () => {
-    residents.set("conv-self", "conv-self");
+    registry.register("conv-self", { parentConversationId: "conv-self" });
 
     expect(resolveConversationLineage("conv-self")).toEqual(["conv-self"]);
   });
 
   test("a cycle between two conversations terminates", () => {
-    residents.set("conv-a", "conv-b");
-    residents.set("conv-b", "conv-a");
+    registry.register("conv-a", { parentConversationId: "conv-b" });
+    registry.register("conv-b", { parentConversationId: "conv-a" });
 
     expect(resolveConversationLineage("conv-a")).toEqual(["conv-a", "conv-b"]);
   });
@@ -225,7 +197,7 @@ describe("resolveConversationLineage", () => {
       (_, i) => `conv-${i}`,
     );
     for (const [i, id] of chain.entries()) {
-      residents.set(id, chain[i + 1]);
+      registry.register(id, { parentConversationId: chain[i + 1] });
     }
 
     expect(resolveConversationLineage(chain[0]!)).toEqual(

@@ -1,338 +1,237 @@
-/**
- * Tests for the boot-maintenance helpers in `boot-maintenance.ts`:
- *
- * - `maybeReseedCapabilitiesAfterCloudCredential`: the secrets route calls
- *   this when a cloud-proxy credential lands, to close the first-boot race
- *   where the daemon's startup capability seed (skills + CLI commands) runs
- *   before the cloud provisions the cloud embedding credential — the
- *   seed's embed throws and the synthetic capability pages never reach the
- *   page index. The reseed must fire only when the substrate is active AND the
- *   cloud-proxy prerequisites are now satisfied, so self-hosted / BYOK
- *   assistants (no cloud proxy) are never made to run a doomed embed. When
- *   v3 is live it then enqueues a `memory_v3_maintain` job so v3 picks up the
- *   capability pages immediately instead of waiting out the 6h maintain
- *   backstop.
- *
- * - `maybeRebuildConceptCollection`: reembed-enqueue dedup against an
- *   in-flight `memory_v2_reembed` job.
- *
- * Dynamic-imported collaborators are mocked; `bun:test` isolates
- * `mock.module` per test file. Every collaborator mock is installed at module
- * scope, BEFORE the first import of the module under test, behind swappable
- * delegate objects; tests retarget delegates instead of calling `mock.module`
- * mid-file. This ordering is load-bearing: `mock.module` on a module that has
- * already been evaluated is not reliably re-linked for a subsequent dynamic
- * import across bun versions (CI's bun served the real, cached
- * `qdrant.js` — pulled in via the real `embedding-reconcile.js` import graph —
- * to the first rebuild test even after `mock.module` ran). Module-scope
- * registration means the real collaborators never load at all.
- */
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 
+import { captureLogs } from "../../../../__tests__/helpers/capture-logs.js";
+import { seedConceptPage } from "../../../../__tests__/helpers/concept-pages.js";
 import {
-  type AssistantConfig,
-  AssistantConfigSchema,
-} from "../../../../config/schema.js";
-
-const proxyState = { prereqs: true };
-const seedSkill = mock(async () => {});
-const seedCli = mock(async () => {});
-const enqueueJob = mock(
-  (_type: string, _payload: Record<string, unknown>) => 1,
-);
-
-/**
- * Swappable delegates behind the module-scope mocks. A module namespace's
- * export set is fixed at instantiation, so every export is declared up front
- * and `withMocks` retargets the delegates instead of re-installing a mock.
- */
-const jobsStoreDelegates: {
-  enqueueMemoryJob: (type: string, payload: Record<string, unknown>) => unknown;
-  hasActiveJobOfType: (type: string) => boolean;
-} = {
-  enqueueMemoryJob: enqueueJob,
-  hasActiveJobOfType: () => false,
-};
-
-const qdrantDelegates: {
-  ensureConceptPageCollection: () => Promise<{ migrated: boolean }>;
-  countConceptPagePoints: () => Promise<number>;
-  clearReembedSentinel: () => Promise<void>;
-} = {
-  ensureConceptPageCollection: async () => ({ migrated: false }),
-  countConceptPagePoints: async () => 0,
-  clearReembedSentinel: async () => {},
-};
-
-const pageStoreDelegates: {
-  hasConceptPages: (workspaceDir: string) => Promise<boolean>;
-} = {
-  hasConceptPages: async () => true,
-};
-
-mock.module("../../../../providers/cloud-proxy/context.js", () => ({
-  hasCloudProxyPrereqs: async () => proxyState.prereqs,
-}));
-
-// `config/memory-v3-gate.js` is deliberately NOT mocked. It is pure (its only
-// import is a type) and it is the predicate under test as much as
-// `boot-maintenance.ts` is: the tiers are selected by real config here, so a
-// semantics change in `usesConceptPageMemory` / `isMemoryV3Live` fails these
-// tests instead of passing against a hand-inlined copy.
-
-mock.module("../../../../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: (type: string, payload: Record<string, unknown>) =>
-    jobsStoreDelegates.enqueueMemoryJob(type, payload),
-  hasActiveJobOfType: (type: string) =>
-    jobsStoreDelegates.hasActiveJobOfType(type),
-}));
-
-mock.module("./skill-store.js", () => ({
-  seedV2SkillEntries: seedSkill,
-}));
-
-mock.module("./cli-command-store.js", () => ({
-  seedV2CliCommandEntries: seedCli,
-}));
-
-mock.module("./qdrant.js", () => ({
-  ensureConceptPageCollection: () =>
-    qdrantDelegates.ensureConceptPageCollection(),
-  countConceptPagePoints: () => qdrantDelegates.countConceptPagePoints(),
-  clearReembedSentinel: () => qdrantDelegates.clearReembedSentinel(),
-  dropLegacySkillsCollection: async () => {},
-}));
-
-mock.module("./page-store.js", () => ({
-  hasConceptPages: (workspaceDir: string) =>
-    pageStoreDelegates.hasConceptPages(workspaceDir),
-}));
-
-// The real embedding-reconcile statically imports the real `../qdrant.js`
-// (among a large daemon graph); mocking it keeps that graph out of the module
-// cache entirely. No test here asserts on the reconcile itself — the reseed
-// path contains its failures by contract.
-mock.module("../../../../daemon/embedding-reconcile.js", () => ({
-  reconcileEmbeddingIdentity: async () => {},
-}));
-
-const {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import {
+  queuedJobs,
+  useMemoryJobQueue,
+} from "../../../../__tests__/helpers/memory-job-queue.js";
+import {
+  qdrantPointPayloads,
+  useMemoryCollection,
+} from "../../../../__tests__/helpers/qdrant-requests.js";
+import { useMemorySecureKeys } from "../../../../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../../../../__tests__/helpers/set-config.js";
+import { waitFor } from "../../../../__tests__/helpers/wait-for.js";
+import { mockHttp } from "../../../../__tests__/requests-mock.js";
+import { AssistantConfigSchema } from "../../../../config/schema.js";
+import { enqueueMemoryJob } from "../../../../persistence/jobs-store.js";
+import { credentialKey } from "../../../../security/credential-key.js";
+import { invalidateCatalogCache } from "../../../../skills/catalog-cache.js";
+import { getDataDir, getWorkspaceDir } from "../../../../util/layout.js";
+import {
   maybeRebuildConceptCollection,
   maybeReseedCapabilitiesAfterCloudCredential,
-} = await import("./boot-maintenance.js");
-
-/**
- * Substrate active (or not) via the v2 injection engine, with v3 NOT live:
- * `usesConceptPageMemory` follows `enabled`, `isMemoryV3Live` is false.
- */
-function configWithV2(enabled: boolean): AssistantConfig {
-  return AssistantConfigSchema.parse({ memory: { v2: { enabled } } });
-}
-
-/**
- * Substrate active with memory-v3 as the live injected source — the shape a
- * v3-live assistant actually carries (`v2.enabled` stays set alongside
- * `v3.live`).
- */
-function configWithV3(): AssistantConfig {
-  return AssistantConfigSchema.parse({
-    memory: { v2: { enabled: true }, v3: { live: true } },
+  maybeSeedCapabilitySkills,
+  rebuildBm25CorpusStatsAndReseedSkills,
+} from "./boot-maintenance.js";
+import {
+  _resetCliCommandStoreForTests,
+  getCliCommandCapability,
+} from "./cli-command-store.js";
+import { _resetMemoryV2QdrantForTests } from "./qdrant.js";
+import { _resetSkillStoreForTests, getSkillCapability } from "./skill-store.js";
+import {
+  _resetCorpusStatsForTests,
+  getConceptPageCorpusStats,
+} from "./sparse-bm25.js";
+const config = (enabled = true, live = false) =>
+  AssistantConfigSchema.parse({
+    memory: { ...embeddingConfig, v2: { enabled }, v3: { live } },
   });
-}
-
-/** Poll until `m` has been called at least `n` times, or `timeoutMs` elapses. */
-async function waitForCalls(
-  m: { mock: { calls: unknown[] } },
-  n: number,
-  timeoutMs = 1000,
-): Promise<void> {
-  const start = Date.now();
-  while (m.mock.calls.length < n && Date.now() - start < timeoutMs) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
+const writes: string[] = [];
+let count = 0;
+let unavailable = false;
+let rejectSkill = false;
+let catalogGate: Promise<void> | undefined;
+const warnings: string[] = [];
+captureLogs((level, args) => {
+  if (level === "warn") {
+    warnings.push(args.join(" "));
+  }
+});
+useEmbeddingRequests();
+const keys = useMemorySecureKeys();
+const apiKey = credentialKey("cadet", "assistant_api_key");
+const { openQueue } = useMemoryJobQueue();
+const sentinel = join(getDataDir(), ".memory-v2-reembed-required");
+const jobs = (type: string) => queuedJobs().filter((j) => j.type === type);
+// Reconciliation may enqueue maintenance on a fresh embedding identity.
+// Give it an active job so only the catalog barrier adds new ones.
+function seedActiveMaintenance(live: boolean) {
+  if (live) {
+    enqueueMemoryJob("memory_v3_maintain", {});
   }
 }
-
+const maintain = () => jobs("memory_v3_maintain");
+const reembeds = () => jobs("memory_v2_reembed");
+useMemoryCollection({
+  collectionExists() {
+    if (unavailable) {
+      throw new Error("offline");
+    }
+    return { exists: false };
+  },
+  count() {
+    return { count };
+  },
+  scroll() {
+    return { points: [], next_page_offset: null };
+  },
+  upsert(_name, body) {
+    for (const payload of qdrantPointPayloads(body)) {
+      if (payload.slug === "skills/boot-fixture" && rejectSkill) {
+        throw new Error("skill upsert failed");
+      }
+      writes.push(String(payload.slug));
+    }
+    return { status: "completed" };
+  },
+});
+beforeEach(() => {
+  openQueue();
+  keys[apiKey] = "test";
+  setConfig("memory", embeddingConfig);
+  invalidateCatalogCache();
+  writes.length = 0;
+  warnings.length = 0;
+  count = 0;
+  unavailable = false;
+  rejectSkill = false;
+  catalogGate = undefined;
+  mockHttp().on("/v1/skills/", async () => {
+    await catalogGate;
+    return {
+      skills: [
+        { id: "boot-fixture", name: "Fixture", description: "Check startup" },
+      ],
+    };
+  });
+});
 afterEach(() => {
-  seedSkill.mockClear();
-  seedCli.mockClear();
-  enqueueJob.mockClear();
-  proxyState.prereqs = true;
+  _resetSkillStoreForTests();
+  _resetCliCommandStoreForTests();
+  _resetCorpusStatsForTests();
+  _resetMemoryV2QdrantForTests();
+  invalidateCatalogCache();
+  rmSync(sentinel, { force: true });
+  rmSync(join(getWorkspaceDir(), "memory/concepts/boot.md"), { force: true });
 });
-
-describe("maybeReseedCapabilitiesAfterCloudCredential", () => {
-  test("reseeds both skill and CLI entries when v2 is enabled and cloud-proxy prereqs are satisfied", async () => {
-    proxyState.prereqs = true;
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV2(true));
-
-    expect(seedSkill).toHaveBeenCalledTimes(1);
-    expect(seedCli).toHaveBeenCalledTimes(1);
-  });
-
-  test("enqueues a v3 maintain pass after reseeding when v3 is live", async () => {
-    proxyState.prereqs = true;
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV3());
-
-    expect(enqueueJob).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).toHaveBeenCalledWith("memory_v3_maintain", {});
-  });
-
-  test("reseeds but does not enqueue a v3 maintain pass when v3 is not live", async () => {
-    proxyState.prereqs = true;
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV2(true));
-
-    expect(seedSkill).toHaveBeenCalledTimes(1);
-    expect(seedCli).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).not.toHaveBeenCalled();
-  });
-
-  test("no-op when v2 memory is disabled", async () => {
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV2(false));
-
-    expect(seedSkill).not.toHaveBeenCalled();
-    expect(seedCli).not.toHaveBeenCalled();
-    expect(enqueueJob).not.toHaveBeenCalled();
-  });
-
-  test("no-op for non-cloud assistants (cloud-proxy prereqs not satisfied)", async () => {
-    proxyState.prereqs = false;
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV2(true));
-
-    expect(seedSkill).not.toHaveBeenCalled();
-    expect(seedCli).not.toHaveBeenCalled();
-    expect(enqueueJob).not.toHaveBeenCalled();
-  });
-
-  test("swallows a seed failure and still reseeds the other catalog", async () => {
-    proxyState.prereqs = true;
-    seedSkill.mockImplementationOnce(async () => {
-      throw new Error('Embedding backend "gemini" is not configured');
-    });
-
-    // Must not reject — the helper contains each seed's failure so a doomed
-    // embed never propagates back to the credential-store caller.
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV2(true));
-
-    expect(seedCli).toHaveBeenCalledTimes(1);
-  });
-
-  test("enqueues the v3 maintain pass even when one catalog reseed rejects", async () => {
-    proxyState.prereqs = true;
-    seedSkill.mockImplementationOnce(async () => {
-      throw new Error('Embedding backend "gemini" is not configured');
-    });
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV3());
-
-    // The CLI catalog seeded, so v3 must still rebuild its lanes — a single
-    // catalog failure cannot suppress the maintain pass.
-    expect(seedCli).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).toHaveBeenCalledWith("memory_v3_maintain", {});
-  });
-
-  test("enqueues the v3 maintain pass without blocking when a catalog reseed exceeds the timeout", async () => {
-    proxyState.prereqs = true;
-    // Skill reseed never settles — mirrors the wedged getCatalog()/embed seen in
-    // the field. The CLI reseed completes normally.
-    seedSkill.mockImplementationOnce(() => new Promise<void>(() => {}));
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV3(), {
-      reseedTimeoutMs: 20,
-    });
-
-    // An unbounded `Promise.all` barrier would hang here forever; the bounded
-    // barrier lets the CLI catalog's maintain pass enqueue regardless.
-    expect(seedCli).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).toHaveBeenCalledTimes(1);
-    expect(enqueueJob).toHaveBeenCalledWith("memory_v3_maintain", {});
-  });
-
-  test("re-enqueues the v3 maintain pass when a straggler catalog finishes after the timeout", async () => {
-    proxyState.prereqs = true;
-    let resolveSkill!: () => void;
-    seedSkill.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveSkill = resolve;
-        }),
-    );
-
-    await maybeReseedCapabilitiesAfterCloudCredential(configWithV3(), {
-      reseedTimeoutMs: 10,
-    });
-
-    // Post-barrier enqueue fires once even though the skill catalog is still
-    // embedding.
-    expect(enqueueJob).toHaveBeenCalledTimes(1);
-
-    // The straggler lands; maintain re-enqueues so its late capability rows are
-    // reconciled without waiting out the 6h backstop.
-    resolveSkill();
-    await waitForCalls(enqueueJob, 2);
-    expect(enqueueJob).toHaveBeenCalledTimes(2);
-  });
-});
-
-/**
- * Retarget the module-scope delegates at fresh spies for one
- * `maybeRebuildConceptCollection` test and return them.
- *
- * Drives the empty-after-create branch (collection not migrated, zero points,
- * pages on disk) so the reembed enqueue decision is reached, and lets the test
- * choose whether a `memory_v2_reembed` job is already in-flight.
- * `hasConceptPages` ignores its workspace-dir argument, so the real
- * `getWorkspaceDir()` (resolving to the preload's per-test temp workspace)
- * needs no mock.
- */
-function withMocks(opts: { reembedInFlight: boolean }) {
-  const spies = {
-    enqueueMemoryJob: mock(() => "job-id"),
-    hasActiveJobOfType: mock(
-      (type: string) => opts.reembedInFlight && type === "memory_v2_reembed",
-    ),
-    ensureConceptPageCollection: mock(async () => ({ migrated: false })),
-    countConceptPagePoints: mock(async () => 0),
-    clearReembedSentinel: mock(async () => {}),
-    hasConceptPages: mock(async () => true),
-  };
-
-  jobsStoreDelegates.enqueueMemoryJob = spies.enqueueMemoryJob;
-  jobsStoreDelegates.hasActiveJobOfType = spies.hasActiveJobOfType;
-  qdrantDelegates.ensureConceptPageCollection =
-    spies.ensureConceptPageCollection;
-  qdrantDelegates.countConceptPagePoints = spies.countConceptPagePoints;
-  qdrantDelegates.clearReembedSentinel = spies.clearReembedSentinel;
-  pageStoreDelegates.hasConceptPages = spies.hasConceptPages;
-
-  return spies;
+for (const live of [false, true]) {
+  test(
+    "cloud credentials reseed both catalogs, v3 live = " + live,
+    async () => {
+      seedActiveMaintenance(live);
+      await maybeReseedCapabilitiesAfterCloudCredential(config(true, live));
+      expect(writes).toContain("skills/boot-fixture");
+      expect(writes).toContain("cli-commands/config");
+      expect(maintain()).toHaveLength(live ? 2 : 0);
+    },
+  );
+  test(
+    "a failed skill write leaves CLI reseeding and maintenance intact, v3 live = " +
+      live,
+    async () => {
+      rejectSkill = true;
+      seedActiveMaintenance(live);
+      await maybeReseedCapabilitiesAfterCloudCredential(config(true, live));
+      expect(writes).toContain("cli-commands/config");
+      expect(warnings.join()).toContain("Failed to seed v2 skill entries");
+      expect(maintain()).toHaveLength(live ? 2 : 0);
+    },
+  );
 }
-
-describe("maybeRebuildConceptCollection reembed dedup", () => {
-  test("does NOT enqueue a second reembed when one is already in-flight", async () => {
-    const spies = withMocks({ reembedInFlight: true });
-
-    await maybeRebuildConceptCollection(configWithV2(true));
-
-    expect(spies.hasActiveJobOfType).toHaveBeenCalledWith("memory_v2_reembed");
-    expect(spies.enqueueMemoryJob).toHaveBeenCalledTimes(0);
-    // The sentinel is still retired even when the enqueue is skipped.
-    expect(spies.clearReembedSentinel).toHaveBeenCalledTimes(1);
+test("without a cloud key the reseed is skipped", async () => {
+  delete keys[apiKey];
+  await maybeReseedCapabilitiesAfterCloudCredential(config(true, true));
+  expect(writes).toEqual([]);
+  expect(maintain()).toEqual([]);
+});
+test("the timeout enqueues maintenance before a delayed catalog and again after it finishes", async () => {
+  const gate = Promise.withResolvers<void>();
+  catalogGate = gate.promise;
+  seedActiveMaintenance(true);
+  try {
+    await maybeReseedCapabilitiesAfterCloudCredential(config(true, true), {
+      reseedTimeoutMs: 5,
+    });
+    expect(maintain()).toHaveLength(2);
+    expect(getSkillCapability("boot-fixture")).toBeNull();
+  } finally {
+    gate.resolve();
+  }
+  await waitFor(() => maintain().length === 3, { timeoutMs: 5000 });
+  expect(getSkillCapability("boot-fixture")).not.toBeNull();
+});
+test("disabled memory skips boot maintenance", async () => {
+  const off = config(false);
+  maybeSeedCapabilitySkills(off);
+  await maybeReseedCapabilitiesAfterCloudCredential(off);
+  await rebuildBm25CorpusStatsAndReseedSkills(off);
+  await maybeRebuildConceptCollection(off);
+  expect(getConceptPageCorpusStats()).toBeNull();
+  expect(writes).toEqual([]);
+  expect(queuedJobs()).toEqual([]);
+});
+test("startup populates skills", async () => {
+  maybeSeedCapabilitySkills(config());
+  await waitFor(() => !!getSkillCapability("boot-fixture"), {
+    timeoutMs: 5000,
   });
-
-  test("enqueues the reembed when none is in-flight", async () => {
-    const spies = withMocks({ reembedInFlight: false });
-
-    await maybeRebuildConceptCollection(configWithV2(true));
-
-    expect(spies.enqueueMemoryJob).toHaveBeenCalledTimes(1);
-    expect(spies.enqueueMemoryJob).toHaveBeenCalledWith(
-      "memory_v2_reembed",
-      {},
-    );
-    expect(spies.clearReembedSentinel).toHaveBeenCalledTimes(1);
-  });
+});
+test("a corpus rebuild counts workspace pages and reseeds both catalogs", async () => {
+  seedConceptPage("boot", "Startup notes");
+  await rebuildBm25CorpusStatsAndReseedSkills(config());
+  expect(getConceptPageCorpusStats()?.totalDocs).toBe(1);
+  expect(getSkillCapability("boot-fixture")).not.toBeNull();
+  expect(getCliCommandCapability("config")).not.toBeNull();
+});
+test("a skill failure after the corpus build preserves the CLI cache", async () => {
+  rejectSkill = true;
+  await rebuildBm25CorpusStatsAndReseedSkills(config());
+  expect(getConceptPageCorpusStats()?.totalDocs).toBe(0);
+  expect(getCliCommandCapability("config")).not.toBeNull();
+  expect(warnings.join()).toContain("skill");
+});
+for (const pending of [true, false]) {
+  test(
+    "an interrupted migration clears its sentinel and leaves one reembed, pending = " +
+      pending,
+    async () => {
+      writeFileSync(sentinel, "");
+      if (pending) {
+        enqueueMemoryJob("memory_v2_reembed", {});
+      }
+      await maybeRebuildConceptCollection(config());
+      expect(reembeds()).toHaveLength(1);
+      expect(existsSync(sentinel)).toBe(false);
+    },
+  );
+}
+test("an empty collection with pages on disk queues recovery", async () => {
+  seedConceptPage("boot", "Startup notes");
+  await maybeRebuildConceptCollection(config());
+  expect(reembeds()).toHaveLength(1);
+});
+test("a populated collection needs no recovery", async () => {
+  seedConceptPage("boot", "Startup notes");
+  count = 8;
+  await maybeRebuildConceptCollection(config());
+  expect(reembeds()).toEqual([]);
+});
+test("a fresh workspace needs no recovery", async () => {
+  await maybeRebuildConceptCollection(config());
+  expect(reembeds()).toEqual([]);
+});
+test("an unavailable collection logs a warning and startup continues", async () => {
+  unavailable = true;
+  await maybeRebuildConceptCollection(config());
+  expect(warnings.join()).toContain("collection schema check failed");
+  expect(reembeds()).toEqual([]);
 });

@@ -23,7 +23,8 @@
  *  - **Spending limit.** A run started with `maxCostUsd` has its spend (the
  *    usage rows its leaves stamp with the run id) re-read while it goes and is
  *    aborted once it passes the limit; the caller hears about it through
- *    `onCostLimitExceeded`.
+ *    `onCostLimitExceeded`. The limit is saved on the run row and re-applied
+ *    by `resume`.
  *
  * `status` and `list` are thin reads over the journal store (the engine flushes
  * live counts to the run row, so `getRun` is the single source of truth).
@@ -61,6 +62,7 @@ import {
   extractWorkflowMeta,
   WorkflowNotFoundError,
 } from "./engine.js";
+import { notifyInterruptedRuns } from "./interrupted-run-notice.js";
 import type { WorkflowRun } from "./journal-store.js";
 import type * as journalStore from "./journal-store.js";
 import {
@@ -151,8 +153,10 @@ interface StartWorkflowCommon {
   trustContext: TrustContext;
   /**
    * Most the run may spend on LLM calls, in USD. Once its spend passes this
-   * the run is aborted. Omit for no limit. Not persisted: a run resumed after
-   * a crash carries no limit.
+   * the run is aborted. Omit for no limit. Persisted on the run row, so a run
+   * resumed after a crash is held to the same limit (its spend from before the
+   * crash counts toward it); `onCostLimitExceeded` is not, so a resumed run
+   * that goes over is stopped without calling back.
    */
   maxCostUsd?: number;
   /**
@@ -268,6 +272,7 @@ export class WorkflowRunManager {
       status: "running",
       conversationId: opts.conversationId ?? null,
       trust: opts.trustContext,
+      maxCostUsd: opts.maxCostUsd ?? null,
     });
 
     const controller = new AbortController();
@@ -317,9 +322,9 @@ export class WorkflowRunManager {
    * eligible for an explicit {@link resume}; it does NOT auto-resume (that would
    * be surprising and possibly unsafe). STATUS ONLY — accounting counters are
    * never touched (see {@link journalStore.markRunningAsInterrupted}). Returns
-   * the number of runs reconciled.
+   * the runs changed by this restart.
    */
-  reconcileOrphanedRuns(): number {
+  reconcileOrphanedRuns(): journalStore.InterruptedRun[] {
     return this.deps.journal.markRunningAsInterrupted();
   }
 
@@ -392,6 +397,7 @@ export class WorkflowRunManager {
         args: run.args,
         conversationId: run.conversationId ?? undefined,
         trustContext,
+        ...(run.maxCostUsd !== null ? { maxCostUsd: run.maxCostUsd } : {}),
       },
     );
 
@@ -765,15 +771,16 @@ export function getWorkflowRunManager(): WorkflowRunManager {
  * Reconcile workflow runs orphaned by a crash: any row still `running` was
  * in flight when the process died (the engine always finishes its row on
  * exit), so flip it to `interrupted` to make it eligible for an explicit
- * resume. Status only — accounting counters are preserved. Never blocks
- * startup on failure.
+ * resume. Status only — accounting counters are preserved. The guardian is told
+ * which runs were cut short. Never blocks startup on failure.
  */
 export function startWorkflowManager(): void {
   try {
-    const reconciled = getWorkflowRunManager().reconcileOrphanedRuns();
-    if (reconciled > 0) {
+    const interrupted = getWorkflowRunManager().reconcileOrphanedRuns();
+    if (interrupted.length > 0) {
+      void notifyInterruptedRuns(interrupted);
       log.info(
-        { reconciled },
+        { reconciled: interrupted.length },
         "Reconciled orphaned workflow runs to interrupted",
       );
     }

@@ -6,40 +6,6 @@ import type { OnboardingContext } from "./onboarding-context.js";
 
 const TEST_DIR = process.env.CADET_WORKSPACE_DIR!;
 
-import { mock } from "bun:test";
-
-const noopLogger: Record<string, unknown> = new Proxy<Record<string, unknown>>(
-  {},
-  {
-    get: (_target, prop) => (prop === "child" ? () => noopLogger : () => {}),
-  },
-);
-
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const realUserReference = require("../prompts/user-reference.js");
-mock.module("../prompts/user-reference.js", () => ({
-  ...realUserReference,
-  resolveUserReference: () => "John",
-  resolveUserPronouns: () => null,
-}));
-
-// Stub persona-resolver so tests can dictate the slug `buildSystemPrompt`
-// sees without writing contact rows to the test DB. User and channel
-// persona content now flows through bundled sections that read files
-// directly, so tests write the persona file under TEST_DIR rather than
-// stubbing the content here.
-const mockPersona: {
-  userSlug: string | null;
-  guardianPersona: string | null;
-} = { userSlug: null, guardianPersona: null };
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const realPersonaResolver = require("../prompts/persona-resolver.js");
-mock.module("../prompts/persona-resolver.js", () => ({
-  ...realPersonaResolver,
-  resolveUserSlug: () => mockPersona.userSlug,
-  resolveGuardianPersona: () => mockPersona.guardianPersona,
-}));
-
 const { buildSystemPrompt } = await import("../prompts/system-prompt.js");
 
 /**
@@ -60,8 +26,6 @@ function bootstrapBlock(result: string): string {
 describe("pre-chat onboarding contract", () => {
   beforeEach(() => {
     mkdirSync(TEST_DIR, { recursive: true });
-    mockPersona.userSlug = null;
-    mockPersona.guardianPersona = null;
   });
 
   afterEach(() => {

@@ -58,7 +58,6 @@ import { ErrorEventSchema } from "./events/error.js";
 import { GenerationCancelledEventSchema } from "./events/generation-cancelled.js";
 import { GenerationHandoffEventSchema } from "./events/generation-handoff.js";
 import { HeartbeatConversationCreatedEventSchema } from "./events/heartbeat-conversation-created.js";
-import { HomeFeedUpdatedEventSchema } from "./events/home-feed-updated.js";
 import { HookEventSchema } from "./events/hook-event.js";
 import {
   HostBashCancelEventSchema,
@@ -98,6 +97,7 @@ import { MessageSteeredEventSchema } from "./events/message-steered.js";
 import { ModelInfoEventSchema } from "./events/model-info.js";
 import { NavigateSettingsEventSchema } from "./events/navigate-settings.js";
 import { NotificationConversationCreatedEventSchema } from "./events/notification-conversation-created.js";
+import { NotificationInboxUpdatedEventSchema } from "./events/notification-inbox-updated.js";
 import { NotificationIntentEventSchema } from "./events/notification-intent.js";
 import { OAuthConnectResultEventSchema } from "./events/oauth-connect-result.js";
 import { OpenConversationEventSchema } from "./events/open-conversation.js";
@@ -110,7 +110,6 @@ import {
   RecordingStartEventSchema,
   RecordingStopEventSchema,
 } from "./events/recording.js";
-import { RelationshipStateUpdatedEventSchema } from "./events/relationship-state-updated.js";
 import { ResourcePressureStatusChangedEventSchema } from "./events/resource-pressure-status-changed.js";
 import { ScheduleConversationCreatedEventSchema } from "./events/schedule-conversation-created.js";
 import { SecretRequestEventSchema } from "./events/secret-request.js";
@@ -140,7 +139,6 @@ import { UISurfaceUpdateEventSchema } from "./events/ui-surface-update.js";
 import { UsageProgressEventSchema } from "./events/usage-progress.js";
 import { UsageUpdateEventSchema } from "./events/usage-update.js";
 import { UserMessageEchoEventSchema } from "./events/user-message-echo.js";
-import { WatchRetroCompletedEventSchema } from "./events/watch-retro-completed.js";
 import { WorkflowCompletedEventSchema } from "./events/workflow-completed.js";
 import { WorkflowLeafFinishedEventSchema } from "./events/workflow-leaf-finished.js";
 import { WorkflowLeafStartedEventSchema } from "./events/workflow-leaf-started.js";
@@ -153,11 +151,6 @@ export {
   interfaceIdSchema,
   isInterfaceId,
 } from "../channels/types.js";
-export {
-  SEARCH_PROVIDER_CATALOG,
-  SEARCH_PROVIDER_IDS,
-  type SearchProviderCatalogEntry,
-} from "../providers/search-provider-catalog.js";
 export {
   APP_MUTATION_TOOL_NAMES,
   APP_MUTATION_TOOLS,
@@ -417,10 +410,6 @@ export {
   HeartbeatConversationCreatedEventSchema,
 } from "./events/heartbeat-conversation-created.js";
 export {
-  type HomeFeedUpdatedEvent,
-  HomeFeedUpdatedEventSchema,
-} from "./events/home-feed-updated.js";
-export {
   type HookEvent,
   type HookEventOwner,
   HookEventOwnerSchema,
@@ -473,6 +462,8 @@ export {
   InteractionResolutionStateSchema,
   type InteractionResolvedEvent,
   InteractionResolvedEventSchema,
+  USER_PROMPT_INTERACTION_KINDS,
+  type UserPromptInteractionKind,
 } from "./events/interaction-resolved.js";
 export {
   type MemoryRecalledCandidateDebug,
@@ -527,6 +518,10 @@ export {
   NotificationConversationCreatedEventSchema,
 } from "./events/notification-conversation-created.js";
 export {
+  type NotificationInboxUpdatedEvent,
+  NotificationInboxUpdatedEventSchema,
+} from "./events/notification-inbox-updated.js";
+export {
   type NotificationIntentEvent,
   NotificationIntentEventSchema,
 } from "./events/notification-intent.js";
@@ -569,10 +564,6 @@ export {
   type RecordingStopEvent,
   RecordingStopEventSchema,
 } from "./events/recording.js";
-export {
-  type RelationshipStateUpdatedEvent,
-  RelationshipStateUpdatedEventSchema,
-} from "./events/relationship-state-updated.js";
 export {
   type ResourcePressureState,
   ResourcePressureStateSchema,
@@ -636,6 +627,7 @@ export {
   SubagentUsageStatsSchema,
 } from "./events/subagent-status-changed.js";
 export {
+  pendingInteractionsSyncTag,
   type SyncChangedEvent,
   SyncChangedEventSchema,
 } from "./events/sync-changed.js";
@@ -728,10 +720,6 @@ export {
   UserMessageEchoEventSchema,
 } from "./events/user-message-echo.js";
 export {
-  type WatchRetroCompletedEvent,
-  WatchRetroCompletedEventSchema,
-} from "./events/watch-retro-completed.js";
-export {
   type WorkflowCompletedEvent,
   WorkflowCompletedEventSchema,
   type WorkflowRunStatus,
@@ -797,55 +785,6 @@ export {
   DiskPressureStatusResponseSchema,
 } from "./responses/disk-pressure-status.js";
 export {
-  type Capability,
-  CapabilitySchema,
-  type CapabilityTier,
-  type ContextBanner,
-  ContextBannerSchema,
-  type Fact,
-  type FactCategory,
-  type FactConfidence,
-  FactSchema,
-  type FactSource,
-  type FeedAction,
-  FeedActionSchema,
-  type FeedItem,
-  type FeedItemCategory,
-  FeedItemCategorySchema,
-  type FeedItemDetailPanel,
-  type FeedItemDetailPanelKind,
-  FeedItemDetailPanelKindSchema,
-  FeedItemDetailPanelSchema,
-  type FeedItemGuardianIntent,
-  FeedItemGuardianIntentSchema,
-  type FeedItemGuardianRequest,
-  FeedItemGuardianRequestSchema,
-  type FeedItemGuardianStatus,
-  FeedItemGuardianStatusSchema,
-  FeedItemSchema,
-  type FeedItemSourceType,
-  FeedItemSourceTypeSchema,
-  type FeedItemStatus,
-  FeedItemStatusSchema,
-  type FeedItemType,
-  FeedItemTypeSchema,
-  type FeedItemUpdate,
-  FeedItemUpdateSchema,
-  type FeedItemUrgency,
-  FeedItemUrgencySchema,
-  GUARDIAN_TERMINAL_REASON_SUPERSEDED,
-  type HomeFeedResponse,
-  HomeFeedResponseSchema,
-  isPendingGuardianFeedItem,
-  type RelationshipState,
-  RelationshipStateSchema,
-  type RelationshipTier,
-  type SuggestedPrompt,
-  SuggestedPromptSchema,
-  type SuggestedPromptSource,
-  SuggestedPromptSourceSchema,
-} from "./responses/home.js";
-export {
   type LlmContextResponse,
   LlmContextResponseSchema,
 } from "./responses/llm-context-response.js";
@@ -889,6 +828,38 @@ export {
   type MemoryV3SelectionRow,
   MemoryV3SelectionRowSchema,
 } from "./responses/memory-v3-selection-log.js";
+export {
+  type FeedAction,
+  FeedActionSchema,
+  type FeedItem,
+  type FeedItemCategory,
+  FeedItemCategorySchema,
+  type FeedItemDetailPanel,
+  type FeedItemDetailPanelKind,
+  FeedItemDetailPanelKindSchema,
+  FeedItemDetailPanelSchema,
+  type FeedItemGuardianIntent,
+  FeedItemGuardianIntentSchema,
+  type FeedItemGuardianRequest,
+  FeedItemGuardianRequestSchema,
+  type FeedItemGuardianStatus,
+  FeedItemGuardianStatusSchema,
+  FeedItemSchema,
+  type FeedItemSourceType,
+  FeedItemSourceTypeSchema,
+  type FeedItemStatus,
+  FeedItemStatusSchema,
+  type FeedItemType,
+  FeedItemTypeSchema,
+  type FeedItemUpdate,
+  FeedItemUpdateSchema,
+  type FeedItemUrgency,
+  FeedItemUrgencySchema,
+  GUARDIAN_TERMINAL_REASON_SUPERSEDED,
+  isPendingGuardianFeedItem,
+  type NotificationInboxResponse,
+  NotificationInboxResponseSchema,
+} from "./responses/notification-inbox.js";
 export {
   type ResourcePressureStatusResponse,
   ResourcePressureStatusResponseSchema,
@@ -956,15 +927,6 @@ export {
   TableSurfaceDataSchema,
   type VisualSurfaceData,
   VisualSurfaceDataSchema,
-  WATCH_RETRO_MAX_QUESTIONS,
-  type WatchRetroOption,
-  WatchRetroOptionSchema,
-  type WatchRetroQuestion,
-  type WatchRetroQuestionKind,
-  WatchRetroQuestionKindSchema,
-  WatchRetroQuestionSchema,
-  type WatchRetroSurfaceData,
-  WatchRetroSurfaceDataSchema,
   type WorkResultDiff,
   WorkResultDiffSchema,
   type WorkResultItem,
@@ -1045,7 +1007,7 @@ export const AssistantEventSchema = z.discriminatedUnion("type", [
   GenerationCancelledEventSchema,
   GenerationHandoffEventSchema,
   HeartbeatConversationCreatedEventSchema,
-  HomeFeedUpdatedEventSchema,
+  NotificationInboxUpdatedEventSchema,
   HookEventSchema,
   HostBashCancelEventSchema,
   HostBashRequestEventSchema,
@@ -1084,7 +1046,6 @@ export const AssistantEventSchema = z.discriminatedUnion("type", [
   RecordingResumeEventSchema,
   RecordingStartEventSchema,
   RecordingStopEventSchema,
-  RelationshipStateUpdatedEventSchema,
   ResourcePressureStatusChangedEventSchema,
   ScheduleConversationCreatedEventSchema,
   SecretRequestEventSchema,
@@ -1114,7 +1075,6 @@ export const AssistantEventSchema = z.discriminatedUnion("type", [
   UsageProgressEventSchema,
   UsageUpdateEventSchema,
   UserMessageEchoEventSchema,
-  WatchRetroCompletedEventSchema,
   WorkflowCompletedEventSchema,
   WorkflowLeafFinishedEventSchema,
   WorkflowLeafStartedEventSchema,

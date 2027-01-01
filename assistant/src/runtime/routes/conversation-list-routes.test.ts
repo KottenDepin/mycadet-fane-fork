@@ -2,11 +2,16 @@
  * Tests for the listConversations route handler — focused on the
  * `archiveStatus` query param introduced to keep archived rows out of the
  * default sidebar restore. Other handlers in the file (seen/unread/get)
- * are covered transitively by `conversation-sync-tags.test.ts`.
+ * are covered transitively by `../sync/resource-sync-events.test.ts`.
  */
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
+
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { requestRuntime } from "../__tests__/runtime-request.js";
+import { actorIdentityHeaders } from "../__tests__/runtime-ws-test-utils.js";
+import { ROUTES as CONVERSATION_MANAGEMENT_ROUTES } from "./conversation-management-routes.js";
 
 // Avoid spinning up the real event hub for the pinned/groups branches.
 setBroadcastOverrideForTesting(() => {});
@@ -17,7 +22,10 @@ import {
   projectAssistantMessage,
   recordConversationSeenSignal,
 } from "../../persistence/conversation-attention-store.js";
-import { createConversation } from "../../persistence/conversation-crud.js";
+import {
+  createConversation,
+  getConversation,
+} from "../../persistence/conversation-crud.js";
 import { getDb } from "../../persistence/db-connection.js";
 import { initializeDb } from "../../persistence/db-init.js";
 import { createGroup } from "../../persistence/group-crud.js";
@@ -1498,5 +1506,241 @@ describe("GET /v1/conversations, conversationType=all", () => {
     });
     expect(second.conversations).toHaveLength(1);
     expect(second.hasMore).toBe(false);
+  });
+});
+
+const surfaceHandler = findHandler(
+  CONVERSATION_MANAGEMENT_ROUTES,
+  "surfaceConversation",
+);
+const reorderHandler = findHandler(
+  CONVERSATION_MANAGEMENT_ROUTES,
+  "reorderConversations",
+);
+
+function seed(
+  title: string,
+  conversationType: "standard" | "background" | "scheduled",
+): string {
+  return createConversation({ title, conversationType, source: "test" }).id;
+}
+
+function listIds(queryParams: Record<string, string> = {}): string[] {
+  const response = z
+    .looseObject({
+      conversations: z.array(
+        z.looseObject({
+          id: z.string(),
+          title: z.string(),
+          conversationType: z.string(),
+          surfacedAt: z.number().optional(),
+        }),
+      ),
+      nextOffset: z.number(),
+      hasMore: z.boolean(),
+    })
+    .parse(listHandler({ queryParams }));
+  return response.conversations.map((c) => c.id);
+}
+
+describe("GET /v1/conversations — surfaced rows in the default listing", () => {
+  beforeEach(() => {
+    clearConversations();
+  });
+
+  test("background/scheduled rows stay out of the default listing until surfaced", () => {
+    const standardId = seed("Standard chat", "standard");
+    seed("Background run", "background");
+    seed("Scheduled run", "scheduled");
+    expect(listIds()).toEqual([standardId]);
+  });
+
+  test("surfacing promotes a background conversation into the default listing", () => {
+    const standardId = seed("Standard chat", "standard");
+    const backgroundId = seed("Background run", "background");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+
+    const response = z
+      .looseObject({
+        conversations: z.array(
+          z.looseObject({
+            id: z.string(),
+            title: z.string(),
+            conversationType: z.string(),
+            surfacedAt: z.number().optional(),
+          }),
+        ),
+        nextOffset: z.number(),
+        hasMore: z.boolean(),
+      })
+      .parse(listHandler({ queryParams: {} }));
+    expect(response.conversations.map((c) => c.id).sort()).toEqual(
+      [standardId, backgroundId].sort(),
+    );
+    const surfaced = response.conversations.find((c) => c.id === backgroundId)!;
+    expect(surfaced.conversationType).toBe("background");
+    expect(surfaced.surfacedAt).toBeGreaterThan(0);
+    const standard = response.conversations.find((c) => c.id === standardId)!;
+    expect(standard.surfacedAt).toBeUndefined();
+  });
+
+  test("surfacing promotes a scheduled conversation into the default listing", () => {
+    const scheduledId = seed("Scheduled run", "scheduled");
+    surfaceHandler({
+      pathParams: { id: scheduledId },
+      body: { surfaced: true },
+    });
+    expect(listIds()).toEqual([scheduledId]);
+  });
+
+  test("clearing the promotion removes the row from the default listing again", () => {
+    const backgroundId = seed("Background run", "background");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+    expect(listIds()).toEqual([backgroundId]);
+
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: false },
+    });
+    expect(listIds()).toEqual([]);
+  });
+
+  test("filtered background/scheduled listings keep returning surfaced rows", () => {
+    const backgroundId = seed("Background run", "background");
+    const scheduledId = seed("Scheduled run", "scheduled");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+    surfaceHandler({
+      pathParams: { id: scheduledId },
+      body: { surfaced: true },
+    });
+
+    // "background" is the back-compat umbrella (background + scheduled).
+    expect(listIds({ conversationType: "background" }).sort()).toEqual(
+      [backgroundId, scheduledId].sort(),
+    );
+    expect(listIds({ conversationType: "scheduled" })).toEqual([scheduledId]);
+  });
+
+  test("moving a surfaced conversation to system:background clears the promotion", () => {
+    const backgroundId = seed("Background run", "background");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+    expect(listIds()).toEqual([backgroundId]);
+
+    // Move-to-Group sends only groupId/isPinned through the reorder
+    // endpoint — the demotion out of Recents must happen in the same
+    // server-side write, with no second API call from the client.
+    reorderHandler({
+      body: {
+        updates: [
+          { conversationId: backgroundId, groupId: "system:background" },
+        ],
+      },
+    });
+
+    expect(getConversation(backgroundId)?.surfacedAt).toBeNull();
+    expect(listIds()).toEqual([]);
+    expect(listIds({ conversationType: "background" })).toEqual([backgroundId]);
+  });
+
+  test("moving a surfaced conversation to system:scheduled clears the promotion", () => {
+    const scheduledId = seed("Scheduled run", "scheduled");
+    surfaceHandler({
+      pathParams: { id: scheduledId },
+      body: { surfaced: true },
+    });
+    expect(listIds()).toEqual([scheduledId]);
+
+    reorderHandler({
+      body: {
+        updates: [{ conversationId: scheduledId, groupId: "system:scheduled" }],
+      },
+    });
+
+    expect(getConversation(scheduledId)?.surfacedAt).toBeNull();
+    expect(listIds()).toEqual([]);
+  });
+
+  test("moving a surfaced conversation to a non-demoting group keeps the promotion", () => {
+    const backgroundId = seed("Background run", "background");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+
+    reorderHandler({
+      body: {
+        updates: [{ conversationId: backgroundId, groupId: "system:all" }],
+      },
+    });
+
+    expect(getConversation(backgroundId)?.surfacedAt).toBeGreaterThan(0);
+  });
+
+  test("archived surfaced rows stay out of the default (active) listing", () => {
+    const backgroundId = seed("Background run", "background");
+    surfaceHandler({
+      pathParams: { id: backgroundId },
+      body: { surfaced: true },
+    });
+    getDb().update(conversations).set({ archivedAt: Date.now() }).run();
+    expect(listIds()).toEqual([]);
+  });
+});
+
+describe("GET /v1/conversations includes source discriminator", () => {
+  useCompletedMigrations();
+  beforeEach(clearConversations);
+
+  async function listConversations() {
+    const response = await requestRuntime("/v1/conversations", {
+      headers: actorIdentityHeaders,
+    });
+    expect(response.status).toBe(200);
+    return listConversationsResponseSchema.parse(await response.json());
+  }
+
+  test("returns source for every listed conversation", async () => {
+    createConversation("First conversation");
+    createConversation("Second conversation");
+
+    const body = await listConversations();
+    expect(body.conversations.length).toBeGreaterThanOrEqual(2);
+    for (const conversation of body.conversations) {
+      expect(typeof conversation.source).toBe("string");
+      expect(conversation.source.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('defaults source to "user" for conversations created without an explicit source', async () => {
+    const created = createConversation("Default-source conversation");
+
+    const body = await listConversations();
+    const listed = body.conversations.find((item) => item.id === created.id);
+    expect(listed).toBeDefined();
+    expect(listed?.source).toBe("user");
+  });
+
+  test('reflects a custom source (e.g. "auto-analysis") verbatim', async () => {
+    const created = createConversation({
+      title: "Auto-analysis conversation",
+      source: "auto-analysis",
+    });
+
+    const body = await listConversations();
+    const listed = body.conversations.find((item) => item.id === created.id);
+    expect(listed).toBeDefined();
+    expect(listed?.source).toBe("auto-analysis");
   });
 });

@@ -24,8 +24,10 @@ COPY package.json bun.lock ./
 COPY patches ./patches
 COPY --parents clients/*/package.json ./
 COPY cli/package.json ./cli/
+COPY operator/package.json ./operator/
 COPY gateway/package.json ./gateway/
 COPY credential-executor/package.json ./credential-executor/
+COPY evals/package.json ./evals/
 COPY qa/package.json ./qa/
 COPY assistant/package.json ./assistant/
 COPY assistant/src/api/package.json ./assistant/src/api/

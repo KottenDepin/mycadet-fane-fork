@@ -33,7 +33,6 @@ const ASSISTANT_SUPPORTED_COMMAND_PATHS = [
   "avatar character update",
   "avatar character components",
   "avatar character ascii",
-  "bash",
   "browser",
   "browser navigate",
   "browser snapshot",
@@ -103,6 +102,7 @@ const ASSISTANT_SUPPORTED_COMMAND_PATHS = [
   "conversations defer list",
   "conversations defer cancel",
   "conversations list",
+  "conversations retry",
   "conversations search",
   "conversations new",
   "conversations rename",
@@ -480,6 +480,7 @@ const riskOverrides: AssistantRiskOverride[] = [
   { path: "contacts invites create", risk: "high" },
   { path: "contacts invites revoke", risk: "medium" },
   { path: "contacts invites redeem", risk: "high" },
+  { path: "conversations retry", risk: "high" },
   { path: "conversations import", risk: "high" },
   { path: "conversations defer", risk: "low" },
   { path: "conversations defer cancel", risk: "low" },
@@ -1013,16 +1014,6 @@ oauthRequestNode.argRules = oauthRequestArgRules;
 oauthRequestNode.argSchema = {
   valueFlags: ["--provider", "--account", "--client-id"],
 };
-
-const assistantBashArgRules: ArgRule[] = [
-  {
-    id: "assistant-bash:command",
-    valuePattern: String.raw`^(?!bash$|--help$|-h$).+`,
-    risk: "high",
-    reason: "Executes arbitrary shell command",
-  },
-];
-getExistingPath(spec, "bash").argRules = assistantBashArgRules;
 
 // `schedules update` is medium-risk as a state mutation, but updates that
 // install or switch to a script payload persist host shell execution for a

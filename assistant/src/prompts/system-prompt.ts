@@ -380,10 +380,8 @@ export interface BuildSystemPromptOptions {
    */
   personaOverride?: SystemPromptPersonaOverride;
   /**
-   * Conversation this prompt is being built for. Optional because several
-   * callers build a prompt outside a conversation (e.g. home greeting,
-   * suggested prompts). When present and the activation-rail bootstrap template
-   * is selected, the conversation is marked as an activation session.
+   * When present and the activation-rail bootstrap template is selected,
+   * the conversation is marked as an activation session.
    */
   conversationId?: string;
   /**
@@ -451,15 +449,7 @@ export function buildSystemPrompt(options?: BuildSystemPromptOptions): string {
   // Trust flags for the current actor, lifted onto the render context so
   // persona sections — notably `users/default.md`, the persona rendered for
   // non-guardian actors — can gate privacy guardrails on who is being spoken
-  // to. The class is resolved through `resolveTrustClass` first: a *present*
-  // trustContext always keeps the actor's real class (a resolved non-guardian
-  // channel actor is never elevated, even under DISABLE_HTTP_AUTH), while an
-  // *absent* one follows the actor-resolution contract — guardian for
-  // local/native builds in an auth-disabled deployment (initial-prompt
-  // warming, home generation, and btw sidechains build prompts with no
-  // trustContext for the owner), unknown otherwise so an unclassifiable turn
-  // still fails closed to the guardrail. The flag grouping itself lives on
-  // {@link derivePersonaTrustFlags}.
+  // to. Unresolved actors get the unknown trust class.
   const { trustClass, isGuardian, isTrustedContact, isStranger } =
     derivePersonaTrustFlags(resolveTrustClass(options?.trustContext));
 

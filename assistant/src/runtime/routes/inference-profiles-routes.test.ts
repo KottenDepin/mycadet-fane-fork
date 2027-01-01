@@ -1,3 +1,35 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { z } from "zod";
+
+import { captureSyncEvents } from "../../__tests__/helpers/capture-broadcasts.js";
+import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { cacheProvider } from "../../__tests__/helpers/provider-connections.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+import { useFaultableSecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../../__tests__/helpers/set-config.js";
+import { BACKUP_PROFILE_KEYS } from "../../config/default-profile-names.js";
+import { loadRawConfig } from "../../config/loader.js";
+import { getDb } from "../../persistence/db-connection.js";
+import { initializeDb } from "../../persistence/db-init.js";
+import { providerConnections } from "../../persistence/schema/inference.js";
+import { connectionProviders } from "../../providers/connection-provider-cache.js";
+import { credentialKey } from "../../security/credential-key.js";
+import { BadRequestError, ConflictError, NotFoundError } from "./errors.js";
+import {
+  collectProfileReferences,
+  profileDeleteResultSchema,
+  profileDetailSchema,
+  profileListSchema,
+  profileSetActiveResultSchema,
+  profileValidationResultSchema,
+  profileWriteResultSchema,
+  ROUTES,
+} from "./inference-profiles-routes.js";
+import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
+
+useMemorySecureKeys();
+
 /**
  * Tests for the inference-profile route handlers' write-time validation.
  *
@@ -13,41 +45,9 @@
  * `commitConfigWrite` with the registry reinit stubbed); other happy-path
  * writes are covered by the config-write tests.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-import { z } from "zod";
-
-import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
 
 // ── Module mocks (must come before imports) ──────────────────────────────────
-
-let initializeProvidersCalls = 0;
-
-// commitConfigWrite (reached by the happy-path delete/active-set) reinitializes
-// the provider registry and clears the embedding backend cache; stub both.
-mock.module("../../providers/registry.js", () => ({
-  initializeProviders: async () => {
-    initializeProvidersCalls += 1;
-  },
-}));
-
-mock.module("../../persistence/embeddings/embedding-backend.js", () => ({
-  clearEmbeddingBackendCache: () => {},
-}));
-
-// The availability guard judges the Cadet Cloud route and the credential
-// store for real; both are stood in for here so tests can pick a state.
-let managedProxyEnabled = true;
-mock.module("../../providers/cloud-proxy/context.js", () => ({
-  resolveCloudProxyContext: async () => ({
-    enabled: managedProxyEnabled,
-    cloudBaseUrl: "https://test-cloud.mycadet.ai",
-    assistantApiKey: managedProxyEnabled ? "key" : "",
-  }),
-}));
-
-import { useFaultableSecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
-import { credentialKey } from "../../security/credential-key.js";
+// Track provider reinitialization after successful config writes.
 
 // The REAL secure-keys module pinned to a faultable memory backend. The
 // managed cadet key is seeded so the default managed path counts as
@@ -59,32 +59,13 @@ const { store: secureKeyResults, setAllUnreachable } =
 // config views (e.g. the chat composer's model pill) refetch without a manual
 // refresh; counted here so tests can assert the notification fired.
 let configChangedPublishes = 0;
-mock.module("../sync/resource-sync-events.js", () => ({
-  publishConfigChanged: () => {
-    configChangedPublishes += 1;
-  },
-}));
+captureSyncEvents((tags) => {
+  if (tags.includes("assistant:self:config")) {
+    configChangedPublishes++;
+  }
+});
 
 // ── Real imports (after mocks) ────────────────────────────────────────────────
-
-import { setConfig } from "../../__tests__/helpers/set-config.js";
-import { BACKUP_PROFILE_KEYS } from "../../config/default-profile-names.js";
-import { loadRawConfig } from "../../config/loader.js";
-import { getDb } from "../../persistence/db-connection.js";
-import { initializeDb } from "../../persistence/db-init.js";
-import { providerConnections } from "../../persistence/schema/inference.js";
-import { BadRequestError, ConflictError, NotFoundError } from "./errors.js";
-import {
-  collectProfileReferences,
-  profileDeleteResultSchema,
-  profileDetailSchema,
-  profileListSchema,
-  profileSetActiveResultSchema,
-  profileValidationResultSchema,
-  profileWriteResultSchema,
-  ROUTES,
-} from "./inference-profiles-routes.js";
-import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 await initializeDb();
 
@@ -149,8 +130,7 @@ function persistedProfiles(): Record<string, unknown> {
 beforeEach(() => {
   getDb().delete(providerConnections).run();
   setConfig("llm", {});
-  initializeProvidersCalls = 0;
-  managedProxyEnabled = true;
+  cacheProvider();
   secureKeyResults.clear();
   setAllUnreachable(false);
   secureKeyResults.set(credentialKey("cadet", "assistant_api_key"), "test-key");
@@ -425,7 +405,6 @@ describe("inference-profile writes are availability-aware", () => {
   });
 
   test("falls back to the credential sequence when the cloud route is unusable", async () => {
-    managedProxyEnabled = false;
     secureKeyResults.clear();
     const promise = call("inference_profiles_create", { body: geminiBody });
     await expect(promise).rejects.toThrow(
@@ -439,7 +418,6 @@ describe("inference-profile writes are availability-aware", () => {
   });
 
   test("missing credential on an existing connection suggests key collection only", async () => {
-    managedProxyEnabled = false;
     seedKeyedConnection("gemini");
     secureKeyResults.clear();
     const promise = call("inference_profiles_create", { body: geminiBody });
@@ -649,7 +627,6 @@ describe("collectProfileReferences", () => {
   test("detects each reference kind", () => {
     const llm = {
       activeProfile: "my-fast",
-      advisorProfile: "my-fast",
       callSites: {
         memoryExtraction: { profile: "my-fast" },
         recall: { profile: "other" },
@@ -670,7 +647,6 @@ describe("collectProfileReferences", () => {
     expect(collectProfileReferences(llm, "my-fast").sort()).toEqual(
       [
         "llm.activeProfile",
-        "llm.advisorProfile",
         "llm.callSites.memoryExtraction",
         "llm.profiles.my-mix.mix",
         "llm.profiles.my-primary.fallbackProfile",
@@ -699,7 +675,7 @@ describe("DELETE inference/profiles/:name reference guard", () => {
     });
     await expect(promise).rejects.toBeInstanceOf(ConflictError);
     await expect(promise).rejects.toThrow(/llm\.activeProfile/);
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 
   test("rejects deletion referenced by a mix arm", async () => {
@@ -756,7 +732,7 @@ describe("DELETE inference/profiles/:name reference guard", () => {
     expect(result).toEqual({ ok: true, name: "my-fast" });
     expect(loadRawConfig().llm).toBeDefined();
     expect(loadRawConfig().llm).toHaveProperty("profiles", {});
-    expect(initializeProvidersCalls).toBe(1);
+    expect(connectionProviders.has("cached")).toBe(false);
   });
 });
 
@@ -777,7 +753,7 @@ describe("GET inference/profiles honors the llm.default blob", () => {
     expect(names.has("balanced")).toBe(true);
   });
 
-  test("lists profiles in profileOrder, then the rest alphabetically", async () => {
+  test("fills missing catalog siblings while preserving relative user order", async () => {
     setConfig("llm", {
       profiles: {
         "zed-custom": { source: "user", provider: "anthropic" },
@@ -790,10 +766,14 @@ describe("GET inference/profiles honors the llm.default blob", () => {
       await call("inference_profiles_list", {}),
     );
     const names = listed.profiles.map((profile) => profile.name);
-    expect(names.slice(0, 3)).toEqual(["auto", "balanced", "zed-custom"]);
-    const tail = names.slice(3);
-    expect(tail).toEqual([...tail].sort());
-    expect(tail).toContain("alpha-custom");
+    expect(names.slice(0, 5)).toEqual([
+      "auto",
+      "balanced",
+      "quality-optimized",
+      "cost-optimized",
+      "latency-optimized",
+    ]);
+    expect(names.slice(-2)).toEqual(["zed-custom", "alpha-custom"]);
   });
 
   test("expands balanced through a BYOK default provider, not the cadet column", async () => {
@@ -1067,7 +1047,7 @@ describe("PUT inference/active-profile validation", () => {
     await expect(promise).rejects.toBeInstanceOf(BadRequestError);
     // The error names the real defaults so the user can correct the typo.
     await expect(promise).rejects.toThrow(/balanced/);
-    expect(initializeProvidersCalls).toBe(0);
+    expect(connectionProviders.has("cached")).toBe(true);
   });
 
   test("rejects a disabled profile", async () => {

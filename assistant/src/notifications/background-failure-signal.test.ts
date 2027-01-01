@@ -1,41 +1,25 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
+import { useClientPresence } from "../__tests__/helpers/client-presence.js";
+
 const capturedStringSchema = z.string();
 
-let webFocused = false;
-const webPresenceArgs: unknown[][] = [];
-const realWebPresence = await import("../runtime/web-presence.js");
-mock.module("../runtime/web-presence.js", () => ({
-  ...realWebPresence,
-  isWebConversationFocused: (...args: unknown[]) => {
-    webPresenceArgs.push(args);
-    return webFocused;
-  },
-}));
-
-const emitCalls: Array<Record<string, unknown>> = [];
-mock.module("./emit-signal.js", () => ({
-  emitNotificationSignal: (params: Record<string, unknown>) => {
-    emitCalls.push(params);
-    return Promise.resolve({
-      signalId: "sig-1",
-      deduplicated: false,
-      dispatched: true,
-      reason: "ok",
-      deliveryResults: [],
-      pipelineFailed: false,
-    });
-  },
-}));
+const presence = useClientPresence();
 
 const { emitBackgroundFailureSignal } =
   await import("./background-failure-signal.js");
 
 describe("emitBackgroundFailureSignal", () => {
   beforeEach(() => {
-    emitCalls.length = 0;
+    clearSignals();
   });
 
   test("carried connection leads the dedupe scope and rides the payload", () => {
@@ -54,8 +38,8 @@ describe("emitBackgroundFailureSignal", () => {
       fallbackProviderScope: "cost-optimized",
     });
 
-    expect(emitCalls).toHaveLength(1);
-    const emitted = emitCalls[0];
+    expect(recordedSignals()).toHaveLength(1);
+    const emitted = recordedSignals()[0];
     expect(emitted.sourceEventName).toBe("activity.failed");
     expect(capturedStringSchema.parse(emitted.dedupeKey)).toMatch(
       /^activity-failed:cause:PROVIDER_BILLING:conn-a:\d{4}-\d{2}-\d{2}$/,
@@ -82,7 +66,7 @@ describe("emitBackgroundFailureSignal", () => {
       fallbackProviderScope: "cost-optimized",
     });
 
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:PROVIDER_RATE_LIMIT:balanced:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -97,7 +81,7 @@ describe("emitBackgroundFailureSignal", () => {
       fallbackProviderScope: "cost-optimized",
     });
 
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:cause:model_provider:cost-optimized:\d{4}-\d{2}-\d{2}$/,
     );
   });
@@ -111,10 +95,10 @@ describe("emitBackgroundFailureSignal", () => {
       errorMessage: "boom",
     });
 
-    expect(capturedStringSchema.parse(emitCalls[0].dedupeKey)).toMatch(
+    expect(capturedStringSchema.parse(recordedSignals()[0].dedupeKey)).toMatch(
       /^activity-failed:memory\.v2\.sweep:\d{4}-\d{2}-\d{2}$/,
     );
-    expect(emitCalls[0].contextPayload).toMatchObject({
+    expect(recordedSignals()[0].contextPayload).toMatchObject({
       jobName: "memory.v2.sweep",
       errorKind: "exception",
     });
@@ -123,9 +107,8 @@ describe("emitBackgroundFailureSignal", () => {
 
 describe("emitBackgroundFailureSignal source-active suppression", () => {
   beforeEach(() => {
-    emitCalls.length = 0;
-    webFocused = false;
-    webPresenceArgs.length = 0;
+    clearSignals();
+    presence.focusedConversationId = null;
   });
 
   function emitWithPresence(presenceConversationId: string): void {
@@ -140,29 +123,29 @@ describe("emitBackgroundFailureSignal source-active suppression", () => {
   }
 
   test("reports the source as visible when the carried conversation is focused", () => {
-    webFocused = true;
+    presence.focusedConversationId = "conv-3";
 
     emitWithPresence("conv-3");
 
-    expect(emitCalls[0].attentionHints).toMatchObject({
+    expect(recordedSignals()[0].attentionHints).toMatchObject({
       visibleInSourceNow: true,
     });
-    expect(webPresenceArgs).toEqual([["conv-3"]]);
+    expect(presence.reads).toEqual(["web"]);
   });
 
   test("reports the source as not visible when the conversation is unfocused", () => {
-    webFocused = false;
+    presence.focusedConversationId = null;
 
     emitWithPresence("conv-3");
 
-    expect(emitCalls[0].attentionHints).toMatchObject({
+    expect(recordedSignals()[0].attentionHints).toMatchObject({
       visibleInSourceNow: false,
     });
-    expect(webPresenceArgs).toEqual([["conv-3"]]);
+    expect(presence.reads).toEqual(["web"]);
   });
 
   test("the scheduler and sweep-job reports carry no presence conversation", () => {
-    webFocused = true;
+    presence.focusedConversationId = "conv-3";
 
     emitBackgroundFailureSignal({
       jobName: "schedule:job-1",
@@ -179,12 +162,12 @@ describe("emitBackgroundFailureSignal source-active suppression", () => {
       errorMessage: "boom",
     });
 
-    expect(emitCalls).toHaveLength(2);
-    for (const emitted of emitCalls) {
+    expect(recordedSignals()).toHaveLength(2);
+    for (const emitted of recordedSignals()) {
       expect(emitted.attentionHints).toMatchObject({
         visibleInSourceNow: false,
       });
     }
-    expect(webPresenceArgs).toEqual([]);
+    expect(presence.reads).not.toContain("web");
   });
 });

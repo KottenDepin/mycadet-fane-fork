@@ -1,59 +1,22 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { Command } from "commander";
 
-import type { CliCommandRunResult } from "./__tests__/cli-test-harness.js";
-import { runCliCommand } from "./__tests__/cli-test-harness.js";
+import { useCliRequests } from "../../__tests__/requests-mock.js";
+import {
+  type CliCommandRunResult,
+  runCliCommand,
+} from "./__tests__/cli-test-harness.js";
+import { registerSchedulesCommand } from "./schedules.js";
 
-let ipcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
-let mockIpcResult: {
-  ok: boolean;
-  result?: unknown;
-  error?: string;
-} = { ok: true, result: { schedules: [] } };
-let logLines: string[] = [];
-let errorLines: string[] = [];
-let exitFromIpcResultCalls: unknown[] = [];
-
-mock.module("../../ipc/cli-client.js", () => ({
-  cliIpcCall: async (method: string, params?: Record<string, unknown>) => {
-    ipcCalls.push({ method, params });
-    return mockIpcResult;
-  },
-  exitFromIpcResult: (result: unknown) => {
-    exitFromIpcResultCalls.push(result);
-    process.exitCode = 10;
-    throw new Error("exitFromIpcResult called");
-  },
-}));
-
-mock.module("../../util/logger.js", () => ({
-  getLogger: () => ({
-    info: () => {},
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-  }),
-  getCliLogger: () => ({
-    info: (message: string) => logLines.push(message),
-    warn: () => {},
-    error: (message: string) => errorLines.push(message),
-    debug: () => {},
-  }),
-}));
-
-const { registerSchedulesCommand } = await import("./schedules.js");
+const ipc = useCliRequests();
 
 function runCommand(args: string[]): Promise<CliCommandRunResult> {
   return runCliCommand(registerSchedulesCommand, args);
 }
 
 beforeEach(() => {
-  ipcCalls = [];
-  logLines = [];
-  errorLines = [];
-  exitFromIpcResultCalls = [];
-  mockIpcResult = { ok: true, result: { schedules: [] } };
+  ipc.on("listSchedules", { ok: true, result: { schedules: [] } });
   process.exitCode = 0;
 });
 
@@ -87,7 +50,7 @@ describe("schedules list", () => {
     const { exitCode } = await runCommand(["schedules", "list"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       { method: "listSchedules", params: { queryParams: {} } },
     ]);
   });
@@ -95,7 +58,7 @@ describe("schedules list", () => {
   test("passes include_all when --all is set", async () => {
     await runCommand(["schedules", "list", "--all"]);
 
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "listSchedules",
         params: { queryParams: { include_all: "true" } },
@@ -104,7 +67,7 @@ describe("schedules list", () => {
   });
 
   test("emits compact JSON when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("listSchedules", {
       ok: true,
       result: {
         schedules: [
@@ -135,7 +98,7 @@ describe("schedules list", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -157,7 +120,7 @@ describe("schedules list", () => {
   });
 
   test("renders a table for human output", async () => {
-    mockIpcResult = {
+    ipc.on("listSchedules", {
       ok: true,
       result: {
         schedules: [
@@ -188,19 +151,19 @@ describe("schedules list", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "list"]);
+    const { exitCode, stdout } = await runCommand(["schedules", "list"]);
 
     expect(exitCode).toBe(0);
-    expect(logLines.join("\n")).toContain("ID");
-    expect(logLines.join("\n")).toContain("Heartbeat");
-    expect(logLines.join("\n")).toContain("Every 30 minutes (UTC)");
-    expect(logLines.join("\n")).not.toContain("Authored heartbeat check");
+    expect(stdout).toContain("ID");
+    expect(stdout).toContain("Heartbeat");
+    expect(stdout).toContain("Every 30 minutes (UTC)");
+    expect(stdout).not.toContain("Authored heartbeat check");
   });
 
   test("renders a SOURCE column with the owning plugin's name", async () => {
-    mockIpcResult = {
+    ipc.on("listSchedules", {
       ok: true,
       result: {
         schedules: [
@@ -260,16 +223,15 @@ describe("schedules list", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "list"]);
+    const { exitCode, stdout } = await runCommand(["schedules", "list"]);
 
     expect(exitCode).toBe(0);
-    expect(logLines.join("\n")).toContain("SOURCE");
-    const pluginLine = logLines.find((line) =>
-      line.includes("schedule-plugin"),
-    );
-    const imperativeLine = logLines.find((line) =>
+    expect(stdout).toContain("SOURCE");
+    const lines = stdout.split("\n");
+    const pluginLine = lines.find((line) => line.includes("schedule-plugin"));
+    const imperativeLine = lines.find((line) =>
       line.includes("schedule-imperative"),
     );
     expect(pluginLine).toContain("gmail");
@@ -277,7 +239,7 @@ describe("schedules list", () => {
   });
 
   test("--json passes sourceKey and userEnabled through untouched", async () => {
-    mockIpcResult = {
+    ipc.on("listSchedules", {
       ok: true,
       result: {
         schedules: [
@@ -310,7 +272,7 @@ describe("schedules list", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -331,16 +293,16 @@ describe("schedules list", () => {
   });
 
   test("sets exit code on IPC failure", async () => {
-    mockIpcResult = { ok: false, error: "daemon unavailable" };
+    ipc.on("listSchedules", { ok: false, error: "daemon unavailable" });
 
-    const { exitCode } = await runCommand(["schedules", "list"]);
+    const { exitCode, stderr } = await runCommand(["schedules", "list"]);
 
     expect(exitCode).not.toBe(0);
-    expect(errorLines).toEqual(["daemon unavailable"]);
+    expect(stderr).toBe("daemon unavailable\n");
   });
 
   test("emits JSON error on IPC failure with --json", async () => {
-    mockIpcResult = { ok: false, error: "daemon unavailable" };
+    ipc.on("listSchedules", { ok: false, error: "daemon unavailable" });
 
     const { exitCode, stdout } = await runCommand([
       "schedules",
@@ -387,12 +349,12 @@ describe("schedules get", () => {
   };
 
   test("calls getSchedule with the schedule ID path param", async () => {
-    mockIpcResult = { ok: true, result: { schedule: scheduleFixture } };
+    ipc.on("getSchedule", { ok: true, result: { schedule: scheduleFixture } });
 
     const { exitCode } = await runCommand(["schedules", "get", "schedule-1"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "getSchedule",
         params: { pathParams: { id: "schedule-1" } },
@@ -402,10 +364,10 @@ describe("schedules get", () => {
 
   test("inspect alias resolves to the same getSchedule handler", async () => {
     // GIVEN the daemon returns a schedule for the requested ID
-    mockIpcResult = { ok: true, result: { schedule: scheduleFixture } };
+    ipc.on("getSchedule", { ok: true, result: { schedule: scheduleFixture } });
 
     // WHEN the user invokes the `inspect` alias instead of `get`
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "inspect",
       "schedule-1",
@@ -413,48 +375,55 @@ describe("schedules get", () => {
 
     // THEN it calls the same getSchedule IPC method with the ID path param
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "getSchedule",
         params: { pathParams: { id: "schedule-1" } },
       },
     ]);
     // AND it renders the same human-readable detail view
-    expect(logLines.join("\n")).toContain("run heartbeat");
+    expect(stdout).toContain("run heartbeat");
   });
 
   test("renders a detail view for human output", async () => {
-    mockIpcResult = { ok: true, result: { schedule: scheduleFixture } };
+    ipc.on("getSchedule", { ok: true, result: { schedule: scheduleFixture } });
 
-    const { exitCode } = await runCommand(["schedules", "get", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "get",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    const output = logLines.join("\n");
-    expect(output).toContain("ID:");
-    expect(output).toContain("schedule-1");
-    expect(output).toContain("Heartbeat");
-    expect(output).toContain("Authored heartbeat check");
-    expect(output).toContain("Every 30 minutes (UTC)");
-    expect(output).toContain("run heartbeat");
-    expect(output).toContain("all_channels");
-    expect(output).toMatch(/Quiet:\s+no/);
-    expect(output).toContain("conv-abc");
+    expect(stdout).toContain("ID:");
+    expect(stdout).toContain("schedule-1");
+    expect(stdout).toContain("Heartbeat");
+    expect(stdout).toContain("Authored heartbeat check");
+    expect(stdout).toContain("Every 30 minutes (UTC)");
+    expect(stdout).toContain("run heartbeat");
+    expect(stdout).toContain("all_channels");
+    expect(stdout).toMatch(/Quiet:\s+no/);
+    expect(stdout).toContain("conv-abc");
   });
 
   test("prints Quiet: yes when the schedule suppresses completion notifications", async () => {
-    mockIpcResult = {
+    ipc.on("getSchedule", {
       ok: true,
       result: { schedule: { ...scheduleFixture, quiet: true } },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "get", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "get",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    expect(logLines.join("\n")).toMatch(/Quiet:\s+yes/);
+    expect(stdout).toMatch(/Quiet:\s+yes/);
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = { ok: true, result: { schedule: scheduleFixture } };
+    ipc.on("getSchedule", { ok: true, result: { schedule: scheduleFixture } });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -471,32 +440,30 @@ describe("schedules get", () => {
         description: "Authored heartbeat check",
       }),
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("getSchedule", { ok: false, error: "Schedule not found" });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "get",
       "missing-schedule",
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 });
 
 describe("schedules runs", () => {
   test("calls listScheduleRuns with the schedule ID path param", async () => {
-    mockIpcResult = { ok: true, result: { runs: [] } };
+    ipc.on("listScheduleRuns", { ok: true, result: { runs: [] } });
 
     const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "listScheduleRuns",
         params: { pathParams: { id: "schedule-1" }, queryParams: {} },
@@ -505,11 +472,11 @@ describe("schedules runs", () => {
   });
 
   test("passes limit query param when --limit is set", async () => {
-    mockIpcResult = { ok: true, result: { runs: [] } };
+    ipc.on("listScheduleRuns", { ok: true, result: { runs: [] } });
 
     await runCommand(["schedules", "runs", "schedule-1", "--limit", "25"]);
 
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "listScheduleRuns",
         params: {
@@ -521,7 +488,7 @@ describe("schedules runs", () => {
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: [
@@ -539,7 +506,7 @@ describe("schedules runs", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -555,7 +522,7 @@ describe("schedules runs", () => {
   });
 
   test("renders a table for human output", async () => {
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: [
@@ -573,19 +540,23 @@ describe("schedules runs", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "runs",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    expect(logLines.join("\n")).toContain("STATUS");
-    expect(logLines.join("\n")).toContain("run-1");
-    expect(logLines.join("\n")).toContain("2.5s");
-    expect(logLines.join("\n")).toContain("conversation-1");
+    expect(stdout).toContain("STATUS");
+    expect(stdout).toContain("run-1");
+    expect(stdout).toContain("2.5s");
+    expect(stdout).toContain("conversation-1");
   });
 
   test("renders a COST column with the shared variable-precision USD format", async () => {
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: [
@@ -617,20 +588,23 @@ describe("schedules runs", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "runs",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    const output = logLines.join("\n");
-    expect(output).toContain("COST");
+    expect(stdout).toContain("COST");
     // Matches usage totals/daily/breakdown: 2dp at a cent or more, 6dp sub-cent.
-    expect(output).toContain("$0.01");
-    expect(output).toContain("$0.004200");
+    expect(stdout).toContain("$0.01");
+    expect(stdout).toContain("$0.004200");
   });
 
   test("renders — for zero or unpriced run cost", async () => {
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: [
@@ -661,24 +635,26 @@ describe("schedules runs", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "runs",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    const output = logLines.join("\n");
-    expect(output).toContain("COST");
-    expect(output).not.toContain("$");
-    const runZeroLine = logLines.find((line) => line.includes("run-zero"));
-    const runUnpricedLine = logLines.find((line) =>
-      line.includes("run-unpriced"),
-    );
+    expect(stdout).toContain("COST");
+    expect(stdout).not.toContain("$");
+    const lines = stdout.split("\n");
+    const runZeroLine = lines.find((line) => line.includes("run-zero"));
+    const runUnpricedLine = lines.find((line) => line.includes("run-unpriced"));
     expect(runZeroLine).toContain("—");
     expect(runUnpricedLine).toContain("—");
   });
 
   test("includes estimatedCostUsd in --json output", async () => {
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: [
@@ -697,7 +673,7 @@ describe("schedules runs", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -726,7 +702,7 @@ describe("schedules runs", () => {
       { ms: 93_600_000, expected: "1d 2h" },
     ];
 
-    mockIpcResult = {
+    ipc.on("listScheduleRuns", {
       ok: true,
       result: {
         runs: durations.map((d, i) => ({
@@ -742,46 +718,52 @@ describe("schedules runs", () => {
           createdAt: 1_778_799_000_000,
         })),
       },
-    };
+    });
 
-    const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "runs",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    const output = logLines.join("\n");
     for (const { expected } of durations) {
-      expect(output).toContain(expected);
+      expect(stdout).toContain(expected);
     }
   });
 
   test("prints an empty message when no runs are found", async () => {
-    mockIpcResult = { ok: true, result: { runs: [] } };
+    ipc.on("listScheduleRuns", { ok: true, result: { runs: [] } });
 
-    const { exitCode } = await runCommand(["schedules", "runs", "schedule-1"]);
+    const { exitCode, stdout } = await runCommand([
+      "schedules",
+      "runs",
+      "schedule-1",
+    ]);
 
     expect(exitCode).toBe(0);
-    expect(logLines).toEqual(["No runs found for schedule schedule-1."]);
+    expect(stdout).toBe("No runs found for schedule schedule-1.\n");
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("listScheduleRuns", { ok: false, error: "Schedule not found" });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "runs",
       "missing-schedule",
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 });
 
 describe("schedules create", () => {
   test("calls createSchedule with the required fields", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("createSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "create",
       "Heartbeat",
@@ -794,7 +776,7 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "createSchedule",
         params: {
@@ -808,7 +790,7 @@ describe("schedules create", () => {
         },
       },
     ]);
-    expect(logLines).toEqual(["Created schedule: Heartbeat"]);
+    expect(stdout).toBe("Created schedule: Heartbeat\n");
   });
 
   test("requires a description", async () => {
@@ -823,11 +805,11 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).not.toBe(0);
-    expect(ipcCalls).toEqual([]);
+    expect(ipc.calls()).toEqual([]);
   });
 
   test("rejects an empty description", async () => {
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "create",
       "Heartbeat",
@@ -840,12 +822,12 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).not.toBe(0);
-    expect(ipcCalls).toEqual([]);
-    expect(errorLines).toEqual(["description is required"]);
+    expect(ipc.calls()).toEqual([]);
+    expect(stderr).toBe("description is required\n");
   });
 
   test("passes --timezone through to the request body", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("createSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -862,7 +844,7 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "createSchedule",
         params: {
@@ -880,7 +862,7 @@ describe("schedules create", () => {
   });
 
   test("sends enabled:false when --no-enabled is set", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("createSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -896,7 +878,7 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "createSchedule",
         params: {
@@ -913,7 +895,7 @@ describe("schedules create", () => {
   });
 
   test("emits JSON when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("createSchedule", {
       ok: true,
       result: {
         schedule: {
@@ -942,7 +924,7 @@ describe("schedules create", () => {
           isOneShot: false,
         },
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -965,16 +947,15 @@ describe("schedules create", () => {
         cadenceDescription: "Every 30 minutes",
       }),
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = {
+    ipc.on("createSchedule", {
       ok: false,
       error: "expression could not be parsed as cron or rrule",
-    };
+    });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "create",
       "Bad",
@@ -987,12 +968,11 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("expression could not be parsed as cron or rrule");
   });
 
   test("creates a script-mode schedule with --mode script --script", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("createSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1009,7 +989,7 @@ describe("schedules create", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "createSchedule",
         params: {
@@ -1046,9 +1026,9 @@ describe("schedules create", () => {
 
 describe("schedules update", () => {
   test("calls updateSchedule with only the provided flags", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("updateSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "update",
       "schedule-1",
@@ -1061,7 +1041,7 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "updateSchedule",
         params: {
@@ -1074,25 +1054,23 @@ describe("schedules update", () => {
         },
       },
     ]);
-    expect(logLines).toEqual(["Updated schedule: schedule-1"]);
+    expect(stdout).toBe("Updated schedule: schedule-1\n");
   });
 
   test("errors when no update flags are provided", async () => {
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "update",
       "schedule-1",
     ]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
-    expect(errorLines.join("\n")).toContain(
-      "At least one update flag is required",
-    );
+    expect(ipc.calls()).toEqual([]);
+    expect(stderr).toContain("At least one update flag is required");
   });
 
   test("parses numeric retry and timeout flags into numbers", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("updateSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1107,7 +1085,7 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "updateSchedule",
         params: {
@@ -1119,7 +1097,7 @@ describe("schedules update", () => {
   });
 
   test("rejects a non-integer --max-retries", async () => {
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "update",
       "schedule-1",
@@ -1128,12 +1106,12 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
-    expect(errorLines.join("\n")).toContain("--max-retries must be an integer");
+    expect(ipc.calls()).toEqual([]);
+    expect(stderr).toContain("--max-retries must be an integer");
   });
 
   test("sends timeoutMs null with --clear-timeout", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("updateSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1143,7 +1121,7 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "updateSchedule",
         params: {
@@ -1155,7 +1133,7 @@ describe("schedules update", () => {
   });
 
   test("rejects --timeout-ms combined with --clear-timeout", async () => {
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "update",
       "schedule-1",
@@ -1165,17 +1143,14 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
-    expect(errorLines.join("\n")).toContain("mutually exclusive");
+    expect(ipc.calls()).toEqual([]);
+    expect(stderr).toContain("mutually exclusive");
   });
 
   test("rejects --mode wake when the schedule has no wake conversation target", async () => {
-    mockIpcResult = {
-      ok: true,
-      result: { schedule: { wakeConversationId: null } },
-    };
+    ipc.on("getSchedule", { schedule: { wakeConversationId: null } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "update",
       "schedule-1",
@@ -1184,22 +1159,15 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       { method: "getSchedule", params: { pathParams: { id: "schedule-1" } } },
     ]);
-    expect(errorLines.join("\n")).toContain("wake conversation target");
+    expect(stderr).toContain("wake conversation target");
   });
 
   test("allows --mode wake when the schedule already has a wake target", async () => {
-    // The shared mock returns one shape for both IPC calls; satisfy the
-    // getSchedule guard and the update response renderer simultaneously.
-    mockIpcResult = {
-      ok: true,
-      result: {
-        schedule: { wakeConversationId: "conv-1" },
-        schedules: [],
-      },
-    };
+    ipc.on("getSchedule", { schedule: { wakeConversationId: "conv-1" } });
+    ipc.on("updateSchedule", { schedules: [] });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1210,9 +1178,9 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toHaveLength(2);
-    expect(ipcCalls[0].method).toBe("getSchedule");
-    expect(ipcCalls[1]).toEqual({
+    expect(ipc.calls()).toHaveLength(2);
+    expect(ipc.calls()[0].method).toBe("getSchedule");
+    expect(ipc.calls()[1]).toEqual({
       method: "updateSchedule",
       params: {
         pathParams: { id: "schedule-1" },
@@ -1222,7 +1190,7 @@ describe("schedules update", () => {
   });
 
   test("sends boolean false for negated flags", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("updateSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1233,7 +1201,7 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "updateSchedule",
         params: {
@@ -1245,7 +1213,7 @@ describe("schedules update", () => {
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("updateSchedule", {
       ok: true,
       result: {
         schedules: [
@@ -1276,7 +1244,7 @@ describe("schedules update", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -1293,13 +1261,12 @@ describe("schedules update", () => {
         expect.objectContaining({ id: "schedule-1", name: "Renamed" }),
       ],
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("updateSchedule", { ok: false, error: "Schedule not found" });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "update",
       "missing-schedule",
@@ -1308,23 +1275,22 @@ describe("schedules update", () => {
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 });
 
 describe("schedules enable/disable", () => {
   test("enable calls toggleSchedule with enabled true", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("toggleSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "enable",
       "schedule-1",
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "toggleSchedule",
         params: {
@@ -1333,20 +1299,20 @@ describe("schedules enable/disable", () => {
         },
       },
     ]);
-    expect(logLines).toEqual(["Enabled schedule: schedule-1"]);
+    expect(stdout).toBe("Enabled schedule: schedule-1\n");
   });
 
   test("disable calls toggleSchedule with enabled false", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("toggleSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "disable",
       "schedule-1",
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "toggleSchedule",
         params: {
@@ -1355,11 +1321,11 @@ describe("schedules enable/disable", () => {
         },
       },
     ]);
-    expect(logLines).toEqual(["Disabled schedule: schedule-1"]);
+    expect(stdout).toBe("Disabled schedule: schedule-1\n");
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("toggleSchedule", {
       ok: true,
       result: {
         schedules: [
@@ -1389,7 +1355,7 @@ describe("schedules enable/disable", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -1404,46 +1370,44 @@ describe("schedules enable/disable", () => {
         expect.objectContaining({ id: "schedule-1", enabled: false }),
       ],
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("toggleSchedule", { ok: false, error: "Schedule not found" });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "enable",
       "missing-schedule",
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 });
 
 describe("schedules cancel", () => {
   test("calls cancelSchedule with the schedule ID path param", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("cancelSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "cancel",
       "schedule-1",
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "cancelSchedule",
         params: { pathParams: { id: "schedule-1" } },
       },
     ]);
-    expect(logLines).toEqual(["Cancelled schedule: schedule-1"]);
+    expect(stdout).toBe("Cancelled schedule: schedule-1\n");
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("cancelSchedule", {
       ok: true,
       result: {
         schedules: [
@@ -1473,7 +1437,7 @@ describe("schedules cancel", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -1486,32 +1450,30 @@ describe("schedules cancel", () => {
     expect(JSON.parse(stdout)).toEqual({
       schedules: [expect.objectContaining({ id: "remaining-schedule" })],
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = {
+    ipc.on("cancelSchedule", {
       ok: false,
       error: "Schedule not found or not cancellable",
-    };
+    });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "cancel",
       "missing-schedule",
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found or not cancellable");
   });
 });
 
 describe("schedules delete", () => {
   test("calls deleteSchedule with the schedule ID path param when --force is set", async () => {
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("deleteSchedule", { ok: true, result: { schedules: [] } });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "delete",
       "schedule-1",
@@ -1519,17 +1481,17 @@ describe("schedules delete", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "deleteSchedule",
         params: { pathParams: { id: "schedule-1" } },
       },
     ]);
-    expect(logLines).toEqual(["Deleted schedule: schedule-1"]);
+    expect(stdout).toBe("Deleted schedule: schedule-1\n");
   });
 
   test("emits JSON result when --json is set with --force", async () => {
-    mockIpcResult = {
+    ipc.on("deleteSchedule", {
       ok: true,
       result: {
         schedules: [
@@ -1559,7 +1521,7 @@ describe("schedules delete", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -1573,16 +1535,15 @@ describe("schedules delete", () => {
     expect(JSON.parse(stdout)).toEqual({
       schedules: [expect.objectContaining({ id: "remaining-schedule" })],
     });
-    expect(logLines).toEqual([]);
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = {
+    ipc.on("deleteSchedule", {
       ok: false,
       error: "Schedule not found",
-    };
+    });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "delete",
       "missing-schedule",
@@ -1590,15 +1551,14 @@ describe("schedules delete", () => {
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 
   test("refuses to delete non-interactively without --force", async () => {
     // bun's test runner attaches a non-TTY stdin, so confirmPrompt takes the
     // non-interactive branch and the IPC is never invoked. This locks in the
     // safety guarantee that scripts must opt in via --force.
-    mockIpcResult = { ok: true, result: { schedules: [] } };
+    ipc.on("deleteSchedule", { ok: true, result: { schedules: [] } });
 
     const { exitCode } = await runCommand([
       "schedules",
@@ -1607,13 +1567,13 @@ describe("schedules delete", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
+    expect(ipc.calls()).toEqual([]);
   });
 });
 
 describe("schedules execute", () => {
   test("calls runScheduleNow with the schedule ID path param", async () => {
-    mockIpcResult = {
+    ipc.on("runScheduleNow", {
       ok: true,
       result: {
         schedules: [
@@ -1643,29 +1603,27 @@ describe("schedules execute", () => {
           },
         ],
       },
-    };
+    });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "schedules",
       "execute",
       "schedule-1",
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "runScheduleNow",
         params: { pathParams: { id: "schedule-1" } },
       },
     ]);
-    expect(logLines.join("\n")).toContain(
-      "Executed schedule: Heartbeat (schedule-1)",
-    );
-    expect(logLines.join("\n")).toContain("Last status: ok");
+    expect(stdout).toContain("Executed schedule: Heartbeat (schedule-1)");
+    expect(stdout).toContain("Last status: ok");
   });
 
   test("emits JSON result when --json is set", async () => {
-    mockIpcResult = {
+    ipc.on("runScheduleNow", {
       ok: true,
       result: {
         schedules: [
@@ -1695,7 +1653,7 @@ describe("schedules execute", () => {
           },
         ],
       },
-    };
+    });
 
     const { stdout, exitCode } = await runCommand([
       "schedules",
@@ -1711,23 +1669,22 @@ describe("schedules execute", () => {
   });
 
   test("routes IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("runScheduleNow", { ok: false, error: "Schedule not found" });
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stderr } = await runCommand([
       "schedules",
       "execute",
       "missing-schedule",
     ]);
 
     expect(exitCode).toBe(10);
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
-    expect(errorLines).toEqual([]);
+    expect(stderr).toContain("Schedule not found");
   });
 
   test("routes JSON IPC failure through exitFromIpcResult", async () => {
-    mockIpcResult = { ok: false, error: "Schedule not found" };
+    ipc.on("runScheduleNow", { ok: false, error: "Schedule not found" });
 
-    const { stdout, exitCode } = await runCommand([
+    const { stdout, stderr, exitCode } = await runCommand([
       "schedules",
       "execute",
       "missing-schedule",
@@ -1736,6 +1693,6 @@ describe("schedules execute", () => {
 
     expect(exitCode).toBe(10);
     expect(stdout).toBe("");
-    expect(exitFromIpcResultCalls).toEqual([mockIpcResult]);
+    expect(stderr).toContain("Schedule not found");
   });
 });

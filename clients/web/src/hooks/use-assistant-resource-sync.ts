@@ -7,7 +7,6 @@ import {
   configGetQueryKey,
   composerSettingsGetQueryKey,
   configLlmCallsitesGetQueryKey,
-  homeStateGetQueryKey,
   identityGetQueryKey,
   inferenceProfilesGetQueryKey,
   schedulesGetQueryKey,
@@ -141,20 +140,7 @@ export function useAssistantResourceSync(): void {
       case "home_feed_updated":
         void queryClient.invalidateQueries({
           predicate: (query) =>
-            isGeneratedQueryKey(query.queryKey, "homeFeedGet"),
-        });
-        return;
-
-      // The daemon rewrites the relationship snapshot at a turn boundary,
-      // which is also when the feed can have gained an item, so the feed is
-      // marked stale alongside the snapshot itself.
-      case "relationship_state_updated":
-        void queryClient.invalidateQueries({
-          predicate: (query) =>
-            isGeneratedQueryKey(query.queryKey, "homeFeedGet"),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: homeStateGetQueryKey(pathOpts),
+            isGeneratedQueryKey(query.queryKey, "notificationsInboxGet"),
         });
         return;
 

@@ -1,17 +1,14 @@
-import * as fs from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
+import type { GuardianRequestWire } from "@mycadet/gateway-client";
+
+import { useGuardianRequests } from "../__tests__/guardian-gateway-sim.js";
+import { getDb, getSqlite, resetDb } from "../persistence/db-connection.js";
+import { migrateNotificationInbox } from "../persistence/migrations/392-notification-inbox.js";
+import { runMigrationSteps } from "../persistence/migrations/run-migrations.js";
 import {
   setBroadcastOverrideForTesting,
   setHubPublishOverrideForTesting,
@@ -23,32 +20,7 @@ import {
 setBroadcastOverrideForTesting(() => {});
 setHubPublishOverrideForTesting(() => {});
 
-// Gateway reads used by reconciliation. Stubs are swapped per test; the
-// spread keeps every other export real so transitive importers keep
-// working (partial factories break at import time).
-const actualGateway = await import("../channels/gateway-guardian-requests.js");
-let listGuardianRequestsStub: () => Promise<unknown[]> = async () => [];
-let getGuardianRequestStub: (id: string) => Promise<unknown> = async () => null;
-mock.module("../channels/gateway-guardian-requests.js", () => ({
-  ...actualGateway,
-  listGuardianRequests: () => listGuardianRequestsStub(),
-  getGuardianRequest: (id: string) => getGuardianRequestStub(id),
-}));
-
-// The heal's completion sentinel lives in the daemon checkpoint ledger. An
-// in-memory map stands in so the heal runs without a database; it is cleared
-// per test so every test starts unhealed. The spread keeps the module's other
-// exports real for transitive importers.
-const actualCheckpoints = await import("../persistence/checkpoints.js");
-const checkpointStore = new Map<string, string>();
-mock.module("../persistence/checkpoints.js", () => ({
-  ...actualCheckpoints,
-  getMemoryCheckpoint: (key: string) => checkpointStore.get(key) ?? null,
-  setMemoryCheckpoint: (key: string, value: string) => {
-    checkpointStore.set(key, value);
-  },
-}));
-
+const sim = useGuardianRequests();
 const {
   buildPendingGuardianProjection,
   guardianFeedItemId,
@@ -60,27 +32,28 @@ const {
 const {
   appendFeedItem,
   bulkSetFeedItemStatus,
-  getHomeFeedPath,
   patchFeedItemStatus,
-  readHomeFeed,
-} = await import("../home/feed-writer.js");
+  readNotificationInbox,
+} = await import("./inbox-store.js");
 const { GUARDIAN_TERMINAL_REASON_SUPERSEDED, isPendingGuardianFeedItem } =
-  await import("../api/responses/home.js");
-type FeedItem = import("../api/responses/home.js").FeedItem;
+  await import("../api/responses/notification-inbox.js");
+type FeedItem = import("../api/responses/notification-inbox.js").FeedItem;
 
 let workspaceDir: string;
 let origWorkspaceDir: string | undefined;
 
-beforeEach(() => {
+beforeEach(async () => {
   workspaceDir = mkdtempSync(join(tmpdir(), "cadet-gfp-"));
   origWorkspaceDir = process.env.CADET_WORKSPACE_DIR;
   process.env.CADET_WORKSPACE_DIR = workspaceDir;
-  listGuardianRequestsStub = async () => [];
-  getGuardianRequestStub = async () => null;
-  checkpointStore.clear();
+  resetDb();
+  migrateNotificationInbox(getDb());
+  // The migration runner creates the checkpoint ledger even with no pending steps.
+  await runMigrationSteps(getDb(), []);
 });
 
 afterEach(() => {
+  resetDb();
   if (origWorkspaceDir === undefined) {
     delete process.env.CADET_WORKSPACE_DIR;
   } else {
@@ -142,8 +115,9 @@ describe("healLegacyGuardianReceiptUnread", () => {
     await healLegacyGuardianReceiptUnread();
 
     expect(
-      readHomeFeed().items.find((i) => i.id === guardianFeedItemId("legacy-1"))
-        ?.status,
+      readNotificationInbox().items.find(
+        (i) => i.id === guardianFeedItemId("legacy-1"),
+      )?.status,
     ).toBe("seen");
   });
 
@@ -157,9 +131,9 @@ describe("healLegacyGuardianReceiptUnread", () => {
     await patchFeedItemStatus(itemId, "new");
     await healLegacyGuardianReceiptUnread();
 
-    expect(readHomeFeed().items.find((i) => i.id === itemId)?.status).toBe(
-      "new",
-    );
+    expect(
+      readNotificationInbox().items.find((i) => i.id === itemId)?.status,
+    ).toBe("new");
   });
 
   test("never revives a dismissed receipt", async () => {
@@ -169,8 +143,9 @@ describe("healLegacyGuardianReceiptUnread", () => {
     await healLegacyGuardianReceiptUnread();
 
     expect(
-      readHomeFeed().items.find((i) => i.id === guardianFeedItemId("legacy-3"))
-        ?.status,
+      readNotificationInbox().items.find(
+        (i) => i.id === guardianFeedItemId("legacy-3"),
+      )?.status,
     ).toBe("dismissed");
   });
 
@@ -179,7 +154,7 @@ describe("healLegacyGuardianReceiptUnread", () => {
 
     await healLegacyGuardianReceiptUnread();
 
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("still-pending"),
     );
     expect(item?.status).toBe("new");
@@ -273,7 +248,7 @@ describe("bulk-dismiss protection", () => {
       ["new", "seen", "acted_on"],
       "dismissed",
     );
-    let items = readHomeFeed().items;
+    let items = readNotificationInbox().items;
     const guardianItem = items.find(
       (i) => i.id === guardianFeedItemId("req-1"),
     );
@@ -290,7 +265,7 @@ describe("bulk-dismiss protection", () => {
       ["new", "seen", "acted_on"],
       "dismissed",
     );
-    items = readHomeFeed().items;
+    items = readNotificationInbox().items;
     expect(second).toBe(1);
     expect(
       items.find((i) => i.id === guardianFeedItemId("req-1"))?.status,
@@ -318,7 +293,7 @@ describe("writeGuardianFeedReceipt", () => {
     });
     expect(ok).toBe(true);
 
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("req-3"),
     );
     expect(item?.guardianRequest).toMatchObject({
@@ -338,7 +313,7 @@ describe("writeGuardianFeedReceipt", () => {
       decidedAction: "reject",
       terminalReason: GUARDIAN_TERMINAL_REASON_SUPERSEDED,
     });
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("req-4"),
     );
     expect(item?.guardianRequest?.terminalReason).toBe(
@@ -355,7 +330,7 @@ describe("writeGuardianFeedReceipt", () => {
       decidedAction: "approve_once",
     });
 
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("req-6"),
     );
     // The clients' unread test is `status === "new"`, so a receipt left
@@ -368,8 +343,9 @@ describe("writeGuardianFeedReceipt", () => {
     await writeGuardianFeedReceipt({ requestId: "req-7", status: "expired" });
 
     expect(
-      readHomeFeed().items.find((i) => i.id === guardianFeedItemId("req-7"))
-        ?.status,
+      readNotificationInbox().items.find(
+        (i) => i.id === guardianFeedItemId("req-7"),
+      )?.status,
     ).toBe("seen");
   });
 
@@ -382,9 +358,9 @@ describe("writeGuardianFeedReceipt", () => {
     await patchFeedItemStatus(itemId, "dismissed");
     await writeGuardianFeedReceipt({ requestId: "req-8", status: "approved" });
 
-    expect(readHomeFeed().items.find((i) => i.id === itemId)?.status).toBe(
-      "dismissed",
-    );
+    expect(
+      readNotificationInbox().items.find((i) => i.id === itemId)?.status,
+    ).toBe("dismissed");
   });
 
   test("a pending request dismissed outright is not revived by its receipt", async () => {
@@ -396,9 +372,9 @@ describe("writeGuardianFeedReceipt", () => {
     await patchFeedItemStatus(itemId, "dismissed");
     await writeGuardianFeedReceipt({ requestId: "req-10", status: "denied" });
 
-    expect(readHomeFeed().items.find((i) => i.id === itemId)?.status).toBe(
-      "dismissed",
-    );
+    expect(
+      readNotificationInbox().items.find((i) => i.id === itemId)?.status,
+    ).toBe("dismissed");
   });
 
   test("a receipt the user marked unread again stays unread", async () => {
@@ -411,9 +387,9 @@ describe("writeGuardianFeedReceipt", () => {
     await patchFeedItemStatus(itemId, "new");
     await writeGuardianFeedReceipt({ requestId: "req-9", status: "approved" });
 
-    expect(readHomeFeed().items.find((i) => i.id === itemId)?.status).toBe(
-      "new",
-    );
+    expect(
+      readNotificationInbox().items.find((i) => i.id === itemId)?.status,
+    ).toBe("new");
   });
 
   test("a request with no item resolves true (nothing to retry)", async () => {
@@ -426,20 +402,7 @@ describe("writeGuardianFeedReceipt", () => {
     await appendFeedItem(pendingGuardianItem("req-5"));
     // Fail the next feed-file write while the item is still present in
     // the read path, so the missing-item and lost-write cases separate.
-    const feedPath = getHomeFeedPath();
-    const originalWrite = fs.writeFileSync;
-    const spy = spyOn(fs, "writeFileSync").mockImplementation(
-      (
-        path: fs.PathOrFileDescriptor,
-        data: string | NodeJS.ArrayBufferView,
-        options?: fs.WriteFileOptions,
-      ) => {
-        if (typeof path === "string" && path === feedPath) {
-          throw new Error("Simulated write failure");
-        }
-        return originalWrite(path, data, options);
-      },
-    );
+    getSqlite().exec("PRAGMA query_only=ON");
     try {
       expect(
         await writeGuardianFeedReceipt({
@@ -448,49 +411,40 @@ describe("writeGuardianFeedReceipt", () => {
         }),
       ).toBe(false);
     } finally {
-      spy.mockRestore();
+      getSqlite().exec("PRAGMA query_only=OFF");
     }
   });
 });
 
 describe("reconcileGuardianFeedProjections", () => {
-  const wireRequest = (overrides: Record<string, unknown>) => ({
-    id: "req-r",
-    kind: "tool_approval",
-    sourceType: "channel",
-    sourceChannel: "slack",
-    sourceConversationId: "conv-1",
-    requesterExternalUserId: "U1",
-    requesterChatId: null,
-    guardianExternalUserId: null,
-    guardianPrincipalId: null,
-    callSessionId: null,
-    pendingQuestionId: null,
-    questionText: "Alice asked the assistant to look up an issue",
-    requestCode: "ABC123",
-    toolName: "linear_graphql",
-    inputDigest: null,
-    commandPreview: null,
-    riskLevel: null,
-    activityText: null,
-    executionTarget: null,
-    requesterSignals: null,
-    requestTrigger: null,
-    status: "pending",
-    answerText: null,
-    decidedByExternalUserId: null,
-    decidedByPrincipalId: null,
-    followupState: null,
-    expiresAt: null,
-    createdAt: Date.parse("2026-08-31T12:00:00.000Z"),
-    updatedAt: Date.parse("2026-08-31T12:00:00.000Z"),
-    ...overrides,
+  function seedRequest(overrides: Partial<GuardianRequestWire>) {
+    sim.seedRequest({
+      id: "req-r",
+      kind: "tool_approval",
+      sourceChannel: "slack",
+      sourceConversationId: "conv-1",
+      requesterExternalUserId: "U1",
+      questionText: "Alice asked the assistant to look up an issue",
+      requestCode: "ABC123",
+      toolName: "linear_graphql",
+      updatedAt: Date.parse("2026-08-31T12:00:00.000Z"),
+      ...overrides,
+    });
+  }
+  test("does not recreate an approval card from a previous assistant", async () => {
+    seedRequest({ id: "old", createdAt: 1, expiresAt: Date.now() + 60_000 });
+    await reconcileGuardianFeedProjections();
+    expect(
+      readNotificationInbox().items.some(
+        (i) => i.id === guardianFeedItemId("old"),
+      ),
+    ).toBe(false);
   });
 
   test("backfills an item for a pending request that has none", async () => {
-    listGuardianRequestsStub = async () => [wireRequest({ id: "req-r" })];
+    seedRequest({ id: "req-r" });
     await reconcileGuardianFeedProjections();
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("req-r"),
     );
     expect(item?.guardianRequest?.status).toBe("pending");
@@ -500,11 +454,9 @@ describe("reconcileGuardianFeedProjections", () => {
 
   test("receipts an actionable item whose request went terminal", async () => {
     await appendFeedItem(pendingGuardianItem("req-t"));
-    listGuardianRequestsStub = async () => [];
-    getGuardianRequestStub = async () =>
-      wireRequest({ id: "req-t", status: "denied" });
+    seedRequest({ id: "req-t", status: "denied" });
     await reconcileGuardianFeedProjections();
-    const item = readHomeFeed().items.find(
+    const item = readNotificationInbox().items.find(
       (i) => i.id === guardianFeedItemId("req-t"),
     );
     expect(item?.guardianRequest?.status).toBe("denied");

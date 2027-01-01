@@ -1263,7 +1263,6 @@
     "ranOnItsOwn": "Se ejecutó por su cuenta",
     "resumed": "Reanudado tras una interrupción",
     "scheduledRun": "Ejecución programada",
-    "watchReview": "Revisión de la sesión de observación",
     "workflowFinished": "Flujo de trabajo finalizado"
   },
   "wakeDetailPanel": {
@@ -1310,6 +1309,9 @@
     "input": "Entrada",
     "noSubagentsYet": "Aún no hay subagentes",
     "output": "Salida",
+    "resume": "Reanudar",
+    "resumeFailed": "No se pudo reanudar el flujo de trabajo. Inténtalo de nuevo.",
+    "resumeNeedsApproval": "Este flujo de trabajo puede hacer cambios, así que pide a tu asistente que lo reanude. Antes te pedirá tu aprobación.",
     "stopWorkflow": "Detener flujo de trabajo",
     "subagents": "Subagentes"
   },
@@ -1351,12 +1353,6 @@
     "reactionAdded": "{name} reaccionó con {emoji}",
     "reactionRemoved": "{name} quitó su reacción {emoji}",
     "reactionSomeone": "Alguien"
-  },
-  "watchRetroSurface": {
-    "doneDiscarded": "No se guardó",
-    "doneNotRight": "Marcado como incorrecto",
-    "doneSaved": "Habilidad guardada",
-    "recommended": "Recomendado"
   },
   "cameraFrameGrid": {
     "count": "{count, plural, one {# fotograma de cámara} other {# fotogramas de cámara}}",

@@ -1,17 +1,3 @@
-/**
- * Ambient declaration of the `window.cadet` bridge exposed by the Electron
- * preload script (see `clients/macos/src/preload/index.ts`). Types are imported
- * from `@mycadet/ipc-contract` — the single source of truth for IPC payload
- * shapes shared by main, preload, and renderer.
- *
- * Feature code in `clients/web/` should NOT call `window.cadet.*` directly.
- * Instead, wrap each persisted capability in a per-feature module under
- * `clients/web/src/runtime/` with named functions (see `native-biometric.ts`
- * for the established shape: `isBiometricEnabled()` / `setBiometricEnabled()`).
- * The module owns the cross-platform branch — `isElectron()` calls into
- * `window.cadet`, `isNativePlatform()` calls Capacitor, and the web branch
- * uses `localStorage` — so consumers stay platform-agnostic.
- */
 import type {
   AppVersionInfo,
   BundleScanData,
@@ -65,7 +51,7 @@ import type {
   VoiceActivityContent,
   VoiceActivityControl,
   VoiceActivityStart,
-  WatchCaptureTarget,
+  ScreenShareTarget,
   WindowAttentionPayload,
 } from "@mycadet/ipc-contract";
 
@@ -153,6 +139,7 @@ declare global {
         };
       };
       permissions?: CadetBridge["permissions"];
+      localVoice?: CadetBridge["localVoice"];
       commands: {
         on(callback: (command: CadetCommand) => void): () => void;
       };
@@ -303,7 +290,6 @@ declare global {
         moveBy?(dx: number, dy: number): void;
         release?(): void;
         startVoice?(): void;
-        toggleWatch?(pick?: CompanionCapturePick): void;
         listCaptureSources?(): Promise<CompanionCaptureSources>;
         setScreenShare?(pick?: CompanionCapturePick): void;
         setAnnotating?(annotating: boolean): void;
@@ -317,17 +303,16 @@ declare global {
         ): void;
         setFrameScrolling?(scrolling: boolean): void;
         frameDrawn?(): void;
-        sharedFrame?(target: WatchCaptureTarget): void;
+        sharedFrame?(target: ScreenShareTarget): void;
         captureScreen?(
-          target: WatchCaptureTarget,
+          target: ScreenShareTarget,
         ): Promise<ScreenCaptureFrame | null>;
         shareTargets?(
-          target: WatchCaptureTarget,
+          target: ScreenShareTarget,
         ): Promise<ShareTargetSnapshot | null>;
         captureSourceThumbnail?(
-          target: WatchCaptureTarget,
+          target: ScreenShareTarget,
         ): Promise<string | null>;
-        answerWatchRetro?(open: boolean): void;
         setUnplacedDictationOffer?(offer: UnplacedDictationOffer | null): void;
         answerDictationOffer?(
           answer: DictationOfferAnswer,
@@ -349,15 +334,6 @@ declare global {
   }
 }
 
-/**
- * True when the renderer is running inside the Electron host. Safe to call
- * server-side / before hydration — falls through to `false` when `window`
- * isn't defined yet.
- *
- * Use this to branch behavior that differs between the web host and the
- * Electron host. For branches that differ between web and Capacitor iOS,
- * use `isNativePlatform` from `@/runtime/native-platform.js` instead.
- */
 export function isElectron(): boolean {
   return typeof window !== "undefined" && window.cadet?.platform === "electron";
 }

@@ -122,49 +122,25 @@ describe("camera frame grouping", () => {
     expect(projectedIds(items)).toEqual(["f1", "f2"]);
   });
 
-  test.each([
-    { name: "assistant", props: { role: "assistant" } },
-    { name: "deleted user", props: { deletedAt: 1 } },
-    {
-      name: "reaction",
-      props: {
-        reaction: { emoji: "🎉", op: "added", targetMessageId: "target-1" },
-      },
-    },
-    { name: "system card", props: { isSystemCard: true } },
-    { name: "silent row", props: { isNoResponse: true } },
-    {
-      name: "Slack reaction",
-      props: {
-        slackMessage: {
-          channelId: "channel-1",
-          channelTs: "1",
-          eventKind: "reaction",
-        },
-      },
-    },
-  ] satisfies { name: string; props: Partial<DisplayMessage> }[])(
-    "flushes before $name even when it carries a camera marker",
-    ({ props }) => {
-      const before = frame("before");
-      const special = frame("special", props);
-      const after = frame("after");
-      const items = buildTranscriptItems({
-        ...emptyInput(),
-        messages: [before, special, after],
-      });
-      expect(items).toHaveLength(3);
-      expect(items[0]).toMatchObject({ key: "before", cameraFrames: [before] });
-      expect(items[1]).toEqual({
-        kind: "message",
-        key: "special",
-        message: special,
-      });
-      expect(items[2]).toMatchObject({ key: "after", cameraFrames: [after] });
-      expect(projectedIds(items)).toEqual(["before", "special", "after"]);
-      expectDistinctNonEmptyKeys(items);
-    },
-  );
+  test("flushes before an assistant message even if it carries a camera marker", () => {
+    const before = frame("before");
+    const special = frame("special", { role: "assistant" });
+    const after = frame("after");
+    const items = buildTranscriptItems({
+      ...emptyInput(),
+      messages: [before, special, after],
+    });
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ key: "before", cameraFrames: [before] });
+    expect(items[1]).toEqual({
+      kind: "message",
+      key: "special",
+      message: special,
+    });
+    expect(items[2]).toMatchObject({ key: "after", cameraFrames: [after] });
+    expect(projectedIds(items)).toEqual(["before", "special", "after"]);
+    expectDistinctNonEmptyKeys(items);
+  });
 
   test.each([
     { isSubagentNotification: true },
@@ -226,9 +202,16 @@ describe("camera frame grouping", () => {
       },
     },
     {
-      name: "Slack message with neutral reaction",
+      name: "reaction block",
       props: {
-        reaction: { emoji: "🎉", op: "added", targetMessageId: "target-1" },
+        contentBlocks: [
+          {
+            type: "reaction",
+            messageId: "source",
+            timestamp: "2026-01-01T00:00:00Z",
+            reaction: { emoji: "🎉", op: "added", targetMessageId: "target" },
+          },
+        ],
         slackMessage: {
           channelId: "channel-1",
           channelTs: "1",
@@ -490,7 +473,6 @@ describe("buildTranscriptItems", () => {
       isThinking: true,
     });
 
-    // message, thinking — thinking is the FIRST trailer.
     expect(items.map((i) => i.kind)).toEqual(["message", "thinking"]);
     expect(items[1]).toEqual({
       kind: "thinking",
@@ -506,8 +488,6 @@ describe("buildTranscriptItems", () => {
       turnActive: true,
     });
 
-    // The slot exists for the whole in-flight turn (fixed height, no reflow)
-    // but is inactive — the render layer fades the label out.
     expect(items).toHaveLength(1);
     expect(items[0]).toEqual({
       kind: "thinking",
@@ -651,15 +631,6 @@ describe("buildTranscriptItems", () => {
     const messageItem = items[0] as MessageItem;
     expect(messageItem.message).toBe(user);
   });
-
-  // ---------------------------------------------------------------------------
-  // Phantom tool-only message filter (ATL-659) — pass-through behaviour only
-  //
-  // The drop-the-phantom logic now lives in `sanitizeDisplayMessages` and is
-  // exercised by `sanitize-display-messages.test.ts`. The tests below
-  // confirm that `buildTranscriptItems` does NOT mistakenly drop legitimate
-  // mixed-tool messages — the positive half of the original spec.
-  // ---------------------------------------------------------------------------
 
   test("mixed messages with unknown tool calls alongside content are kept", () => {
     const mixed = makeMessage({
@@ -809,19 +780,7 @@ describe("buildTranscriptItems", () => {
     expect((items[0] as MessageItem).message).toBe(realTool);
   });
 
-  // ---------------------------------------------------------------------------
-  // Blank user-row filter — pass-through behaviour only
-  //
-  // The drop-blank-rows logic now lives in `sanitizeDisplayMessages` and is
-  // exercised by `sanitize-display-messages.test.ts`. The tests below
-  // confirm that `buildTranscriptItems` does NOT mistakenly drop legitimate
-  // user rows whose `content` is empty but which carry segments, surfaces,
-  // attachments, or are in a queued state — the positive half of the spec.
-  // ---------------------------------------------------------------------------
-
   test("user rows with non-empty textSegments are kept (even if content is empty)", () => {
-    // Some history paths populate textSegments instead of (or in addition to)
-    // the flat content field — those rows are meaningful and must render.
     const segmentsOnly = makeMessage({
       role: "user",
       id: "s-segments-only",
@@ -879,9 +838,6 @@ describe("buildTranscriptItems", () => {
   });
 
   test("assistant blank rows are NOT dropped (filter is user-only)", () => {
-    // Assistant rows can legitimately be empty during streaming setup —
-    // the streaming layer fills them in. The blank-row filter must not
-    // touch them.
     const blankAssistant = makeMessage({
       role: "assistant",
       ...textBody(""),
@@ -921,7 +877,6 @@ describe("buildTranscriptItems", () => {
 
     const first = buildTranscriptItems({ ...emptyInput(), messages: [m1, m2] });
 
-    // Simulate a streaming token appending to m2 — creates a new object
     const m2Updated = { ...m2, content: "Hi there" };
     const second = buildTranscriptItems({
       ...emptyInput(),
@@ -930,7 +885,6 @@ describe("buildTranscriptItems", () => {
 
     // m1's item is still the same reference (cache hit)
     expect(second[0]).toBe(first[0]);
-    // m2's item is a new reference (cache miss — different object)
     expect(second[1]).not.toBe(first[1]);
     expect((second[1] as MessageItem).message).toBe(m2Updated);
   });
@@ -1012,4 +966,42 @@ describe("desktop help transcript placement", () => {
     });
     expect(items.map((item) => item.kind)).toEqual(["message"]);
   });
+});
+
+test("render events in order within a single assistant turn", () => {
+  const timestamp = "2026-01-01T00:00:00Z";
+  const message = makeMessage({
+    role: "assistant",
+    id: "one",
+    mergedMessageIds: ["card", "two", "error", "silence", "deleted", "react"],
+    contentBlocks: [
+      { type: "text", text: "Before" },
+      { type: "system_card", messageId: "card", timestamp, text: "Summary" },
+      { type: "text", text: "After" },
+      {
+        type: "provider_error",
+        messageId: "error",
+        timestamp,
+        text: "Failed",
+        providerError: { code: "PROVIDER_BILLING" },
+      },
+      { type: "no_response", messageId: "silence", timestamp },
+      {
+        type: "deleted",
+        messageId: "deleted",
+        timestamp,
+        text: "Removed",
+        deletedAt: 2,
+      },
+      {
+        type: "reaction",
+        messageId: "react",
+        timestamp,
+        reaction: { emoji: "🎉", op: "added", targetMessageId: "one" },
+      },
+    ],
+  });
+  const items = buildTranscriptItems({ ...emptyInput(), messages: [message] });
+  expectDistinctNonEmptyKeys(items);
+  expect(items).toEqual([{ kind: "message", key: message.id, message }]);
 });

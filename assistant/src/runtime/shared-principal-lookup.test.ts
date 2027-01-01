@@ -8,35 +8,37 @@
  * superseding the cached entry.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type { TrustVerdict } from "@mycadet/gateway-client";
+
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 
 type ReadResult =
   | { ok: true; verdict: TrustVerdict; admissionPolicy: null }
   | { ok: false };
 
 let nextResult: ReadResult = { ok: false };
-let readCalls: Array<{ channelType: string; actorExternalId?: string }> = [];
 
 /** Set to hold the next gateway read open; consumed by that one read. */
 let gate: Promise<void> | null = null;
+let started = Promise.withResolvers<void>();
 
-mock.module("../calls/inbound-trust-reader.js", () => ({
-  readInboundTrust: async (input: {
-    channelType: string;
-    actorExternalId?: string;
-  }) => {
-    readCalls.push(input);
+const gateway = useGatewayRequests();
+beforeEach(() =>
+  gateway.on("resolve_inbound_trust", async () => {
     const result = nextResult;
     const held = gate;
     gate = null;
     if (held) {
+      started.resolve();
       await held;
     }
-    return result;
-  },
-}));
+    return result.ok
+      ? { verdict: result.verdict, admissionPolicy: result.admissionPolicy }
+      : undefined;
+  }),
+);
 
 function defer(): { promise: Promise<void>; release: () => void } {
   let release!: () => void;
@@ -69,7 +71,6 @@ function verdict(overrides: Partial<TrustVerdict>): ReadResult {
 }
 
 beforeEach(() => {
-  readCalls = [];
   nextResult = { ok: false };
   gate = null;
   __resetSharedPrincipalCacheForTest();
@@ -81,9 +82,9 @@ describe("resolveSharedPrincipal", () => {
 
     await resolveSharedPrincipal(PRINCIPAL);
 
-    expect(readCalls).toEqual([
-      { channelType: "cadet-shared", actorExternalId: PRINCIPAL },
-    ]);
+    expect(
+      gateway.calls("resolve_inbound_trust").map((call) => call.params),
+    ).toEqual([{ channelType: "cadet-shared", actorExternalId: PRINCIPAL }]);
   });
 
   test("a principal with no contact row resolves unknown", async () => {
@@ -157,7 +158,9 @@ describe("resolveSharedPrincipal", () => {
     expect(await resolveSharedPrincipal("   ")).toEqual({
       trustClass: "unknown",
     });
-    expect(readCalls).toEqual([]);
+    expect(
+      gateway.calls("resolve_inbound_trust").map((call) => call.params),
+    ).toEqual([]);
   });
 });
 
@@ -186,7 +189,7 @@ describe("fail-closed reads", () => {
     const second = await resolveSharedPrincipal(PRINCIPAL);
 
     expect(second.trustClass).toBe("trusted_contact");
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 
   test("a could-not-vouch verdict is retried rather than cached", async () => {
@@ -197,7 +200,7 @@ describe("fail-closed reads", () => {
     const second = await resolveSharedPrincipal(PRINCIPAL);
 
     expect(second.trustClass).toBe("guardian");
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 });
 
@@ -212,7 +215,7 @@ describe("caching", () => {
       trustClass: "trusted_contact",
       contactId: "c-1",
     });
-    expect(readCalls).toHaveLength(1);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
   });
 
   test("concurrent reads coalesce into one gateway call", async () => {
@@ -224,7 +227,7 @@ describe("caching", () => {
     ]);
 
     expect(a).toEqual(b);
-    expect(readCalls).toHaveLength(1);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
   });
 
   test("an older read does not overwrite a newer verdict", async () => {
@@ -232,8 +235,10 @@ describe("caching", () => {
 
     // An ordinary read misses the cache and is still waiting on the gateway.
     nextResult = verdict({ trustClass: "trusted_contact" });
+    started = Promise.withResolvers<void>();
     gate = stale.promise;
     const pending = resolveSharedPrincipal(PRINCIPAL);
+    await started.promise;
 
     // The contact is revoked; a fresh read starts later and answers first.
     nextResult = verdict({ trustClass: "unknown", status: "revoked" });
@@ -248,7 +253,7 @@ describe("caching", () => {
     expect((await resolveSharedPrincipal(PRINCIPAL)).trustClass).toBe(
       "unknown",
     );
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 
   test("distinct principals are cached separately", async () => {
@@ -259,7 +264,7 @@ describe("caching", () => {
     const other = await resolveSharedPrincipal("other-principal");
 
     expect(other.trustClass).toBe("trusted_contact");
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 });
 
@@ -272,7 +277,7 @@ describe("resolveSharedPrincipalFresh", () => {
     const fresh = await resolveSharedPrincipalFresh(PRINCIPAL);
 
     expect(fresh.trustClass).toBe("unknown");
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 
   test("cached reads made while it is pending share its result", async () => {
@@ -288,7 +293,7 @@ describe("resolveSharedPrincipalFresh", () => {
     refresh.release();
     expect((await fresh).trustClass).toBe("unknown");
     expect((await cached).trustClass).toBe("unknown");
-    expect(readCalls).toHaveLength(2);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(2);
   });
 
   test.each([
@@ -311,7 +316,7 @@ describe("resolveSharedPrincipalFresh", () => {
       expect((await resolveSharedPrincipal(PRINCIPAL)).trustClass).toBe(
         "unknown",
       );
-      expect(readCalls).toHaveLength(3);
+      expect(gateway.callCount("resolve_inbound_trust")).toBe(3);
     },
   );
 
@@ -322,7 +327,7 @@ describe("resolveSharedPrincipalFresh", () => {
     const cached = await resolveSharedPrincipal(PRINCIPAL);
 
     expect(cached.trustClass).toBe("guardian");
-    expect(readCalls).toHaveLength(1);
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(1);
   });
 });
 

@@ -1,22 +1,3 @@
-/**
- * Chat main panel — thin orchestrator that calls focused hooks and
- * renders {@link ChatBody} with all chat-specific UI slots (banners,
- * composer, interaction prompts, modals).
- *
- * Layout routing (side panels, resizable splits) lives in
- * `ChatContentLayout`, which renders this component inside the
- * appropriate panel arrangement based on `mainView`.
- *
- * Hook delegation:
- * - `useChatUIState` — turn/interaction/conversation-derived UI flags
- * - `useTranscriptData` — message sanitisation → transcript items
- * - `useChatEmptyState` — greeting, starters, avatar
- * - `useComposerSubmit` — submit logic, focus management
- * - `DiskPressureBannerSlot` — localStorage-backed dismiss/suppress
- * - `useRuleEditorBridge` — viewer-store → rule-editor bridge
- * - `useChatBannerSlots` — queued-drawer slot assembly
- */
-
 import {
   type Dispatch,
   type MutableRefObject,
@@ -81,6 +62,7 @@ import { ACP_RUN_DESCRIPTOR } from "@/domains/chat/process-registry/descriptors/
 import { WORKFLOW_DESCRIPTOR } from "@/domains/chat/process-registry/descriptors/workflow";
 import { BACKGROUND_TASK_DESCRIPTOR } from "@/domains/chat/process-registry/descriptors/background-task";
 import { ChatBody } from "@/domains/chat/components/chat-body";
+import { PluginInteractionSlot } from "@/domains/chat/components/plugin-interaction-slot";
 import { ProgressStack } from "@/domains/chat/components/progress-stack";
 import { ChatComposer } from "@/domains/chat/components/chat-composer/chat-composer";
 import { ChatRuleEditorModal } from "@/domains/chat/components/chat-rule-editor-modal";
@@ -156,10 +138,6 @@ import { isNativeMobile } from "@/runtime/platform-detection";
 import { useConversationStore } from "@/stores/conversation-store";
 import { paneState } from "@/stores/pane-state";
 import { requestDoctorPage } from "@/lib/doctor-handoff-writer";
-
-// ---------------------------------------------------------------------------
-// Props — only values that cannot be owned locally
-// ---------------------------------------------------------------------------
 
 export interface ChatMainPanelProps {
   // Send message (orchestration owns the SSE / queue lifecycle)
@@ -296,11 +274,6 @@ export function ChatMainPanel({
   // chrome is available and which kinds the overlay row has to carry.
   const isPopout = isPopoutWindow(location.search);
 
-  // -------------------------------------------------------------------------
-  // Derived UI state (provides assistantId, activeConversationId,
-  // activeConversation alongside turn/interaction flags — single subscription
-  // point for these fundamental identity values)
-  // -------------------------------------------------------------------------
   const {
     uiContext,
     isIdle,
@@ -322,23 +295,12 @@ export function ChatMainPanel({
 
   // Gated to daemons that accept the per-chat plugin set (web is always-latest).
 
-  // -------------------------------------------------------------------------
-  // Composer — `ChatComposer` and `ComposerDraftNotices` self-source every
-  // composer-store slice they render (draft text, attachments, draft notices),
-  // so this orchestrator subscribes to NONE of it: typing or attaching never
-  // re-renders the transcript. The only composer-store touch left here is the
-  // vision-gated *write* below (queueing dropped/attached files), which depends
-  // on the active model and so can't move into the composer.
-  // -------------------------------------------------------------------------
   const addChatAttachmentFiles = useCallback(
     (files: FileList | File[]) =>
       useComposerStore.getState().addFiles(files, assistantId),
     [assistantId],
   );
   const assistantName = useAssistantIdentityStore.use.name();
-  // -------------------------------------------------------------------------
-  // Store reads — per-conversation state
-  // -------------------------------------------------------------------------
   const messages = useTranscriptMessages();
   const error = useChatSessionStore.use.error();
   const notice = useChatSessionStore.use.notice();
@@ -376,9 +338,6 @@ export function ChatMainPanel({
     useChatSessionStore.use.compactionCircuitOpenUntil();
   const transcriptPagination = useChatSessionStore.use.transcriptPagination();
 
-  // -------------------------------------------------------------------------
-  // Store reads — viewer
-  // -------------------------------------------------------------------------
   const mainView = useViewerStore.use.mainView();
   const isMobile = useIsMobile();
   const openedDocumentState = useViewerStore.use.openedDocumentState();
@@ -491,9 +450,6 @@ export function ChatMainPanel({
     [],
   );
 
-  // -------------------------------------------------------------------------
-  // Quote & Reply — transcript container ref for text selection detection
-  // -------------------------------------------------------------------------
   const transcriptContainerRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const el = transcriptRef.current?.getScrollElement() ?? null;
@@ -668,16 +624,9 @@ export function ChatMainPanel({
     !!activeConversationId &&
     !isLoadingHistory &&
     messages.length === 0 &&
-    // A turn already in flight (e.g. the onboarding auto-greet, or any send whose
-    // first token hasn't landed) is NOT an empty conversation — showing the
-    // "start a conversation" empty state here flashes it for a beat before the
-    // streaming reply materializes (notably across the onboarding draft→real
-    // conversation switch, which resets the snapshot mid-turn).
     !activeConversationIsProcessing &&
     !isAssistantBusy;
 
-  // The Doctor can re-issue a key for any assistant — cloud or self-hosted —
-  // so the recovery banner always offers it.
   const doctorAction = (
     <Button
       variant="outlined"
@@ -694,8 +643,6 @@ export function ChatMainPanel({
   // request is parked in the same one-shot store `/doctor <message>` uses, so
   // the panel auto-starts a session already on topic, not on a blank prompt.
   const buildReprovisionAssistantKeyAction = () => (
-    // The Doctor re-issues the key for any assistant — cloud or self-hosted —
-    // so the banner always hands over to it.
     <Button
       variant="outlined"
       size="compact"
@@ -754,7 +701,9 @@ export function ChatMainPanel({
             ) ??
             (isCloudCredentialChatError(notice)
               ? buildReprovisionAssistantKeyAction()
-              : undefined),
+              : notice.errorCategory === "memory_v3_degraded"
+                ? doctorAction
+                : undefined),
         }
       : null;
   const genericChatBanner = genericChatError ?? genericChatNotice;
@@ -765,7 +714,7 @@ export function ChatMainPanel({
     if (hasGenericChatError) {
       useChatSessionStore.getState().setError(null);
     } else {
-      useChatSessionStore.getState().setNotice(null);
+      useChatSessionStore.getState().dismissNotice();
     }
   }, [hasGenericChatError]);
 
@@ -795,10 +744,6 @@ export function ChatMainPanel({
       />
     ) : null;
 
-  // While a conversation's row hasn't loaded (a draft, or one opened by URL
-  // mid-load), its profile lives in the composer stash, not on a server row —
-  // feed it in so attachment/vision gating reflects the profile the first
-  // message will actually use rather than the global default.
   const pendingDraftProfiles = useConversationStore.use.pendingDraftProfiles();
   const activeDraftProfile =
     !activeConversation && activeConversationId
@@ -908,9 +853,6 @@ export function ChatMainPanel({
     scrollCoordinator.scrollToLatest({ behavior: "smooth" });
   }, [scrollCoordinator]);
 
-  // -------------------------------------------------------------------------
-  // Composer submit (extracted hook — fixes fake FormEvent pattern)
-  // -------------------------------------------------------------------------
   const { submitMessage, handleFormSubmit } = useComposerSubmit({
     sendMessage,
     inputRef,
@@ -943,12 +885,6 @@ export function ChatMainPanel({
     void submitMessage(undefined, { bypassSecretCheck: true });
   }, [allowSecretSendOnce, submitMessage]);
 
-  // "Store securely" on the notice: stage the previewed (first) detected
-  // secret and open the store-credential dialog for it. The dialog saves the
-  // key to the vault and rewrites the draft to reference the vault slot; the
-  // detection hook's draft subscription then clears the notice/blocked state
-  // on its own once the plaintext leaves the draft. Cancel just unstages —
-  // notice, blocked state, and draft all stay as they were.
   const [secretToStore, setSecretToStore] = useState<DetectedSecret | null>(
     null,
   );
@@ -1257,7 +1193,14 @@ export function ChatMainPanel({
       variant={variant}
       bottomInset={appStripBottomInset}
       scrollAreaProps={chatBodyScrollAreaPropsBase}
-      composerSlot={composerNode}
+      composerSlot={
+        <>
+          {activeConversationId && (
+            <PluginInteractionSlot conversationId={activeConversationId} />
+          )}
+          {composerNode}
+        </>
+      }
       documentSlot={
         isMobile && documentRoute.surfaceId ? (
           <DocumentChatContent
@@ -1321,9 +1264,6 @@ export function ChatMainPanel({
       />
       {sendErrorModalNode}
       {ruleEditorModalNode}
-      {/* Mounted only while a secret is staged: ChatMainPanel renders outside
-          ActiveAssistantGate, and the dialog's vault mutation requires the
-          active assistant id — which a detected draft secret implies. */}
       {secretToStore !== null && (
         <StoreCredentialDialog
           secret={secretToStore}
@@ -1333,8 +1273,6 @@ export function ChatMainPanel({
           conversationId={activeConversationId}
           open
           onClose={handleStoreSecretClose}
-          // Leave the rewritten draft focused for the user to review and
-          // send — never auto-send.
           onStored={focusComposer}
         />
       )}

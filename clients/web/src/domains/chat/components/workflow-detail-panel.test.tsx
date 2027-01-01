@@ -1,15 +1,11 @@
-/**
- * The detail panel renders the run header (glyph + label + status badge),
- * a metrics row, an Objective section, and a live "Subagents" list. Each
- * subagent row is keyed by `seq` and shows a lead indicator that resolves in
- * place — a three-dot pulse while running, a status glyph once terminal — the
- * leaf's task name, and its latest activity. The panel asks its host to fetch
- * the journal on open and again when the run reaches a terminal state,
- * reconciling leaves a dropped SSE event left stale.
- */
-
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 
 mock.module("@/domains/chat/components/workflow-status-badge", () => ({
   WorkflowStatusBadge: ({ status }: { status: string }) => (
@@ -20,18 +16,15 @@ mock.module("@/domains/chat/components/workflow-status-badge", () => ({
   ),
 }));
 
-// Stub the avatar renderer so rows don't depend on the lazily-imported bundled
-// SVG chunk. (Mock the renderer, not `useBundledAvatarComponents` — Bun module
-// mocks are process-global and survive `mock.restore()`, so mocking the hook
-// here would leak into other files' tests that rely on the real one.)
 mock.module("@/components/avatar-renderer", () => ({
   AvatarRenderer: () => <div data-testid="avatar" />,
 }));
 
 import { WorkflowDetailPanel } from "@/domains/chat/components/workflow-detail-panel";
-import type {
-  WorkflowEntry,
-  WorkflowLeaf,
+import {
+  useWorkflowStore,
+  type WorkflowEntry,
+  type WorkflowLeaf,
 } from "@/domains/chat/workflow-store";
 
 const noop = () => {};
@@ -63,7 +56,10 @@ function leafMap(leaves: WorkflowLeaf[]): Map<number, WorkflowLeaf> {
   return new Map(leaves.map((leaf) => [leaf.seq, leaf]));
 }
 
+const originalResumeRun = useWorkflowStore.getState().resumeRun;
+
 afterEach(() => {
+  useWorkflowStore.setState({ resumeRun: originalResumeRun });
   cleanup();
 });
 afterAll(() => {
@@ -173,7 +169,6 @@ describe("WorkflowDetailPanel", () => {
       />,
     );
 
-    // List view first — no Prompt/Result sections, no breadcrumb back.
     expect(screen.getByText("Subagents")).toBeDefined();
     expect(screen.queryByText("Prompt")).toBeNull();
     expect(screen.queryByLabelText("Back to subagents")).toBeNull();
@@ -342,7 +337,6 @@ describe("WorkflowDetailPanel", () => {
       />,
     );
 
-    // Same run, same (live) phase — the effect's deps are unchanged.
     expect(requested).toEqual(["run-stable"]);
   });
 
@@ -364,5 +358,37 @@ describe("WorkflowDetailPanel", () => {
       />,
     );
     expect(screen.queryByLabelText("Stop workflow")).toBeNull();
+  });
+
+  test("offers Resume only for an interrupted run, once per click", async () => {
+    let finish = () => {};
+    const resumeRun = mock((_runId: string) =>
+      new Promise<"resumed">((resolve) => {
+        finish = () => resolve("resumed");
+      }),
+    );
+    useWorkflowStore.setState({ resumeRun });
+    const panel = (status: WorkflowEntry["status"]) => (
+      <WorkflowDetailPanel
+        entry={makeEntry({ runId: "run-cut", status })}
+        onClose={noop}
+        onStop={noop}
+      />
+    );
+    const { rerender } = render(panel("interrupted"));
+    const button = () => screen.getByRole("button", { name: "Resume" });
+    expect(screen.queryByLabelText("Stop workflow")).toBeNull();
+
+    fireEvent.click(button());
+    fireEvent.click(button());
+    expect(resumeRun.mock.calls).toEqual([["run-cut"]]);
+
+    await act(async () => finish());
+    expect(button().hasAttribute("disabled")).toBe(false);
+
+    for (const status of ["running", "completed", "failed"] as const) {
+      rerender(panel(status));
+      expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    }
   });
 });

@@ -203,6 +203,7 @@ function renderFencedEvents(
  */
 export async function runWatchersOnce(
   notify: WatcherNotifier,
+  runJob = runBackgroundJob,
 ): Promise<number> {
   const now = Date.now();
   let processed = 0;
@@ -350,7 +351,7 @@ export async function runWatchersOnce(
   // not just the ones we just polled. Each watcher gets a fresh
   // background conversation per tick via `runBackgroundJob`, which
   // applies a timeout and surfaces failures as `activity.failed`
-  // notifications on the home feed.
+  // notifications on the notification inbox.
   for (const watcher of claimed) {
     const pendingEvents = getPendingEvents(watcher.id);
     if (pendingEvents.length === 0) {
@@ -407,7 +408,7 @@ export async function runWatchersOnce(
       "</watcher-disposition>",
     ].join("\n");
 
-    const result = await runBackgroundJob({
+    const result = await runJob({
       jobName: `watcher:${watcher.id}`,
       source: "watcher",
       // Empty prompt tells the runner to use the sandwich postamble as

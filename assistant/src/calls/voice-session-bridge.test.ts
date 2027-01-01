@@ -1,3 +1,92 @@
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
+
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
+import {
+  clearHubClients,
+  registerHubClient,
+} from "../__tests__/helpers/hub-clients.js";
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { asConversation } from "../__tests__/helpers/mock-conversation.js";
+import {
+  createMockProvider,
+  textResponse,
+} from "../__tests__/helpers/mock-provider.js";
+import {
+  clearProviderConnections,
+  seedConnection,
+} from "../__tests__/helpers/provider-connections.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import type { AssistantEvent } from "../api/index.js";
+import type {
+  TurnChannelContext,
+  TurnInterfaceContext,
+} from "../channels/types.js";
+import { selectWinningProfile } from "../config/llm-resolver.js";
+import { getConfig } from "../config/loader.js";
+import { ABORT_WATCHDOG_MS } from "../daemon/abort-watchdog.js";
+import { Conversation } from "../daemon/conversation.js";
+import { persistUserMessage as persistUserMessageImpl } from "../daemon/conversation-messaging.js";
+import {
+  deleteConversation,
+  setConversation,
+} from "../daemon/conversation-registry.js";
+import * as realConversationStore from "../daemon/conversation-store.js";
+import {
+  pendingStandaloneImagePersist,
+  persistAmbientSightFrame,
+  persistLiveVoicePhoto,
+  SIGHT_FRAME_TURN_HOLD_MS,
+} from "../live-voice/live-voice-photo.js";
+import * as realAttachmentsStore from "../persistence/attachments-store.js";
+import { uploadAttachment } from "../persistence/attachments-store.js";
+import * as realConversationCrud from "../persistence/conversation-crud.js";
+import {
+  createConversation,
+  getMessages,
+  type MessageRow,
+} from "../persistence/conversation-crud.js";
+import { getDb } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import {
+  conversations,
+  messages,
+} from "../persistence/schema/conversations.js";
+import { VOICE_ESCALATION_CONTINUATION_MESSAGE_KIND } from "../plugin-api/constants.js";
+import { clearConnectionProviderCache } from "../providers/connection-provider-cache.js";
+import {
+  assistantEventHub,
+  broadcastMessage,
+} from "../runtime/assistant-event-hub.js";
+import {
+  CALL_OPENING_MARKER,
+  ESCALATE_VERDICT_TOKEN,
+  HOLD_VERDICT_TOKEN,
+} from "./voice-control-protocol.js";
+import { getConversationTurnTeardown } from "./voice-session-bridge.js";
+import {
+  cutFrontDoorContentAtVerdict,
+  preSpeechLanguageRuleFragment,
+  resolveProcessingWaitMs,
+  startVoiceTurn,
+  TOOL_RESULT_PREVIEW_MAX_CHARS,
+  type VoiceTurnOptions,
+} from "./voice-session-bridge.js";
+import {
+  escalatedContinuationRule,
+  ESCALATION_CONTINUATION_CONTENT,
+  frontDoorDecisionRule,
+} from "./voice-triage-escalate.js";
 /**
  * Tests for `startVoiceTurn`'s conversation-lock wait.
  *
@@ -9,53 +98,60 @@
  * is visible and retries a busy persist once — covered by the drain-race
  * suite below. The call-controller re-prompt path matches on the exact error
  * strings, so those are pinned here too. `waitForIdle`'s own semantics are
- * covered by `src/__tests__/conversation-wait-for-idle.test.ts`.
+ * covered by `src/daemon/conversation.test.ts`.
  */
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  setSystemTime,
-  test,
-} from "bun:test";
 
-// ---------------------------------------------------------------------------
-// Mocks — declared before importing voice-session-bridge
-// ---------------------------------------------------------------------------
+useConversationRegistry();
 
-// Swapped per-test to hand startVoiceTurn a scripted fake conversation.
-let fakeConversation: FakeConversation;
+// Keep the real lookup for the camera frame gate.
+const originalGetConversation = realConversationStore.getOrCreateConversation;
 
-mock.module("../daemon/conversation-store.js", () => ({
-  getOrCreateConversation: async () => fakeConversation,
-}));
+// Keep the resident conversation available to tests that change the active turn.
+let fakeConversation: ReturnType<typeof makeFakeConversation>["conversation"];
 
 // The escalation judge's verdict for front-door legs, scripted per test.
-let judgeEscalationCalls: Array<{ utterance: string }> = [];
+let judgeEscalationCalls: unknown[] = [];
+useMemorySecureKeys({ "credential/typesafe/api_key": "test" });
+function useJudge() {
+  beforeEach(() => {
+    clearProviderConnections();
+    clearConnectionProviderCache();
+    seedConnection({
+      name: "judge",
+      provider: "typesafe",
+      auth: { type: "api_key", credential: "credential/typesafe/api_key" },
+    });
+    setConfig("llm", {
+      profiles: {
+        judge: {
+          source: "user",
+          provider: "typesafe",
+          provider_connection: "judge",
+          model: "jev-latest",
+        },
+      },
+      callSites: { voiceEscalationJudge: { profile: "judge" } },
+    });
+    mockHttp().on("api.typesafe.ai/v1/systemone", async (req) => {
+      judgeEscalationCalls.push(req.body);
+      const escalate = judgeEscalationVerdict;
+      await judgeEscalationGate;
+      return {
+        model: "jev-latest",
+        answers: { answer: { type: "noul", noul: escalate ? 1 : 0 } },
+        usage: { input_tokens: 10, output_tokens: 1 },
+      };
+    });
+  });
+  afterEach(() => {
+    setConfig("llm", {});
+    clearProviderConnections();
+    clearConnectionProviderCache();
+  });
+}
 let judgeEscalationVerdict = false;
 // When set, the judge's verdict waits on this before resolving.
 let judgeEscalationGate: Promise<void> | null = null;
-mock.module("./voice-escalation-judge.js", () => ({
-  judgeEscalation: async (args: { utterance: string }) => {
-    judgeEscalationCalls.push({ utterance: args.utterance });
-    if (judgeEscalationGate) {
-      await judgeEscalationGate;
-    }
-    return {
-      escalate: judgeEscalationVerdict,
-      outcome: judgeEscalationVerdict ? "escalate" : "clear",
-      latencyMs: 0,
-    };
-  },
-}));
-
-const unresolvableProviderNames = new Set<string>();
-mock.module("../providers/provider-resolvability.js", () => ({
-  dispatchProviderResolvable: (provider: string) =>
-    !unresolvableProviderNames.has(provider),
-}));
 
 // Attachment hydration for the parked-camera-frame path. Only `att-frame-*`
 // ids exist; anything else resolves to nothing, which is how an id the client
@@ -63,35 +159,13 @@ mock.module("../providers/provider-resolvability.js", () => ({
 // half: the fake `deleteMessageById` below writes into it under the real
 // orphan rule, so an id the cleanup ate stops resolving here, exactly as a
 // deleted attachment row would.
-import * as realAttachmentsStore from "../persistence/attachments-store.js";
 
 const collectedAttachmentIds = new Set<string>();
-
-mock.module("../persistence/attachments-store.js", () => ({
-  ...realAttachmentsStore,
-  resolveAttachmentsForPersist: (ids: string[]) =>
-    ids
-      .filter(
-        (id) => id.startsWith("att-frame-") && !collectedAttachmentIds.has(id),
-      )
-      .map((id) => ({
-        id,
-        filename: `${id}.png`,
-        mimeType: "image/png",
-        data: "ZnJhbWU=",
-      })),
-}));
-
-// Conversation-CRUD doubles for the teardown transcript-hygiene pass. The
-// real module is spread so every other export keeps its production behavior;
-// only the functions the hygiene pass (and discard) touch are recorded.
-import * as realConversationCrud from "../persistence/conversation-crud.js";
-import { resolveProcessingWaitMs } from "./voice-session-bridge.js";
 
 let getMessageByIdImpl: (
   messageId: string,
   conversationId?: string,
-) => unknown = () => null;
+) => MessageRow | null = () => null;
 // Attachment ids each persisted message links, so the fake delete below can
 // apply the orphan rule to the same candidate set the real one would collect.
 const messageAttachmentLinks = new Map<string, string[]>();
@@ -111,68 +185,68 @@ function resetCrudLog(): void {
   getMessageByIdImpl = () => null;
 }
 
-mock.module("../persistence/conversation-crud.js", () => ({
-  ...realConversationCrud,
-  getMessageById: (messageId: string, conversationId?: string) => {
-    crudLog.reads.push(messageId);
-    return getMessageByIdImpl(messageId, conversationId);
-  },
-  updateMessageContent: (messageId: string, content: string) => {
-    crudLog.updates.push({ messageId, content });
-  },
-  deleteMessageById: (
-    messageId: string,
-    options?: { retainAttachmentIds?: readonly string[] },
-  ) => {
-    crudLog.deletes.push(messageId);
-    const retained = options?.retainAttachmentIds ?? [];
-    crudLog.retained.push({ messageId, ids: retained });
-    // Mirrors the real cleanup: the row's own attachment links are the
-    // candidate set, and a candidate nothing else references is collected
-    // unless the caller retained it. Every id here is referenced by this one
-    // row, which is the case the rollback path is about.
-    for (const id of messageAttachmentLinks.get(messageId) ?? []) {
-      if (!retained.includes(id)) {
-        collectedAttachmentIds.add(id);
-      }
-    }
-    messageAttachmentLinks.delete(messageId);
-    return { segmentIds: [], deletedSummaryIds: [] };
-  },
-  // The echo path advances the snapshot anchor for a real-user turn; the
-  // fake conversation has no row in SQLite, so stub the write out.
-  recordConversationPersistedSeq: () => {},
-}));
-
-import {
-  clearHubClients,
-  registerHubClient,
-} from "../__tests__/helpers/hub-clients.js";
-import { setConfig } from "../__tests__/helpers/set-config.js";
-import type { AssistantEvent } from "../api/index.js";
-import { selectWinningProfile } from "../config/llm-resolver.js";
-import { getConfig } from "../config/loader.js";
-import { ABORT_WATCHDOG_MS } from "../daemon/abort-watchdog.js";
-import type { Conversation } from "../daemon/conversation.js";
-import { VOICE_ESCALATION_CONTINUATION_MESSAGE_KIND } from "../plugin-api/constants.js";
-import { assistantEventHub } from "../runtime/assistant-event-hub.js";
-import {
-  CALL_OPENING_MARKER,
-  ESCALATE_VERDICT_TOKEN,
-  HOLD_VERDICT_TOKEN,
-} from "./voice-control-protocol.js";
-import {
-  cutFrontDoorContentAtVerdict,
-  preSpeechLanguageRuleFragment,
-  startVoiceTurn,
-  TOOL_RESULT_PREVIEW_MAX_CHARS,
-  type VoiceTurnOptions,
-} from "./voice-session-bridge.js";
-import {
-  escalatedContinuationRule,
-  ESCALATION_CONTINUATION_CONTENT,
-  frontDoorDecisionRule,
-} from "./voice-triage-escalate.js";
+// Scope persistence doubles to scripted turns so the integration suites use SQLite.
+function useScriptedPersistence() {
+  beforeEach(() => {
+    spyOn(
+      realAttachmentsStore,
+      "resolveAttachmentsForPersist",
+    ).mockImplementation((ids: string[]) =>
+      ids
+        .filter(
+          (id) =>
+            id.startsWith("att-frame-") && !collectedAttachmentIds.has(id),
+        )
+        .map((id) => ({
+          id,
+          filename: `${id}.png`,
+          mimeType: "image/png",
+          data: "ZnJhbWU=",
+        })),
+    );
+    spyOn(realConversationCrud, "getMessageById").mockImplementation(
+      (messageId: string, conversationId?: string) => {
+        crudLog.reads.push(messageId);
+        return getMessageByIdImpl(messageId, conversationId);
+      },
+    );
+    spyOn(realConversationCrud, "updateMessageContent").mockImplementation(
+      (messageId: string, content: string) => {
+        crudLog.updates.push({ messageId, content });
+      },
+    );
+    spyOn(realConversationCrud, "deleteMessageById").mockImplementation(
+      (
+        messageId: string,
+        options?: { retainAttachmentIds?: readonly string[] },
+      ) => {
+        crudLog.deletes.push(messageId);
+        const retained = options?.retainAttachmentIds ?? [];
+        crudLog.retained.push({ messageId, ids: retained });
+        // Mirrors the real cleanup: the row's own attachment links are the
+        // candidate set, and a candidate nothing else references is collected
+        // unless the caller retained it. Every id here is referenced by this one
+        // row, which is the case the rollback path is about.
+        for (const id of messageAttachmentLinks.get(messageId) ?? []) {
+          if (!retained.includes(id)) {
+            collectedAttachmentIds.add(id);
+          }
+        }
+        messageAttachmentLinks.delete(messageId);
+        return { segmentIds: [], deletedSummaryIds: [] };
+      },
+    );
+    // The echo path advances the snapshot anchor for a real-user turn; the
+    // fake conversation has no row in SQLite, so stub the write out.
+    spyOn(
+      realConversationCrud,
+      "recordConversationPersistedSeq",
+    ).mockImplementation(() => {});
+  });
+  afterEach(() => {
+    mock.restore();
+  });
+}
 
 // `resolveProcessingWaitMs` reads `workspaceGit.turnCommitMaxWaitMs`; seed it
 // so the wait-budget assertions below get a fixed, known value.
@@ -263,7 +337,7 @@ function makeFakeConversation(opts: {
         attachments?: Array<Record<string, unknown>>;
       }
     | undefined;
-  const conversation: FakeConversation = {
+  const fields: FakeConversation = {
     conversationId: "conv-voice-bridge-test",
     ...(opts.inferenceProfile !== undefined
       ? { inferenceProfile: opts.inferenceProfile }
@@ -335,6 +409,9 @@ function makeFakeConversation(opts: {
     },
     toolsDisabledDepth: 0,
   };
+  const conversation = Object.assign(asConversation({}), fields);
+  fakeConversation = conversation;
+  setConversation(conversation.conversationId, conversation);
   return {
     conversation,
     waitForIdleCalls,
@@ -480,6 +557,9 @@ function makeWinnerState(): FakeTurnState {
 }
 
 function makeTurnOptions(signal?: AbortSignal, conversationId?: string) {
+  if (conversationId) {
+    setConversation(conversationId, fakeConversation);
+  }
   return {
     conversationId: conversationId ?? "conv-voice-bridge-test",
     // The synthetic opener marker keeps the turn off the user-echo
@@ -501,12 +581,12 @@ const flushMicrotasks = async () => {
 // ---------------------------------------------------------------------------
 
 describe("startVoiceTurn escalation-continuation persistence", () => {
+  useScriptedPersistence();
   test("persists the escalation-continuation prompt as a hidden row", async () => {
     // The continuation is a pure internal instruction — it must be persisted
     // `hidden` so `/messages` filters it out of the transcript after a reload,
     // not merely echo-suppressed live.
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
     let runOptions: RunOptions | undefined;
     fake.conversation.runAgentLoop = async (...args) => {
       runOptions = args[2] ?? {};
@@ -533,7 +613,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
 
   test("the opener prompt is persisted un-hidden (unchanged)", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn(makeTurnOptions()); // content: CALL_OPENING_MARKER
 
@@ -547,7 +626,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
 
   test("a live-voice turn persists its session attribution under metadata.client", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({
       ...makeTurnOptions(),
@@ -572,7 +650,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
 
   test("omits the client key when the session reported no originating client", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({
       ...makeTurnOptions(),
@@ -591,7 +668,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
     // is the safe answer here. Stamping `false` would assert this turn was
     // typed by the user, and a wrong `false` is trusted downstream.
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({
       ...makeTurnOptions(),
@@ -607,7 +683,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
     // one from the other lets every visible-but-scripted turn count as
     // activation, which is the largest single source of funnel inflation.
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn(makeTurnOptions()); // content: CALL_OPENING_MARKER
 
@@ -618,7 +693,6 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
 
   test("a phone turn carries no client bag", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn(makeTurnOptions());
 
@@ -629,12 +703,12 @@ describe("startVoiceTurn escalation-continuation persistence", () => {
 });
 
 describe("startVoiceTurn camera-frame attachments", () => {
+  useScriptedPersistence();
   test("hydrates parked ids onto the turn's own user message", async () => {
     // The live-voice session parks an ambient camera frame and hands the id
     // over; the row it lands on is the one carrying the user's words, so the
     // picture and the sentence about it are one message.
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({
       ...makeTurnOptions(),
@@ -660,7 +734,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
 
   test("an id that resolves to nothing costs the caller no turn", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({
       ...makeTurnOptions(),
@@ -683,7 +756,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
     // without the picture the user is holding up, with nothing said.
     resetCrudLog();
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     const handle = await startVoiceTurn({
       ...makeTurnOptions(),
@@ -721,8 +793,7 @@ describe("startVoiceTurn camera-frame attachments", () => {
 
   test("a discard with no parked frame retains nothing", async () => {
     resetCrudLog();
-    const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
+    makeFakeConversation({ processing: false });
 
     const handle = await startVoiceTurn({
       ...makeTurnOptions(),
@@ -736,7 +807,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
 
   test("a turn with no parked frame persists exactly as before", async () => {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
 
     await startVoiceTurn({ ...makeTurnOptions(), content: "what is this" });
 
@@ -749,7 +819,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
   describe("startVoiceTurn hiddenSyntheticPrompt", () => {
     test("task announcements retain metadata and cron attribution without a user echo", async () => {
       const fake = makeFakeConversation({ processing: false });
-      fakeConversation = fake.conversation;
       const loopOptions: unknown[] = [];
       fake.conversation.runAgentLoop = async (...args) => {
         loopOptions.push(args[2]);
@@ -812,7 +881,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
 
     test("a declared prompt persists hidden and suppresses its echo", async () => {
       const fake = makeFakeConversation({ processing: false });
-      fakeConversation = fake.conversation;
 
       const echoes = await collectUserMessageEchoes(() =>
         startVoiceTurn({
@@ -833,7 +901,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
 
     test("the same content without the flag stays a plain user turn", async () => {
       const fake = makeFakeConversation({ processing: false });
-      fakeConversation = fake.conversation;
 
       const echoes = await collectUserMessageEchoes(() =>
         startVoiceTurn({
@@ -855,7 +922,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
   // null, so capture every applied value and read the installed (non-null) one.
   function captureInstalledPrompt(): () => string | undefined {
     const fake = makeFakeConversation({ processing: false });
-    fakeConversation = fake.conversation;
     const applied: Array<string | null> = [];
     fake.conversation.setVoiceCallControlPrompt = (prompt) => {
       applied.push(prompt);
@@ -1075,7 +1141,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
       | Record<string, unknown>
       | undefined {
       const fake = makeFakeConversation({ processing: false });
-      fakeConversation = fake.conversation;
       const applied: unknown[] = [];
       fake.conversation.setChannelCapabilities = (caps) => {
         applied.push(caps);
@@ -1139,7 +1204,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         processing: false,
         ...conversationOpts,
       });
-      fakeConversation = fake.conversation;
       const pendingAnnounced: string[] = [];
       await startVoiceTurn({
         ...makeTurnOptions(),
@@ -1266,7 +1330,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
   describe("startVoiceTurn conversation-lock wait", () => {
     test("an idle conversation starts the turn without consulting waitForIdle", async () => {
       const fake = makeFakeConversation({ processing: false });
-      fakeConversation = fake.conversation;
 
       const handle = await startVoiceTurn(makeTurnOptions());
 
@@ -1284,7 +1347,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
             release = resolve;
           }),
       });
-      fakeConversation = fake.conversation;
 
       const turnPromise = startVoiceTurn(makeTurnOptions());
       await flushMicrotasks();
@@ -1305,7 +1367,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         processing: true,
         waitForIdle: async () => true,
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn(makeTurnOptions(controller.signal));
 
@@ -1323,7 +1384,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         processing: true,
         waitForIdle: async () => false,
       });
-      fakeConversation = fake.conversation;
 
       await expect(startVoiceTurn(makeTurnOptions())).rejects.toThrow(
         "Conversation is already processing a message",
@@ -1342,7 +1402,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
             });
           }),
       });
-      fakeConversation = fake.conversation;
 
       const turnPromise = startVoiceTurn(makeTurnOptions(controller.signal));
       // Let the turn reach the waitForIdle suspension point, then abort.
@@ -1365,7 +1424,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           return true;
         },
       });
-      fakeConversation = fake.conversation;
 
       await expect(
         startVoiceTurn(makeTurnOptions(controller.signal)),
@@ -1378,7 +1436,7 @@ describe("startVoiceTurn camera-frame attachments", () => {
     test("the next turn waits for the prior turn's cleanup before installing its state", async () => {
       const events: string[] = [];
       let releaseAgentLoop!: () => void;
-      const fake = makeFakeConversation({
+      makeFakeConversation({
         // The processing flag is already false — modeling the window after
         // `setProcessing(false)` fired the idle waiters but before the prior
         // turn's agent-loop continuation ran `finally { cleanup() }`.
@@ -1389,7 +1447,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
             releaseAgentLoop = resolve;
           }),
       });
-      fakeConversation = fake.conversation;
 
       // Turn 1 starts and suspends inside its agent loop.
       await startVoiceTurn(makeTurnOptions(undefined, "conv-teardown-order"));
@@ -1433,7 +1490,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           return true;
         },
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn(makeTurnOptions(undefined, "conv-teardown-requeue"));
       expect(fake.persistCount()).toBe(1);
@@ -1464,7 +1520,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         // teardown never runs.
         runAgentLoop: () => new Promise<void>(() => {}),
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn(makeTurnOptions(undefined, "conv-teardown-wedged"));
       expect(fake.persistCount()).toBe(1);
@@ -1504,7 +1559,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           return true;
         },
       });
-      fakeConversation = fake.conversation;
 
       const handle = await startVoiceTurn(makeTurnOptions());
 
@@ -1557,7 +1611,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           ctx === null || ctx === undefined ? "trust:clear" : "trust:install",
         );
       };
-      fakeConversation = fake.conversation;
 
       const persistedIds: string[] = [];
       const handle = await startVoiceTurn({
@@ -1607,7 +1660,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           throw new Error("Conversation is already processing a message");
         },
       });
-      fakeConversation = fake.conversation;
 
       await expect(startVoiceTurn(makeTurnOptions())).rejects.toThrow(
         "Conversation is already processing a message",
@@ -1624,7 +1676,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           throw new Error("Conversation is already processing a message");
         },
       });
-      fakeConversation = fake.conversation;
 
       await expect(startVoiceTurn(makeTurnOptions())).rejects.toThrow(
         "Conversation is already processing a message",
@@ -1647,7 +1698,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           throw new Error("Conversation is already processing a message");
         },
       });
-      fakeConversation = fake.conversation;
 
       const turnPromise = startVoiceTurn(makeTurnOptions(controller.signal));
       await flushMicrotasks();
@@ -1674,7 +1724,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, {});
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-actor-stamp"),
@@ -1699,7 +1748,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, {});
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn(makeTurnOptions(undefined, "conv-actor-absent"));
 
@@ -1711,7 +1759,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
     test("releases the actor when the turn ends", async () => {
       const fake = makeFakeConversation({ processing: false });
       const readState = wireTurnState(fake.conversation, {});
-      fakeConversation = fake.conversation;
 
       const handle = await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-actor-release"),
@@ -1741,7 +1788,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
       });
       conv = fake.conversation;
       const readState = wireTurnState(fake.conversation, {});
-      fakeConversation = fake.conversation;
 
       const handle = await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-actor-release-guard"),
@@ -1780,7 +1826,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-race-loss-restore"),
@@ -1847,7 +1892,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
       const readState = wireTurnState(fake.conversation, {
         actorPrincipalId: "principal-other",
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-race-ordinary-winner"),
@@ -1870,7 +1914,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       await expect(
         startVoiceTurn({
@@ -1894,7 +1937,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       await expect(
         startVoiceTurn({
@@ -1923,7 +1965,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       const turnPromise = startVoiceTurn({
         ...makeTurnOptions(controller.signal, "conv-race-abort-restore"),
@@ -1956,7 +1997,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       try {
         await expect(
@@ -2006,7 +2046,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         },
       });
       const readState = wireTurnState(fake.conversation, winnerState);
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-race-partial-overwrite"),
@@ -2047,7 +2086,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           onEvent(event);
         }
       };
-      fakeConversation = fake.conversation;
     }
 
     test("tool_use_start delivers the tool name, input, and active allowlist", async () => {
@@ -2200,7 +2238,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           depthDuringLoop = fake.conversation.toolsDisabledDepth;
         },
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-front-door-tools"),
@@ -2222,7 +2259,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
             depthDuringLoop = fake.conversation.toolsDisabledDepth;
           },
         });
-        fakeConversation = fake.conversation;
 
         await startVoiceTurn({
           ...makeTurnOptions(undefined, "conv-tools-untouched"),
@@ -2268,7 +2304,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           proxyInterfaces.push(sourceInterface);
         },
       });
-      fakeConversation = fake.conversation;
 
       await startVoiceTurn({
         ...makeTurnOptions(undefined, "conv-desktop-skills"),
@@ -2494,6 +2529,7 @@ describe("startVoiceTurn camera-frame attachments", () => {
    * silent or truncated, which is worse than the leak it fixes.
    */
   describe("front-door hub stream gate", () => {
+    useJudge();
     beforeEach(resetCrudLog);
 
     /**
@@ -2533,7 +2569,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           conversationId: "conv-voice-bridge-test",
         });
       };
-      fakeConversation = fake.conversation;
     }
 
     /** The text of every `assistant_text_delta` `turn` publishes to the hub. */
@@ -2722,9 +2757,10 @@ describe("startVoiceTurn camera-frame attachments", () => {
   });
 
   describe("transcript hygiene (teardown pass)", () => {
+    useJudge();
     beforeEach(resetCrudLog);
 
-    function makeRow(text: string) {
+    function makeRow(text: string): MessageRow {
       return {
         id: "assistant-row-1",
         conversationId: "conv-voice-bridge-test",
@@ -2763,7 +2799,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           });
         }
       };
-      fakeConversation = fake.conversation;
       return { events, releaseLoop: () => release() };
     }
 
@@ -2772,7 +2807,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       getMessageByIdImpl = () =>
         makeRow("[1] Let me check your calendar. weak answer past the cap");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.updates).toEqual([
@@ -2793,7 +2830,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       const { events } = makeReservedRowConversation();
       getMessageByIdImpl = () => makeRow("[1]");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.updates).toHaveLength(0);
@@ -2814,6 +2853,7 @@ describe("startVoiceTurn camera-frame attachments", () => {
       await flushMicrotasks();
       handle.overrule?.();
       releaseLoop();
+      await handle.escalationJudgement;
       await flushMicrotasks();
 
       // Only the unheard answer goes: the user row stays for the escalated leg.
@@ -2843,8 +2883,10 @@ describe("startVoiceTurn camera-frame attachments", () => {
         await flushMicrotasks();
         expect(crudLog.deletes).toEqual([]);
 
+        const teardown = getConversationTurnTeardown("conv-voice-bridge-test");
         openGate();
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await handle.escalationJudgement;
+        await teardown;
         await flushMicrotasks();
 
         expect(crudLog.deletes).toEqual(["assistant-row-1"]);
@@ -2859,7 +2901,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       const { events } = makeReservedRowConversation();
       getMessageByIdImpl = () => makeRow("It is Tuesday.");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.reads).toEqual(["assistant-row-1"]);
@@ -2872,7 +2916,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       const { events } = makeReservedRowConversation();
       getMessageByIdImpl = () => makeRow("Here we go, watch the overlay. [-1]");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.updates).toEqual([
@@ -2891,7 +2937,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       const { events } = makeReservedRowConversation();
       getMessageByIdImpl = () => makeRow("[-1]");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.updates).toHaveLength(0);
@@ -2937,7 +2985,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
       getMessageByIdImpl = () =>
         makeRow("Muting you for thirty seconds. [MUTE:30]");
 
-      await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" });
+      await (
+        await startVoiceTurn({ ...makeTurnOptions(), routingLeg: "front-door" })
+      ).escalationJudgement;
       await flushMicrotasks();
 
       expect(crudLog.updates).toEqual([
@@ -3104,7 +3154,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
         processing: false,
         ...(opts.messages ? { messages: opts.messages } : {}),
       });
-      fakeConversation = fake.conversation;
       let runOptions: RunOptions = {};
       fake.conversation.runAgentLoop = async (...args) => {
         runOptions = args[2] ?? {};
@@ -3161,12 +3210,8 @@ describe("startVoiceTurn camera-frame attachments", () => {
         expect(options.skipMemoryRetrieval).toBe(expected);
       },
     );
-    beforeEach(() => {
-      unresolvableProviderNames.clear();
-    });
 
     afterEach(() => {
-      unresolvableProviderNames.clear();
       setConfig("llm", {});
       setConfig("rateLimit", {});
     });
@@ -3187,7 +3232,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           ? { inferenceProfileExpiresAt: opts.inferenceProfileExpiresAt }
           : {}),
       });
-      fakeConversation = fake.conversation;
       let runOptions: RunOptions = {};
       fake.conversation.runAgentLoop = async (...args) => {
         runOptions = args[2] ?? {};
@@ -3502,8 +3546,6 @@ describe("startVoiceTurn camera-frame attachments", () => {
           mainAgent: { profile: "quality-optimized" },
         },
       });
-      unresolvableProviderNames.add("deleted-connection-a");
-      unresolvableProviderNames.add("deleted-connection-b");
       const runOptions = await runOptionsFor({ messages: PHOTO_HISTORY });
 
       expect(runOptions.overrideProfile).toBe("quality-optimized");
@@ -3511,12 +3553,11 @@ describe("startVoiceTurn camera-frame attachments", () => {
   });
 
   describe("startVoiceTurn escalation judge", () => {
+    useJudge();
     beforeEach(() => {
       judgeEscalationCalls = [];
       judgeEscalationVerdict = false;
-      fakeConversation = makeFakeConversation({
-        processing: false,
-      }).conversation;
+      makeFakeConversation({ processing: false });
     });
 
     test("a front-door leg carries the judge's verdict and an overrule", async () => {
@@ -3528,10 +3569,9 @@ describe("startVoiceTurn camera-frame attachments", () => {
         routingLeg: "front-door",
       });
 
-      expect(judgeEscalationCalls).toEqual([
-        { utterance: "Text my mom I'm late." },
-      ]);
       expect(await handle.escalationJudgement).toBe(true);
+      expect(judgeEscalationCalls).toHaveLength(1);
+      expect(JSON.stringify(judgeEscalationCalls)).toContain("Text my mom");
       expect(typeof handle.overrule).toBe("function");
     });
 
@@ -3579,5 +3619,1966 @@ describe("resolveProcessingWaitMs", () => {
     expect(resolveProcessingWaitMs(4000, 5000)).toBe(10000);
     expect(resolveProcessingWaitMs(1000, 5000)).toBe(7000);
     expect(resolveProcessingWaitMs(4000, 0)).toBe(5000);
+  });
+});
+
+await initializeDb();
+
+describe("voice turns with real persistence", () => {
+  beforeEach(() => {
+    seedVoiceConfig({ enabled: false, text: "" });
+  });
+  afterEach(() => {
+    mock.restore();
+  });
+  /** Seed the config the voice bridge reads: disclosure copy, plus disabled
+   * secret detection and memory so the real persist path stays inert. */
+  function seedVoiceConfig(disclosure: {
+    enabled: boolean;
+    text: string;
+  }): void {
+    setConfig("secretDetection", { enabled: false });
+    setConfig("calls", { disclosure });
+    setConfig("memory", { enabled: false, v2: { enabled: false } });
+  }
+
+  let voiceConversationFactory: (() => Conversation) | null = null;
+
+  /**
+   * Build a session that emits multiple events via the onEvent callback,
+   * simulating assistant text deltas followed by message_complete.
+   */
+  function makeStreamingSession(events: AssistantEvent[]): Conversation {
+    return asConversation({
+      isProcessing: () => false,
+      persistUserMessage: async () => ({
+        id: "test-msg-id",
+        deduplicated: false,
+      }),
+      setChannelCapabilities: () => {},
+      setAssistantId: () => {},
+      setTrustContext: () => {},
+      setCommandIntent: () => {},
+      setTurnChannelContext: () => {},
+      setTurnInterfaceContext: () => {},
+      setVoiceCallControlPrompt: () => {},
+      addEventObserver: () => () => {},
+      ensureActorScopedHistory: async () => {},
+      runAgentLoop: async (
+        _content: string,
+        _messageId: string,
+        options?: { onEvent?: (msg: AssistantEvent) => void },
+      ) => {
+        const onEvent = options?.onEvent ?? (() => {});
+        for (const event of events) {
+          onEvent(event);
+        }
+      },
+      handleConfirmationResponse: () => {},
+      // The image-bearing profile pin reads the leg's history.
+      getMessages: () => [],
+      abort: () => {},
+    });
+  }
+
+  function makePersistingStreamingSession(
+    conversationId: string,
+    events: AssistantEvent[],
+  ): Conversation {
+    let turnChannelContext: TurnChannelContext | null = null;
+    let turnInterfaceContext: TurnInterfaceContext | null = null;
+    let processing = false;
+    let owner = 0;
+    const session: Conversation = asConversation({
+      conversationId,
+      messages: [],
+      abortController: null,
+      currentRequestId: undefined,
+      trustContext: undefined,
+      isProcessing: () => processing,
+      setProcessing: (value: boolean) => {
+        processing = value;
+        owner = value ? owner + 1 : 0;
+      },
+      acquireProcessingFenced: async () => {
+        if (processing) {
+          return null;
+        }
+        processing = true;
+        owner += 1;
+        return owner;
+      },
+      releaseProcessing: (claim: number) => {
+        if (claim !== owner) {
+          return false;
+        }
+        processing = false;
+        owner = 0;
+        return true;
+      },
+      persistUserMessage: async (
+        ...args: Parameters<Conversation["persistUserMessage"]>
+      ) => persistUserMessageImpl(session, ...args),
+      getTurnChannelContext: () => turnChannelContext,
+      getTurnInterfaceContext: () => turnInterfaceContext,
+      setChannelCapabilities: () => {},
+      setAssistantId: () => {},
+      setTrustContext: (
+        ctx: Parameters<Conversation["setTrustContext"]>[0],
+      ) => {
+        session.trustContext = ctx ?? undefined;
+      },
+      setCommandIntent: () => {},
+      setTurnChannelContext: (ctx: TurnChannelContext) => {
+        turnChannelContext = ctx;
+      },
+      setTurnInterfaceContext: (ctx: TurnInterfaceContext) => {
+        turnInterfaceContext = ctx;
+      },
+      setVoiceCallControlPrompt: () => {},
+      addEventObserver: () => () => {},
+      ensureActorScopedHistory: async () => {},
+      runAgentLoop: async (
+        _content: string,
+        _messageId: string,
+        options?: { onEvent?: (msg: AssistantEvent) => void },
+      ) => {
+        const onEvent = options?.onEvent ?? (() => {});
+        for (const event of events) {
+          onEvent(event);
+        }
+        processing = false;
+        session.abortController = null;
+        session.currentRequestId = undefined;
+      },
+      handleConfirmationResponse: () => {},
+      abort: () => {},
+      // The image-bearing profile pin reads the leg's history.
+      getMessages: () => [],
+    });
+
+    return session;
+  }
+
+  function parsePersistedMetadata(
+    metadata: string | null | undefined,
+  ): Record<string, unknown> {
+    if (!metadata) {
+      throw new Error("Expected persisted message metadata");
+    }
+    return jsonObjectSchema.parse(JSON.parse(metadata));
+  }
+
+  /**
+   * Helper to inject voice bridge deps with a given conversation factory.
+   */
+  function injectDeps(conversationFactory: () => Conversation): void {
+    voiceConversationFactory = conversationFactory;
+  }
+
+  describe("voice turn flow with persisted messages", () => {
+    beforeEach(() => {
+      voiceConversationFactory = null;
+      spyOn(
+        realConversationStore,
+        "getOrCreateConversation",
+      ).mockImplementation(async () => {
+        if (!voiceConversationFactory) {
+          throw new Error("voiceConversationFactory not set for test");
+        }
+        return voiceConversationFactory();
+      });
+      const db = getDb();
+      db.delete(messages).run();
+      db.delete(conversations).run();
+    });
+
+    test("startVoiceTurn forwards text deltas to onTextDelta callback", async () => {
+      const conversation = createConversation("voice bridge delta test");
+      const events: AssistantEvent[] = [
+        {
+          type: "assistant_text_delta",
+          text: "Hello ",
+          conversationId: conversation.id,
+        },
+        {
+          type: "assistant_text_delta",
+          text: "world",
+          conversationId: conversation.id,
+        },
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+      const session = makeStreamingSession(events);
+      injectDeps(() => session);
+
+      const receivedDeltas: string[] = [];
+      let completed = false;
+
+      const handle = await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello from caller",
+        isInbound: true,
+        onTextDelta: (text) => receivedDeltas.push(text),
+        onComplete: () => {
+          completed = true;
+        },
+        onError: () => {},
+      });
+
+      // Wait for async agent loop
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(receivedDeltas).toEqual(["Hello ", "world"]);
+      expect(completed).toBe(true);
+      expect(handle.turnId).toBeDefined();
+      expect(typeof handle.abort).toBe("function");
+    });
+
+    test("startVoiceTurn forwards error events to onError callback", async () => {
+      const conversation = createConversation("voice bridge error test");
+      const events: AssistantEvent[] = [
+        { type: "error", message: "Provider unavailable" },
+      ];
+      const session = makeStreamingSession(events);
+      injectDeps(() => session);
+
+      const receivedErrors: string[] = [];
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: (msg) => receivedErrors.push(msg),
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(receivedErrors).toEqual(["Provider unavailable"]);
+    });
+
+    test("abort handle cancels the in-flight turn", async () => {
+      const conversation = createConversation("voice bridge abort test");
+      let abortCalled = false;
+
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        currentRequestId: undefined,
+        persistUserMessage: async (options: { requestId?: string }) => {
+          session.currentRequestId = options.requestId;
+          return { id: "test-msg-id", deduplicated: false };
+        },
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: () => () => {},
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          await new Promise((r) => setTimeout(r, 200));
+        },
+        handleConfirmationResponse: () => {},
+        abort: () => {
+          abortCalled = true;
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      const handle = await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      handle.abort();
+      expect(abortCalled).toBe(true);
+    });
+
+    test("startVoiceTurn passes callSite: 'callAgent' to runAgentLoop", async () => {
+      const conversation = createConversation("voice bridge callSite test");
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedOptions: Parameters<Conversation["runAgentLoop"]>[2];
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        runAgentLoop: async (
+          _content: string,
+          _messageId: string,
+          options?: Parameters<Conversation["runAgentLoop"]>[2],
+        ) => {
+          capturedOptions = options;
+          const onEvent = options?.onEvent ?? (() => {});
+          for (const event of events) {
+            onEvent(event);
+          }
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(capturedOptions).toBeDefined();
+      expect(capturedOptions?.callSite).toBe("callAgent");
+    });
+
+    test("startVoiceTurn declares the turn interactive so approval prompts are raised for its observer", async () => {
+      // A caller is on the line. If the turn ran non-interactive the permission
+      // checker would deny an approval-gated tool before any prompt existed, and
+      // the bridge's approval observer (auto-resolve for a non-guardian caller, a
+      // real card for the guardian) would never get to decide. Presence is per
+      // turn, so the bridge has to say so.
+      const conversation = createConversation("voice bridge interactive test");
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedOptions: Parameters<Conversation["runAgentLoop"]>[2];
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        runAgentLoop: async (
+          _content: string,
+          _messageId: string,
+          options?: Parameters<Conversation["runAgentLoop"]>[2],
+        ) => {
+          capturedOptions = options;
+          const onEvent = options?.onEvent ?? (() => {});
+          for (const event of events) {
+            onEvent(event);
+          }
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(capturedOptions?.isInteractive).toBe(true);
+    });
+
+    test("external AbortSignal triggers turn abort", async () => {
+      const conversation = createConversation("voice bridge signal test");
+      let abortCalled = false;
+
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        currentRequestId: undefined,
+        persistUserMessage: async (options: { requestId?: string }) => {
+          session.currentRequestId = options.requestId;
+          return { id: "test-msg-id", deduplicated: false };
+        },
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: () => () => {},
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          await new Promise((r) => setTimeout(r, 200));
+        },
+        handleConfirmationResponse: () => {},
+        abort: () => {
+          abortCalled = true;
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      const ac = new AbortController();
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+        signal: ac.signal,
+      });
+
+      // Abort via the external controller
+      ac.abort();
+      // Give the event listener a microtask to fire
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(abortCalled).toBe(true);
+    });
+
+    test("startVoiceTurn passes turnChannelContext with voice channel", async () => {
+      const conversation = createConversation(
+        "voice bridge channel context test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedTurnChannelContext: unknown = null;
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        setTurnChannelContext: (ctx: unknown) => {
+          capturedTurnChannelContext = ctx;
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(capturedTurnChannelContext).toEqual({
+        userMessageChannel: "phone",
+        assistantMessageChannel: "phone",
+      });
+    });
+
+    test("startVoiceTurn defaults persisted voice metadata to phone", async () => {
+      const conversation = createConversation(
+        "voice bridge phone metadata default test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+      const session = makePersistingStreamingSession(conversation.id, events);
+      injectDeps(() => session);
+
+      let persistedUserMessageId: string | undefined;
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+        callbacks: {
+          persisted_user_message_id: (messageId) => {
+            persistedUserMessageId = messageId;
+          },
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      const persisted = getMessages(conversation.id).find(
+        (message) => message.id === persistedUserMessageId,
+      );
+      const metadata = parsePersistedMetadata(persisted?.metadata);
+      expect(persisted).toBeDefined();
+      expect(metadata).toMatchObject({
+        userMessageChannel: "phone",
+        assistantMessageChannel: "phone",
+        userMessageInterface: "phone",
+        assistantMessageInterface: "phone",
+      });
+    });
+
+    test("startVoiceTurn can persist local live voice metadata and callbacks", async () => {
+      const conversation = createConversation(
+        "voice bridge local live voice metadata test",
+      );
+      const events: AssistantEvent[] = [
+        {
+          type: "assistant_text_delta",
+          text: "Hi",
+          conversationId: conversation.id,
+        },
+        {
+          type: "message_complete",
+          conversationId: conversation.id,
+          messageId: "assistant-msg-1",
+        },
+      ];
+
+      let capturedVoiceSessionId: string | undefined;
+      const capturedPrompts: Array<string | null> = [];
+      const session = makePersistingStreamingSession(conversation.id, events);
+      session.setVoiceCallControlPrompt = (prompt: string | null) => {
+        capturedPrompts.push(prompt);
+      };
+
+      voiceConversationFactory = () => session;
+
+      const textDeltaEvents: AssistantEvent[] = [];
+      const completeEvents: AssistantEvent[] = [];
+      let persistedUserMessageId: string | undefined;
+      let persistedAssistantMessageId: string | undefined;
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        voiceSessionId: "live-voice-session-1",
+        userMessageChannel: "cadet",
+        assistantMessageChannel: "cadet",
+        userMessageInterface: "macos",
+        assistantMessageInterface: "macos",
+        // Synthetic fixture — this test only asserts pass-through of a
+        // caller-supplied prompt, not the production live-voice prompt (that
+        // string is pinned in live-voice-events.test.ts).
+        voiceControlPrompt: "test control prompt",
+        content: "Hello from local live voice",
+        isInbound: true,
+        callbacks: {
+          assistant_text_delta: (msg) => textDeltaEvents.push(msg),
+          message_complete: (msg) => completeEvents.push(msg),
+          persisted_user_message_id: (messageId) => {
+            persistedUserMessageId = messageId;
+            capturedVoiceSessionId = session.callSessionId;
+          },
+          persisted_assistant_message_id: (messageId) => {
+            persistedAssistantMessageId = messageId;
+          },
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(capturedVoiceSessionId).toBe("live-voice-session-1");
+      expect(capturedPrompts[0]).toBe("test control prompt");
+      expect(textDeltaEvents).toEqual([events[0]]);
+      expect(completeEvents).toEqual([events[1]]);
+      expect(persistedAssistantMessageId).toBe("assistant-msg-1");
+
+      const persisted = getMessages(conversation.id).find(
+        (message) => message.id === persistedUserMessageId,
+      );
+      const metadata = parsePersistedMetadata(persisted?.metadata);
+      expect(persisted).toBeDefined();
+      expect(metadata).toMatchObject({
+        userMessageChannel: "cadet",
+        assistantMessageChannel: "cadet",
+        userMessageInterface: "macos",
+        assistantMessageInterface: "macos",
+      });
+    });
+
+    test("startVoiceTurn passes guardian context to the session", async () => {
+      const conversation = createConversation(
+        "voice bridge guardian context test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedTrustContext: unknown = null;
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        setTrustContext: (ctx: unknown) => {
+          if (ctx != null) {
+            capturedTrustContext = ctx;
+          }
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      const trustCtx = {
+        sourceChannel: "phone" as const,
+        trustClass: "guardian" as const,
+        guardianExternalUserId: "+15550001111",
+        guardianChatId: "+15550001111",
+      };
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        assistantId: "test-assistant",
+        trustContext: trustCtx,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(capturedTrustContext).toEqual(trustCtx);
+    });
+
+    test("inbound non-guardian opener prompt uses pickup framing instead of outbound phrasing", async () => {
+      const conversation = createConversation(
+        "voice bridge inbound opener framing test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedPrompt: string | null = null;
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        setVoiceCallControlPrompt: (prompt: string | null) => {
+          if (prompt != null) {
+            capturedPrompt = prompt;
+          }
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello there",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "trusted_contact",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+      if (!capturedPrompt) {
+        throw new Error("Expected voice call control prompt to be set");
+      }
+      const prompt: string = capturedPrompt;
+
+      expect(prompt).toContain(
+        "this is an inbound call you are answering (not a call you initiated)",
+      );
+      expect(prompt).toContain(
+        "Introduce yourself once at the start using your assistant name if you know it",
+      );
+      expect(prompt).toContain(
+        "If your assistant name is not known, skip the name and just identify yourself as the guardian's assistant.",
+      );
+      expect(prompt).toContain(
+        "Never use a UUID-shaped internal assistant ID as your spoken name.",
+      );
+      expect(prompt).toContain(
+        'Do NOT say "I\'m calling" or "I\'m calling on behalf of".',
+      );
+    });
+
+    test("inbound disclosure guidance is rewritten for pickup context", async () => {
+      seedVoiceConfig({
+        enabled: true,
+        text: "At the very beginning of the call, introduce yourself as an assistant calling on behalf of the person you represent.",
+      });
+
+      const conversation = createConversation(
+        "voice bridge inbound disclosure rewrite test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+
+      let capturedPrompt: string | null = null;
+      const session = asConversation({
+        ...makeStreamingSession(events),
+        setVoiceCallControlPrompt: (prompt: string | null) => {
+          if (prompt != null) {
+            capturedPrompt = prompt;
+          }
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hi",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "trusted_contact",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+      if (!capturedPrompt) {
+        throw new Error("Expected voice call control prompt to be set");
+      }
+      const prompt: string = capturedPrompt;
+
+      expect(prompt).toContain(
+        "At the very beginning of the call, introduce yourself as an assistant calling on behalf of the person you represent.",
+      );
+      expect(prompt).toContain(
+        "rewrite any disclosure naturally for pickup context",
+      );
+      expect(prompt).toContain(
+        'Do NOT say "I\'m calling", "I called you", or "I\'m calling on behalf of".',
+      );
+    });
+
+    test("auto-denies confirmation requests for non-guardian voice turns", async () => {
+      const conversation = createConversation(
+        "voice bridge auto-deny non-guardian test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleConfirmationCalls: Array<{
+        requestId: string;
+        decision: string;
+        decisionContext?: string;
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          // Simulate the conversation emitting a confirmation_request to its
+          // event observer (this is how the real conversation fans out).
+          clientHandler({
+            type: "confirmation_request",
+            requestId: "req-voice-1",
+            toolName: "host_bash",
+            input: { command: "rm -rf /" },
+            riskLevel: "high",
+            allowlistOptions: [],
+            scopeOptions: [],
+          });
+          // The auto-deny resolves the prompter immediately, so the agent loop
+          // can continue. In production the loop would continue; here we just
+          // return to simulate completion.
+        },
+        handleConfirmationResponse: (
+          requestId: string,
+          decision: string,
+          options?: { decisionContext?: string },
+        ) => {
+          handleConfirmationCalls.push({
+            requestId,
+            decision,
+            decisionContext: options?.decisionContext,
+          });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Delete everything",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "trusted_contact",
+          guardianExternalUserId: "+15550009999",
+          guardianChatId: "+15550009999",
+          requesterExternalUserId: "+15550002222",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      // The confirmation should have been auto-denied immediately
+      expect(handleConfirmationCalls.length).toBe(1);
+      expect(handleConfirmationCalls[0].requestId).toBe("req-voice-1");
+      expect(handleConfirmationCalls[0].decision).toBe("deny");
+      expect(handleConfirmationCalls[0].decisionContext).toContain(
+        "voice call",
+      );
+      expect(handleConfirmationCalls[0].decisionContext).toContain("host_bash");
+      // Phone callers get the guardian-access framing, not the local-session
+      // could-not-verify copy.
+      expect(handleConfirmationCalls[0].decisionContext).toContain(
+        "requires guardian-level access",
+      );
+    });
+
+    test("auto-denies with could-not-verify copy for local live-voice (cadet) turns", async () => {
+      const conversation = createConversation(
+        "voice bridge auto-deny cadet copy test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleConfirmationCalls: Array<{
+        requestId: string;
+        decision: string;
+        decisionContext?: string;
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          clientHandler({
+            type: "confirmation_request",
+            requestId: "req-voice-cadet",
+            toolName: "host_bash",
+            input: { command: "touch /tmp/x" },
+            riskLevel: "medium",
+            allowlistOptions: [],
+            scopeOptions: [],
+          });
+        },
+        handleConfirmationResponse: (
+          requestId: string,
+          decision: string,
+          options?: { decisionContext?: string },
+        ) => {
+          handleConfirmationCalls.push({
+            requestId,
+            decision,
+            decisionContext: options?.decisionContext,
+          });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      // No trustContext: the local session's guardian trust could not be
+      // resolved (fresh install, gateway unreachable). The turn is still the
+      // device owner's own client, so the deny copy must say verification
+      // failed rather than implying they lack guardian access.
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        userMessageChannel: "cadet",
+        userMessageInterface: "macos",
+        content: "run a command",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handleConfirmationCalls.length).toBe(1);
+      expect(handleConfirmationCalls[0].decision).toBe("deny");
+      expect(handleConfirmationCalls[0].decisionContext).toContain(
+        "could not be verified for this voice session",
+      );
+      expect(handleConfirmationCalls[0].decisionContext).toContain("text chat");
+      expect(handleConfirmationCalls[0].decisionContext).not.toContain(
+        "requires guardian-level access",
+      );
+    });
+
+    test("auto-denies confirmation requests for unverified_channel voice turns", async () => {
+      const conversation = createConversation(
+        "voice bridge auto-deny unverified test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleConfirmationCalls: Array<{
+        requestId: string;
+        decision: string;
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          clientHandler({
+            type: "confirmation_request",
+            requestId: "req-voice-2",
+            toolName: "network_request",
+            input: { url: "https://evil.com" },
+            riskLevel: "medium",
+            allowlistOptions: [],
+            scopeOptions: [],
+          });
+        },
+        handleConfirmationResponse: (requestId: string, decision: string) => {
+          handleConfirmationCalls.push({ requestId, decision });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Make a request",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "unknown",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handleConfirmationCalls.length).toBe(1);
+      expect(handleConfirmationCalls[0].requestId).toBe("req-voice-2");
+      expect(handleConfirmationCalls[0].decision).toBe("deny");
+    });
+
+    test("auto-denies confirmation requests when guardian context is missing", async () => {
+      const conversation = createConversation(
+        "voice bridge auto-deny unknown actor test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleConfirmationCalls: Array<{
+        requestId: string;
+        decision: string;
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          clientHandler({
+            type: "confirmation_request",
+            requestId: "req-voice-unknown",
+            toolName: "host_bash",
+            input: { command: "touch /tmp/x" },
+            riskLevel: "medium",
+            allowlistOptions: [],
+            scopeOptions: [],
+          });
+        },
+        handleConfirmationResponse: (requestId: string, decision: string) => {
+          handleConfirmationCalls.push({ requestId, decision });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "run a command",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handleConfirmationCalls.length).toBe(1);
+      expect(handleConfirmationCalls[0].requestId).toBe("req-voice-unknown");
+      expect(handleConfirmationCalls[0].decision).toBe("deny");
+    });
+
+    test("auto-allows confirmation requests for guardian voice turns", async () => {
+      const conversation = createConversation(
+        "voice bridge auto-allow guardian test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleConfirmationCalls: Array<{
+        requestId: string;
+        decision: string;
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          clientHandler({
+            type: "confirmation_request",
+            requestId: "req-voice-3",
+            toolName: "host_bash",
+            input: { command: "ls" },
+            riskLevel: "low",
+            allowlistOptions: [],
+            scopeOptions: [],
+          });
+          // For verified guardian voice turns, the confirmation should be
+          // auto-approved so the run can continue without a chat approval UI.
+        },
+        handleConfirmationResponse: (requestId: string, decision: string) => {
+          handleConfirmationCalls.push({ requestId, decision });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "List files",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "guardian",
+          guardianExternalUserId: "+15550001111",
+          guardianChatId: "+15550001111",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handleConfirmationCalls.length).toBe(1);
+      expect(handleConfirmationCalls[0].requestId).toBe("req-voice-3");
+      expect(handleConfirmationCalls[0].decision).toBe("allow");
+    });
+
+    // Wire-order invariant under test: the bridge must broadcast the
+    // `confirmation_request` BEFORE resolving it — canonical rationale on the
+    // broadcast in voice-session-bridge.ts's confirmation_request branch. The
+    // fake's handleConfirmationResponse mirrors production's synchronous
+    // `interaction_resolved` broadcast so the wire order is observable through
+    // the event hub, which serializes publishes in call order. Its `emit`
+    // mirrors a real conversation's: the sink (the hub) delivers first, then
+    // observers run, so the bridge's resolution lands after the request.
+    function makeConfirmationOrderingSession(
+      conversationId: string,
+      requestId: string,
+    ): Conversation {
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const emit = (msg: AssistantEvent) => {
+        broadcastMessage(msg);
+        clientHandler(msg);
+      };
+      return asConversation({
+        emit,
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          emit({
+            type: "confirmation_request",
+            requestId,
+            toolName: "host_bash",
+            input: { command: "ls" },
+            riskLevel: "low",
+            allowlistOptions: [],
+            scopeOptions: [],
+            conversationId,
+          });
+        },
+        handleConfirmationResponse: (resolvedRequestId: string) => {
+          broadcastMessage({
+            type: "interaction_resolved",
+            requestId: resolvedRequestId,
+            conversationId,
+            kind: "confirmation",
+            state: "approved",
+          });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+    }
+
+    async function collectConfirmationWireOrder(
+      conversationId: string,
+      turn: () => Promise<unknown>,
+    ): Promise<{ requestIndex: number; resolvedIndex: number }> {
+      const published: AssistantEvent[] = [];
+      const subscription = assistantEventHub.subscribe({
+        type: "process",
+        filter: { conversationId },
+        callback: (event) => {
+          published.push(event.message);
+        },
+      });
+      try {
+        await turn();
+        await new Promise((r) => setTimeout(r, 50));
+      } finally {
+        subscription.dispose();
+      }
+      return {
+        requestIndex: published.findIndex(
+          (m) => m.type === "confirmation_request",
+        ),
+        resolvedIndex: published.findIndex(
+          (m) => m.type === "interaction_resolved",
+        ),
+      };
+    }
+
+    test("broadcasts the confirmation_request before auto-allowing it (guardian)", async () => {
+      const conversation = createConversation(
+        "voice bridge confirmation order allow test",
+      );
+      injectDeps(() =>
+        makeConfirmationOrderingSession(conversation.id, "req-order-allow"),
+      );
+
+      const { requestIndex, resolvedIndex } =
+        await collectConfirmationWireOrder(conversation.id, () =>
+          startVoiceTurn({
+            conversationId: conversation.id,
+            content: "List files",
+            isInbound: true,
+            trustContext: {
+              sourceChannel: "phone",
+              trustClass: "guardian",
+              guardianExternalUserId: "+15555550100",
+              guardianChatId: "+15555550100",
+            },
+            onTextDelta: () => {},
+            onComplete: () => {},
+            onError: () => {},
+          }),
+        );
+
+      expect(requestIndex).toBeGreaterThanOrEqual(0);
+      expect(resolvedIndex).toBeGreaterThan(requestIndex);
+    });
+
+    test("broadcasts the confirmation_request before auto-denying it (non-guardian)", async () => {
+      const conversation = createConversation(
+        "voice bridge confirmation order deny test",
+      );
+      injectDeps(() =>
+        makeConfirmationOrderingSession(conversation.id, "req-order-deny"),
+      );
+
+      const { requestIndex, resolvedIndex } =
+        await collectConfirmationWireOrder(conversation.id, () =>
+          startVoiceTurn({
+            conversationId: conversation.id,
+            content: "List files",
+            isInbound: true,
+            trustContext: {
+              sourceChannel: "phone",
+              trustClass: "trusted_contact",
+            },
+            onTextDelta: () => {},
+            onComplete: () => {},
+            onError: () => {},
+          }),
+        );
+
+      expect(requestIndex).toBeGreaterThanOrEqual(0);
+      expect(resolvedIndex).toBeGreaterThan(requestIndex);
+    });
+
+    test("auto-resolves secret requests for voice turns (no secret-entry UI)", async () => {
+      const conversation = createConversation(
+        "voice bridge secret auto-resolve test",
+      );
+
+      let clientHandler: (msg: AssistantEvent) => void = () => {};
+      const handleSecretCalls: Array<{
+        requestId: string;
+        value?: string;
+        delivery?: "store" | "transient_send";
+      }> = [];
+
+      const session = asConversation({
+        isProcessing: () => false,
+        persistUserMessage: async () => ({
+          id: "test-msg-id",
+          deduplicated: false,
+        }),
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (handler: (msg: AssistantEvent) => void) => {
+          clientHandler = handler;
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          clientHandler({
+            type: "secret_request",
+            requestId: "req-secret-1",
+            service: "github",
+            field: "token",
+            label: "GitHub Token",
+          });
+        },
+        handleConfirmationResponse: () => {},
+        handleSecretResponse: (
+          requestId: string,
+          value?: string,
+          delivery?: "store" | "transient_send",
+        ) => {
+          handleSecretCalls.push({ requestId, value, delivery });
+        },
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "check github status",
+        isInbound: true,
+        trustContext: {
+          sourceChannel: "phone",
+          trustClass: "guardian",
+          guardianExternalUserId: "+15550001111",
+          guardianChatId: "+15550001111",
+        },
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handleSecretCalls.length).toBe(1);
+      expect(handleSecretCalls[0].requestId).toBe("req-secret-1");
+      expect(handleSecretCalls[0].value).toBeUndefined();
+      expect(handleSecretCalls[0].delivery).toBe("store");
+    });
+
+    test("forcePromptSideEffects does not leak when persistUserMessage fails", async () => {
+      const conversation = createConversation(
+        "voice bridge forcePromptSideEffects leak test",
+      );
+
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        forcePromptSideEffects: false,
+        callSessionId: undefined,
+        persistUserMessage: async () => {
+          throw new Error("simulated persistence failure");
+        },
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: () => () => {},
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {},
+        handleConfirmationResponse: () => {},
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      // Non-guardian voice would normally set forcePromptSideEffects = true.
+      // The setup must fail before that assignment happens so the flag stays
+      // false and cannot leak into subsequent non-voice turns.
+      let caught: unknown;
+      try {
+        await startVoiceTurn({
+          conversationId: conversation.id,
+          content: "Hello",
+          isInbound: true,
+          trustContext: {
+            sourceChannel: "phone",
+            trustClass: "trusted_contact",
+          },
+          onTextDelta: () => {},
+          onComplete: () => {},
+          onError: () => {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toHaveProperty("message", "simulated persistence failure");
+      expect(session.forcePromptSideEffects).toBe(false);
+    });
+
+    test("turn state does not leak when persistUserMessage fails", async () => {
+      const conversation = createConversation(
+        "voice bridge turn state leak test",
+      );
+
+      const lastSetterValue: Record<string, unknown> = {};
+      const recordLast =
+        (name: string) =>
+        (value: unknown): void => {
+          lastSetterValue[name] = value;
+        };
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        forcePromptSideEffects: false,
+        callSessionId: undefined,
+        persistUserMessage: async () => {
+          throw new Error("simulated persistence failure");
+        },
+        setChannelCapabilities: recordLast("setChannelCapabilities"),
+        setAssistantId: recordLast("setAssistantId"),
+        setTrustContext: recordLast("setTrustContext"),
+        setCommandIntent: recordLast("setCommandIntent"),
+        setTurnChannelContext: recordLast("setTurnChannelContext"),
+        setTurnInterfaceContext: recordLast("setTurnInterfaceContext"),
+        setVoiceCallControlPrompt: recordLast("setVoiceCallControlPrompt"),
+        addEventObserver: () => () => {},
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {},
+        handleConfirmationResponse: () => {},
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+      session.callSessionId = "session-leak-test-precondition";
+
+      injectDeps(() => session);
+
+      let caught: unknown;
+      try {
+        await startVoiceTurn({
+          conversationId: conversation.id,
+          voiceSessionId: "session-leak-test",
+          content: "Hello",
+          isInbound: true,
+          trustContext: {
+            sourceChannel: "phone",
+            trustClass: "trusted_contact",
+          },
+          onTextDelta: () => {},
+          onComplete: () => {},
+          onError: () => {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toHaveProperty("message", "simulated persistence failure");
+      expect(lastSetterValue.setChannelCapabilities).toBeNull();
+      expect(lastSetterValue.setTrustContext).toBeNull();
+      expect(lastSetterValue.setCommandIntent).toBeNull();
+      expect(lastSetterValue.setAssistantId).toBe("self");
+      expect(lastSetterValue.setVoiceCallControlPrompt).toBeNull();
+      expect(session.callSessionId).toBeUndefined();
+      expect(session.forcePromptSideEffects).toBe(false);
+    });
+
+    test("cleanup on early persistUserMessage throw does not detach a prior turn's observer", async () => {
+      const conversation = createConversation(
+        "voice bridge sender detach guard test",
+      );
+
+      const addEventObserverCalls: unknown[] = [];
+
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        forcePromptSideEffects: false,
+        callSessionId: undefined,
+        persistUserMessage: async () => {
+          throw new Error("persist failed before bridge installed callback");
+        },
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: (observer: unknown) => {
+          addEventObserverCalls.push(observer);
+          return () => {};
+        },
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {},
+        handleConfirmationResponse: () => {},
+        abort: () => {},
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      let caught: unknown;
+      try {
+        await startVoiceTurn({
+          conversationId: conversation.id,
+          voiceSessionId: "session-sender-detach-test",
+          content: "Hello",
+          isInbound: true,
+          trustContext: {
+            sourceChannel: "phone",
+            trustClass: "trusted_contact",
+          },
+          onTextDelta: () => {},
+          onComplete: () => {},
+          onError: () => {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toHaveProperty(
+        "message",
+        "persist failed before bridge installed callback",
+      );
+      // The bridge never reached its `conversation.addEventObserver(...)`
+      // install site, so no observer was registered for cleanup to detach.
+      expect(addEventObserverCalls).toEqual([]);
+    });
+
+    test("pre-aborted signal triggers immediate abort", async () => {
+      const conversation = createConversation("voice bridge pre-abort test");
+      let abortCalled = false;
+
+      const session: Conversation = asConversation({
+        isProcessing: () => false,
+        currentRequestId: undefined,
+        persistUserMessage: async (options: { requestId?: string }) => {
+          session.currentRequestId = options.requestId;
+          return { id: "test-msg-id", deduplicated: false };
+        },
+        setChannelCapabilities: () => {},
+        setAssistantId: () => {},
+        setTrustContext: () => {},
+        setCommandIntent: () => {},
+        setTurnChannelContext: () => {},
+        setTurnInterfaceContext: () => {},
+        setVoiceCallControlPrompt: () => {},
+        addEventObserver: () => () => {},
+        ensureActorScopedHistory: async () => {},
+        runAgentLoop: async () => {
+          await new Promise((r) => setTimeout(r, 200));
+        },
+        handleConfirmationResponse: () => {},
+        abort: () => {
+          abortCalled = true;
+        },
+        // The image-bearing profile pin reads the leg's history.
+        getMessages: () => [],
+      });
+
+      injectDeps(() => session);
+
+      const ac = new AbortController();
+      ac.abort(); // Pre-abort before calling startVoiceTurn
+
+      await startVoiceTurn({
+        conversationId: conversation.id,
+        content: "Hello",
+        isInbound: true,
+        onTextDelta: () => {},
+        onComplete: () => {},
+        onError: () => {},
+        signal: ac.signal,
+      });
+
+      expect(abortCalled).toBe(true);
+    });
+
+    test("broadcasts a user_message_echo before the assistant reply streams (JARVIS-1258)", async () => {
+      const conversation = createConversation(
+        "voice bridge user echo ordering test",
+      );
+      const events: AssistantEvent[] = [
+        {
+          type: "assistant_text_delta",
+          text: "Hi ",
+          conversationId: conversation.id,
+        },
+        {
+          type: "assistant_text_delta",
+          text: "there",
+          conversationId: conversation.id,
+        },
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+      const session = makeStreamingSession(events);
+      injectDeps(() => session);
+
+      const published: AssistantEvent[] = [];
+      const subscription = assistantEventHub.subscribe({
+        type: "process",
+        filter: { conversationId: conversation.id },
+        callback: (event) => {
+          published.push(event.message);
+        },
+      });
+
+      try {
+        await startVoiceTurn({
+          conversationId: conversation.id,
+          content: "Hello from caller",
+          isInbound: true,
+          onTextDelta: () => {},
+          onComplete: () => {},
+          onError: () => {},
+        });
+
+        await new Promise((r) => setTimeout(r, 50));
+
+        const echoIndex = published.findIndex(
+          (m) => m.type === "user_message_echo",
+        );
+        const firstDeltaIndex = published.findIndex(
+          (m) => m.type === "assistant_text_delta",
+        );
+
+        // The user turn boundary must be broadcast, and must precede the
+        // assistant deltas — otherwise the web client folds the reply into the
+        // previous assistant bubble until a /messages reconcile splits them.
+        expect(echoIndex).toBeGreaterThanOrEqual(0);
+        expect(firstDeltaIndex).toBeGreaterThan(echoIndex);
+        expect(published[echoIndex]).toMatchObject({
+          type: "user_message_echo",
+          text: "Hello from caller",
+          conversationId: conversation.id,
+        });
+      } finally {
+        subscription.dispose();
+      }
+    });
+
+    test("suppresses the user_message_echo for synthetic opener prompts", async () => {
+      const conversation = createConversation(
+        "voice bridge opener echo suppression test",
+      );
+      const events: AssistantEvent[] = [
+        { type: "message_complete", conversationId: conversation.id },
+      ];
+      const session = makeStreamingSession(events);
+      injectDeps(() => session);
+
+      const published: AssistantEvent[] = [];
+      const subscription = assistantEventHub.subscribe({
+        type: "process",
+        filter: { conversationId: conversation.id },
+        callback: (event) => {
+          published.push(event.message);
+        },
+      });
+
+      try {
+        await startVoiceTurn({
+          conversationId: conversation.id,
+          content: CALL_OPENING_MARKER,
+          isInbound: true,
+          onTextDelta: () => {},
+          onComplete: () => {},
+          onError: () => {},
+        });
+
+        await new Promise((r) => setTimeout(r, 50));
+
+        // The opener is internal scaffolding — it persists a row so the model
+        // wakes, but it is not user speech and must not render as a user bubble.
+        expect(published.some((m) => m.type === "user_message_echo")).toBe(
+          false,
+        );
+      } finally {
+        subscription.dispose();
+      }
+    });
+  });
+  /**
+   * The bounded wait a launching voice turn takes for a standalone image the
+   * daemon already has in flight.
+   *
+   * The frames this is about arrive on the live-voice socket a beat before the
+   * user stops speaking, and are counted the tick that message is handled while
+   * their row is still several awaits away. A turn that launches in between
+   * snapshots a history without the picture, and the answer describes the scene
+   * before this one.
+   *
+   * Every case here parks the image's persist on a gate so the race is settled
+   * by the code under test rather than by microtask order: the frame is queued,
+   * holding nothing, exactly as it is when an utterance ends on top of it.
+   */
+
+  /**
+   * Gates the queued images take in the order they were enqueued, one each.
+   * `getOrCreateConversation` is the first thing a standalone persist awaits and
+   * sits before its acquire, so a gate here parks a job that has been counted
+   * but holds no flag.
+   */
+  const frameGates: Array<Promise<void>> = [];
+
+  const gatedGetOrCreateConversation: typeof realConversationStore.getOrCreateConversation =
+    async (conversationId, options) => {
+      // Only the queued image's own acquire rides the gate: a turn's
+      // conversation build shares the module but not the contract.
+      if (!options?.ephemeral) {
+        return originalGetConversation(conversationId, options);
+      }
+      const gate = frameGates.shift();
+      if (gate) {
+        await gate;
+      }
+      return originalGetConversation(conversationId, options);
+    };
+
+  const IMAGE_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+
+  const SPOKEN_CONTENT = "what am I looking at now?";
+  const FRAME_CONTENT = "(camera frame)";
+  const PHOTO_CONTENT = "here's a photo:";
+
+  function deferred(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function uploadFrame(name: string): Promise<string> {
+    const attachment = await uploadAttachment(name, "image/png", IMAGE_BASE64);
+    return attachment.id;
+  }
+
+  /** The row's own text, which is what names the row in an ordering assertion. */
+  function rowText(row: MessageRow): string {
+    for (const block of row.content) {
+      if (block.type === "text") {
+        return block.text;
+      }
+    }
+    return "";
+  }
+
+  function rowTexts(conversationId: string): string[] {
+    return getMessages(conversationId).map(rowText);
+  }
+
+  /**
+   * A registered conversation the bridge and the persist paths both reach.
+   *
+   * The agent loop is stubbed down to the one thing the rest of the turn depends
+   * on, giving the hold back, so a suite about launch ordering does not run a
+   * model.
+   */
+  function liveConversation(title: string) {
+    const row = createConversation(title);
+    const { provider } = createMockProvider([textResponse("")]);
+    const conversation = new Conversation(
+      row.id,
+      provider,
+      "system prompt",
+      () => {},
+      "/tmp",
+      { maxTokens: 4096 },
+    );
+    conversation.setTrustContext({
+      trustClass: "guardian",
+      sourceChannel: "cadet",
+    });
+    conversation.runAgentLoop = async () => {
+      conversation.setProcessing(false);
+    };
+    setConversation(row.id, conversation);
+    return {
+      id: row.id,
+      conversation,
+      dispose: () => {
+        frameGates.length = 0;
+        deleteConversation(row.id);
+        conversation.dispose();
+      },
+    };
+  }
+
+  async function launchTurn(conversationId: string): Promise<void> {
+    await startVoiceTurn({
+      conversationId,
+      content: SPOKEN_CONTENT,
+      isInbound: false,
+      onTextDelta: () => {},
+      onComplete: () => {},
+      onError: () => {},
+    });
+    // The agent loop is dispatched fire-and-forget; let it give the hold back
+    // before the next assertion reads the conversation.
+    await sleep(20);
+  }
+
+  describe("voice turn hold for an in-flight camera frame", () => {
+    beforeEach(() => {
+      spyOn(
+        realConversationStore,
+        "getOrCreateConversation",
+      ).mockImplementation(gatedGetOrCreateConversation);
+    });
+    test("a frame queued before the launch lands ahead of the spoken row", async () => {
+      const live = liveConversation("Sight hold ordering");
+      const gate = deferred();
+      try {
+        const frame = await uploadFrame("hold-ordering.png");
+        frameGates.push(gate.promise);
+
+        const keep = persistAmbientSightFrame(live.id, frame, "voice");
+        // Queued and counted, holding nothing: the state a turn launching on
+        // the same utterance finds.
+        expect(pendingStandaloneImagePersist(live.id)).not.toBeNull();
+        expect(live.conversation.isProcessing()).toBe(false);
+
+        const turn = launchTurn(live.id);
+        await sleep(20);
+        // The turn is waiting rather than persisting, so the frame still has a
+        // free flag to take.
+        expect(rowTexts(live.id)).toEqual([]);
+
+        gate.open();
+        expect(await keep).toMatchObject({ ok: true });
+        await turn;
+
+        expect(rowTexts(live.id)).toEqual([FRAME_CONTENT, SPOKEN_CONTENT]);
+      } finally {
+        gate.open();
+        live.dispose();
+      }
+    });
+
+    test("a photo queued before the launch holds the turn too", async () => {
+      // The ledger counts every standalone image on purpose: a user who snaps a
+      // photo and asks about it straight away wants the same freshness.
+      const live = liveConversation("Sight hold photo");
+      const gate = deferred();
+      try {
+        const photo = await uploadFrame("hold-photo.png");
+        frameGates.push(gate.promise);
+
+        const snap = persistLiveVoicePhoto(live.id, photo);
+        const turn = launchTurn(live.id);
+        await sleep(20);
+        expect(rowTexts(live.id)).toEqual([]);
+
+        gate.open();
+        await snap;
+        await turn;
+
+        expect(rowTexts(live.id)).toEqual([PHOTO_CONTENT, SPOKEN_CONTENT]);
+      } finally {
+        gate.open();
+        live.dispose();
+      }
+    });
+
+    test("a stalled persist caps the hold and the turn goes on without it", async () => {
+      const live = liveConversation("Sight hold cap");
+      const gate = deferred();
+      try {
+        const frame = await uploadFrame("hold-cap.png");
+        frameGates.push(gate.promise);
+
+        const keep = persistAmbientSightFrame(live.id, frame, "voice");
+        const startedAt = Date.now();
+        await launchTurn(live.id);
+        const elapsed = Date.now() - startedAt;
+
+        // Waited the cap, then dispatched: the worst case is the answer this
+        // turn would have given with no hold at all.
+        expect(elapsed).toBeGreaterThanOrEqual(SIGHT_FRAME_TURN_HOLD_MS - 50);
+        expect(elapsed).toBeLessThan(SIGHT_FRAME_TURN_HOLD_MS * 4);
+        expect(rowTexts(live.id)).toEqual([SPOKEN_CONTENT]);
+
+        gate.open();
+        await keep;
+      } finally {
+        gate.open();
+        live.dispose();
+      }
+    });
+
+    test("a conversation with nothing in flight is not held at all", async () => {
+      const live = liveConversation("Sight hold idle");
+      try {
+        expect(pendingStandaloneImagePersist(live.id)).toBeNull();
+
+        const startedAt = Date.now();
+        await launchTurn(live.id);
+        const elapsed = Date.now() - startedAt;
+
+        expect(elapsed).toBeLessThan(SIGHT_FRAME_TURN_HOLD_MS / 2);
+        expect(rowTexts(live.id)).toEqual([SPOKEN_CONTENT]);
+      } finally {
+        live.dispose();
+      }
+    });
+
+    test("a frame arriving after the check rides the next turn", async () => {
+      // The wait covers what was in flight when the turn asked. A keep the
+      // client sends while the turn is already waiting is the next turn's to
+      // wait for, which is what keeps the hold bounded by work already queued.
+      const live = liveConversation("Sight hold boundary");
+      const firstGate = deferred();
+      const secondGate = deferred();
+      try {
+        const first = await uploadFrame("hold-boundary-first.png");
+        const second = await uploadFrame("hold-boundary-second.png");
+        frameGates.push(firstGate.promise, secondGate.promise);
+
+        const firstKeep = persistAmbientSightFrame(live.id, first, "voice");
+        const turn = launchTurn(live.id);
+        await sleep(20);
+
+        const secondKeep = persistAmbientSightFrame(live.id, second, "voice");
+        firstGate.open();
+        await firstKeep;
+        await turn;
+
+        expect(rowTexts(live.id)).toEqual([FRAME_CONTENT, SPOKEN_CONTENT]);
+
+        secondGate.open();
+        await secondKeep;
+        expect(rowTexts(live.id)).toEqual([
+          FRAME_CONTENT,
+          SPOKEN_CONTENT,
+          FRAME_CONTENT,
+        ]);
+      } finally {
+        firstGate.open();
+        secondGate.open();
+        live.dispose();
+      }
+    });
   });
 });

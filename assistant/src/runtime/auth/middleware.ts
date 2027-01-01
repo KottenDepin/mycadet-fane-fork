@@ -1,82 +1,23 @@
 /**
- * Identity resolution for the runtime HTTP server.
- *
- * The daemon does not verify tokens. The gateway is the sole
- * authentication point: it verifies edge credentials (actor JWTs, OAuth
- * grants) and forwards the trusted identity upstream in `x-cadet-*`
- * headers, re-derived from the verified claims — never passed through
- * from the caller (see gateway/src/http/routes/runtime-proxy.ts and
- * ipc-runtime-proxy.ts, which both strip caller-supplied values first).
- *
- * The daemon's port is host-only — loopback-bound on the desktop,
- * loopback-published in docker — so every dialer of the HTTP surface is
- * the gateway or a process inside the host trust boundary. The gateway's
- * edge is the only remote ingress; a request without forwarded identity
- * is refused.
- *
- * When DISABLE_HTTP_AUTH is set (cloud-managed deployments), a request
- * with no identity headers gets the dev-bypass actor context so
- * downstream code always has a typed context to consume. A request that
- * carries identity headers resolves to them normally.
+ * The gateway verifies credentials and replaces caller-supplied identity headers.
+ * The host-only runtime uses that identity for authorization.
  */
 
-import { isHttpAuthDisabled } from "../../config/env.js";
 import { getLogger } from "../../util/logger.js";
-import { DAEMON_INTERNAL_ASSISTANT_ID } from "../assistant-scope.js";
 import { buildAuthContext } from "./context.js";
 import { CURRENT_POLICY_EPOCH } from "./policy.js";
-import { resolveScopeProfile } from "./scopes.js";
 import { parseSub } from "./subject.js";
 import type { AuthContext, TokenClaims } from "./types.js";
 
 const log = getLogger("auth-middleware");
 
-// ---------------------------------------------------------------------------
-// Forwarded identity headers
-//
-// The same vocabulary the gateway's IPC proxy uses, plus the scope
-// profile so route policies can enforce the verified grant downstream.
-// ---------------------------------------------------------------------------
-
-/** The subject header the gateway sets from the verified token's `sub`. */
 const SUBJECT_HEADER = "x-cadet-subject";
-/** The principal-type header the gateway sets from the verified subject. */
 const PRINCIPAL_TYPE_HEADER = "x-cadet-principal-type";
-/** The scope-profile header the gateway sets from the verified token. */
 const SCOPE_PROFILE_HEADER = "x-cadet-scope-profile";
-
-// ---------------------------------------------------------------------------
-// Result type
-// ---------------------------------------------------------------------------
 
 export type AuthenticateResult =
   | { ok: true; context: AuthContext }
   | { ok: false; response: Response };
-
-// ---------------------------------------------------------------------------
-// Synthetic contexts
-// ---------------------------------------------------------------------------
-
-/**
- * Construct a synthetic AuthContext for dev mode when auth is bypassed.
- * Grants the broadest profile so all routes are accessible during
- * local development.
- */
-function buildDevBypassContext(): AuthContext {
-  return {
-    subject: `actor:${DAEMON_INTERNAL_ASSISTANT_ID}:dev-bypass`,
-    principalType: "actor",
-    assistantId: DAEMON_INTERNAL_ASSISTANT_ID,
-    actorPrincipalId: "dev-bypass",
-    scopeProfile: "actor_client_v1",
-    scopes: resolveScopeProfile("actor_client_v1"),
-    policyEpoch: Number.MAX_SAFE_INTEGER,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Forwarded-identity context
-// ---------------------------------------------------------------------------
 
 /**
  * Build an AuthContext from the gateway-forwarded identity headers.
@@ -108,10 +49,7 @@ export function buildAuthContextFromForwardedIdentity(
     };
   }
 
-  // The profile rides its own header. An unrecognized value resolves to
-  // no scopes — the fail-closed floor (the same contract the JWT claims
-  // had: claims come from JSON, profiles are resolved, never trusted).
-  // The gateway sets the header on every proxied request.
+  // Unknown profiles grant no scopes.
   const scopeProfileHeader = headers.get(SCOPE_PROFILE_HEADER)?.trim() ?? "";
   const claims: TokenClaims = {
     iss: "cadet-auth",
@@ -126,10 +64,6 @@ export function buildAuthContextFromForwardedIdentity(
 
   return buildAuthContext(claims);
 }
-
-// ---------------------------------------------------------------------------
-// Main entry point
-// ---------------------------------------------------------------------------
 
 /**
  * Resolve the caller identity of an incoming HTTP request.
@@ -161,13 +95,6 @@ export function authenticateRequest(req: Request): AuthenticateResult {
         { status: 401 },
       ),
     };
-  }
-
-  // No forwarded identity: the daemon's port is host-only, so this is
-  // either a platform-managed deployment (auth disabled — dev-bypass
-  // context) or a request the gateway never touched (refused).
-  if (isHttpAuthDisabled()) {
-    return { ok: true, context: buildDevBypassContext() };
   }
 
   log.warn(

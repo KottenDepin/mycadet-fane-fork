@@ -1,34 +1,20 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
-// The command runs the authenticated-request route in-process, as `oauth
-// request` does. The route is stubbed so the tests see exactly what provider
-// key and request shape the command hands it; IPC is stubbed to prove the
-// command never takes that path. The exit-code helpers stay real, so the
-// tests assert the mapping that ships.
-const ipcCalls: string[] = [];
-const handleRequestCalls: Array<{ body: Record<string, unknown> }> = [];
+import {
+  type HttpRequestRecord,
+  mockHttp,
+  useCliRequests,
+} from "../../../__tests__/requests-mock.js";
 
-const actualCliClient = await import("../../../ipc/cli-client.js");
-mock.module("../../../ipc/cli-client.js", () => ({
-  ...actualCliClient,
-  cliIpcCall: async (method: string) => {
-    ipcCalls.push(method);
-    return { ok: false, error: `Unexpected IPC method ${method}` };
-  },
-}));
+const ipc = useCliRequests();
 
-mock.module("../../../runtime/routes/oauth-commands-routes.js", () => ({
-  handleRequest: async (args: { body: Record<string, unknown> }) => {
-    handleRequestCalls.push(args);
-    return {
-      ok: true,
-      status: 200,
-      headers: { "content-type": "application/json" },
-      body: { ok: true, user_id: "U0BOT" },
-    };
-  },
-}));
-
+import { useOAuthConnections } from "../../../__tests__/helpers/oauth-connections.js";
+const { keys, seedProvider } = useOAuthConnections();
+const requests: HttpRequestRecord[] = [];
+function slackBot() {
+  keys["credential/slack_channel/bot_token"] = "xoxb-test";
+  keys["credential/slack_channel/app_token"] = "xapp-test";
+}
 import { botProviderForChannel } from "@mycadet/service-contracts/channels";
 import type { Command } from "commander";
 
@@ -36,11 +22,14 @@ import { runCliCommand } from "../__tests__/cli-test-harness.js";
 import { registerChannelsCommand } from "./index.js";
 import { REQUESTABLE_CHANNELS } from "./request.js";
 
-const { exitCodeFromIpcResult } = actualCliClient;
-
 beforeEach(() => {
-  ipcCalls.length = 0;
-  handleRequestCalls.length = 0;
+  requests.length = 0;
+  seedProvider("slack_channel", "https://slack.com/api");
+  seedProvider("discord_channel", "https://discord.com/api/v10");
+  mockHttp().on(/slack.com|discord.com/, (req) => {
+    requests.push(req);
+    return { ok: true, user_id: "U0BOT" };
+  });
 });
 
 /**
@@ -91,6 +80,7 @@ describe("channel to bot provider", () => {
 
 describe("assistant channels request", () => {
   test("requests as the channel's bot, in-process, never over IPC", async () => {
+    slackBot();
     const { stdout, exitCode } = await runChannelsRequest([
       "slack",
       "-s",
@@ -98,14 +88,18 @@ describe("assistant channels request", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([]);
-    expect(handleRequestCalls).toEqual([
-      { body: { provider: "slack_channel", url: "/auth.test" } },
+    expect(ipc.calls()).toEqual([]);
+    expect(requests).toMatchObject([
+      {
+        url: "https://slack.com/api/auth.test",
+        headers: { authorization: "Bearer xoxb-test" },
+      },
     ]);
     expect(stdout).toContain("U0BOT");
   });
 
   test("forwards method and JSON body the way oauth request does", async () => {
+    slackBot();
     await runChannelsRequest([
       "slack",
       "-s",
@@ -116,24 +110,21 @@ describe("assistant channels request", () => {
       "/conversations.history",
     ]);
 
-    expect(handleRequestCalls).toEqual([
+    expect(requests).toMatchObject([
       {
-        body: {
-          provider: "slack_channel",
-          url: "/conversations.history",
-          method: "POST",
-          parsed_data: { channel: "D0123456789", limit: 20 },
-        },
+        url: "https://slack.com/api/conversations.history",
+        method: "POST",
+        body: { channel: "D0123456789", limit: 20 },
       },
     ]);
   });
 
   test("never offers the person's OAuth integration for a bot channel", async () => {
+    keys["credential/discord_channel/bot_token"] = "discord_channel-token";
     await runChannelsRequest(["discord", "-s", "/users/@me"]);
-
-    expect(handleRequestCalls[0]?.body.provider).toBe("discord_channel");
-    expect(handleRequestCalls[0]?.body).not.toHaveProperty("account");
-    expect(handleRequestCalls[0]?.body).not.toHaveProperty("client_id");
+    expect(requests).toMatchObject([
+      { headers: { authorization: "Bot discord_channel-token" } },
+    ]);
   });
 
   test("a channel with no bot credential is refused before any request", async () => {
@@ -143,18 +134,12 @@ describe("assistant channels request", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(handleRequestCalls).toEqual([]);
+    expect(requests).toEqual([]);
     expect(stderr).toContain('Channel "phone" has no bot credential');
     expect(stderr).toContain("plugins search");
   });
 
   test("names the channel command, not the OAuth one, in its diagnostics hint", async () => {
-    mock.module("../../../runtime/routes/oauth-commands-routes.js", () => ({
-      handleRequest: async () => {
-        throw new Error("boom");
-      },
-    }));
-
     const { stderr, exitCode } = await runChannelsRequest([
       "slack",
       "/auth.test",
@@ -165,29 +150,17 @@ describe("assistant channels request", () => {
     expect(stderr).not.toContain("oauth providers get");
   });
 
-  test("a structured route failure keeps the JSON envelope and the hint", async () => {
-    const { RouteError } = await import("../../../runtime/routes/errors.js");
-    mock.module("../../../runtime/routes/oauth-commands-routes.js", () => ({
-      handleRequest: async () => {
-        throw new RouteError(
-          "Provider not configured: slack_channel",
-          "NOT_FOUND",
-          404,
-        );
-      },
-    }));
-
+  test("a disconnected bot keeps the JSON envelope and the hint", async () => {
     const { stdout, exitCode } = await runChannelsRequest([
       "slack",
       "--json",
       "/auth.test",
     ]);
 
-    // The exit code is the one the route's status maps to for every command.
-    expect(exitCode).toBe(exitCodeFromIpcResult({ statusCode: 404 }));
+    expect(exitCode).toBe(1);
     const envelope = JSON.parse(stdout.trim());
     expect(envelope.ok).toBe(false);
-    expect(envelope.error).toContain("Provider not configured");
+    expect(envelope.error).toContain("No active OAuth connection");
     expect(envelope.error).toContain("assistant channels get slack");
   });
 });

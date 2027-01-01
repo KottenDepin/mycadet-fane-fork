@@ -1,24 +1,96 @@
 import assert from "node:assert/strict";
+import * as realChildProcess from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { delimiter, join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
+import { startTestCesRecordServer } from "@mycadet/ces-client/test-support";
 import { z } from "zod";
 
+import { captureLogs } from "../../__tests__/helpers/capture-logs.js";
+import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
-import type { WakeOptions } from "../../runtime/agent-wake.js";
+import { useWakeTurns } from "../../__tests__/helpers/wake-turns.js";
 import { setBroadcastOverrideForTesting } from "../../runtime/assistant-event-hub.js";
-import type { BackgroundTool } from "../background-tool-registry.js";
+import { cesRecordBackend } from "../../security/ces-rpc-record-backend.js";
+import { getWorkspacePluginsDir } from "../../util/layout.js";
+import { isObjectRecord } from "../../util/object.js";
+import { listBackgroundTools } from "../background-tool-registry.js";
+import {
+  _resetCredentialMetadataCacheForTests,
+  upsertCredentialMetadata,
+} from "../credentials/metadata-store.js";
 import {
   MAX_OUTPUT_LENGTH,
   OUTPUT_TRUNCATED_TAG,
   SHELL_DID_NOT_START_MESSAGE,
 } from "../shared/shell-output.js";
 import type { ToolContext } from "../types.js";
+import { buildBashEnv, buildSanitizedEnv } from "./safe-env.js";
 
-// ---------------------------------------------------------------------------
-// Singleton mocks — must precede the tool import so bun's module mock applies.
+// Narrow Node's overloaded spawn to the invocation used by shellTool.
+const shellProcess: {
+  spawn: (
+    command: string,
+    args: readonly string[],
+    options: realChildProcess.SpawnOptions,
+  ) => realChildProcess.ChildProcess;
+} = realChildProcess;
+
+interface LogCall {
+  level: "info" | "warn" | "debug" | "error";
+  fields: Record<string, unknown>;
+  msg: string;
+}
+const logCalls: LogCall[] = [];
+
+function recordLog(level: LogCall["level"]) {
+  return (fields: Record<string, unknown> | string, msg?: string) => {
+    if (typeof fields === "string") {
+      logCalls.push({ level, fields: {}, msg: fields });
+    } else {
+      logCalls.push({ level, fields, msg: msg ?? "" });
+    }
+  };
+}
+
+captureLogs((level, args) => {
+  if (
+    (level === "info" ||
+      level === "warn" ||
+      level === "debug" ||
+      level === "error") &&
+    (typeof args[0] === "string" || isObjectRecord(args[0]))
+  ) {
+    recordLog(level)(
+      args[0],
+      typeof args[1] === "string" ? args[1] : undefined,
+    );
+  }
+});
+
+import {
+  getOrStartSession,
+  getSessionEnv,
+  getSessionsForConversation,
+  stopAllSessions,
+} from "../network/script-proxy/session-manager.js";
+function sessions() {
+  return getSessionsForConversation("test-conv");
+}
+afterEach(stopAllSessions);
+// Shell configuration and lifecycle events.
 // ---------------------------------------------------------------------------
 
 // The shell tool reads only `timeouts.shell{Default,Max}TimeoutSec`; seed the
@@ -39,18 +111,11 @@ setBroadcastOverrideForTesting((msg: unknown) => {
   events.push({ ...msg, type: msg.type });
 });
 
-// Background completion wakes the agent; that side-effect is out of scope here.
-const wakes: unknown[] = [];
-const realWake = await import("../../runtime/agent-wake.js");
-const mockWakeAgentForOpportunity = mock((options: WakeOptions) => {
-  wakes.push(options);
-  return Promise.resolve({ invoked: true, producedToolCalls: false });
-});
-mock.module("../../runtime/agent-wake.js", () => ({
-  ...realWake,
-  wakeAgentForOpportunity: mockWakeAgentForOpportunity,
-}));
-
+const { turns: wakes } = useWakeTurns(
+  "conv-1",
+  "conv-bg-test",
+  "conv-obs-test",
+);
 const { shellTool } = await import("./shell.js");
 const {
   cancelBackgroundTool,
@@ -58,9 +123,9 @@ const {
   CONVERSATION_ABORT_REASON,
 } = await import("../background-tool-registry.js");
 
-function makeContext(): ToolContext {
+function makeContext(workingDir = process.cwd()): ToolContext {
   return {
-    workingDir: process.cwd(),
+    workingDir,
     conversationId: "conv-1",
     trustClass: "guardian",
   };
@@ -97,7 +162,6 @@ function completedEvents(): CapturedEvent[] {
 describe("background bash lifecycle events", () => {
   beforeEach(() => {
     events.length = 0;
-    wakes.length = 0;
     _clearRegistryForTesting();
   });
 
@@ -312,61 +376,7 @@ describe("streaming stdout cap", () => {
 });
 
 // ---------------------------------------------------------------------------
-// bash background mode — folded from the root orphan suite. Shares the
-// wake mock above; the registry and script-proxy mocks are patched here
-// for these describes.
-// ---------------------------------------------------------------------------
-
-const registeredTools: BackgroundTool[] = [];
-const mockGenerateBackgroundToolId = mock(() => "bg-test1234");
-const mockIsBackgroundToolLimitReached = mock(() => false);
-
-mock.module("../network/script-proxy/index.js", () => ({
-  getOrStartSession: mock(() =>
-    Promise.resolve({ session: { id: "mock-session" } }),
-  ),
-  getSessionEnv: mock(() => ({
-    HTTP_PROXY: "http://localhost:9999",
-    HTTPS_PROXY: "http://localhost:9999",
-  })),
-  createSession: () => {},
-  startSession: () => {},
-  stopSession: () => {},
-  getActiveSession: () => null,
-  getSessionsForConversation: () => [],
-  stopAllSessions: () => {},
-  ensureLocalCA: () => {},
-  ensureCombinedCABundle: () => {},
-  issueLeafCert: () => {},
-  getCAPath: () => "",
-  getCombinedCAPath: () => "",
-}));
-
-// Snapshot the real registry functions BEFORE mock.module patches the
-// namespace in place — the union delegates to the captured values so the
-// real broadcast/cancel machinery keeps working.
-const realRegistryNs = await import("../background-tool-registry.js");
-const realRegisterBackgroundTool = realRegistryNs.registerBackgroundTool;
-const realRemoveBackgroundTool = realRegistryNs.removeBackgroundTool;
-const mockRegisterBackgroundTool = mock((tool: BackgroundTool) => {
-  registeredTools.push(tool);
-  return realRegisterBackgroundTool(tool);
-});
-const mockRemoveBackgroundTool = mock((id: string) => {
-  const idx = registeredTools.findIndex((t) => t.id === id);
-  if (idx !== -1) {
-    registeredTools.splice(idx, 1);
-  }
-  return realRemoveBackgroundTool(id);
-});
-mock.module("../background-tool-registry.js", () => ({
-  ...realRegistryNs,
-  registerBackgroundTool: mockRegisterBackgroundTool,
-  removeBackgroundTool: mockRemoveBackgroundTool,
-  generateBackgroundToolId: mockGenerateBackgroundToolId,
-  isBackgroundToolLimitReached: mockIsBackgroundToolLimitReached,
-}));
-
+// bash background mode
 const baseContext = {
   workingDir: process.env.CADET_WORKSPACE_DIR ?? "/tmp",
   conversationId: "conv-bg-test",
@@ -374,40 +384,17 @@ const baseContext = {
   onOutput: () => {},
 };
 
-function waitForWake(
-  mockFn: ReturnType<typeof mock>,
-  timeoutMs = 10_000,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("timed out waiting for wakeAgentForOpportunity")),
-      timeoutMs,
-    );
-    const check = () => {
-      if (mockFn.mock.calls.length > 0) {
-        clearTimeout(timer);
-        return resolve();
-      }
-      setTimeout(check, 50);
-    };
-    check();
-  });
+async function waitForWake() {
+  await waitFor(() => wakes.length > 0);
 }
 
 describe("bash tool background mode", () => {
   beforeEach(() => {
-    mockWakeAgentForOpportunity.mockClear();
-    mockRegisterBackgroundTool.mockClear();
-    mockRemoveBackgroundTool.mockClear();
-    mockGenerateBackgroundToolId.mockClear();
-    mockGenerateBackgroundToolId.mockReturnValue("bg-test1234");
-    mockIsBackgroundToolLimitReached.mockClear();
-    mockIsBackgroundToolLimitReached.mockReturnValue(false);
-    registeredTools.length = 0;
+    _clearRegistryForTesting();
   });
 
   afterEach(() => {
-    registeredTools.length = 0;
+    _clearRegistryForTesting();
   });
 
   test("background: true returns immediately with backgrounded payload", async () => {
@@ -419,10 +406,10 @@ describe("bash tool background mode", () => {
     expect(result.isError).toBe(false);
     const parsed = JSON.parse(result.content);
     expect(parsed.backgrounded).toBe(true);
-    expect(parsed.id).toBe("bg-test1234");
+    expect(parsed.id).toMatch(/^bg-[a-f0-9]{8}$/);
 
     // Wait for background process to settle so it doesn't leak into later tests.
-    await waitForWake(mockWakeAgentForOpportunity);
+    await waitForWake();
   });
 
   test("background process registers in the background tool registry", async () => {
@@ -431,16 +418,16 @@ describe("bash tool background mode", () => {
       baseContext,
     );
 
-    expect(mockRegisterBackgroundTool).toHaveBeenCalledTimes(1);
-    const registered = mockRegisterBackgroundTool.mock.calls[0]![0];
-    expect(registered.id).toBe("bg-test1234");
+    expect(listBackgroundTools()).toHaveLength(1);
+    const registered = listBackgroundTools()[0]!;
+    expect(registered.id).toMatch(/^bg-[a-f0-9]{8}$/);
     expect(registered.toolName).toBe("bash");
     expect(registered.conversationId).toBe("conv-bg-test");
     expect(registered.command).toBe("echo hello");
     expect(typeof registered.cancel).toBe("function");
 
     // Wait for background process to settle so it doesn't leak into later tests.
-    await waitForWake(mockWakeAgentForOpportunity);
+    await waitForWake();
   });
 
   test("background process completion triggers wakeAgentForOpportunity with stdout", async () => {
@@ -450,21 +437,21 @@ describe("bash tool background mode", () => {
     );
 
     // Wait for the background process to complete and fire the wake.
-    await waitForWake(mockWakeAgentForOpportunity);
+    await waitForWake();
 
-    expect(mockRemoveBackgroundTool).toHaveBeenCalledWith("bg-test1234");
-    expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+    expect(listBackgroundTools()).toHaveLength(0);
+    expect(wakes).toHaveLength(1);
 
-    const wakeCall = mockWakeAgentForOpportunity.mock.calls[0]![0];
+    const wakeCall = wakes[0]!;
     expect(wakeCall.conversationId).toBe("conv-bg-test");
     expect(wakeCall.source).toBe("background-tool");
-    expect(wakeCall.hint).toContain("bg-test1234");
-    expect(wakeCall.persistTriggerAsEvent).toBe(true);
+    expect(wakeCall.trigger).toContain(wakeCall.backgroundToolCompletion!.id);
+    expect(wakeCall.trigger).toContain("<background_event");
     // Command stdout is fenced as untrusted output, not inlined in the hint.
-    expect(wakeCall.untrustedOutput?.content).toContain("bg_output_12345");
-    expect(wakeCall.untrustedOutput?.source).toBe("tool_result");
+    expect(wakeCall.trigger).toContain("bg_output_12345");
+    expect(wakeCall.trigger).toContain("tool_result");
     // Durable completion record stamped onto the persisted wake.
-    expect(wakeCall.backgroundToolCompletion?.id).toBe("bg-test1234");
+    expect(wakeCall.backgroundToolCompletion?.id).toMatch(/^bg-[a-f0-9]{8}$/);
     expect(wakeCall.backgroundToolCompletion?.status).toBe("completed");
     expect(wakeCall.backgroundToolCompletion?.exitCode).toBe(0);
   });
@@ -476,18 +463,18 @@ describe("bash tool background mode", () => {
     );
 
     // Wait for the background process to complete.
-    await waitForWake(mockWakeAgentForOpportunity);
+    await waitForWake();
 
-    expect(mockRemoveBackgroundTool).toHaveBeenCalledWith("bg-test1234");
-    expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
+    expect(listBackgroundTools()).toHaveLength(0);
+    expect(wakes).toHaveLength(1);
 
-    const wakeCall = mockWakeAgentForOpportunity.mock.calls[0]![0];
+    const wakeCall = wakes[0]!;
     expect(wakeCall.conversationId).toBe("conv-bg-test");
     expect(wakeCall.source).toBe("background-tool");
-    expect(wakeCall.hint).toContain("bg-test1234");
+    expect(wakeCall.trigger).toContain(wakeCall.backgroundToolCompletion!.id);
     // The command fails with exit code 1, so the hint should reflect failure
-    expect(wakeCall.hint).toContain("exit=1");
-    expect(wakeCall.backgroundToolCompletion?.id).toBe("bg-test1234");
+    expect(wakeCall.trigger).toContain("exit=1");
+    expect(wakeCall.backgroundToolCompletion?.id).toMatch(/^bg-[a-f0-9]{8}$/);
     expect(wakeCall.backgroundToolCompletion?.status).toBe("failed");
     expect(wakeCall.backgroundToolCompletion?.exitCode).toBe(1);
   });
@@ -499,20 +486,20 @@ describe("bash tool background mode", () => {
     );
 
     // User presses Stop: cancel aborts the run and kills the process.
-    const registered = mockRegisterBackgroundTool.mock.calls[0]![0];
+    const registered = listBackgroundTools()[0]!;
     registered.cancel();
 
-    await waitForWake(mockWakeAgentForOpportunity);
+    await waitForWake();
 
-    const wakeCall = mockWakeAgentForOpportunity.mock.calls[0]![0];
+    const wakeCall = wakes[0]!;
     // The wake must reflect the cancellation, not the generic "completed"
     // framing + SIGKILL-failed output the assistant used to receive — so it
     // matches the recorded/broadcast status and the inline card.
-    expect(wakeCall.hint).toContain("bg-test1234");
-    expect(wakeCall.hint).toContain("cancelled");
-    expect(wakeCall.hint).not.toContain("completed");
-    expect(wakeCall.untrustedOutput?.content).toContain("cancelled");
-    expect(wakeCall.backgroundToolCompletion?.id).toBe("bg-test1234");
+    expect(wakeCall.trigger).toContain(wakeCall.backgroundToolCompletion!.id);
+    expect(wakeCall.trigger).toContain("cancelled");
+    expect(wakeCall.trigger).not.toContain("completed");
+    expect(wakeCall.trigger).toContain("cancelled");
+    expect(wakeCall.backgroundToolCompletion?.id).toMatch(/^bg-[a-f0-9]{8}$/);
     expect(wakeCall.backgroundToolCompletion?.status).toBe("cancelled");
   });
 
@@ -525,8 +512,8 @@ describe("bash tool background mode", () => {
     expect(result.isError).toBe(false);
     expect(result.content).toContain("foreground_test_789");
     // Background registry should not be touched for foreground commands
-    expect(mockRegisterBackgroundTool).not.toHaveBeenCalled();
-    expect(mockWakeAgentForOpportunity).not.toHaveBeenCalled();
+    expect(listBackgroundTools()).toHaveLength(0);
+    expect(wakes).toHaveLength(0);
   });
 
   for (const cronRunId of [undefined, null, "cron-run-123"]) {
@@ -548,17 +535,861 @@ describe("bash tool background mode", () => {
           context,
         );
         context.cronRunId = "cron-run-later";
-        expect(registeredTools[0]!.cronRunId).toBe(cronRunId ?? undefined);
+        expect(listBackgroundTools()[0]!.cronRunId).toBe(
+          cronRunId ?? undefined,
+        );
         if (outcome === "cancelled") {
-          registeredTools[0]!.cancel();
+          listBackgroundTools()[0]!.cancel();
         }
-        await waitForWake(mockWakeAgentForOpportunity);
+        await waitForWake();
 
-        expect(mockWakeAgentForOpportunity).toHaveBeenCalledTimes(1);
-        const wake = mockWakeAgentForOpportunity.mock.calls[0]![0];
+        expect(wakes).toHaveLength(1);
+        const wake = wakes[0]!;
         expect(wake.cronRunId).toBe(cronRunId ?? undefined);
         expect(wake.backgroundToolCompletion?.status).toBe(outcome);
       });
     }
   }
+});
+
+const observabilityContext = {
+  workingDir: process.env.CADET_WORKSPACE_DIR ?? "/tmp",
+  conversationId: "conv-obs-test",
+  trustClass: "guardian" as const,
+  onOutput: () => {},
+};
+
+type LogPredicate = (call: LogCall) => boolean;
+
+function findLog(predicate: LogPredicate): LogCall | undefined {
+  return logCalls.find(predicate);
+}
+
+function waitForLog(
+  predicate: LogPredicate,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<LogCall> {
+  return new Promise<LogCall>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`timed out waiting for ${label}`)),
+      timeoutMs,
+    );
+    const check = () => {
+      const hit = findLog(predicate);
+      if (hit) {
+        clearTimeout(timer);
+        return resolve(hit);
+      }
+      setTimeout(check, 25);
+    };
+    check();
+  });
+}
+
+const isExit = (mode: "foreground" | "background") => (c: LogCall) =>
+  c.level === "info" &&
+  c.msg === "Shell command exited" &&
+  c.fields.mode === mode;
+
+const isKill = (reason: string) => (c: LogCall) =>
+  c.level === "warn" &&
+  c.msg.startsWith("Shell process group SIGKILL") &&
+  c.fields.reason === reason;
+
+describe("shell observability logs", () => {
+  beforeEach(() => {
+    logCalls.length = 0;
+    _clearRegistryForTesting();
+  });
+
+  afterEach(() => {
+    logCalls.length = 0;
+    _clearRegistryForTesting();
+  });
+
+  test("foreground exit emits structured 'Shell command exited' info log", async () => {
+    const result = await shellTool.execute(
+      { command: "echo obs-foreground", activity: "test" },
+      observabilityContext,
+    );
+    expect(result.isError).toBe(false);
+
+    const exit = findLog(isExit("foreground"));
+    expect(exit).toBeDefined();
+    expect(exit!.fields.exitCode).toBe(0);
+    expect(exit!.fields.signal).toBeNull();
+    expect(exit!.fields.timedOut).toBe(false);
+    expect(exit!.fields.conversationId).toBe("conv-obs-test");
+    expect(exit!.fields.command).toBe("echo obs-foreground");
+    expect(typeof exit!.fields.durationMs).toBe("number");
+  });
+
+  test("foreground timeout emits killTree warn + exit log with timedOut=true", async () => {
+    const result = await shellTool.execute(
+      { command: "sleep 30", activity: "test", timeout_seconds: 1 },
+      observabilityContext,
+    );
+    expect(result.isError).toBe(true);
+
+    const kill = findLog(isKill("timeout"));
+    expect(kill).toBeDefined();
+    expect(kill!.fields.command).toBe("sleep 30");
+    expect(kill!.fields.conversationId).toBe("conv-obs-test");
+    expect(typeof kill!.fields.groupPid).toBe("number");
+
+    const exit = findLog(
+      (c) => isExit("foreground")(c) && c.fields.timedOut === true,
+    );
+    expect(exit).toBeDefined();
+  }, 10_000);
+
+  test("background mode emits an exit log with mode='background' and the bg invocationId", async () => {
+    const result = await shellTool.execute(
+      { command: "echo bg-obs", activity: "test", background: true },
+      observabilityContext,
+    );
+
+    const exit = await waitForLog(
+      (c) =>
+        isExit("background")(c) &&
+        c.fields.invocationId === JSON.parse(result.content).id,
+      "background exit log",
+    );
+    expect(exit.fields.exitCode).toBe(0);
+    expect(exit.fields.timedOut).toBe(false);
+  });
+
+  test("aborted foreground command emits killTree warn with reason='abort'", async () => {
+    const controller = new AbortController();
+    const execPromise = shellTool.execute(
+      { command: "sleep 30", activity: "test" },
+      { ...observabilityContext, signal: controller.signal },
+    );
+
+    // Abort once the child has been spawned. A microtask is enough; we
+    // poll the log buffer up to 2 s for the warn so the test isn't
+    // sensitive to scheduler jitter.
+    setTimeout(() => controller.abort(), 50);
+
+    await execPromise;
+
+    const kill = await waitForLog(isKill("abort"), "abort kill log", 2_000);
+    expect(kill.fields.command).toBe("sleep 30");
+  });
+});
+
+describe("shell credentials and proxy sessions", () => {
+  // Set up metadata store for credential resolution
+
+  const ctx: ToolContext = {
+    workingDir: "/tmp",
+    conversationId: "test-conv",
+    trustClass: "guardian",
+  };
+
+  // The awaited catalog write needs a live CES record backend: serve one over a
+  // real socket so seeded credentials persist through the production path.
+  const cesSession = startTestCesRecordServer();
+
+  afterEach(async () => {
+    cesSession.records.clear();
+    cesSession.failSet = false;
+    if (!cesSession.listening) {
+      await cesSession.start();
+    }
+    await cesRecordBackend.close();
+  });
+
+  beforeEach(() => {
+    _resetCredentialMetadataCacheForTests();
+  });
+
+  describe("shell tool credential ref resolution", () => {
+    test("service/field ref resolves to UUID and reaches session creation", async () => {
+      const meta = await upsertCredentialMetadata("fal", "api_key", {
+        allowedTools: ["bash"],
+        injectionTemplates: [
+          {
+            hostPattern: "*.fal.ai",
+            injectionType: "header",
+            headerName: "Authorization",
+            valuePrefix: "Key ",
+          },
+        ],
+      });
+
+      await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "proxied",
+          credential_ids: ["fal/api_key"],
+        },
+        ctx,
+      );
+
+      // Should have called getOrStartSession with the resolved UUID
+      expect(sessions()).toHaveLength(1);
+      const callArgs = sessions()[0];
+      expect(callArgs.credentialIds).toEqual([meta.credentialId]);
+    });
+
+    test("UUID ref remains supported", async () => {
+      const meta = await upsertCredentialMetadata("github", "token", {
+        allowedTools: ["bash"],
+      });
+
+      await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "proxied",
+          credential_ids: [meta.credentialId],
+        },
+        ctx,
+      );
+
+      expect(sessions()).toHaveLength(1);
+      const callArgs = sessions()[0];
+      expect(callArgs.credentialIds).toEqual([meta.credentialId]);
+    });
+
+    test("unknown ref fails fast before spawning", async () => {
+      const result = await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "proxied",
+          credential_ids: ["nonexistent/key"],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("unknown credential reference");
+      expect(result.content).toContain("nonexistent/key");
+      // Conversation should NOT have been created
+      expect(sessions()).toHaveLength(0);
+    });
+
+    test("mixed known+unknown refs fails fast (no partial execution)", async () => {
+      await upsertCredentialMetadata("fal", "api_key", {
+        allowedTools: ["bash"],
+      });
+
+      const result = await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "proxied",
+          credential_ids: ["fal/api_key", "unknown/ref"],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("unknown credential reference");
+      expect(result.content).toContain("unknown/ref");
+      expect(sessions()).toHaveLength(0);
+    });
+
+    test("duplicate refs are deduped", async () => {
+      const meta = await upsertCredentialMetadata("fal", "api_key", {
+        allowedTools: ["bash"],
+      });
+
+      await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "proxied",
+          credential_ids: ["fal/api_key", meta.credentialId],
+        },
+        ctx,
+      );
+
+      expect(sessions()).toHaveLength(1);
+      const callArgs = sessions()[0];
+      // Should be deduped to a single UUID
+      expect(callArgs.credentialIds).toEqual([meta.credentialId]);
+    });
+
+    test("non-proxied mode passes refs through without resolution", async () => {
+      // In non-proxied mode, credential_ids are ignored for proxy but still collected
+      const result = await shellTool.execute(
+        {
+          command: "echo hello",
+          reason: "test",
+          network_mode: "off",
+          credential_ids: ["unknown/ref"],
+        },
+        ctx,
+      );
+
+      // Should not fail — credential resolution only happens in proxied mode
+      expect(result.isError).toBeFalsy();
+      expect(sessions()).toHaveLength(0);
+    });
+
+    test("credential with allowedTools excluding bash is denied for proxied shell", async () => {
+      await upsertCredentialMetadata("vercel", "api_token", {
+        allowedTools: ["publish_page"],
+        injectionTemplates: [
+          {
+            hostPattern: "api.vercel.com",
+            injectionType: "header",
+            headerName: "Authorization",
+            valuePrefix: "Bearer ",
+          },
+        ],
+      });
+
+      const result = await shellTool.execute(
+        {
+          command: "curl https://api.vercel.com/v1/projects",
+          activity: "test",
+          network_mode: "proxied",
+          credential_ids: ["vercel/api_token"],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("credential tool policy denied");
+      expect(result.content).toContain("not bash");
+      // Must not call getOrStartSession — policy denial happens before session creation
+      expect(sessions()).toHaveLength(0);
+    });
+
+    test("credential with allowedTools including bash starts proxied session", async () => {
+      const meta = await upsertCredentialMetadata("deploy_svc", "api_key", {
+        allowedTools: ["bash"],
+        injectionTemplates: [
+          {
+            hostPattern: "*.deploy-svc.io",
+            injectionType: "header",
+            headerName: "Authorization",
+            valuePrefix: "Bearer ",
+          },
+        ],
+      });
+
+      await shellTool.execute(
+        {
+          command: "echo deploy",
+          activity: "test",
+          network_mode: "proxied",
+          credential_ids: ["deploy_svc/api_key"],
+        },
+        ctx,
+      );
+
+      // Session should be created with the resolved credential ID
+      expect(sessions()).toHaveLength(1);
+      const callArgs = sessions()[0];
+      expect(callArgs.credentialIds).toEqual([meta.credentialId]);
+    });
+
+    test("mixed allowed and denied credentials fail the whole command before session creation", async () => {
+      await upsertCredentialMetadata("allowed_svc", "token", {
+        allowedTools: ["bash"],
+      });
+      await upsertCredentialMetadata("denied_svc", "token", {
+        allowedTools: ["publish_page"],
+      });
+
+      const result = await shellTool.execute(
+        {
+          command: "echo mixed",
+          activity: "test",
+          network_mode: "proxied",
+          credential_ids: ["allowed_svc/token", "denied_svc/token"],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("credential tool policy denied");
+      expect(result.content).toContain("denied_svc/token");
+      expect(result.content).toContain("not bash");
+      // Must not call getOrStartSession — even one denied credential blocks the whole command
+      expect(sessions()).toHaveLength(0);
+    });
+  });
+
+  describe("shell tool proxy mode", () => {
+    const originalSpawn = realChildProcess.spawn;
+
+    // Track spawn calls to inspect env vars passed to child processes
+    const spawnCalls: {
+      command: string;
+      args: readonly string[];
+      env: NodeJS.ProcessEnv | undefined;
+    }[] = [];
+    const spawnSpy = (
+      command: string,
+      args: readonly string[],
+      options?: realChildProcess.SpawnOptions,
+    ) => {
+      spawnCalls.push({
+        command,
+        args,
+        env: options?.env ? { ...options.env } : undefined,
+      });
+      return options
+        ? originalSpawn(command, args, options)
+        : originalSpawn(command, args);
+    };
+
+    beforeEach(() => {
+      spyOn(shellProcess, "spawn").mockImplementation(spawnSpy);
+    });
+    afterEach(() => {
+      spyOn(shellProcess, "spawn").mockRestore();
+      spawnCalls.length = 0;
+    });
+
+    test("default mode does not inject proxy env vars", async () => {
+      const result = await shellTool.execute({ command: "echo hello" }, ctx);
+
+      expect(result.isError).toBe(false);
+      expect(sessions()).toHaveLength(0);
+
+      const lastCall = spawnCalls[spawnCalls.length - 1];
+      expect(lastCall.env?.HTTP_PROXY).toBeUndefined();
+      expect(lastCall.env?.HTTPS_PROXY).toBeUndefined();
+    });
+
+    test("network_mode=off does not inject proxy env vars", async () => {
+      const result = await shellTool.execute(
+        { command: "echo hello", network_mode: "off" },
+        ctx,
+      );
+
+      expect(result.isError).toBe(false);
+      expect(sessions()).toHaveLength(0);
+
+      const lastCall = spawnCalls[spawnCalls.length - 1];
+      expect(lastCall.env?.HTTP_PROXY).toBeUndefined();
+    });
+
+    test("network_mode=proxied creates session and injects proxy env", async () => {
+      const meta = await upsertCredentialMetadata("test", "api_key", {
+        allowedTools: ["bash"],
+      });
+      const result = await shellTool.execute(
+        {
+          command: "echo proxied",
+          network_mode: "proxied",
+          credential_ids: [meta.credentialId],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(false);
+
+      // Conversation acquired via getOrStartSession
+      expect(sessions()).toHaveLength(1);
+      expect(sessions()[0].conversationId).toBe("test-conv");
+      expect(sessions()[0].credentialIds).toEqual([meta.credentialId]);
+
+      const [active] = sessions();
+      expect(active.status).toBe("active");
+      expect(spawnCalls.at(-1)?.env).toMatchObject(getSessionEnv(active.id));
+    });
+
+    test("proxied mode reuses existing active session", async () => {
+      const { session } = await getOrStartSession("test-conv", []);
+
+      const result = await shellTool.execute(
+        { command: "echo reuse", network_mode: "proxied" },
+        ctx,
+      );
+
+      expect(result.isError).toBe(false);
+
+      expect(sessions().map((s) => s.id)).toEqual([session.id]);
+      const lastCall = spawnCalls[spawnCalls.length - 1];
+      expect(lastCall.env?.HTTP_PROXY).toBeDefined();
+    });
+
+    test("safe env vars are preserved alongside proxy vars", async () => {
+      const meta = await upsertCredentialMetadata("test", "api_key", {
+        allowedTools: ["bash"],
+      });
+      const result = await shellTool.execute(
+        {
+          command: "echo env-merge",
+          network_mode: "proxied",
+          credential_ids: [meta.credentialId],
+        },
+        ctx,
+      );
+
+      expect(result.isError).toBe(false);
+
+      const lastCall = spawnCalls[spawnCalls.length - 1];
+      // Safe env vars should still be present
+      expect(lastCall.env?.PATH).toBeDefined();
+      expect(lastCall.env?.HOME).toBeDefined();
+      // Proxy vars should also be present
+      expect(lastCall.env?.HTTP_PROXY).toBeDefined();
+      expect(lastCall.env?.HTTPS_PROXY).toBeDefined();
+    });
+
+    test("schema includes network_mode and credential_ids", () => {
+      const def = shellTool;
+      expect(def.input_schema.properties).toHaveProperty("network_mode");
+      expect(def.input_schema.properties).toHaveProperty("credential_ids");
+    });
+  });
+});
+
+describe("Shell tool input validation", () => {
+  const baseContext = {
+    workingDir: process.env.CADET_WORKSPACE_DIR!,
+    conversationId: "test-conv-1",
+    trustClass: "guardian" as const,
+    onOutput: () => {},
+  };
+
+  test("rejects empty command", async () => {
+    const result = await shellTool.execute(
+      { command: "", reason: "test" },
+      baseContext,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('Invalid input for tool "bash"');
+    expect(result.content).toContain(
+      "command: Too small: expected string to have >=1 characters",
+    );
+  });
+
+  test("rejects non-string command", async () => {
+    const result = await shellTool.execute(
+      { command: 123, reason: "test" },
+      baseContext,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('Invalid input for tool "bash"');
+    expect(result.content).toContain(
+      "command: Invalid input: expected string, received number",
+    );
+  });
+
+  test("rejects command with null bytes", async () => {
+    const result = await shellTool.execute(
+      { command: "echo hello\0world", reason: "test" },
+      baseContext,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("null bytes");
+  });
+
+  test("rejects missing command", async () => {
+    const result = await shellTool.execute({ reason: "test" }, baseContext);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('Invalid input for tool "bash"');
+    expect(result.content).toContain(
+      "command: Invalid input: expected string, received undefined",
+    );
+  });
+
+  test("executes simple command successfully", async () => {
+    const result = await shellTool.execute(
+      { command: "echo test_output_12345", reason: "testing" },
+      baseContext,
+    );
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("test_output_12345");
+  });
+
+  test("returns error for failed command", async () => {
+    const result = await shellTool.execute(
+      { command: "false", reason: "testing failure" },
+      baseContext,
+    );
+    expect(result.isError).toBe(true);
+  });
+
+  test("default network mode is off", async () => {
+    // When network_mode is not specified, it should default to 'off'.
+    // Verify by checking that the proxy session is never started — the
+    // observable effect of network_mode defaulting to 'off'.
+
+    const result = await shellTool.execute(
+      { command: "echo network_default", reason: "testing" },
+      baseContext,
+    );
+    expect(result.isError).toBe(false);
+    expect(sessions()).toHaveLength(0);
+  });
+
+  test("tool definition includes required schema fields", () => {
+    const def = shellTool;
+    const schema = z
+      .looseObject({
+        required: z.array(z.string()),
+        properties: jsonObjectSchema,
+      })
+      .parse(def.input_schema);
+    expect(def.name).toBe("bash");
+    expect(schema.required).toContain("command");
+    expect(schema.required).toContain("activity");
+    expect(schema.properties.command).toBeDefined();
+    expect(schema.properties.timeout_seconds).toBeDefined();
+    expect(schema.properties.network_mode).toBeDefined();
+    expect(schema.properties.credential_ids).toBeDefined();
+  });
+});
+
+describe("AbortSignal handling", () => {
+  const testDirs: string[] = [];
+
+  function makeTempDir(): string {
+    const dir = realpathSync(
+      mkdtempSync(join(tmpdir(), "abort-cleanup-test-")),
+    );
+    testDirs.push(dir);
+    return dir;
+  }
+
+  function makeToolContext(workingDir: string, signal?: AbortSignal) {
+    return {
+      workingDir,
+      conversationId: "test-conv",
+      trustClass: "guardian" as const,
+      signal,
+    };
+  }
+  afterEach(() => {
+    for (const dir of testDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  describe("bash (sandboxed) shell tool — process cleanup on AbortSignal", () => {
+    test("kills child process when signal fires mid-execution", async () => {
+      const { shellTool: bashTool } = await import("./shell.js");
+
+      const dir = makeTempDir();
+      const ac = new AbortController();
+
+      const promise = bashTool.execute(
+        { command: "sleep 30", reason: "test" },
+        makeToolContext(dir, ac.signal),
+      );
+
+      await new Promise((r) => setTimeout(r, 100));
+      ac.abort();
+
+      const result = await promise;
+      expect(result.isError).toBe(true);
+    });
+
+    test("kills child process immediately when signal is pre-aborted", async () => {
+      const { shellTool: bashTool } = await import("./shell.js");
+
+      const dir = makeTempDir();
+      const ac = new AbortController();
+      ac.abort();
+
+      const result = await bashTool.execute(
+        { command: "sleep 30", reason: "test" },
+        makeToolContext(dir, ac.signal),
+      );
+
+      expect(result.isError).toBe(true);
+    });
+
+    test("short command completes normally with a non-aborted signal attached", async () => {
+      const { shellTool: bashTool } = await import("./shell.js");
+
+      const dir = makeTempDir();
+      const ac = new AbortController();
+
+      const result = await bashTool.execute(
+        { command: "echo hello-world", reason: "test" },
+        makeToolContext(dir, ac.signal),
+      );
+
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("hello-world");
+      ac.abort(); // cleanup after success
+    });
+  });
+});
+
+describe("bash launch failures are not success", () => {
+  function fakeChild(): realChildProcess.ChildProcess {
+    const child = new realChildProcess.ChildProcess();
+    Object.defineProperties(child, {
+      stdout: { value: new PassThrough() },
+      stderr: { value: new PassThrough() },
+    });
+    child.kill = () => true;
+    return child;
+  }
+
+  function closeWithoutStart(): ReturnType<typeof realChildProcess.spawn> {
+    const child = fakeChild();
+    queueMicrotask(() => {
+      child.emit("close", 0, null);
+    });
+    return child;
+  }
+
+  function spawnError(
+    err: NodeJS.ErrnoException,
+  ): ReturnType<typeof realChildProcess.spawn> {
+    const child = fakeChild();
+    queueMicrotask(() => {
+      child.emit("error", err);
+    });
+    return child;
+  }
+
+  let workingDir = "";
+
+  beforeEach(() => {
+    workingDir = mkdtempSync(join(tmpdir(), "bash-launch-"));
+  });
+
+  afterEach(() => {
+    spyOn(shellProcess, "spawn").mockRestore();
+    rmSync(workingDir, { recursive: true, force: true });
+  });
+
+  test("a close with exit 0 and no process start is an error, not command_completed", async () => {
+    spyOn(shellProcess, "spawn").mockImplementation(closeWithoutStart);
+    const proof = join(workingDir, "proof.txt");
+
+    const result = await shellTool.execute(
+      {
+        command: "printf ran > proof.txt",
+        activity: "test",
+      },
+      makeContext(workingDir),
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe(SHELL_DID_NOT_START_MESSAGE);
+    expect(result.content).not.toContain("<command_completed />");
+    expect(existsSync(proof)).toBe(false);
+    expect(realChildProcess.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  test("a failed spawn of the shell is an error", async () => {
+    spyOn(shellProcess, "spawn").mockImplementation(() => {
+      const err: NodeJS.ErrnoException = new Error(
+        "spawn powershell.exe ENOENT",
+      );
+      err.code = "ENOENT";
+      return spawnError(err);
+    });
+
+    const result = await shellTool.execute(
+      {
+        command: "assistant browser --help",
+        activity: "test",
+      },
+      makeContext(workingDir),
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("Error spawning command");
+    expect(result.content).toContain("The command was not found");
+    expect(result.content).not.toContain("<command_completed />");
+    expect(existsSync(join(workingDir, "help.txt"))).toBe(false);
+  });
+
+  for (const cronRunId of [undefined, null, "cron-run-123"]) {
+    test(`preserves originating schedule ${String(cronRunId)} on background spawn error`, async () => {
+      const child = fakeChild();
+      spyOn(shellProcess, "spawn").mockImplementation(() => child);
+      const context = { ...makeContext(workingDir), cronRunId };
+      await shellTool.execute(
+        { command: "echo hello", activity: "test", background: true },
+        context,
+      );
+      context.cronRunId = "cron-run-later";
+      child.emit("error", new Error("spawn ENOENT"));
+      child.emit("close", null, null);
+
+      await waitForWake();
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]!.cronRunId).toBe(cronRunId ?? undefined);
+      expect(wakes[0]!.backgroundToolCompletion?.status).toBe("failed");
+    });
+  }
+});
+
+describe("plugin executables in Bash", () => {
+  const roots: string[] = [];
+
+  function install(prefix: string): string {
+    mkdirSync(getWorkspacePluginsDir(), { recursive: true });
+    const dir = mkdtempSync(join(getWorkspacePluginsDir(), prefix));
+    roots.push(dir);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: prefix }));
+    mkdirSync(join(dir, "bin"));
+    return dir;
+  }
+
+  afterEach(() => {
+    for (const dir of roots.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "tracks install, disable, re-enable and uninstall",
+    async () => {
+      const dir = install("gym");
+      const executable = join(dir, "bin", "gym");
+      writeFileSync(executable, '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
+      const run = () =>
+        shellTool.execute({ command: "gym lessons propose" }, makeContext());
+      expect((await run()).content).toContain("lessons propose");
+      const disabled = join(dir, ".disabled");
+      writeFileSync(disabled, "");
+      expect((await run()).isError).toBe(true);
+      rmSync(disabled);
+      expect((await run()).content).toContain("lessons propose");
+      rmSync(dir, { recursive: true });
+      expect((await run()).isError).toBe(true);
+    },
+  );
+
+  test("keeps existing commands first and orders plugins by install path", () => {
+    const last = join(install("zulu"), "bin");
+    const first = join(install("alpha"), "bin");
+    const original = buildSanitizedEnv().PATH;
+    expect(buildBashEnv().PATH).toBe([original, first, last].join(delimiter));
+    expect(buildSanitizedEnv().PATH).toBe(original);
+  });
+
+  test("does not make plugin bins the only search path when PATH is unset", () => {
+    const bin = join(install("minimal"), "bin");
+    const original = process.env.PATH;
+    try {
+      delete process.env.PATH;
+      expect(buildBashEnv().PATH).not.toBe(bin);
+    } finally {
+      if (original !== undefined) {
+        process.env.PATH = original;
+      }
+    }
+  });
+
+  test("skips invalid manifests and bin links into another plugin", () => {
+    const invalid = install("broken");
+    writeFileSync(join(invalid, "package.json"), "{");
+    const link = join(install("linked"), "bin");
+    rmSync(link, { recursive: true });
+    symlinkSync(join(invalid, "bin"), link, "junction");
+    const paths = buildBashEnv().PATH.split(delimiter);
+    expect(paths).not.toContain(link);
+    expect(paths).not.toContain(join(invalid, "bin"));
+  });
 });

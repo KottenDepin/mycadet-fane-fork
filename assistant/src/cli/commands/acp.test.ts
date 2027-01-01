@@ -1,53 +1,18 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { Command } from "commander";
 
+import { useCliRequests } from "../../__tests__/requests-mock.js";
 import type { CliCommandRunResult } from "./__tests__/cli-test-harness.js";
 import { runCliCommand } from "./__tests__/cli-test-harness.js";
 
-let ipcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+const ipc = useCliRequests();
+
 let mockIpcResult: {
   ok: boolean;
   result?: unknown;
   error?: string;
 } = { ok: true, result: { sessions: [] } };
-let logLines: string[] = [];
-
-// Spread the real namespaces and override in place: bun's mock.module is
-// process-wide, and a narrow factory starves sibling suites of the exports
-// it doesn't stub (see the batch-38 fold mechanics).
-const realCliClient = {
-  ...(await import("../../ipc/cli-client.js")),
-};
-const realLogger = { ...(await import("../../util/logger.js")) };
-
-mock.module("../../ipc/cli-client.js", () => ({
-  ...realCliClient,
-  cliIpcCall: async (method: string, params?: Record<string, unknown>) => {
-    ipcCalls.push({ method, params });
-    return mockIpcResult;
-  },
-  exitFromIpcResult: () => {
-    process.exitCode = 10;
-    throw new Error("exitFromIpcResult called");
-  },
-}));
-
-mock.module("../../util/logger.js", () => ({
-  ...realLogger,
-  getLogger: () => ({
-    info: () => {},
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-  }),
-  getCliLogger: () => ({
-    info: (message: string) => logLines.push(message),
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-  }),
-}));
 
 const { registerAcpCommand } = await import("./acp.js");
 
@@ -56,8 +21,10 @@ function runCommand(args: string[]): Promise<CliCommandRunResult> {
 }
 
 beforeEach(() => {
-  ipcCalls = [];
-  logLines = [];
+  ipc.on(
+    /^acp_(bulk_delete_sessions|cancel|close|delete_session|list_agents|list_sessions|spawn|steer)$/,
+    () => mockIpcResult,
+  );
   mockIpcResult = { ok: true, result: { sessions: [] } };
   process.exitCode = 0;
 });
@@ -107,7 +74,7 @@ describe("acp spawn", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "acp_spawn",
         params: {
@@ -126,7 +93,7 @@ describe("acp spawn", () => {
     const { exitCode } = await runCommand(["acp", "spawn", "claude-code"]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
+    expect(ipc.calls()).toEqual([]);
   });
 });
 
@@ -142,7 +109,7 @@ describe("acp sessions", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "acp_list_sessions",
         params: { queryParams: { limit: "5", conversationId: "conv-1" } },
@@ -151,10 +118,10 @@ describe("acp sessions", () => {
   });
 
   test("prints a notice when there are no sessions", async () => {
-    const { exitCode } = await runCommand(["acp", "sessions"]);
+    const { exitCode, stdout } = await runCommand(["acp", "sessions"]);
 
     expect(exitCode).toBe(0);
-    expect(logLines).toEqual(["No ACP sessions found."]);
+    expect(stdout).toBe("No ACP sessions found.\n");
   });
 });
 
@@ -174,14 +141,14 @@ describe("acp agents", () => {
       },
     };
 
-    const { exitCode } = await runCommand(["acp", "agents"]);
+    const { exitCode, stdout } = await runCommand(["acp", "agents"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       { method: "acp_list_agents", params: undefined },
     ]);
-    expect(logLines[0]).toContain("claude-code");
-    expect(logLines[0]).toContain("available");
+    expect(stdout.split("\n")[0]).toContain("claude-code");
+    expect(stdout.split("\n")[0]).toContain("available");
   });
 });
 
@@ -200,7 +167,7 @@ describe("acp steer", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "acp_steer",
         params: {
@@ -222,7 +189,7 @@ describe("acp cancel and close", () => {
     const { exitCode } = await runCommand(["acp", "cancel", "sess-1"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       { method: "acp_cancel", params: { pathParams: { id: "sess-1" } } },
     ]);
   });
@@ -236,7 +203,7 @@ describe("acp cancel and close", () => {
     const { exitCode } = await runCommand(["acp", "close", "sess-1"]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       { method: "acp_close", params: { pathParams: { id: "sess-1" } } },
     ]);
   });
@@ -247,7 +214,7 @@ describe("acp delete and clear", () => {
     const { exitCode } = await runCommand(["acp", "delete", "sess-1"]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
+    expect(ipc.calls()).toEqual([]);
   });
 
   test("delete with --force calls acp_delete_session", async () => {
@@ -261,7 +228,7 @@ describe("acp delete and clear", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "acp_delete_session",
         params: { pathParams: { id: "sess-1" } },
@@ -273,13 +240,13 @@ describe("acp delete and clear", () => {
     const { exitCode } = await runCommand(["acp", "clear", "--force"]);
 
     expect(exitCode).toBe(1);
-    expect(ipcCalls).toEqual([]);
+    expect(ipc.calls()).toEqual([]);
   });
 
   test("clear --completed --force calls acp_bulk_delete_sessions", async () => {
     mockIpcResult = { ok: true, result: { deleted: 7 } };
 
-    const { exitCode } = await runCommand([
+    const { exitCode, stdout } = await runCommand([
       "acp",
       "clear",
       "--completed",
@@ -287,12 +254,12 @@ describe("acp delete and clear", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(ipcCalls).toEqual([
+    expect(ipc.calls()).toEqual([
       {
         method: "acp_bulk_delete_sessions",
         params: { queryParams: { status: "completed" } },
       },
     ]);
-    expect(logLines).toEqual(["Deleted 7 session(s)"]);
+    expect(stdout).toBe("Deleted 7 session(s)\n");
   });
 });

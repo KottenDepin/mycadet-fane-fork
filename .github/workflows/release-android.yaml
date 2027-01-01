@@ -2,6 +2,15 @@ name: Release Android
 
 on:
   workflow_call:
+    secrets:
+      ANDROID_FIREBASE_CONFIG_B64:
+        required: false
+      ANDROID_UPLOAD_KEYSTORE_B64:
+        required: false
+      ANDROID_UPLOAD_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_UPLOAD_KEY_PASSWORD:
+        required: false
     inputs:
       environment:
         description: "Target environment: dev, staging, or production"
@@ -21,6 +30,9 @@ concurrency:
   group: android-release-${{ inputs.environment }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   build-and-upload:
     runs-on: ubuntu-24.04
@@ -28,22 +40,24 @@ jobs:
     environment: ${{ inputs.environment }}
     timeout-minutes: 45
     outputs:
-      artifact_name: ${{ steps.config.outputs.artifact_name }}
+      # A tolerated signing failure still produces a config, but no bundle.
+      artifact_name: ${{ steps.upload.outputs.artifact-id && steps.config.outputs.artifact_name || '' }}
       package_id: ${{ steps.config.outputs.package_id }}
       track: ${{ steps.config.outputs.track }}
       version_name: ${{ steps.config.outputs.version_name }}
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Resolve environment config
         id: config
         env:
+          GH_TOKEN: ${{ github.token }}
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
         run: |
           case "$ENVIRONMENT" in
             production)
+              first_tag=v0.14.2
               echo "flavor=Production" >> "$GITHUB_OUTPUT"
               echo "package_id=ai.mycadet.android" >> "$GITHUB_OUTPUT"
               echo "track=production" >> "$GITHUB_OUTPUT"
@@ -54,6 +68,7 @@ jobs:
               echo "track=internal" >> "$GITHUB_OUTPUT"
               ;;
             dev)
+              first_tag=v0.14.2-dev.202612301457.cb0c676
               echo "flavor=Dev" >> "$GITHUB_OUTPUT"
               echo "package_id=ai.mycadet.android.dev" >> "$GITHUB_OUTPUT"
               echo "track=internal" >> "$GITHUB_OUTPUT"
@@ -69,12 +84,32 @@ jobs:
             exit 1
           fi
           echo "version_name=$VERSION" >> "$GITHUB_OUTPUT"
-          version_code=$(($(date +%s) / 10))
+          if [[ "$ENVIRONMENT" == staging ]]; then
+            # Staging has no GitHub release stream.
+            version_code=$(($(date +%s) / 10))
+          else
+            # Count published releases inclusively from code 1 through this tag.
+            # Looking up both endpoints keeps retries stable after newer releases.
+            version_code=$(
+              gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+                jq -ser --arg first "$first_tag" --arg current "v$VERSION" --arg env "$ENVIRONMENT" '
+                  (if $env == "dev" then "^v[0-9]+[.][0-9]+[.][0-9]+-dev[.]"
+                   else "^v[0-9]+[.][0-9]+[.][0-9]+$" end) as $pattern |
+                  [.[][] | select(.published_at and (.draft | not) and (.tag_name | test($pattern)))]
+                  | sort_by(.published_at, .id) | map(.tag_name)
+                  | index($first) as $start | index($current) as $end
+                  | if $start == null or $end == null or $end < $start
+                    then error("Invalid Android release range: \($first) to \($current)")
+                    else $end - $start + 1 end'
+            )
+          fi
           echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
           echo "artifact_name=android-aab-${ENVIRONMENT}-${version_code}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Java
         uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
@@ -88,7 +123,7 @@ jobs:
       # death (dev-release 47522034001 died resolving error_prone/auto-value/
       # dagger this way).
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Setup Android SDK
         uses: ./.github/actions/setup-android-sdk
@@ -156,45 +191,54 @@ jobs:
         run: ./gradlew ":app:bundle${{ steps.config.outputs.flavor }}Release"
 
       - name: Upload signed app bundle artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.config.outputs.artifact_name }}
           path: clients/android/app/build/outputs/bundle/${{ inputs.environment }}Release/*.aab
           if-no-files-found: error
 
-      - name: Publish to Google Play
-        env:
-          # The Google Play publisher service account's key (see
-          # mycadet-cloud terraform modules/prod/github-secrets-android.tf):
-          # the only machine credential Google offers for the Play
-          # Developer API, scoped by its Play Console invite to
-          # publishing alone. Deliberately NOT workload-identity — the
-          # OSS repo holds no GCP project access, just this one key.
-          ANDROID_PLAY_PUBLISHER_JSON: ${{ secrets.ANDROID_PLAY_PUBLISHER_JSON }}
-          GOOGLE_APPLICATION_CREDENTIALS: /tmp/play-publisher.json
-        run: |
-          if [ -z "$ANDROID_PLAY_PUBLISHER_JSON" ]; then
-            echo "::warning::ANDROID_PLAY_PUBLISHER_JSON is not configured; the signed AAB rides as this run's artifact, unpublished to Google Play"
-            exit 0
-          fi
-          umask 077
-          printf '%s' "$ANDROID_PLAY_PUBLISHER_JSON" > "$GOOGLE_APPLICATION_CREDENTIALS"
-          shopt -s nullglob
-          bundles=(clients/android/app/build/outputs/bundle/${{ inputs.environment }}Release/*.aab)
-          if [ "${#bundles[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one signed Android App Bundle, found ${#bundles[@]}"
-            exit 1
-          fi
-
-          bun clients/web/scripts/publish-android-play.ts \
-            --bundle "${bundles[0]}" \
-            --package-id "${{ steps.config.outputs.package_id }}" \
-            --release-name "${{ steps.config.outputs.version_name }}" \
-            --track "${{ steps.config.outputs.track }}"
-
       - name: Remove sensitive build material
         if: ${{ always() }}
         run: |
           rm -f /tmp/cadet-android-upload.jks
-          rm -f /tmp/play-publisher.json
           rm -f clients/android/app/google-services.json
+
+  publish:
+    needs: build-and-upload
+    if: (inputs.environment == 'production' || inputs.environment == 'dev') && needs.build-and-upload.outputs.artifact_name != ''
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ inputs.tolerate_failure }}
+    environment: play-${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.3.14"
+      - run: bun install --frozen-lockfile --ignore-scripts --filter=@mycadet/web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-and-upload.outputs.artifact_name }}
+          path: bundle
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        id: auth
+        with:
+          project_id: vargasjr
+          workload_identity_provider: projects/278683189764/locations/global/workloadIdentityPools/github/providers/github-oidc
+          audience: https://iam.googleapis.com/projects/278683189764/locations/global/workloadIdentityPools/github/providers/github-oidc
+          service_account: ${{ inputs.environment == 'dev' && 'cadet-play-dev' || 'cadet-play' }}@vargasjr.iam.gserviceaccount.com
+      - name: Publish to Google Play
+        env:
+          PACKAGE_ID: ${{ needs.build-and-upload.outputs.package_id }}
+          VERSION: ${{ needs.build-and-upload.outputs.version_name }}
+          TRACK: ${{ needs.build-and-upload.outputs.track }}
+        run: |
+          shopt -s nullglob
+          bundles=(bundle/*.aab)
+          [[ ${#bundles[@]} == 1 ]]
+          bun clients/web/scripts/publish-android-play.ts --bundle "${bundles[0]}" --package-id "$PACKAGE_ID" --release-name "$VERSION" --track "$TRACK"

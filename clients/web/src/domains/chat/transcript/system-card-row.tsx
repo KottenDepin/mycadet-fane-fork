@@ -1,17 +1,9 @@
 import { ChatMarkdownMessage } from "@/domains/chat/components/chat-markdown-message";
-import type { DisplayMessage } from "@/domains/chat/types/types";
-
-/**
- * Standalone system notice for daemon-authored status cards (the /compact,
- * /clean, and summarize-up-to results, flagged `isSystemCard`). Renders as a
- * centered, subdued notice — never as assistant-persona speech: no avatar,
- * no chat bubble, no hover actions.
- */
 export function SystemCardRow({
-  message,
+  text,
   assistantId,
 }: {
-  message: DisplayMessage;
+  text: string;
   /**
    * Assistant that owns this transcript. Threaded to the markdown so a
    * workspace file the card names (a summary written to disk, a cleaned-up
@@ -19,11 +11,6 @@ export function SystemCardRow({
    */
   assistantId?: string | null;
 }) {
-  const blockText = (message.contentBlocks ?? [])
-    .flatMap((b) => (b.type === "text" ? [b.text] : []))
-    .join("\n")
-    .trim();
-  const text = blockText || (message.textSegments ?? []).join("\n").trim();
   if (!text) {
     return null;
   }

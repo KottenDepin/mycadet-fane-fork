@@ -10,7 +10,6 @@ import {
   sanitizeClientMetadataValue,
 } from "@mycadet/service-contracts/client-metadata";
 import { stripNoResponseMarkers } from "@mycadet/service-contracts/no-response";
-import { pickReactionEmojiFields } from "@mycadet/service-contracts/reactions";
 import { v7 as uuidv7 } from "uuid";
 import { z } from "zod";
 
@@ -24,9 +23,10 @@ import {
   BackgroundToolCompletionSchema,
   type ConversationContentBlock,
   type ConversationMessage,
+  type ConversationMessageAttachment,
   ConversationMessageSchema,
 } from "../../api/responses/conversation-message.js";
-import { GUARDIAN_TERMINAL_REASON_SUPERSEDED } from "../../api/responses/home.js";
+import { GUARDIAN_TERMINAL_REASON_SUPERSEDED } from "../../api/responses/notification-inbox.js";
 import { syncTerminalGuardianRequestStatus } from "../../approvals/guardian-request-status-sync.js";
 import {
   expireGuardianRequest,
@@ -42,7 +42,6 @@ import {
   supportsHostProxy,
 } from "../../channels/types.js";
 import { getConversationProfilesForProvider } from "../../config/default-profile-catalog.js";
-import { isHttpAuthDisabled } from "../../config/env.js";
 import { getConfig } from "../../config/loader.js";
 import { consolidateMessageRows } from "../../conversations/message-consolidation.js";
 import { resolveTurnCommitWaitMs } from "../../daemon/abort-watchdog.js";
@@ -91,13 +90,8 @@ import type {
   HostProxyTransportMetadata,
   NonHostProxyTransportMetadata,
 } from "../../daemon/message-types/conversations.js";
-import type { TrustContext } from "../../daemon/trust-context-types.js";
 import { startAfterTurnFinalization } from "../../daemon/turn-finalization.js";
 import { HeartbeatService } from "../../heartbeat/heartbeat-service.js";
-import {
-  writeOnboardingSidecar,
-  writeRelationshipState,
-} from "../../home/relationship-state-writer.js";
 import { localeFromAcceptLanguage } from "../../i18n/index.js";
 import { ipcCall } from "../../ipc/gateway-client.js";
 import { buildSlackMessageDeepLinks } from "../../messaging/providers/slack/deep-link.js";
@@ -105,7 +99,6 @@ import {
   readSlackMetadataFromMessageMetadata,
   type SlackMessageMetadata,
 } from "../../messaging/providers/slack/message-metadata.js";
-import { readProviderMetadata } from "../../messaging/read-provider-metadata.js";
 import {
   classifyKind,
   getAttachmentById,
@@ -134,14 +127,11 @@ import {
   recordStandardConversationCreated,
 } from "../../persistence/conversation-key-store.js";
 import { searchConversations } from "../../persistence/conversation-queries.js";
-import { isProviderErrorMetadata } from "../../persistence/conversation-types.js";
 import { isBackgroundEventMetadata } from "../../persistence/conversation-types.js";
 import { isHiddenMessageMetadata } from "../../persistence/conversation-types.js";
 import { isEchoSuppressedUserMessage } from "../../persistence/conversation-types.js";
-import { isSystemCardMetadata } from "../../persistence/conversation-types.js";
 import {
   computerUseScreenshotAttachmentIdsFromMetadata,
-  isNoResponseMetadata,
   messageMetadataIsAmbientSightKeep,
 } from "../../persistence/conversation-types.js";
 import { linkRequestLogsToMessage } from "../../persistence/llm-request-log-store.js";
@@ -161,22 +151,14 @@ import { isObjectRecord } from "../../util/object.js";
 import { assistantEventHub, broadcastMessage } from "../assistant-event-hub.js";
 import { getCurrentSeq } from "../assistant-stream-state.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
-import { reResolveTrustOnResetDrift } from "../guardian-cadet-migration.js";
 import {
   type GuardianPendingScope,
   routeGuardianReply,
 } from "../guardian-reply-router.js";
 import type {
   ApprovalConversationGenerator,
-  RuntimeAttachmentMetadata,
-  RuntimeMessagePayload,
   SendMessageDeps,
 } from "../http-types.js";
-import {
-  findLocalGuardianPrincipalId,
-  resolveActorPrincipalIdForLocalGuardian,
-} from "../local-actor-identity.js";
-import { resolveLocalPrincipalTrustContext } from "../local-principal-trust.js";
 import {
   get,
   getByConversation,
@@ -187,6 +169,7 @@ import {
   publishConversationMessagesChanged,
 } from "../sync/resource-sync-events.js";
 import { withSourceChannel } from "../trust-context-resolver.js";
+import { resolveCadetActorTrustContext } from "./cadet-actor-trust.js";
 import {
   emitCannedMessageComplete,
   persistCannedAssistantCard,
@@ -219,7 +202,7 @@ type ContentOrderRewrite = (contentOrder: string[]) => string[];
 
 interface AlignedAttachments {
   /** Hydrated rows, reordered to match the inline file-block order. */
-  attachments: RuntimeAttachmentMetadata[];
+  attachments: ConversationMessageAttachment[];
   /**
    * Resolves a content-walk attachment ref index to its hydrated DB row,
    * mirroring the inline placement `rewriteContentOrder` encodes. Refs with no
@@ -227,7 +210,7 @@ interface AlignedAttachments {
    * `renderHistoryContent` emits no `attachment` block for them — the row still
    * ships via the flat `attachments` array.
    */
-  refIndexToAttachment: Map<number, RuntimeAttachmentMetadata>;
+  refIndexToAttachment: Map<number, ConversationMessageAttachment>;
   rewriteContentOrder: ContentOrderRewrite;
 }
 
@@ -240,8 +223,8 @@ interface AlignedAttachments {
  * would ship every image twice in the same response.
  */
 function toAttachmentBlockRef(
-  a: RuntimeAttachmentMetadata,
-): RuntimeAttachmentMetadata {
+  a: ConversationMessageAttachment,
+): ConversationMessageAttachment {
   const { data: _data, thumbnailData: _thumbnailData, ...meta } = a;
   return meta;
 }
@@ -258,9 +241,9 @@ function toAttachmentBlockRef(
  */
 function alignAttachments(
   attachmentRefs: HistoryAttachmentRef[],
-  attachments: RuntimeAttachmentMetadata[],
+  attachments: ConversationMessageAttachment[],
 ): AlignedAttachments {
-  const refIndexToAttachment = new Map<number, RuntimeAttachmentMetadata>();
+  const refIndexToAttachment = new Map<number, ConversationMessageAttachment>();
   const identity: ContentOrderRewrite = (contentOrder) => contentOrder;
   const stripAttachmentEntries: ContentOrderRewrite = (contentOrder) =>
     contentOrder.filter((entry) => !ATTACHMENT_ENTRY_RE.test(entry));
@@ -415,7 +398,7 @@ function isHiddenMessage(metadata: string | null): boolean {
 function buildSlackHistoryMessage(
   slackMeta: SlackMessageMetadata | null,
   opts?: { role?: string; assistantDisplayName?: string },
-): RuntimeMessagePayload["slackMessage"] | undefined {
+): ConversationMessage["slackMessage"] | undefined {
   if (!slackMeta) {
     return undefined;
   }
@@ -782,7 +765,7 @@ function extractNotificationDiscriminators(
  */
 function buildQueuedMessagePayloads(
   conversationId: string,
-): RuntimeMessagePayload[] {
+): ConversationMessage[] {
   const conversation = findConversation(conversationId);
   if (!conversation) {
     return [];
@@ -801,7 +784,7 @@ function buildQueuedMessagePayloads(
     .filter((item) => !isEchoSuppressedUserMessage(item.metadata))
     .map((item, index) => {
       const text = item.displayContent ?? item.content;
-      const attachments: RuntimeAttachmentMetadata[] = item.attachments.map(
+      const attachments: ConversationMessageAttachment[] = item.attachments.map(
         (a, idx) => ({
           id: a.id ?? `${item.requestId}:attachment:${idx}`,
           filename: a.filename,
@@ -1023,17 +1006,6 @@ export async function handleListMessages({
     rawMessages = getMessages(resolvedConversationId).filter(visibleFilter);
   }
 
-  // During streaming, tool_use (assistant) and tool_result (user) events are
-  // assembled client-side into a single assistant ChatMessage. On reload, they
-  // are separate DB rows. Merge tool_result blocks from user messages into the
-  // preceding assistant message so renderHistoryContent can pair them via its
-  // pendingToolUses map — otherwise they render as "Unknown" tool calls.
-  // During streaming, all assistant turns within one agent loop accumulate
-  // on a single client-side ChatMessage (via currentAssistantMessageId).
-  // In the DB, each API turn is a separate assistant row because
-  // consolidation is deferred to compaction for prefix-cache stability.
-  // Merge here at query time so renderHistoryContent produces the same
-  // contentOrder shape as streaming (consecutive tool refs grouped together).
   const { messages: consolidatedMessages, mergedIdMap } =
     consolidateMessageRows(rawMessages);
   const assistantSlackDisplayName = getAssistantName()?.trim() || undefined;
@@ -1043,7 +1015,7 @@ export async function handleListMessages({
   // alignment, letting renderHistoryContent inline `attachment` blocks during
   // its single content walk.
   const parsed = consolidatedMessages.map((msg) => {
-    const content: unknown = msg.content;
+    const content = msg.content;
 
     // Extract sentAt from metadata for display timestamps. When a message
     // was queued or its persistence was delayed (long assistant generation),
@@ -1052,69 +1024,14 @@ export async function handleListMessages({
     let notifications: ReturnType<typeof extractNotificationDiscriminators> =
       {};
     let backgroundToolCompletion: ConversationMessage["backgroundToolCompletion"];
-    let systemCard: boolean | undefined;
-    let noResponse: boolean | undefined;
     const cameraFrame = messageMetadataIsAmbientSightKeep(msg.metadata)
       ? true
       : undefined;
-    let reaction: ConversationMessage["reaction"];
-    let providerError: ConversationMessage["providerError"];
-    let deletedAt: number | undefined;
     if (msg.metadata) {
       try {
         const meta = parseJsonRecord(msg.metadata);
         if (typeof meta.sentAt === "number") {
           sentAt = meta.sentAt;
-        }
-        // Daemon-authored status cards (compact/clean/summarize results)
-        // render as standalone system notices, not persona speech.
-        if (isSystemCardMetadata(meta)) {
-          systemCard = true;
-        }
-        if (isNoResponseMetadata(meta)) {
-          noResponse = true;
-        }
-        // Channel facts live in the row's provider envelope. A reaction row,
-        // either direction, projects its structured fact so clients never
-        // render the stored "[reaction]" sentinel; a row deleted on its
-        // channel projects the deletion so clients render a tombstone over
-        // the content the row keeps for audit. The substring guard keeps the
-        // envelope parse off rows that can carry neither fact: both
-        // envelopes spell these keys literally.
-        if (
-          msg.metadata.includes("reaction") ||
-          msg.metadata.includes("deletedAt")
-        ) {
-          const providerMeta = readProviderMetadata(msg.metadata);
-          if (providerMeta?.eventKind === "reaction" && providerMeta.reaction) {
-            const r = providerMeta.reaction;
-            reaction = {
-              emoji: r.emoji,
-              ...pickReactionEmojiFields(r),
-              op: r.op,
-              targetMessageId: r.targetMessageId,
-              ...(r.actorDisplayName
-                ? { actorDisplayName: r.actorDisplayName }
-                : {}),
-              ...(msg.role === "assistant" ? { selfAuthored: true } : {}),
-            };
-          }
-          if (providerMeta?.deletedAt !== undefined) {
-            deletedAt = providerMeta.deletedAt;
-          }
-        }
-        // Daemon-persisted provider-failure notices carry the classified
-        // error code/category so clients can render a themed card instead
-        // of a persona bubble.
-        if (isProviderErrorMetadata(meta)) {
-          providerError = {
-            ...(typeof meta.providerErrorCode === "string"
-              ? { code: meta.providerErrorCode }
-              : {}),
-            ...(typeof meta.providerErrorCategory === "string"
-              ? { category: meta.providerErrorCategory }
-              : {}),
-          };
         }
         notifications = extractNotificationDiscriminators(meta);
         // `persistWakeTriggerMessage` stamps the structured completion onto the
@@ -1154,13 +1071,8 @@ export async function handleListMessages({
       acpNotification: notifications.acpNotification,
       backgroundEventNotification: notifications.backgroundEventNotification,
       backgroundToolCompletion,
-      systemCard,
-      noResponse,
       cameraFrame,
-      reaction,
-      providerError,
       slackMessage,
-      deletedAt,
       clientMessageId: msg.clientMessageId ?? undefined,
     };
   });
@@ -1175,7 +1087,7 @@ export async function handleListMessages({
   );
   const pendingQuestions = collectPendingQuestions(resolvedConversationId);
 
-  const messages: RuntimeMessagePayload[] = await Promise.all(
+  const messages: ConversationMessage[] = await Promise.all(
     parsed.map(async (m) => {
       const mergedMessageIds = m.id ? (mergedIdMap.get(m.id) ?? []) : [];
 
@@ -1185,9 +1097,18 @@ export async function handleListMessages({
       // thumbnails for inline display on history restore. Merged messages
       // (consecutive assistant merge) are queried too so their attachments
       // aren't lost before DB compaction relinks them.
-      let msgAttachments: RuntimeAttachmentMetadata[] = [];
+      let msgAttachments: ConversationMessageAttachment[] = [];
       if (m.id) {
-        const idsToQuery = [m.id, ...mergedMessageIds];
+        // A tombstone can sit between live blocks in one consolidated reply.
+        // Hydrate only the files belonging to surviving source messages.
+        const deletedIds = new Set(
+          m.content.flatMap((block) =>
+            block.type === "deleted" ? [block.messageId] : [],
+          ),
+        );
+        const idsToQuery = [m.id, ...mergedMessageIds].filter(
+          (id) => !deletedIds.has(id),
+        );
         const linkedRows = getAttachmentMetadataForMessages(idsToQuery);
         const computerUseScreenshotIds = new Set(
           linkedRows.flatMap((row) =>
@@ -1346,6 +1267,13 @@ export async function handleListMessages({
         }
       }
 
+      // Legacy row fields describe a whole message only. Never apply a
+      // single event's rendering to neighbouring content.
+      const only = contentBlocks.length === 1 ? contentBlocks[0] : undefined;
+      if (only && "messageId" in only && "text" in only && only.text) {
+        textSegments = [only.text];
+        contentOrder = ["text:0"];
+      }
       const alignedContentOrder = aligned.rewriteContentOrder(contentOrder);
 
       // Use sentAt (actual event time) for the display timestamp when
@@ -1382,13 +1310,15 @@ export async function handleListMessages({
         ...(m.backgroundToolCompletion
           ? { backgroundToolCompletion: m.backgroundToolCompletion }
           : {}),
-        ...(m.systemCard ? { systemCard: true } : {}),
-        ...(m.noResponse ? { noResponse: true } : {}),
+        ...(only?.type === "system_card" ? { systemCard: true } : {}),
+        ...(only?.type === "no_response" ? { noResponse: true } : {}),
         ...(m.cameraFrame ? { cameraFrame: true as const } : {}),
-        ...(m.reaction ? { reaction: m.reaction } : {}),
-        ...(m.providerError ? { providerError: m.providerError } : {}),
+        ...(only?.type === "reaction" ? { reaction: only.reaction } : {}),
+        ...(only?.type === "provider_error"
+          ? { providerError: only.providerError }
+          : {}),
         ...(m.slackMessage ? { slackMessage: m.slackMessage } : {}),
-        ...(m.deletedAt !== undefined ? { deletedAt: m.deletedAt } : {}),
+        ...(only?.type === "deleted" ? { deletedAt: only.deletedAt } : {}),
       };
     }),
   );
@@ -1461,27 +1391,7 @@ export async function handleListMessages({
 }
 
 /**
- * Persist the pre-chat onboarding payload to disk.
- *
- * Runs only on the very first message of a fresh conversation. Four
- * artifacts are produced:
- *
- *   1. `data/onboarding-context.json` — sidecar read by the
- *      relationship-state writer so onboarding-sourced facts survive
- *      the pure-recomputation write cycle (every turn boundary rebuilds
- *      facts from markdown; the sidecar is the durable source for the
- *      tool/task/tone chips).
- *   2. `IDENTITY.md` — assistant persona seed file, only written when
- *      missing so we never clobber existing content. Feeds the system
- *      prompt and the relationship-state writer's `parseIdentity`
- *      helper after a daemon restart when the in-memory onboarding
- *      context is gone.
- *   3. Onboarding section in the guardian persona file — written via
- *      `writeOnboardingSection`, which handles the user's preferred
- *      name (with fallback to root `USER.md`).
- *   4. `data/relationship-state.json` — kicked off fire-and-forget so
- *      the Home page can populate immediately on first visit instead
- *      of waiting for the first agent-turn boundary.
+ * Seed the assistant identity and guardian persona on the first message.
  *
  * Never throws: every write is guarded and logged as a warning on
  * failure. The route handler path must never reject because of a
@@ -1500,8 +1410,6 @@ export function persistOnboardingArtifacts(onboarding: {
   contentSourceUrl?: string;
   researchFindings?: string[];
 }): void {
-  writeOnboardingSidecar(onboarding);
-
   const assistantName = onboarding.assistantName?.trim();
   if (assistantName) {
     const identityPath = getWorkspacePromptPath("IDENTITY.md");
@@ -1536,13 +1444,6 @@ export function persistOnboardingArtifacts(onboarding: {
   } catch (err) {
     log.warn({ err }, "Failed to write onboarding section to persona file");
   }
-
-  void writeRelationshipState().catch((err) => {
-    log.warn(
-      { err },
-      "Failed to kick off relationship-state write after onboarding",
-    );
-  });
 }
 
 type ClientMetadataBag = Partial<Record<ClientMetadataField, string>>;
@@ -1646,7 +1547,6 @@ export async function handleSendMessage(
   } = rawBody ?? {};
 
   const actorPrincipalId = headers?.["x-cadet-actor-principal-id"];
-  const principalType = headers?.["x-cadet-principal-type"];
   const originClientId = headers?.["x-cadet-client-id"]?.trim() || undefined;
   const clientMetadata = readClientMetadataHeaders(headers);
   const locale = localeFromAcceptLanguage(headers?.["accept-language"]);
@@ -2000,72 +1900,10 @@ export async function handleSendMessage(
   // Resolved into a local; the conversation's slot is stamped only where this
   // request commits to running a turn, since that write is what supplies the
   // acting actor for a run and must not fire for a send that merely queues.
-  let resolvedTrustCtx: TrustContext;
-  if (actorPrincipalId) {
-    // Dev bypass (HTTP auth disabled): the synthetic "dev-bypass" principal
-    // won't match any guardian binding. Resolve the real guardian principal and
-    // map that through, failing closed to unknown on an empty gateway.
-    if (isHttpAuthDisabled() && actorPrincipalId === "dev-bypass") {
-      const guardianPrincipalId = await findLocalGuardianPrincipalId();
-      let trustCtx: TrustContext = guardianPrincipalId
-        ? withSourceChannel(
-            sourceChannel,
-            await resolveLocalPrincipalTrustContext({
-              actorPrincipalId: guardianPrincipalId,
-              sourceChannel: "cadet",
-              conversationExternalId: "local",
-            }),
-          )
-        : { trustClass: "unknown", sourceChannel };
-      if (guardianPrincipalId && trustCtx.trustClass === "unknown") {
-        const healed = await reResolveTrustOnResetDrift(
-          guardianPrincipalId,
-          sourceChannel,
-        );
-        if (healed) {
-          trustCtx = healed;
-        }
-      }
-      resolvedTrustCtx = trustCtx;
-    } else {
-      let trustCtx = withSourceChannel(
-        sourceChannel,
-        await resolveLocalPrincipalTrustContext({
-          actorPrincipalId,
-          sourceChannel: "cadet",
-          conversationExternalId: "local",
-        }),
-      );
-      if (trustCtx.trustClass === "unknown") {
-        const healed = await reResolveTrustOnResetDrift(
-          actorPrincipalId,
-          sourceChannel,
-        );
-        if (healed && healed.trustClass !== "unknown") {
-          trustCtx = healed;
-          log.info(
-            { actorPrincipalId, trustClass: trustCtx.trustClass },
-            "Trust re-resolved from local mirror after gateway returned unknown",
-          );
-        } else {
-          log.warn(
-            {
-              actorPrincipalId,
-              sourceChannel,
-              trustClass: "unknown",
-              principalType,
-            },
-            "JWT-verified actor resolved to unknown trust class — possible guardian binding drift (e.g. DB reset without re-bootstrap)",
-          );
-        }
-      }
-      resolvedTrustCtx = trustCtx;
-    }
-  } else {
-    // Service principals (svc_gateway) or tokens without an actor ID
-    // get a minimal guardian context so downstream code has something.
-    resolvedTrustCtx = { trustClass: "guardian", sourceChannel };
-  }
+  const resolvedTrustCtx = withSourceChannel(
+    sourceChannel,
+    await resolveCadetActorTrustContext(actorPrincipalId),
+  );
 
   // The trust this request's turn runs under: the sender resolved above,
   // never a read of the shared slot. Between here and the loop that slot is
@@ -2074,13 +1912,7 @@ export async function handleSendMessage(
   const turnTrustContext = resolvedTrustCtx;
 
   const isInteractive = isInteractiveInterface(sourceInterface);
-  // Translate the dev-bypass actor principal to the real guardian principal
-  // before the same-actor host-proxy gate so web/iOS turns match the macOS
-  // client's SSE-registered principal. No-op for real JWT principals in
-  // non-dev-bypass deployments.
-  const sourceActorPrincipalId = await resolveActorPrincipalIdForLocalGuardian(
-    actorPrincipalId ?? undefined,
-  );
+  const sourceActorPrincipalId = actorPrincipalId;
   // Delivery needs no wiring: the conversation's sink is the SSE hub for its
   // whole life. Presence travels with the turn (`isInteractive` below), which
   // is what keeps host_bash/host_file/host_cu gated for non-desktop

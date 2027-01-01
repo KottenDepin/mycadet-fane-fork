@@ -5,7 +5,7 @@
  * instead of reading process.env directly. This provides:
  * - Single source of truth for env var names and defaults
  * - Type-safe accessors (string, number, boolean)
- * - Fail-fast validation via validateEnv() at startup
+ * - Fail-fast validation via loadEnv() at startup
  * - Shared derived values (e.g. gateway base URL) instead of duplicated logic
  *
  * Bootstrap-level env vars (IS_CONTAINERIZED, DEBUG_STDOUT_LOGS) are defined
@@ -14,9 +14,11 @@
  */
 
 import { getCloudBaseUrl } from "@mycadet/shared";
+import { config as dotenvConfig } from "dotenv";
 
+import { getDotEnvPath } from "../util/layout.js";
 import { getLogger } from "../util/logger.js";
-import { checkUnrecognizedEnvVars, getIsCloud } from "./env-registry.js";
+import { checkUnrecognizedEnvVars } from "./env-registry.js";
 import { getConfig } from "./loader.js";
 
 const log = getLogger("env");
@@ -67,52 +69,13 @@ export function getGatewayInternalBaseUrl(): string {
   return str("GATEWAY_INTERNAL_URL") ?? `http://127.0.0.1:${getGatewayPort()}`;
 }
 
-// ── Ingress ──────────────────────────────────────────────────────────────────
-
-let _ingressPublicBaseUrl: string | undefined;
-
-/** Read the ingress public base URL (module-level state, mutated at runtime by config handlers). */
-export function getIngressPublicBaseUrl(): string | undefined {
-  return _ingressPublicBaseUrl;
-}
-
-/** Set or clear the ingress public base URL (used by config handlers). */
-export function setIngressPublicBaseUrl(value: string | undefined): void {
-  _ingressPublicBaseUrl = value;
-}
-
 // ── Runtime HTTP ─────────────────────────────────────────────────────────────
 
 export function getRuntimeHttpPort(): number {
   return int("RUNTIME_HTTP_PORT") ?? 7821;
 }
 
-export function getRuntimeHttpHost(): string {
-  return str("RUNTIME_HTTP_HOST") || "127.0.0.1";
-}
-
-/**
- * True when HTTP API auth is disabled via DISABLE_HTTP_AUTH=true.
- * Used in cloud-managed deployments where the cloud handles auth.
- */
-export function isHttpAuthDisabled(): boolean {
-  return str("DISABLE_HTTP_AUTH")?.toLowerCase() === "true";
-}
-
-/**
- * True when the cloud-managed auth bypass is in effect: DISABLE_HTTP_AUTH
- * and IS_CLOUD both set, the pair a vembda pod runs with.
- *
- * The narrow reading of the bypass, for authorization decisions that must not
- * turn off on a host the cloud does not manage. `DISABLE_HTTP_AUTH` alone
- * is a dev flag whose whole meaning is "the cloud handles auth", so a leak
- * of it onto another host must not also surrender a route's policy or a
- * grant's binding. Mirrors `isCloudAuthBypassActive` in
- * `gateway/src/http/middleware/auth.ts`.
- */
-export function isCloudAuthBypassActive(): boolean {
-  return isHttpAuthDisabled() && getIsCloud();
-}
+export const RUNTIME_HTTP_ADDRESS = "127.0.0.1";
 
 // ── Qdrant ───────────────────────────────────────────────────────────────────
 
@@ -245,12 +208,9 @@ export function getCloudUserId(): string {
 
 // ── Startup validation ──────────────────────────────────────────────────────
 
-/**
- * Validate environment at startup. Call early in daemon lifecycle
- * (after dotenv loads). Throws on invalid required values; warns on
- * deprecated vars.
- */
-export function validateEnv(): void {
+/** Load before the first log call so the logger sees the final workspace path. */
+export function loadEnv(): void {
+  dotenvConfig({ path: getDotEnvPath(), quiet: true });
   const gatewayPort = getGatewayPort();
   if (gatewayPort < 1 || gatewayPort > 65535) {
     throw new Error(`Invalid GATEWAY_PORT: ${gatewayPort} (must be 1-65535)`);

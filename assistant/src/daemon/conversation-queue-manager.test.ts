@@ -7,121 +7,25 @@
  * steer of a parked ask_question. A visible send in the same state keeps the
  * existing supersede behavior ("the user chose to move on").
  */
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
-import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import { initializeDb } from "../persistence/db-init.js";
 import { AssistantEventHub } from "../runtime/assistant-event-hub.js";
 
-process.env.DISABLE_HTTP_AUTH = "true";
+await initializeDb();
 
-mock.module("../persistence/conversation-key-store.js", () => ({
-  getOrCreateConversation: () => ({ conversationId: "conv-hidden-queue" }),
-  getConversationByKey: () => null,
-}));
-
-mock.module("../runtime/guardian-reply-router.js", () => ({
-  routeGuardianReply: async () => ({
-    consumed: false,
-    decisionApplied: false,
-    type: "not_consumed",
-  }),
-}));
-
-mock.module("../channels/gateway-guardian-requests.js", () => ({
-  createGuardianRequest: async (params: Record<string, unknown>) => ({
-    ...params,
-    requestCode: "ABC123",
-  }),
-}));
-
-mock.module("../runtime/confirmation-request-guardian-bridge.js", () => ({
-  bridgeConfirmationRequestToGuardian: async () => undefined,
-}));
-
-mock.module("../persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  addMessage: async (_conversationId: string, role: string) => ({
-    id: role === "user" ? "persisted-user-id" : "persisted-assistant-id",
-    deduplicated: false,
-  }),
-  extractImageSourcePaths: () => undefined,
-  getConversation: () => null,
-  getConversationOverrideProfile: () => undefined,
-  getMessages: () => [],
-  isHiddenMessageMetadata: (meta: Record<string, unknown> | undefined) =>
-    meta?.hidden === true,
-  provenanceFromTrustContext: (ctx: unknown) =>
-    ctx
-      ? { provenanceTrustClass: jsonObjectSchema.parse(ctx).trustClass }
-      : { provenanceTrustClass: "unknown" },
-  setConversationOriginChannelIfUnset: () => {},
-  setConversationOriginInterfaceIfUnset: () => {},
-  setConversationInferenceProfile: () => {},
-  setConversationEnabledPlugins: () => {},
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-  recordConversationPersistedSeq: () => {},
-}));
-
-mock.module("../persistence/conversation-disk-view.js", () => ({
-  syncMessageToDisk: () => {},
-  updateMetaFile: () => {},
-}));
-
-mock.module("../persistence/attachments-store.js", () => ({
-  getAttachmentsByIds: () => [],
-  resolveAttachmentsForPersist: () => [],
-  attachmentExists: () => false,
-  linkAttachmentToMessage: () => {},
-  attachInlineAttachmentToMessage: () => {},
-  validateAttachmentUpload: () => ({ ok: true }),
-}));
-
-mock.module("./conversation-process.js", () => ({
-  buildModelInfoEvent: () => ({
-    type: "model_info",
-    model: "claude-opus-4-7",
-    provider: "anthropic",
-    configuredProviders: ["anthropic"],
-  }),
-  isModelSlashCommand: () => false,
-  formatCompactResult: () => "",
-}));
-
-const realLocalActorIdentity =
-  await import("../runtime/local-actor-identity.js");
-mock.module("../runtime/local-actor-identity.js", () => ({
-  ...realLocalActorIdentity,
-}));
-
-mock.module("../runtime/trust-context-resolver.js", () => ({
-  resolveTrustContext: () => ({
-    trustClass: "guardian",
-    sourceChannel: "cadet",
-  }),
-  withSourceChannel: (sourceChannel: unknown, ctx: unknown) => ({
-    ...jsonObjectSchema.parse(ctx),
-    sourceChannel,
-  }),
-}));
-
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => [
-    {
-      channelType: "cadet",
-      contactId: "guardian-contact",
-      principalId: "test-user",
-      address: "test-user",
-      status: "active",
-    },
-  ],
-}));
-
-mock.module("../ipc/gateway-client.js", () => ({
-  ipcCall: async () => ({ ok: true }),
-}));
+useGuardianDeliveryRequests(() => [
+  {
+    channelType: "cadet",
+    contactId: "guardian-contact",
+    principalId: "test-user",
+    address: "test-user",
+    status: "active",
+  },
+]);
 
 import { callHandler } from "../__tests__/helpers/call-route-handler.js";
 import {
@@ -630,7 +534,6 @@ afterEach(() => {
   for (const conversationId of registered.splice(0)) {
     deleteConversation(conversationId);
   }
-  delete process.env.DISABLE_HTTP_AUTH;
 });
 
 describe("queued message steer: actor scoping", () => {

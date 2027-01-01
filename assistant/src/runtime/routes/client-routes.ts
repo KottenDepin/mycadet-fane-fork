@@ -8,8 +8,8 @@
 import { DESKTOP_PRESENCE_STATES } from "@mycadet/service-contracts/desktop-presence";
 import { z } from "zod";
 
-import { isHttpAuthDisabled } from "../../config/env.js";
 import { listClientConnectionHistory } from "../../persistence/client-connection-events-store.js";
+import { findLocalGuardianPrincipalId } from "../../runtime/local-actor-identity.js";
 import { HOST_PROXY_CAPABILITIES } from "../../types/host-capabilities.js";
 import { getLogger } from "../../util/logger.js";
 import { assistantEventHub } from "../assistant-event-hub.js";
@@ -76,7 +76,7 @@ export const ROUTES: RouteDefinition[] = [
     responseBody: z.object({
       clients: z.array(z.object({}).passthrough()),
     }),
-    handler: ({ queryParams, headers }) => {
+    handler: async ({ queryParams, headers }) => {
       const requestedCapability = queryParams?.capability;
       const capability = HOST_PROXY_CAPABILITIES.find(
         (name) => name === requestedCapability,
@@ -92,17 +92,18 @@ export const ROUTES: RouteDefinition[] = [
       // Clients with no stored `actorPrincipalId` (legacy SSE subscribers from
       // before host-proxy-same-user, service-gateway tokens) are filtered out
       // — fail-closed is the right default for this security boundary.
-      // Dev-bypass mode (DISABLE_HTTP_AUTH=true, mirroring
-      // require-bound-guardian.ts) preserves the previous "return all" behavior
-      // for cloud-managed deployments where the cloud handles auth.
-      const callerPrincipalId = headers?.["x-cadet-actor-principal-id"];
-      const filtered = isHttpAuthDisabled()
-        ? clients
-        : clients.filter(
-            (c) =>
-              c.actorPrincipalId !== undefined &&
-              c.actorPrincipalId === callerPrincipalId,
-          );
+      // Only direct host IPC calls may resolve a missing actor locally.
+      // Gateway-proxied calls already carry their verified actor, if any.
+      const callerPrincipalId =
+        headers?.["x-cadet-actor-principal-id"] ??
+        (headers?.["x-cadet-principal-type"] === "local"
+          ? await findLocalGuardianPrincipalId()
+          : undefined);
+      const filtered = clients.filter(
+        (client) =>
+          client.actorPrincipalId !== undefined &&
+          client.actorPrincipalId === callerPrincipalId,
+      );
 
       const now = new Date();
       return {
@@ -205,9 +206,7 @@ export const ROUTES: RouteDefinition[] = [
       const history = listClientConnectionHistory({
         clientId: queryParams?.clientId?.trim() || undefined,
         interfaceId: queryParams?.interfaceId?.trim() || undefined,
-        actorPrincipalId: isHttpAuthDisabled()
-          ? undefined
-          : callerPrincipalId || "__none__",
+        actorPrincipalId: callerPrincipalId || "__none__",
         since,
         limit,
       });
@@ -273,34 +272,30 @@ export const ROUTES: RouteDefinition[] = [
       // its presence, so a caller who learns another user's clientId cannot
       // spoof that desktop. Clients with no stored `actorPrincipalId` (legacy
       // SSE subscribers, service-gateway tokens) never match: fail-closed, the
-      // same posture as the listing filter above. Dev-bypass mode
-      // (DISABLE_HTTP_AUTH=true) skips the check for cloud-managed
-      // deployments where the cloud handles auth.
-      if (!isHttpAuthDisabled()) {
-        const callerPrincipalId = headers?.["x-cadet-actor-principal-id"];
-        const ownerPrincipalId = client.actorPrincipalId;
-        if (
-          ownerPrincipalId === undefined ||
-          ownerPrincipalId !== callerPrincipalId
-        ) {
-          // Warn, not debug: the client is connected, so a mismatch means the
-          // gateway stopped forwarding the actor header, a scope profile
-          // shifted, or a caller is probing someone else's client. Without this
-          // line presence gating dies silently and every suppressed push
-          // quietly resumes. Client and principal ids stay out of the entry so
-          // the log cannot be used to enumerate them.
-          log.warn(
-            {
-              op: "report_client_presence",
-              hasStoredOwner: ownerPrincipalId !== undefined,
-              hasCallerPrincipal: callerPrincipalId !== undefined,
-              targetInterfaceId: client.interfaceId,
-            },
-            "Rejecting presence report from a caller that does not own the client",
-          );
-          // Answering like "no match" keeps the reply from probing client ids.
-          return { recorded: false };
-        }
+      // same posture as the listing filter above.
+      const callerPrincipalId = headers?.["x-cadet-actor-principal-id"];
+      const ownerPrincipalId = client.actorPrincipalId;
+      if (
+        ownerPrincipalId === undefined ||
+        ownerPrincipalId !== callerPrincipalId
+      ) {
+        // Warn, not debug: the client is connected, so a mismatch means the
+        // gateway stopped forwarding the actor header, a scope profile
+        // shifted, or a caller is probing someone else's client. Without this
+        // line presence gating dies silently and every suppressed push
+        // quietly resumes. Client and principal ids stay out of the entry so
+        // the log cannot be used to enumerate them.
+        log.warn(
+          {
+            op: "report_client_presence",
+            hasStoredOwner: ownerPrincipalId !== undefined,
+            hasCallerPrincipal: callerPrincipalId !== undefined,
+            targetInterfaceId: client.interfaceId,
+          },
+          "Rejecting presence report from a caller that does not own the client",
+        );
+        // Answering like "no match" keeps the reply from probing client ids.
+        return { recorded: false };
       }
 
       // The lookup ran in this same synchronous handler, so the write lands on
@@ -370,34 +365,30 @@ export const ROUTES: RouteDefinition[] = [
       // its presence, so a caller who learns another user's clientId cannot
       // spoof that tab. Clients with no stored `actorPrincipalId` (legacy SSE
       // subscribers, service-gateway tokens) never match: fail-closed, the
-      // same posture as `report_client_presence`. Dev-bypass mode
-      // (DISABLE_HTTP_AUTH=true) skips the check for cloud-managed
-      // deployments where the cloud handles auth.
-      if (!isHttpAuthDisabled()) {
-        const callerPrincipalId = headers?.["x-cadet-actor-principal-id"];
-        const ownerPrincipalId = client.actorPrincipalId;
-        if (
-          ownerPrincipalId === undefined ||
-          ownerPrincipalId !== callerPrincipalId
-        ) {
-          // Warn, not debug: the client is connected, so a mismatch means the
-          // gateway stopped forwarding the actor header, a scope profile
-          // shifted, or a caller is probing someone else's client. Without
-          // this line presence gating dies silently and every suppressed
-          // push quietly resumes. Client and principal ids stay out of the
-          // entry so the log cannot be used to enumerate them.
-          log.warn(
-            {
-              op: "report_web_presence",
-              hasStoredOwner: ownerPrincipalId !== undefined,
-              hasCallerPrincipal: callerPrincipalId !== undefined,
-              targetInterfaceId: client.interfaceId,
-            },
-            "Rejecting web presence report from a caller that does not own the client",
-          );
-          // Answering like "no match" keeps the reply from probing client ids.
-          return { recorded: false };
-        }
+      // same posture as report_client_presence.
+      const callerPrincipalId = headers?.["x-cadet-actor-principal-id"];
+      const ownerPrincipalId = client.actorPrincipalId;
+      if (
+        ownerPrincipalId === undefined ||
+        ownerPrincipalId !== callerPrincipalId
+      ) {
+        // Warn, not debug: the client is connected, so a mismatch means the
+        // gateway stopped forwarding the actor header, a scope profile
+        // shifted, or a caller is probing someone else's client. Without
+        // this line presence gating dies silently and every suppressed
+        // push quietly resumes. Client and principal ids stay out of the
+        // entry so the log cannot be used to enumerate them.
+        log.warn(
+          {
+            op: "report_web_presence",
+            hasStoredOwner: ownerPrincipalId !== undefined,
+            hasCallerPrincipal: callerPrincipalId !== undefined,
+            targetInterfaceId: client.interfaceId,
+          },
+          "Rejecting web presence report from a caller that does not own the client",
+        );
+        // Answering like "no match" keeps the reply from probing client ids.
+        return { recorded: false };
       }
 
       // The lookup ran in this same synchronous handler, so the write lands on

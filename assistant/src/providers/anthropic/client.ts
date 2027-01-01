@@ -1186,10 +1186,8 @@ export class AnthropicProvider implements Provider {
       // any history rewrite (compaction, truncation, block merges) invalidates
       // the resent blocks and the API 400s the call. Opt into dropping stale
       // blocks instead of failing the request. Haiku skips the beta endpoint,
-      // so it must not carry the field. A disabled thinking config must not
-      // carry it either (Fane fork): the API rejects it there with a 400,
-      // "thinking.disabled.block_binding: Extra inputs are not permitted",
-      // which failed every thinking-off call site on non-Haiku models.
+      // so it must not carry the field. The API also rejects it on disabled
+      // thinking configs.
       if (
         !isHaiku &&
         params.thinking &&

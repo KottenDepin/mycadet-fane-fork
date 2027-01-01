@@ -1,5 +1,4 @@
 import type { DisplayMessage } from "@/domains/chat/types/types";
-import { isChannelDeleted } from "@/domains/chat/utils/is-channel-deleted";
 
 /**
  * Join ordered text parts into a flat plain-text body.
@@ -38,37 +37,18 @@ function joinWithSpacing(parts: string[]): string {
   return result;
 }
 
-/**
- * Derive a message's flat plain-text body from the text blocks of its unified
- * `contentBlocks` projection.
- *
- * `contentBlocks` is the authoritative content projection for every row (built
- * at ingest, in the streaming updaters, and in the fold layer), so reading the
- * plain text from it keeps copy/edit/queue/reconcile consumers aligned with
- * what the transcript renders. Thinking, tool, surface, and attachment blocks
- * carry no body text and are skipped — matching the daemon, which joins only
- * the text parts.
- */
 export function messagePlainText(
   message: Pick<DisplayMessage, "contentBlocks"> | undefined,
 ): string {
   const parts: string[] = [];
   for (const block of message?.contentBlocks ?? []) {
-    if (block.type === "text") {
+    if (
+      block.type === "text" ||
+      block.type === "system_card" ||
+      block.type === "provider_error"
+    ) {
       parts.push(block.text);
     }
   }
   return joinWithSpacing(parts);
-}
-
-/**
- * The text the Copy actions offer for a message: its plain text, or nothing
- * for a row deleted on its channel. The row keeps its content for Inspect,
- * but a one-click copy of text the channel no longer shows is not what a
- * person who deleted it expects.
- */
-export function messageCopyText(
-  message: Pick<DisplayMessage, "contentBlocks" | "deletedAt">,
-): string {
-  return isChannelDeleted(message) ? "" : messagePlainText(message);
 }

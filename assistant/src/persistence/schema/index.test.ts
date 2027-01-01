@@ -1,3 +1,30 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../__tests__/helpers/embedding-requests.js";
+import { mockHttp } from "../../__tests__/requests-mock.js";
+import { seedV2SkillEntries } from "../../plugins/defaults/memory/substrate/skill-store.js";
+import { getWorkspaceSkillsDir } from "../../util/layout.js";
+let skillSeeded = false;
+useEmbeddingRequests({ failure: () => new Error("offline") });
+beforeEach(async () => {
+  if (skillSeeded) {
+    return;
+  }
+  setConfig("memory", embeddingConfig);
+  mockHttp().on("/v1/skills/", { skills: [] });
+  const dir = join(getWorkspaceSkillsDir(), "test-skill");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "SKILL.md"),
+    "---\nname: test-skill\ndescription: A test skill\n---\nskill body",
+  );
+  await seedV2SkillEntries();
+  skillSeeded = true;
+});
 /**
  * Tests for the memory-v3 injection layer (`injector.ts`): frozen net-new
  * sections + per-turn pointer.
@@ -29,12 +56,9 @@
  *
  * Orchestration is stubbed at the `observeTurn` seam (the injectors' shared
  * input); the section store runs REAL against an in-memory SQLite DB so the
- * dedup contract is exercised end-to-end. `mock.module` is process-global, so
- * every stub delegates to the real implementation unless this file's tests
- * are running (`injectionMockActive`) — mirrors the sibling test files.
+ * dedup contract is exercised end-to-end.
  */
-
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import {
   afterAll,
   beforeEach,
@@ -45,12 +69,12 @@ import {
   test,
 } from "bun:test";
 
-import { drizzle } from "drizzle-orm/bun-sqlite";
-
-import { asConversation } from "../../__tests__/helpers/mock-conversation.js";
+import { seedConceptPage } from "../../__tests__/helpers/concept-pages.js";
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
+import { useTestDatabases } from "../../__tests__/helpers/test-database.js";
+import { clearConversations } from "../../daemon/conversation-registry.js";
 import { unwrapMemoryBlock } from "../../plugins/defaults/memory/memory-marker.js";
-import { isCapabilitySlug } from "../../plugins/defaults/memory/v3/capabilities.js";
 import type { OrchestrateResult } from "../../plugins/defaults/memory/v3/orchestrate.js";
 import { ensureMemoryV3InjectedSectionsSchema } from "../../plugins/defaults/memory/v3/plugin-schema.js";
 import { sectionHeadLine } from "../../plugins/defaults/memory/v3/sections.js";
@@ -60,22 +84,6 @@ import {
   type Slug,
 } from "../../plugins/defaults/memory/v3/types.js";
 import type { InjectionBlock } from "../../plugins/types.js";
-import { schema } from "./index.js";
-
-const realMemoryConfig = {
-  ...(await import("../../plugins/defaults/memory/config.js")),
-};
-const realDbConnection = {
-  ...(await import("../db-connection.js")),
-};
-const realPageContent = {
-  ...(await import("../../plugins/defaults/memory/v3/page-content.js")),
-};
-const realShadowPlugin = {
-  ...(await import("../../plugins/defaults/memory/v3/shadow-plugin.js")),
-};
-
-let injectionMockActive = false;
 
 // ─── mutable test state ──────────────────────────────────────────────────────
 
@@ -106,14 +114,14 @@ const logCalls: Array<{ data: unknown; msg: string }> = [];
 
 let testSqlite: Database;
 // The section store (the prune valve's candidate set and recency) lives on
-// the dedicated memory connection, resolved via `getMemorySqlite`, stubbed to
+// the dedicated memory connection, resolved via `getMemorySqlite`, backed by
 // a second in-memory DB carrying the store's schema.
 let memorySqlite: Database;
-let testDb = makeDb();
+
 function makeDb() {
-  testSqlite = new Database(":memory:");
-  const db = drizzle(testSqlite, { schema });
-  memorySqlite = new Database(":memory:");
+  testSqlite = openTestDatabase("main");
+
+  memorySqlite = openTestDatabase("memory");
   ensureMemoryV3InjectedSectionsSchema(memorySqlite);
   // The prune valve strips only sections locatable in persisted
   // `memoryV3InjectedBlock` rows (`collectPersistedV3Sections`), minimal
@@ -128,98 +136,29 @@ function makeDb() {
       created_at INTEGER NOT NULL
     )
   `);
-  return db;
 }
-
-mock.module("../db-connection.js", () => ({
-  ...realDbConnection,
-  getDb: () => (injectionMockActive ? testDb : realDbConnection.getDb()),
-  getSqliteFrom: (db: Parameters<typeof realDbConnection.getSqliteFrom>[0]) =>
-    injectionMockActive ? testSqlite : realDbConnection.getSqliteFrom(db),
-  getMemorySqlite: () =>
-    injectionMockActive ? memorySqlite : realDbConnection.getMemorySqlite(),
-  getMemoryDb: () =>
-    injectionMockActive
-      ? drizzle(memorySqlite, { schema })
-      : realDbConnection.getMemoryDb(),
-}));
 
 // The injector reads `memory.enabled` / `memory.v3.live` through the real
 // `getConfig()`; the produce helpers seed those for real from the mutable
 // knobs below via `seedMemoryConfig()`.
 
-// Memory code resolves its config through the plugin's own accessor, not
-// getConfig(); the prune valve reads its bounds there — stub the same
-// conditional slice.
-mock.module("../../plugins/defaults/memory/config.js", () => ({
-  getMemoryConfig: () =>
-    injectionMockActive
-      ? {
-          enabled: memoryEnabled,
-          v3: {
-            live: liveEnabled,
-            prune: pruneConfig ?? undefined,
-          },
-        }
-      : realMemoryConfig.getMemoryConfig(),
-}));
-
-// The prune valve resolves the live conversation through the daemon registry
-// (dynamically imported). Stub it so the deferred valve never drags the heavy
-// daemon module graph into this test process; `undefined` = "conversation not
-// live" (the valve skips the live strip).
-// Conversations whose turn is running: the injector pins their memo against
+// During a turn, the injector pins their memo against
 // LRU eviction by the live conversation's processing flag.
-let processingConversations = new Set<string>();
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversationOrSubagent: (conversationId: string) =>
-    processingConversations.has(conversationId)
-      ? asConversation({ isProcessing: () => true })
-      : undefined,
-}));
 
-/** The lead render the entry stub produces for a page (no disk pages here). */
+const registry = useConversationRegistry();
+
+/** The lead produced from a seeded workspace page. */
 function leadRender(slug: Slug): string {
   return `# memory/concepts/${slug}.md\n# ${slug}\nlead for ${slug}`;
 }
 
-mock.module("../../plugins/defaults/memory/v3/page-content.js", () => ({
-  ...realPageContent,
-  // Pages do not exist on disk in this unit, so the entry renderer is stubbed
-  // at the injector's seam: a matched section renders through the REAL
-  // section renderer, an unmatched page renders a synthetic lead, a
-  // capability slug renders its capability form, and `missing-page` renders
-  // nothing (a deleted page).
-  renderV3InjectionEntry: async (slug: Slug, section: Section | undefined) => {
-    if (!injectionMockActive) {
-      return realPageContent.renderV3InjectionEntry(slug, section);
-    }
-    if (slug === "missing-page") {
-      return "";
-    }
-    if (isCapabilitySlug(slug)) {
-      return `# Skill: ${slug.slice("skills/".length)}\nskill body`;
-    }
-    return section
-      ? realPageContent.renderV3SectionInjection(slug, section)
-      : leadRender(slug);
-  },
-}));
-
-mock.module("../../plugins/defaults/memory/v3/shadow-plugin.js", () => ({
-  ...realShadowPlugin,
-  observeTurn: (conversationId: string, turnIndex: number) =>
-    injectionMockActive
-      ? observeTurnSpy(conversationId, turnIndex)
-      : realShadowPlugin.observeTurn(conversationId, turnIndex),
-}));
-
+import { createMemoryV3Injectors } from "../../plugins/defaults/memory/v3/injector.js";
 const {
   memoryV3Injector,
   memoryV3PointerInjector,
   memoryV3TurnMemoSizeForTests,
   resetMemoryV3InjectorStateForTests,
-} = await import("../../plugins/defaults/memory/v3/injector.js");
+} = createMemoryV3Injectors(observeTurnSpy);
 const {
   clearConversation,
   getActiveSections,
@@ -246,7 +185,7 @@ const { MemoryV3RetrievalUnavailableError } =
 function seedMemoryConfig(): void {
   setConfig("memory", {
     enabled: memoryEnabled,
-    v3: { live: liveEnabled },
+    v3: { live: liveEnabled, prune: pruneConfig ?? undefined },
   });
 }
 
@@ -389,15 +328,18 @@ beforeEach(async () => {
   // Drain any prune-valve work the previous test's live injection deferred,
   // so it lands against that test's DB instead of bleeding into this one.
   await flushPruneValveForTests();
-  injectionMockActive = true;
+
+  for (const slug of ["page-a", "page-b", "page-c", "page-d"]) {
+    seedConceptPage(slug, "# " + slug + "\nlead for " + slug);
+  }
   liveEnabled = false;
   memoryEnabled = true;
   pruneConfig = null;
   turnResults = new Map();
   observeTurnSpy.mockClear();
   logCalls.length = 0;
-  testDb = makeDb();
-  processingConversations = new Set();
+  makeDb();
+
   resetMemoryV3InjectorStateForTests();
   resetConversationNoticesForTests();
 });
@@ -405,8 +347,10 @@ beforeEach(async () => {
 afterAll(async () => {
   // Deferred valve work must finish while the mocks are still active.
   await flushPruneValveForTests();
-  injectionMockActive = false;
 });
+
+// Bun runs afterAll hooks in registration order. Flush deferred writes before closing the databases.
+const openTestDatabase = useTestDatabases();
 
 // ─── frozen net-new sections ────────────────────────────────────────────────
 
@@ -496,6 +440,12 @@ describe("memoryV3Injector: frozen net-new sections", () => {
       selectorRan: false,
       selectorFailure: new MemoryV3RetrievalUnavailableError(
         "selector unavailable",
+        {
+          reason: "provider_error",
+          cause: Object.assign(new Error("private provider response"), {
+            statusCode: 400,
+          }),
+        },
       ),
     });
 
@@ -511,7 +461,7 @@ describe("memoryV3Injector: frozen net-new sections", () => {
         source: "memory_v3",
         code: "UNKNOWN",
         userMessage:
-          "Memory selection is temporarily unavailable, so this response draws only on your core memories. You can retry in a moment.",
+          "Memory selection is temporarily unavailable, so this response draws only on your core memories. The memory provider returned HTTP 400.",
         errorCategory: "memory_v3_degraded",
       },
     ]);
@@ -735,7 +685,7 @@ describe("memoryV3Injector: frozen net-new sections", () => {
 
   test("a queued valve that runs between classification and the commit ranks a re-selected resident section by this turn's stamp and evicts the stale ones instead", async () => {
     liveEnabled = true;
-    // Each stubbed lead is 52 bytes. Turn 0 injects three with the valve
+    // Each seeded lead is 52 bytes. Turn 0 injects three with the valve
     // unconfigured, then the cap is set below their 156 resident bytes so the
     // next valve run must free two of them.
     turnResults.set(0, result(["page-a", "page-b", "page-d"]));
@@ -903,7 +853,7 @@ describe("memoryV3Injector: frozen net-new sections", () => {
 
   test("end-of-turn prune valve: fires deferred after live injection, with no lane exemptions", async () => {
     liveEnabled = true;
-    // Each stubbed lead is 52 bytes; cap so the second turn tips over and
+    // Each seeded lead is 52 bytes; cap so the second turn tips over and
     // one prune reaches the target.
     pruneConfig = { maxResidentBytes: 80, targetResidentBytes: 60 };
     const t0 = result(["page-a"]);
@@ -1190,7 +1140,7 @@ describe("memoryV3PointerInjector: ephemeral resident-section pointer", () => {
     liveEnabled = true;
     resetMemoryV3InjectorStateForTests(2);
     turnResults.set(0, result(["page-a", "page-c"], [["page-c", gamma]]));
-    processingConversations.add("conv-live");
+    registry.register("conv-live", { isProcessing: () => true });
     const first = await produceSections("conv-live", 0);
     expect(first!.text).toContain("§ Gamma");
 
@@ -1222,7 +1172,7 @@ describe("memoryV3PointerInjector: ephemeral resident-section pointer", () => {
     turnResults.set(0, result(["page-a"]));
     const burst = ["conv-b1", "conv-b2", "conv-b3", "conv-b4"];
     for (const id of burst) {
-      processingConversations.add(id);
+      registry.register(id, { isProcessing: () => true });
     }
     for (const id of burst) {
       await produceSections(id, 0);
@@ -1232,7 +1182,7 @@ describe("memoryV3PointerInjector: ephemeral resident-section pointer", () => {
 
     // The burst finishes; one more conversation's turn evicts idle entries
     // until the insert fits.
-    processingConversations.clear();
+    clearConversations();
     await produceSections("conv-after", 0);
     expect(memoryV3TurnMemoSizeForTests()).toBe(2);
   });
@@ -1244,7 +1194,7 @@ describe("memoryV3PointerInjector: ephemeral resident-section pointer", () => {
     turnResults.set(1, result(["page-c"], [["page-c", gamma]]));
     const burst = ["conv-b1", "conv-b2", "conv-b3", "conv-b4"];
     for (const id of burst) {
-      processingConversations.add(id);
+      registry.register(id, { isProcessing: () => true });
     }
     for (const id of burst) {
       await produceSections(id, 0);
@@ -1254,8 +1204,8 @@ describe("memoryV3PointerInjector: ephemeral resident-section pointer", () => {
     // The burst finishes and only an already-tracked conversation stays
     // active: its next turn refreshes its own entry, evicting idle entries
     // until the map fits, and keeps that entry for its own re-entries.
-    processingConversations.clear();
-    processingConversations.add("conv-b1");
+    clearConversations();
+    registry.register("conv-b1", { isProcessing: () => true });
     const first = await produceSections("conv-b1", 1);
     expect(first!.text).toContain("§ Gamma");
     expect(memoryV3TurnMemoSizeForTests()).toBe(2);

@@ -6,7 +6,6 @@
  * completion event emission.  The Conversation class delegates its
  * runAgentLoop method here, passing itself as the loop context.
  */
-
 import { isNoResponseOnlyText } from "@mycadet/service-contracts/no-response";
 import { v4 as uuid } from "uuid";
 
@@ -18,6 +17,7 @@ import type {
   PreparedModelCall,
 } from "../agent/loop.js";
 import { createAssistantMessage } from "../agent/message-types.js";
+import { USER_PROMPT_INTERACTION_KINDS } from "../api/events/interaction-resolved.js";
 import type { AssistantEvent } from "../api/index.js";
 import type {
   TurnChannelContext,
@@ -37,7 +37,6 @@ import {
 import { getConfig } from "../config/loader.js";
 import type { LLMCallSite } from "../config/schemas/llm.js";
 import { desktopAutomationLease } from "../desktop/desktop-automation-lease.js";
-import { writeRelationshipState } from "../home/relationship-state-writer.js";
 import type { UserPromptSubmitInputContext } from "../hooks/types.js";
 import { AgentLoopExitReason } from "../hooks/types.js";
 import type { SupportedLocale } from "../i18n/index.js";
@@ -145,6 +144,7 @@ import { recordUsage } from "./conversation-usage.js";
 import { resolveTurnTimezoneContext } from "./date-context.js";
 import { getDiskPressureStatus } from "./disk-pressure-guard.js";
 import { classifyDiskPressureTurnPolicy } from "./disk-pressure-policy.js";
+import { taggedHistoryText } from "./history-text.js";
 import {
   registerInflightTurn,
   unregisterInflightTurn,
@@ -270,18 +270,6 @@ const FALLBACK_TURN_TRUST: TrustContext = {
 export type AssistantSurface = CurrentTurnSurface;
 
 /**
- * Interaction kinds that are a prompt posed to the user. The `host_*` kinds
- * are in-flight tool executions proxied to a client, which are the loop
- * waiting on a machine rather than on a person.
- */
-const USER_PROMPT_INTERACTION_KINDS = new Set([
-  "confirmation",
-  "acp_confirmation",
-  "question",
-  "secret",
-]);
-
-/**
  * Whether this turn handed control back to the user instead of delivering.
  *
  * True when something the turn put on screen still needs an answer once the
@@ -293,9 +281,10 @@ function turnEndedAwaitingUser(ctx: Conversation): boolean {
   if (hasBlockingPendingSurface(ctx)) {
     return true;
   }
-  return getPendingInteractionsByConversation(ctx.conversationId).some(
-    (interaction) => USER_PROMPT_INTERACTION_KINDS.has(interaction.kind),
-  );
+  // A durable draft can outlive many turns. Only live prompts park this turn.
+  return getPendingInteractionsByConversation(ctx.conversationId, {
+    liveOnly: true,
+  }).some((interaction) => USER_PROMPT_INTERACTION_KINDS.has(interaction.kind));
 }
 
 // ── abort watchdog ───────────────────────────────────────────────────
@@ -1861,7 +1850,11 @@ export async function runAgentLoopImpl(
         // already corresponds to a finalized row.
         state.lastAssistantMessageId = errorRow.id;
         state.assistantRowAwaitingFinalization = false;
-        newMessages.push(errorAssistantMessage);
+        newMessages.push(
+          createAssistantMessage(
+            taggedHistoryText("provider_error", persistedErrorText),
+          ),
+        );
         // Pipe the just-assigned message id into any orphaned LLM request log
         // row(s) for this turn. The success path links rows via
         // `handleMessageComplete` -> `backfillMessageIdOnLogs`, but provider-
@@ -2250,12 +2243,6 @@ export async function runAgentLoopImpl(
         } else {
           await runTurnCommit();
         }
-
-        // Recompute relationship-state.json at turn boundary (fire-and-forget).
-        // The writer swallows its own errors, but we still guard with catch()
-        // here so a regression in the writer can never bubble out of the
-        // agent loop and reject an otherwise-complete turn.
-        void writeRelationshipState().catch(() => {});
       }
 
       // Consolidation deferred to compaction: keeping assistant + tool_result

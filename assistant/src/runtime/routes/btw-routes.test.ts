@@ -10,97 +10,30 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 
-// ---------------------------------------------------------------------------
-// Mocks — must be defined before importing the module under test
-// ---------------------------------------------------------------------------
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { seedHistory } from "../../__tests__/helpers/conversation-history.js";
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../../__tests__/helpers/workspace-database.js";
+import {
+  getConversationByKey,
+  setConversationKey,
+} from "../../persistence/conversation-key-store.js";
+useWorkspaceDatabase();
+useCompletedMigrations();
+useMemorySecureKeys();
 
-const mockGetConversationByKey = mock(
-  (
-    _key: string,
-  ): {
-    conversationId: string;
-  } | null => ({
-    conversationId: "conv-test-123",
-  }),
-);
+import { afterEach } from "bun:test";
 
-mock.module("../../persistence/conversation-key-store.js", () => ({
-  getConversationByKey: mockGetConversationByKey,
-  getOrCreateConversation: () => {
-    throw new Error(
-      "getOrCreateConversation must not be called from btw-routes",
-    );
-  },
-}));
-
-const mockAddMessage = mock(() => {});
-
-const MOCK_TOOLS = [
-  {
-    name: "test_tool",
-    description: "A test tool",
-    input_schema: { type: "object", properties: {} },
-  },
-];
-
-mock.module("../../tools/registry.js", () => ({
-  getAllToolDefinitions: () => MOCK_TOOLS,
-}));
-
-const MOCK_SYSTEM_PROMPT = "You are a helpful assistant.";
-const mockBuildSystemPrompt = mock(() => MOCK_SYSTEM_PROMPT);
-
-mock.module("../../prompts/system-prompt.js", () => ({
-  buildSystemPrompt: mockBuildSystemPrompt,
-}));
-
-mock.module("../../prompts/persona-resolver.js", () => ({
-  resolvePersonaContext: () => ({
-    userPersona: null,
-    userSlug: null,
-    channelPersona: null,
-  }),
-  resolveGuardianPersona: () => null,
-  resolveChannelPersona: () => null,
-  resolveUserPersona: () => null,
-  resolveUserSlug: () => null,
-}));
-
-mock.module("./workspace-greetings.js", () => ({
-  readWorkspaceGreetings: () => null,
-}));
-
-// Mock getOrCreateConversation from conversation-store so the handler
-// never touches DaemonServer.
-const mockGetOrCreateConversation = mock(async (_id: string) =>
-  makeMockSession(),
-);
-
-mock.module("../../daemon/conversation-store.js", () => ({
-  getOrCreateConversation: mockGetOrCreateConversation,
-  findConversation: () => undefined,
-  findConversationBySurfaceId: () => undefined,
-  setConversation: () => {},
-  deleteConversation: () => false,
-  clearConversations: () => {},
-  hasConversation: () => false,
-  conversationCount: () => 0,
-  allConversations: () => [][Symbol.iterator](),
-  conversationEntries: () => [][Symbol.iterator](),
-  conversationIds: () => [][Symbol.iterator](),
-  getConversationMap: () => new Map(),
-  registerConversationFactory: () => {},
-  getOrCreateActiveConversation: mockGetOrCreateConversation,
-  getConversationOptions: () => undefined,
-  setConversationOptions: () => {},
-  mergeConversationOptions: () => {},
-  deleteConversationOptions: () => {},
-  clearConversationOptions: () => {},
-}));
-
-// ---------------------------------------------------------------------------
-// Imports (after mocks)
-// ---------------------------------------------------------------------------
+import { getMessages } from "../../persistence/conversation-crud.js";
+import { buildSystemPrompt } from "../../prompts/system-prompt.js";
+import {
+  __clearRegistryForTesting,
+  registerTool,
+} from "../../tools/registry.js";
+import { RiskLevel } from "../../tools/tool-types.js";
+afterEach(__clearRegistryForTesting);
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
+const registry = useConversationRegistry();
 
 import { setConfig } from "../../__tests__/helpers/set-config.js";
 import type {
@@ -149,7 +82,7 @@ function makeMockSession(
   return {
     provider,
     systemPrompt: "You are a helpful assistant.",
-    processing: false,
+
     getMessages: () => [
       {
         role: "user" as const,
@@ -245,9 +178,7 @@ describe("POST /v1/btw", () => {
   // -- Service unavailability (503) --
 
   test("throws ServiceUnavailableError when conversation factory fails", async () => {
-    mockGetOrCreateConversation.mockImplementationOnce(async () => {
-      throw new Error("not initialized");
-    });
+    setConfig("llm", {});
     const { error } = await callHandler({
       conversationKey: "key",
       content: "hello",
@@ -259,7 +190,7 @@ describe("POST /v1/btw", () => {
 
   test("streams btw_text_delta SSE events", async () => {
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("key", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "key",
@@ -273,7 +204,7 @@ describe("POST /v1/btw", () => {
 
   test("response ends with btw_complete", async () => {
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("key", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "key",
@@ -286,11 +217,21 @@ describe("POST /v1/btw", () => {
   // -- Provider receives correct args --
 
   test("provider receives session messages + btw user message, system prompt, tools, and tool_choice none", async () => {
-    mockBuildSystemPrompt.mockClear();
+    registerTool({
+      name: "test_tool",
+      description: "A test tool",
+      defaultRiskLevel: RiskLevel.Low,
+      executionTarget: "sandbox",
+      input_schema: { type: "object", properties: {}, required: [] },
+      category: "",
+      async execute() {
+        return { content: "ok", isError: false };
+      },
+    });
 
     const provider = makeMockProvider();
     const session = makeMockSession(provider);
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("key", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "key",
@@ -316,17 +257,16 @@ describe("POST /v1/btw", () => {
       content: [{ type: "text", text: "my question" }],
     });
 
-    expect(options!.tools).toEqual(MOCK_TOOLS);
-    expect(options!.systemPrompt).toBe(MOCK_SYSTEM_PROMPT);
-    // Persona is resolved internally now; btw-routes no longer plumbs
-    // it through to buildSystemPrompt.
-    expect(mockBuildSystemPrompt).toHaveBeenCalledWith({
-      excludeBootstrap: true,
-      excludeCustomPrefix: true,
-      // The side-chain forces `tool_choice: none`, so the prompt must not
-      // carry guidance about handing work to subagents it cannot spawn.
-      canSpawnSubagents: false,
-    });
+    expect(options!.tools).toContainEqual(
+      expect.objectContaining({ name: "test_tool" }),
+    );
+    expect(options!.systemPrompt).toEqual(
+      buildSystemPrompt({
+        excludeBootstrap: true,
+        excludeCustomPrefix: true,
+        canSpawnSubagents: false,
+      }),
+    );
     expect(options!.config!.tool_choice).toEqual({ type: "none" });
     expect(options!.config!.callSite).toBe("identityIntro");
     expect(options!.config!.modelIntent).toBeUndefined();
@@ -335,7 +275,7 @@ describe("POST /v1/btw", () => {
   test("greeting requests pass callSite: 'emptyStateGreeting' and send no tools", async () => {
     const provider = makeMockProvider();
     const session = makeMockSession(provider);
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("greeting", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "greeting",
@@ -354,7 +294,7 @@ describe("POST /v1/btw", () => {
   test("greeting requests include fresh turn context using the client timezone", async () => {
     const provider = makeMockProvider();
     const session = makeMockSession(provider);
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("greeting", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "greeting",
@@ -379,7 +319,7 @@ describe("POST /v1/btw", () => {
   test("generic requests pass the default callSite", async () => {
     const provider = makeMockProvider();
     const session = makeMockSession(provider);
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("profile-intro", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "profile-intro",
@@ -403,7 +343,7 @@ describe("POST /v1/btw", () => {
     try {
       const provider = makeMockProvider();
       const session = makeMockSession(provider);
-      mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+      registry.register("profile-intro", { ...session, isStale: () => false });
 
       const { result } = await callHandler({
         conversationKey: "profile-intro",
@@ -420,10 +360,10 @@ describe("POST /v1/btw", () => {
 
   // -- No persistence --
 
-  test("does not persist any messages (addMessage never called)", async () => {
-    mockAddMessage.mockClear();
+  test("leaves the transcript empty", async () => {
+    seedHistory("key", []);
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("key", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "key",
@@ -431,15 +371,18 @@ describe("POST /v1/btw", () => {
     });
     await readStream(result);
 
-    expect(mockAddMessage).not.toHaveBeenCalled();
+    expect(getMessages("key")).toEqual([]);
   });
 
   // -- session.processing not touched --
 
   test("session.processing remains unchanged", async () => {
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
-    expect(session.processing).toBe(false);
+    const resident = registry.register("key", {
+      ...session,
+      isStale: () => false,
+    });
+    expect(resident.isProcessing()).toBeFalsy();
 
     const { result } = await callHandler({
       conversationKey: "key",
@@ -447,15 +390,14 @@ describe("POST /v1/btw", () => {
     });
     await readStream(result);
 
-    expect(session.processing).toBe(false);
+    expect(resident.isProcessing()).toBeFalsy();
   });
 
   // -- Conversation key resolution --
 
   test("unknown conversationKey falls back to raw key", async () => {
-    mockGetConversationByKey.mockReturnValueOnce(null);
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("greeting-abc123", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "greeting-abc123",
@@ -463,24 +405,18 @@ describe("POST /v1/btw", () => {
     });
     await readStream(result);
 
-    expect(mockGetConversationByKey).toHaveBeenCalledWith("greeting-abc123");
+    expect(getConversationByKey("greeting-abc123")).toBeNull();
     // An unmapped key has no real conversation, so the side-chain runs against
     // an ephemeral in-memory conversation with no persisted (sidebar-visible)
     // row.
-    expect(mockGetOrCreateConversation).toHaveBeenCalledWith(
-      "greeting-abc123",
-      {
-        ephemeral: true,
-      },
-    );
+    expect(session.provider.sendMessage).toHaveBeenCalledTimes(1);
   });
 
   test("known conversationKey resolves to existing conversation ID without the ephemeral flag", async () => {
-    mockGetConversationByKey.mockReturnValueOnce({
-      conversationId: "existing-conv-id",
-    });
+    seedHistory("existing-conv-id", []);
+    setConversationKey("my-conversation-key", "existing-conv-id");
     const session = makeMockSession();
-    mockGetOrCreateConversation.mockImplementationOnce(async () => session);
+    registry.register("existing-conv-id", { ...session, isStale: () => false });
 
     const { result } = await callHandler({
       conversationKey: "my-conversation-key",
@@ -490,9 +426,6 @@ describe("POST /v1/btw", () => {
 
     // A mapped key targets a real conversation, so its persisted row is reused
     // — no ephemeral options.
-    expect(mockGetOrCreateConversation).toHaveBeenCalledWith(
-      "existing-conv-id",
-      undefined,
-    );
+    expect(session.provider.sendMessage).toHaveBeenCalledTimes(1);
   });
 });

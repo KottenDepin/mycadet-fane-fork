@@ -1,15 +1,23 @@
+import type { LookupAddress, LookupAllOptions } from "node:dns";
+const dns: {
+  lookup(hostname: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+} = await import("node:dns/promises");
 /**
  * Route-level validation tests for base_url provider-type gate and SSRF
  * protection on inference provider connections.
  *
  * These tests exercise the POST (create) and PATCH (update) route handlers
- * with mocked DB, config, and DNS resolution.
+ * with an in-memory database and credential store, real environment flags,
+ * and stubbed DNS resolution.
  */
 import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+import { useTestEnv } from "../../__tests__/helpers/test-env.js";
+import { clearStoredDb, setStoredDb } from "../../persistence/db-singleton.js";
 import { schema } from "../schema/index.js";
 import { migrateCreateProviderConnections } from "./243-provider-connections.js";
 import { migrateProviderConnectionStatusLabel } from "./244-provider-connection-status-label.js";
@@ -29,85 +37,19 @@ function bootDb() {
   return db;
 }
 
-// Create and hold a test DB; the mock returns it from getDb().
 const testDb = bootDb();
-
-mock.module("../db-connection.js", () => ({
-  getDb: () => testDb,
-}));
-
-// Mock platform detection: tests default to platform mode (SSRF enforced).
-// Individual tests can override via `mockIsPlatform = false`. Spread the real
-// module so the config loader's transitive `util/layout` imports still
-// resolve — only `getIsCloud` is overridden.
-let mockIsPlatform = true;
-
-const realEnvRegistry = {
-  ...(await import("../../config/env-registry.js")),
-};
-mock.module("../../config/env-registry.js", () => ({
-  ...realEnvRegistry,
-  getIsCloud: () => mockIsPlatform,
-}));
+clearStoredDb("main");
+setStoredDb("main", testDb, () => testDb.$client.close());
+afterAll(() => clearStoredDb("main"));
 
 // Mock DNS resolution: all hostnames resolve to a public IP by default.
 // Tests that need private-IP resolution override this per-test.
 let mockResolvedAddresses: string[] = ["93.184.216.34"];
 
-// Import the real url-safety module for use inside the mock.
-const {
-  isPrivateOrLocalHost: realIsPrivateOrLocalHost,
-  isPrivateIPv4,
-  isPrivateIPv6,
-  isIPv4,
-  isIPv6,
-  parseUrl,
-  unwrapBracketedHostname,
-  extractEmbeddedIPv4FromIPv6,
-  buildHostHeader,
-  stripUrlUserinfo,
-  sanitizeUrlForOutput,
-  sanitizeUrlStringForOutput,
-} = await import("../../tools/network/url-safety.js");
-const { looksLikeHostPortShorthand, looksLikePathOnlyInput } =
-  await import("@mycadet/service-contracts/url-normalization");
-
-mock.module("../../tools/network/url-safety.js", () => ({
-  isPrivateOrLocalHost: realIsPrivateOrLocalHost,
-  isPrivateIPv4,
-  isPrivateIPv6,
-  isIPv4,
-  isIPv6,
-  parseUrl,
-  unwrapBracketedHostname,
-  extractEmbeddedIPv4FromIPv6,
-  looksLikeHostPortShorthand,
-  looksLikePathOnlyInput,
-  buildHostHeader,
-  stripUrlUserinfo,
-  sanitizeUrlForOutput,
-  sanitizeUrlStringForOutput,
-  resolveHostAddresses: async () => mockResolvedAddresses,
-  resolveRequestAddress: async (
-    hostname: string,
-    _resolveHost: unknown,
-    allowPrivateNetwork: boolean,
-  ) => {
-    if (!allowPrivateNetwork && realIsPrivateOrLocalHost(hostname)) {
-      return { addresses: [], blockedAddress: hostname };
-    }
-    const addresses = mockResolvedAddresses;
-    if (!allowPrivateNetwork) {
-      for (const addr of addresses) {
-        if (realIsPrivateOrLocalHost(addr)) {
-          return { addresses: [], blockedAddress: addr };
-        }
-      }
-    }
-    return { addresses };
-  },
-}));
-
+const lookup = spyOn(dns, "lookup").mockImplementation(async () =>
+  mockResolvedAddresses.map((address) => ({ address, family: 4 })),
+);
+afterAll(() => lookup.mockRestore());
 const { ROUTES } =
   await import("../../runtime/routes/inference-provider-connection-routes.js");
 
@@ -122,6 +64,12 @@ const handleUpdate = ROUTES.find(
 // ---------------------------------------------------------------------------
 // Provider-type gate: base_url rejected for non-openai-compatible providers
 // ---------------------------------------------------------------------------
+
+useMemorySecureKeys();
+useTestEnv("IS_CLOUD");
+beforeEach(() => {
+  process.env.IS_CLOUD = "true";
+});
 
 describe("base_url provider-type gate (create)", () => {
   test("rejects base_url on anthropic provider", async () => {
@@ -232,10 +180,6 @@ describe("base_url provider-type gate (create)", () => {
 // ---------------------------------------------------------------------------
 
 describe("base_url SSRF protection (create)", () => {
-  beforeEach(() => {
-    mockIsPlatform = true;
-  });
-
   test("rejects private IP (192.168.x.x)", async () => {
     await expect(
       handleCreate({
@@ -357,7 +301,7 @@ describe("base_url SSRF protection (create)", () => {
 
 describe("base_url SSRF bypass for self-hosted daemons (create)", () => {
   beforeEach(() => {
-    mockIsPlatform = false;
+    delete process.env.IS_CLOUD;
   });
 
   test("allows localhost when not cloud-hosted", async () => {

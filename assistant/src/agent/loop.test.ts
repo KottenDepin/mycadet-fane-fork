@@ -18,10 +18,8 @@
  * can observe the final, post-resolution config that downstream provider
  * clients consume.
  */
-
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
   afterAll,
@@ -40,6 +38,7 @@ import { REFUSAL_FALLBACK_TEXT } from "@mycadet/plugin-api";
 import { z } from "zod";
 
 import { makeCompactionResult } from "../__tests__/helpers/compaction-result.js";
+import { useDiskPressure } from "../__tests__/helpers/disk-pressure.js";
 import { asConversation } from "../__tests__/helpers/mock-conversation.js";
 import {
   createMockProvider,
@@ -48,7 +47,6 @@ import {
 } from "../__tests__/helpers/mock-provider.js";
 import { ScriptedResponse } from "../__tests__/helpers/mock-provider.js";
 import { setConfig } from "../__tests__/helpers/set-config.js";
-import { DiskPressureStatus } from "../api/events/disk-pressure-status-changed.js";
 import type { AssistantEvent } from "../api/index.js";
 import { ContextWindowConfigSchema } from "../config/schemas/inference.js";
 import type { LLMCallSite } from "../config/schemas/llm.js";
@@ -58,7 +56,6 @@ import { runAgentLoopImpl } from "../daemon/conversation-agent-loop.js";
 import type { QueueDrainReason } from "../daemon/conversation-queue-manager.js";
 import { MessageQueue } from "../daemon/conversation-queue-manager.js";
 import * as conversationUsage from "../daemon/conversation-usage.js";
-import * as diskPressureGuard from "../daemon/disk-pressure-guard.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
 import { PostModelCallContext } from "../hooks/types.js";
 import { PreModelCallContext } from "../hooks/types.js";
@@ -78,7 +75,6 @@ import { computeCorrectedOverflowTarget } from "../plugins/defaults/compaction/c
 import {
   createContextWindowManager,
   disposeContextWindowManager,
-  getContextWindowManager,
 } from "../plugins/defaults/compaction/manager-store.js";
 import { ContextWindowManager } from "../plugins/defaults/compaction/window-manager.js";
 import { ContextWindowResult } from "../plugins/defaults/compaction/window-manager.js";
@@ -105,7 +101,9 @@ import {
   CANCELLED_TOOL_RESULT,
   CANCELLED_UNSETTLED_TOOL_RESULT,
 } from "../tools/execution-timeout.js";
-import { ToolDefinition } from "../tools/tool-types.js";
+import { registerTool } from "../tools/registry.js";
+import { RiskLevel, ToolDefinition } from "../tools/tool-types.js";
+import type { ToolContext, ToolExecutionResult } from "../tools/types.js";
 import { resetSubagentAttributionCacheForTests } from "../usage/subagent-attribution.js";
 import { ProviderError } from "../util/errors.js";
 import { getWorkspaceDir } from "../util/layout.js";
@@ -1680,7 +1678,7 @@ describe("AgentLoop system_prompt_changed event", () => {
       sidecarPath,
       JSON.stringify({
         mode: "return-new",
-        systemPrompt: "BASELINE\n\n<!-- advisor:steering -->",
+        systemPrompt: "BASELINE\n\n<!-- plugin:steering -->",
       }),
     );
 
@@ -1709,7 +1707,7 @@ describe("AgentLoop system_prompt_changed event", () => {
     );
     expect(changedEvents).toHaveLength(1);
     expect(changedEvents[0].systemPrompt).toBe(
-      "BASELINE\n\n<!-- advisor:steering -->",
+      "BASELINE\n\n<!-- plugin:steering -->",
     );
   });
 
@@ -1792,7 +1790,7 @@ describe("AgentLoop system_prompt_changed event", () => {
       sidecarPath,
       JSON.stringify({
         mode: "in-place",
-        systemPrompt: "BASELINE\n\n<!-- advisor:steering -->",
+        systemPrompt: "BASELINE\n\n<!-- plugin:steering -->",
       }),
     );
 
@@ -1821,7 +1819,7 @@ describe("AgentLoop system_prompt_changed event", () => {
     );
     expect(changedEvents).toHaveLength(1);
     expect(changedEvents[0].systemPrompt).toBe(
-      "BASELINE\n\n<!-- advisor:steering -->",
+      "BASELINE\n\n<!-- plugin:steering -->",
     );
   });
 });
@@ -2218,7 +2216,6 @@ describe("agent loop output hooks", () => {
       provider,
       systemPrompt: "base prompt",
       conversationId: "test-conversation",
-      config: { enableNativeWebSearch: true },
       resolveTools: () => [tool],
     });
     let prepared: PreparedModelCall | undefined;
@@ -2242,10 +2239,7 @@ describe("agent loop output hooks", () => {
       forceOverrideProfile: true,
       systemPrompt: "base prompt [EDITED]",
     });
-    expect(prepared?.tools.map((item) => item.name)).toEqual([
-      "dynamic_tool",
-      "web_search",
-    ]);
+    expect(prepared?.tools.map((item) => item.name)).toEqual(["dynamic_tool"]);
     expect(calls[0].tools).toEqual(prepared?.tools);
   });
 
@@ -2570,6 +2564,125 @@ describe("agent loop output hooks", () => {
     // behavior of the normal live stream.
     expect(streamedText(events)).toContain(real);
     expect(streamedText(events)).not.toContain(placeholder);
+  });
+
+  test("a pre-model-call refusal ends the turn without calling the provider", async () => {
+    registerOutputHookPlugin({
+      preModelCall: (ctx) => {
+        ctx.refusal = "  Today's spending cap of $5.00 is reached.  ";
+      },
+    });
+    const { provider, calls } = createMockProvider([textResponse("never")]);
+    const loop = new AgentLoop({
+      provider: provider,
+      systemPrompt: "system",
+      conversationId: "test-conversation",
+    });
+    const events: AgentEvent[] = [];
+    const { history } = await loop.run({
+      requestId: "test-request",
+      messages: [userMessage],
+      onEvent: collect(events),
+      trust: { sourceChannel: "cadet", trustClass: "unknown" },
+    });
+
+    expect(calls).toHaveLength(0);
+    const notice =
+      "<system_notice>The pre-model-call hook refused the model call.\n\nToday's spending cap of $5.00 is reached.</system_notice>";
+    expect(textOf(lastAssistant(history).content)).toBe(notice);
+    expect(streamedText(events)).toBe(notice);
+    // The reply goes through the same row-reserve / finalize events as a
+    // real one, with no served model to stamp.
+    const started = events.findIndex((e) => e.type === "llm_call_started");
+    const completed = events.findIndex((e) => e.type === "message_complete");
+    expect(started).toBeGreaterThanOrEqual(0);
+    expect(completed).toBeGreaterThan(started);
+    const completion = events.find(
+      (e): e is Extract<AgentEvent, { type: "message_complete" }> =>
+        e.type === "message_complete",
+    );
+    expect(completion?.model).toBeUndefined();
+    const exits = events.filter((e) => e.type === "agent_loop_exit");
+    expect(exits).toEqual([
+      { type: "agent_loop_exit", reason: "refused_by_hook" },
+    ]);
+  });
+
+  test.each([
+    { systemPrompt: 42 },
+    { modelProfile: 42 },
+    { deferAssistantOutput: "yes" },
+    { refusal: 42 },
+  ])(
+    "invalid pre-model-call output %p discards the hook draft",
+    async (invalid) => {
+      registerOutputHookPlugin({
+        preModelCall: (ctx) => {
+          ctx.refusal = "should not refuse";
+          Object.assign(ctx, invalid);
+        },
+      });
+      const { provider, calls } = createMockProvider([textResponse("hello")]);
+      const loop = new AgentLoop({
+        provider,
+        systemPrompt: "system",
+        conversationId: "test-conversation",
+      });
+      const { history } = await loop.run({
+        requestId: "test-request",
+        messages: [userMessage],
+        onEvent: collect([]),
+        trust: { sourceChannel: "cadet", trustClass: "unknown" },
+      });
+      expect(calls).toHaveLength(1);
+      expect(textOf(lastAssistant(history).content)).toBe("hello");
+    },
+  );
+
+  test("a whitespace-only refusal is ignored and the call goes out", async () => {
+    registerOutputHookPlugin({
+      preModelCall: (ctx) => {
+        ctx.refusal = "   ";
+      },
+    });
+    const { provider, calls } = createMockProvider([textResponse("hello")]);
+    const loop = new AgentLoop({
+      provider: provider,
+      systemPrompt: "system",
+      conversationId: "test-conversation",
+    });
+    const { history } = await loop.run({
+      requestId: "test-request",
+      messages: [userMessage],
+      onEvent: collect([]),
+      trust: { sourceChannel: "cadet", trustClass: "unknown" },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(textOf(lastAssistant(history).content)).toBe("hello");
+  });
+
+  test("a hook that throws instead of refusing does not stop the call", async () => {
+    registerOutputHookPlugin({
+      preModelCall: (ctx) => {
+        ctx.refusal = "would refuse";
+        throw new Error("hook bug");
+      },
+    });
+    const { provider, calls } = createMockProvider([textResponse("hello")]);
+    const loop = new AgentLoop({
+      provider: provider,
+      systemPrompt: "system",
+      conversationId: "test-conversation",
+    });
+    await loop.run({
+      requestId: "test-request",
+      messages: [userMessage],
+      onEvent: collect([]),
+      trust: { sourceChannel: "cadet", trustClass: "unknown" },
+    });
+
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -2921,8 +3034,8 @@ describe("AgentLoop subagent billing-header attribution", () => {
   });
 
   test("forwards the spawning role and mode on a subagent conversation's turn", async () => {
-    // GIVEN a conversation stamped as an advisor-consult subagent
-    await seedConversation("conv-loop-advisor", "advisor", "advisor_consult");
+    // GIVEN a conversation stamped as an researcher subagent
+    await seedConversation("conv-loop-researcher", "researcher", "regular");
 
     // AND a cloud-proxy-shaped provider stack (headers forwarded)
     const { provider, configs } = makeConfigRecordingProvider("openai");
@@ -2931,15 +3044,15 @@ describe("AgentLoop subagent billing-header attribution", () => {
     });
 
     // WHEN that subagent's loop runs a turn
-    await runSubagentTurn(wrapped, "conv-loop-advisor");
+    await runSubagentTurn(wrapped, "conv-loop-researcher");
 
     // THEN the transport sees the delegated-work attribution
     expect(configs()).toHaveLength(1);
     const headers = z
       .record(z.string(), z.string())
       .parse(configs()[0]?.usageAttributionHeaders);
-    expect(headers["X-Cadet-Subagent-Role"]).toBe("advisor");
-    expect(headers["X-Cadet-Subagent-Spawn-Mode"]).toBe("advisor_consult");
+    expect(headers["X-Cadet-Subagent-Role"]).toBe("researcher");
+    expect(headers["X-Cadet-Subagent-Spawn-Mode"]).toBe("regular");
     expect(headers["X-Cadet-LLM-Call-Site"]).toBe("subagentSpawn");
 
     // AND the routing-time id itself never reaches the wire config
@@ -5069,7 +5182,7 @@ describe("AgentLoop", () => {
     ]);
   });
 
-  test("onToolsSent sees the provider-native web_search tool the loop appends", async () => {
+  test("onToolsSent sees the resolved tools sent to the provider", async () => {
     const dynamicTools: ToolDefinition[] = [
       {
         name: "dynamic_tool",
@@ -5085,7 +5198,6 @@ describe("AgentLoop", () => {
       provider: provider,
       systemPrompt: "system",
       conversationId: "test-conversation",
-      config: { enableNativeWebSearch: true },
       resolveTools: () => dynamicTools,
       onToolsSent: (tools) => {
         sent.push(tools);
@@ -5098,9 +5210,8 @@ describe("AgentLoop", () => {
       trust: { sourceChannel: "cadet", trustClass: "unknown" },
     });
 
-    // The resolver never saw web_search; the observer sees the wire array.
     expect(sent).toHaveLength(1);
-    expect(sent[0]!.map((t) => t.name)).toEqual(["dynamic_tool", "web_search"]);
+    expect(sent[0]!.map((t) => t.name)).toEqual(["dynamic_tool"]);
     expect(calls[0].tools).toEqual(sent[0]);
   });
 
@@ -6231,7 +6342,8 @@ describe("AgentLoop", () => {
   });
 });
 
-let suiteActive = false;
+import { memorySecureKeyBackend } from "../__tests__/helpers/secure-keys.js";
+import { setSecureKeyBackendForTesting } from "../security/secure-keys.js";
 
 // ── Store mock: reads stay pending until the test releases them ──────────
 // Only reached on the store-fallback path (a ref with no proven value); the
@@ -6240,80 +6352,21 @@ let suiteActive = false;
 type StoreRelease = (value: string | null) => void;
 const pendingStoreReads: StoreRelease[] = [];
 
-const actualSecureKeys = await import("../security/secure-keys.js");
-const realGetSecureKeyAsync = actualSecureKeys.getSecureKeyAsync;
-mock.module("../security/secure-keys.js", () => ({
-  getSecureKeyAsync: (key: string) =>
-    suiteActive
-      ? new Promise<string | null>((resolve) => {
-          pendingStoreReads.push(resolve);
-        })
-      : realGetSecureKeyAsync(key),
-}));
-
-const actualConfigLoader = await import("../config/loader.js");
-const realGetConfig = actualConfigLoader.getConfig;
-mock.module("../config/loader.js", () => ({
-  getConfig: () => (suiteActive ? {} : realGetConfig()),
-}));
-
-// ── Persistence mocks (same shape as tool-preview-lifecycle.test.ts) ─────
-
-const actualDiskView = await import("../persistence/conversation-disk-view.js");
-const realSyncMessageToDisk = actualDiskView.syncMessageToDisk;
-mock.module("../persistence/conversation-disk-view.js", () => ({
-  ...actualDiskView,
-  syncMessageToDisk: (...args: Parameters<typeof realSyncMessageToDisk>) =>
-    suiteActive ? undefined : realSyncMessageToDisk(...args),
-}));
-
-const actualRequestLogStore =
-  await import("../persistence/llm-request-log-store.js");
-const realRecordRequestLog = actualRequestLogStore.recordRequestLog;
-const realBackfillMessageIdOnLogs =
-  actualRequestLogStore.backfillMessageIdOnLogs;
-const actualLlmRequestLogStore =
-  await import("../persistence/llm-request-log-store.js");
-mock.module("../persistence/llm-request-log-store.js", () => ({
-  ...actualLlmRequestLogStore,
-  recordRequestLog: (...args: Parameters<typeof realRecordRequestLog>) =>
-    suiteActive ? undefined : realRecordRequestLog(...args),
-  backfillMessageIdOnLogs: (
-    ...args: Parameters<typeof realBackfillMessageIdOnLogs>
-  ) => (suiteActive ? undefined : realBackfillMessageIdOnLogs(...args)),
-}));
-
-const actualRecallLogStore =
-  await import("../plugins/defaults/memory/memory-recall-log-store.js");
-const realBackfillMemoryRecallLogMessageId =
-  actualRecallLogStore.backfillMemoryRecallLogMessageId;
-mock.module("../plugins/defaults/memory/memory-recall-log-store.js", () => ({
-  ...actualRecallLogStore,
-  backfillMemoryRecallLogMessageId: (
-    ...args: Parameters<typeof realBackfillMemoryRecallLogMessageId>
-  ) =>
-    suiteActive ? undefined : realBackfillMemoryRecallLogMessageId(...args),
-}));
-
-const actualActivationLogStore =
-  await import("../plugins/defaults/memory/v2/activation-log-store.js");
-const realBackfillMemoryV2ActivationMessageId =
-  actualActivationLogStore.backfillMemoryV2ActivationMessageId;
-mock.module("../plugins/defaults/memory/v2/activation-log-store.js", () => ({
-  ...actualActivationLogStore,
-  backfillMemoryV2ActivationMessageId: (
-    ...args: Parameters<typeof realBackfillMemoryV2ActivationMessageId>
-  ) =>
-    suiteActive ? undefined : realBackfillMemoryV2ActivationMessageId(...args),
-}));
-
 describe("chat reveal guard priming (live reveal-guard barrier)", () => {
   beforeAll(() => {
-    suiteActive = true;
+    setSecureKeyBackendForTesting({
+      ...memorySecureKeyBackend({}),
+      async get() {
+        const value = await new Promise<string | null>((resolve) =>
+          pendingStoreReads.push(resolve),
+        );
+        return { value: value ?? undefined, unreachable: false };
+      },
+    });
   });
 
   afterAll(() => {
-    suiteActive = false;
+    setSecureKeyBackendForTesting(undefined);
   });
 
   /**
@@ -7009,6 +7062,42 @@ describe("runAgentLoopImpl — per-conversation inferenceProfile", () => {
   });
 });
 
+describe("runAgentLoopImpl — a pre-model-call refusal", () => {
+  beforeEach(() => {
+    setConfig("llm", {});
+    setConfig("workspaceGit", { turnCommitMaxWaitMs: 10 });
+    setConfig("conversations", { skipAutoRetitling: true });
+  });
+
+  test("the refusal is persisted as the turn's assistant message", async () => {
+    const refusal = `Spending cap reached (${crypto.randomUUID()})`;
+    registerOutputHookPlugin({
+      preModelCall: (ctx) => {
+        ctx.refusal = refusal;
+      },
+    });
+    const { provider, calls } = createMockProvider([textResponse("never")]);
+    const ctx = makeCtx([], {
+      agentLoop: new AgentLoop({
+        provider,
+        systemPrompt: "system prompt",
+        conversationId: TEST_CONV_ID,
+      }),
+    });
+
+    await runAgentLoopImpl(ctx, "hello", "msg-1", () => {});
+
+    expect(calls).toHaveLength(0);
+    const persisted = conversationCrud
+      .getMessages(TEST_CONV_ID)
+      .filter(
+        (m) =>
+          m.role === "assistant" && JSON.stringify(m.content).includes(refusal),
+      );
+    expect(persisted).toHaveLength(1);
+  });
+});
+
 describe("runAgentLoopImpl — subagent call site default", () => {
   test("a subagent conversation defaults to the subagentSpawn call site", async () => {
     const captured: CapturedAgentLoopRun[] = [];
@@ -7050,27 +7139,9 @@ describe("runAgentLoopImpl — subagent call site default", () => {
  * to be fixed in subsequent PRs (PR 2 for tests 1–5, PR 3 for tests 6–7).
  * Tests 2, 8, 9, and 10 are now active and passing against current code.
  *
- * Zero-leak except four deliberate controls: the token estimator, overflow
- * reducer, and overflow policy are the tests' staging inputs (per-test token
- * counts and ladder behavior), and the compaction manager store hands the
- * loop the per-test ladder stub. Everything else runs for real — crud,
- * usage, request logs, and the disk view land in the per-process test DB,
- * observed via pass-through spies on the real module namespaces.
+ * Register each conversation’s manager in the compaction store. The tests script
+ * the recovery ladder and provider responses while the loop estimates real messages.
  */
-
-const tokenEstimatorModule: unknown = createRequire(import.meta.url)(
-  "../context/token-estimator.js",
-);
-const tokenEstimatorRealSnapshot = {
-  ...z.looseObject({}).parse(tokenEstimatorModule),
-};
-// ── Module mocks (must precede imports of the module under test) ─────
-
-// The real AgentLoop resolves the per-conversation ContextWindowManager from
-// the compaction store keyed by conversationId. These overflow tests build
-// fake conversations whose manager is a canned stub, so register each stub in a
-// map the mocked store reads from.
-const fakeContextWindowManagers = new Map<string, unknown>();
 
 // Seed the workspace config for real: a short turn-boundary commit wait and
 // no second-pass retitling keep the loop teardown fast and deterministic.
@@ -7080,15 +7151,6 @@ setConfig("workspaceGit", { turnCommitMaxWaitMs: 10 });
 setConfig("conversations", { skipAutoRetitling: true });
 
 // ── Overflow recovery mocks ──────────────────────────────────────────
-
-// Token estimator — controllable per-test via mockEstimateTokens.
-// Can be a number (constant), a no-arg function, or a function that
-// receives the messages array for dynamic behavior based on content.
-// Both the calibrated entry point (`estimatePromptTokens`, which backs the
-// loop's budget gate and the convergence path) and the raw entry point
-// (`estimatePromptTokensRaw`, used by the pre-send calibration capture) are
-// stubbed so either call site can drive the test.
-let mockEstimateTokens: number | ((msgs?: Message[]) => number) = 1000;
 
 // Reducer: by default returns the input untouched and marks exhausted
 let mockReducerStepFn:
@@ -7209,16 +7271,6 @@ function makeOverflowLadderStub(stubOpts: { maxInputTokens?: number } = {}): {
   };
 }
 
-// Policy: default to fail_gracefully
-let mockOverflowAction: string = "fail_gracefully";
-
-afterAll(() => {
-  mock.module(
-    "../context/token-estimator.js",
-    () => tokenEstimatorRealSnapshot,
-  );
-});
-
 // Observation hooks: pass-through spies on the REAL module namespaces — the
 // real writes still land in the per-process test DB and the calls are recorded.
 const recordUsageMock = spyOn(conversationUsage, "recordUsage");
@@ -7294,7 +7346,8 @@ function makeCtxConversationAgentLoopOverflow(
     toolExecutor,
   });
 
-  const contextWindowManager = new ContextWindowManager({
+  const contextWindowManager = createContextWindowManager({
+    conversationId,
     provider,
     config: ContextWindowConfigSchema.parse({ maxInputTokens: 200_000 }),
   });
@@ -7413,7 +7466,7 @@ function makeCtxConversationAgentLoopOverflow(
 
     ...ctxOverrides,
   });
-  fakeContextWindowManagers.set(conversationId, ctx.contextWindowManager);
+
   return ctx;
 }
 
@@ -7476,9 +7529,7 @@ function buildLongConversation(messageCount: number): Message[] {
 beforeEach(() => {
   setConfig("llm", {});
   conversationCrud.ensureConversationExists(TEST_CONV_ID, "cadet");
-  mockEstimateTokens = 1000;
   mockReducerStepFn = null;
-  mockOverflowAction = "fail_gracefully";
   recordUsageMock.mockClear();
   setAgentLoopExitReasonOnLatestLogMock.mockClear();
   addMessageMock.mockClear();
@@ -7489,6 +7540,7 @@ beforeEach(() => {
 });
 
 describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
+  afterEach(() => disposeContextWindowManager(TEST_CONV_ID));
   test("usage update context max follows active main-agent profile budget", async () => {
     // GIVEN an active main-agent profile that narrows the context budget
     // (complete — provider + model — so it is a usable selection winner)
@@ -7612,12 +7664,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     const events: AssistantEvent[] = [];
     let reducerCalled = false;
 
-    // GIVEN the estimator reports 185k and the context manager's compaction
-    // is a no-op, so the first call proceeds to the provider without any
-    // up-front reduction.
-    mockEstimateTokens = 185_000;
-
-    // AND the reduction ladder successfully compacts on its first rung
+    // The reduction ladder successfully compacts on its first rung
     mockReducerStepFn = (msgs: Message[]) => {
       reducerCalled = true;
       return {
@@ -7675,19 +7722,11 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
   });
 
   // ── Test 3 ────────────────────────────────────────────────────────
-  // When the provider rejection reveals the actual token count (e.g.,
-  // "242201 tokens > 200000"), the overflow reducer's `targetTokens`
-  // should be a budget below the actual limit, not below the estimator's
-  // inaccurate budget. With a preflightBudget of 190k but an actual count
-  // of 242k (1.31x the estimate of 185k), the target is adjusted downward
-  // based on the observed mismatch (190k / 1.31 ≈ 145k) so the reducer
-  // converges toward the real ceiling rather than the optimistic estimate.
+  // Scale the preflight budget by the ratio of estimated to actual tokens.
   test("forced compaction targets a lower budget when estimation has been inaccurate", async () => {
     const events: AssistantEvent[] = [];
     let capturedTargetTokens: number | undefined;
-
-    // Estimator says 185k (below 190k budget = 200k * 0.95)
-    mockEstimateTokens = 185_000;
+    let estimate = 0;
 
     // Reducer captures the targetTokens from the config
     mockReducerStepFn = (msgs: Message[], cfg: unknown) => {
@@ -7697,6 +7736,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
         "targetTokens" in cfg &&
         typeof cfg.targetTokens === "number"
       ) {
+        estimate = estimatePromptTokens(msgs);
         capturedTargetTokens = cfg.targetTokens;
       }
       return {
@@ -7726,8 +7766,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
       };
     };
 
-    // The provider rejects the first call with a context_too_large error
-    // (actual tokens 242201, far above the 185k estimate); after forced
+    // The provider reports more tokens than the local estimate. After forced
     // compaction re-targets a lower budget, the rerun recovers with text.
     const { provider, calls } = createMockProvider([
       new Error("prompt is too long: 242201 tokens > 200000 maximum"),
@@ -7735,6 +7774,12 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     ]);
 
     const ctx = makeCtxConversationAgentLoopOverflow({
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: "x".repeat(700_000) }],
+        },
+      ],
       loopProvider: provider,
     });
 
@@ -7743,18 +7788,12 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     // The reducer should have been called with a corrected target
     expect(capturedTargetTokens).toBeDefined();
 
-    // preflightBudget = 200_000 * 0.95 = 190_000
-    // estimationErrorRatio = 242201 / 185000 ≈ 1.309
-    // correctedTarget = floor(190000 / 1.309) ≈ 145_130
-    // The corrected target must be LESS than the uncorrected preflightBudget
     const preflightBudget = 190_000;
-    expect(capturedTargetTokens!).toBeLessThan(preflightBudget);
-
-    // Verify the approximate corrected value (190000 / (242201/185000))
-    const expectedCorrectedTarget = Math.floor(
-      preflightBudget / (242201 / 185_000),
+    expect(estimate).toBeGreaterThan(100_000);
+    expect(estimate).toBeLessThan(preflightBudget);
+    expect(capturedTargetTokens).toBe(
+      Math.floor(preflightBudget / (242201 / estimate)),
     );
-    expect(capturedTargetTokens!).toBe(expectedCorrectedTarget);
 
     // Should recover without conversation_error
     const conversationError = events.find(
@@ -7775,9 +7814,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
       const events: AssistantEvent[] = [];
       const longHistory = buildLongConversation(75);
       let reducerCalled = false;
-
-      // Estimator says ~195k — just above budget so preflight reducer runs
-      mockEstimateTokens = 195_000;
 
       // Reducer reduces to under budget
       mockReducerStepFn = (msgs: Message[]) => {
@@ -7951,23 +7987,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     const events: AssistantEvent[] = [];
     let compactionCalled = false;
 
-    // estimatePromptTokens is called:
-    // 1. During preflight budget check (low value, below budget)
-    // 2. During onCheckpoint mid-loop check (high value, above 85% threshold)
-    // Budget = 200_000 * 0.95 = 190_000
-    // Mid-loop threshold = 190_000 * 0.85 = 161_500
-    let estimateCallCount = 0;
-    mockEstimateTokens = () => {
-      estimateCallCount++;
-      // First call: preflight check — below budget
-      if (estimateCallCount === 1) {
-        return 100_000;
-      }
-      // Subsequent calls: mid-loop check — above 85% threshold
-      return 170_000;
-    };
-
-    // A tool round trips the mid-loop budget gate (170k > 161_500); the
+    // One large tool result crosses the mid-loop threshold. The
     // gate compacts in place (productive) and the loop continues, so the
     // post-compaction provider call completes the turn with plain text.
     const { provider, calls } = createMockProvider([
@@ -7976,6 +7996,12 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     ]);
 
     const ctx = makeCtxConversationAgentLoopOverflow({
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: "x".repeat(450_000) }],
+        },
+      ],
       loopProvider: provider,
       loopTools: [
         {
@@ -7988,7 +8014,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
         },
       ],
       toolExecutor: async () => ({
-        content: "file1.ts\nfile2.ts",
+        content: "x".repeat(230_000),
         isError: false,
       }),
       contextWindowManager: {
@@ -8049,30 +8075,10 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
 
     // Budget = 200_000 * 0.95 = 190_000
     // Mid-loop threshold = 190_000 * 0.85 = 161_500
-    // Simulate token growth: preflight = 50k, then each checkpoint call
-    // returns a growing estimate. By tool call 3, we exceed the threshold.
-    let estimateCallCount = 0;
-    mockEstimateTokens = () => {
-      estimateCallCount++;
-      // First call: preflight — well below budget
-      if (estimateCallCount === 1) {
-        return 50_000;
-      }
-      // Checkpoint calls grow with each tool round
-      if (estimateCallCount === 2) {
-        return 100_000;
-      } // tool 1
-      if (estimateCallCount === 3) {
-        return 140_000;
-      } // tool 2
-      // Tool 3: exceeds 161_500 threshold
-      return 175_000;
-    };
-
     let contextTooLargeEmitted = false;
 
     // Each tool round produces a large result; the estimate grows with each
-    // checkpoint until tool round 3 trips the mid-loop gate (175k > 161_500).
+    // checkpoint until tool round 3 trips the mid-loop gate.
     // Compaction runs in place (productive) and the loop continues, so the
     // following plain-text provider call completes the turn. The provider
     // never rejects with context_too_large.
@@ -8096,7 +8102,7 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
         },
       ],
       toolExecutor: async () => ({
-        content: "x".repeat(10_000),
+        content: "x".repeat(230_000),
         isError: false,
       }),
       contextWindowManager: {
@@ -8165,7 +8171,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
     // GIVEN an estimate below the mid-loop threshold, so only the provider's
     // rejection — not the proactive gate — drives recovery
     const events: AssistantEvent[] = [];
-    mockEstimateTokens = 100_000;
 
     // AND a ladder that reduces on the first rung and reports exhaustion on
     // the second without ever applying the terminal auto-compress tier
@@ -8234,7 +8239,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
   test("single-rung recovery succeeds and the turn continues in place", async () => {
     // GIVEN an estimate below the mid-loop threshold
     const events: AssistantEvent[] = [];
-    mockEstimateTokens = 100_000;
 
     // AND a ladder rung that reduces without reporting exhaustion
     let reducerCallCount = 0;
@@ -8293,7 +8297,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
   test("multi-rung escalation recovers when a later rung fits", async () => {
     // GIVEN an estimate below the mid-loop threshold
     const events: AssistantEvent[] = [];
-    mockEstimateTokens = 100_000;
 
     // AND a ladder that reduces further on each successive rung
     let reducerCallCount = 0;
@@ -8360,7 +8363,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
   test("budget_yield_unrecovered: classified error emitted, persisted, and stamped", async () => {
     // GIVEN an estimate below the mid-loop threshold
     const events: AssistantEvent[] = [];
-    mockEstimateTokens = 100_000;
 
     // AND a ladder whose terminal rung applies `auto_compress_latest_turn` and
     // reports exhaustion — the signal that distinguishes
@@ -8382,9 +8384,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
         estimatedTokens: terminal ? 60_000 : 80_000,
       };
     };
-
-    // AND an overflow policy that permits the terminal auto-compress rung
-    mockOverflowAction = "auto_compress_latest_turn";
 
     // AND a provider that rejects every call with a context-overflow error
     const { provider } = createMockProvider([
@@ -8443,71 +8442,6 @@ describe("session-agent-loop overflow recovery (JARVIS-110)", () => {
   });
 });
 
-// Snapshot the real factory BEFORE registering: the loop suite's own
-// budget-gate describes build real managers through this binding, so the
-// mocked store only swaps the per-conversation LOOKUP (the ladder stubs the
-// overflow describes register), never the constructor.
-const realCreateContextWindowManager = createContextWindowManager;
-const realGetContextWindowManager = getContextWindowManager;
-const realDisposeContextWindowManager = disposeContextWindowManager;
-mock.module("../plugins/defaults/compaction/manager-store.js", () => ({
-  createContextWindowManager: (
-    ...args: Parameters<typeof createContextWindowManager>
-  ) => realCreateContextWindowManager(...args),
-  // The overflow describes register ladder stubs in the map; every other
-  // suite (and the real managers the loop suite constructs) resolve through
-  // the real registry.
-  getContextWindowManager: (conversationId: string) =>
-    fakeContextWindowManagers.get(conversationId) ??
-    realGetContextWindowManager(conversationId),
-  disposeContextWindowManager: (conversationId: string) => {
-    if (fakeContextWindowManagers.has(conversationId)) {
-      fakeContextWindowManagers.delete(conversationId);
-      return;
-    }
-    realDisposeContextWindowManager(conversationId);
-  },
-}));
-mock.module("../context/token-estimator.js", () => ({
-  ...tokenEstimatorRealSnapshot,
-  estimatePromptTokens: (msgs: Message[]) =>
-    typeof mockEstimateTokens === "function"
-      ? mockEstimateTokens(msgs)
-      : mockEstimateTokens,
-  estimatePromptTokensRaw: (msgs: Message[]) =>
-    typeof mockEstimateTokens === "function"
-      ? mockEstimateTokens(msgs)
-      : mockEstimateTokens,
-  // The loop's budget gate calls this calibrated wrapper directly, so it
-  // must honor `mockEstimateTokens` too — otherwise the real implementation
-  // (which sums tool tokens onto the real calibrated estimate) ignores the
-  // per-test value and the overflow scenarios below never trigger.
-  estimatePromptTokensWithTools: (history: Message[]) =>
-    typeof mockEstimateTokens === "function"
-      ? mockEstimateTokens(history)
-      : mockEstimateTokens,
-  // `estimatePromptTokensWithTools` folds tool tokens in via this helper; 0
-  // keeps the stubbed value unchanged.
-  estimateToolsTokens: () => 0,
-  // Conversation agent loop now calls this helper to canonicalize the
-  // provider key shared with the calibration system. The tests here
-  // don't exercise that path, so a passthrough mock is fine.
-  getCalibrationProviderKey: (provider: {
-    name: string;
-    tokenEstimationProvider?: string;
-  }) => provider.tokenEstimationProvider ?? provider.name,
-}));
-mock.module(
-  "../plugins/defaults/compaction/context-overflow-reducer.js",
-  () => ({
-    createInitialReducerState: makeInitialReducerState,
-    reduceContextOverflow: runMockReducer,
-  }),
-);
-mock.module("../plugins/defaults/compaction/overflow-policy.js", () => ({
-  resolveOverflowAction: () => mockOverflowAction,
-}));
-
 type Context = Conversation;
 
 // Keep the turn-boundary commit wait short and skip second-pass retitling so
@@ -8515,37 +8449,7 @@ type Context = Conversation;
 setConfig("workspaceGit", { turnCommitMaxWaitMs: 10 });
 setConfig("conversations", { skipAutoRetitling: true });
 
-const lockedDiskPressureStatus: DiskPressureStatus = {
-  enabled: true,
-  state: "critical",
-  locked: true,
-  acknowledged: true,
-  overrideActive: false,
-  effectivelyLocked: true,
-  lockId: "disk-pressure-test",
-  usagePercent: 98,
-  thresholdPercent: 95,
-  path: "/workspace",
-  lastCheckedAt: "2026-05-05T00:00:00.000Z",
-  blockedCapabilities: ["agent-turns", "background-work", "remote-ingress"],
-  error: null,
-};
-const disabledDiskPressureStatus: DiskPressureStatus = {
-  enabled: false,
-  state: "disabled",
-  locked: false,
-  acknowledged: false,
-  overrideActive: false,
-  effectivelyLocked: false,
-  lockId: null,
-  usagePercent: null,
-  thresholdPercent: 95,
-  path: null,
-  lastCheckedAt: null,
-  blockedCapabilities: [],
-  error: null,
-};
-let diskPressureStatus = lockedDiskPressureStatus;
+const lockDisk = useDiskPressure();
 
 function makeCtxConversationAgentLoopDiskPressure(
   overrides: Partial<Context> = {},
@@ -8643,17 +8547,9 @@ function makeCtxConversationAgentLoopDiskPressure(
 }
 
 describe("runAgentLoopImpl disk pressure gate", () => {
-  beforeEach(() => {
-    diskPressureMocksActive = true;
-    diskPressureStatus = lockedDiskPressureStatus;
-  });
-
-  afterEach(() => {
-    diskPressureMocksActive = false;
-  });
-
-  afterAll(() => {
-    diskPressureStatus = disabledDiskPressureStatus;
+  beforeEach(async () => {
+    await seedBackground("conv-123");
+    await lockDisk();
   });
 
   test("blocks background turns inside the cleanup-safe finally path", async () => {
@@ -8695,104 +8591,16 @@ describe("runAgentLoopImpl disk pressure gate", () => {
   });
 });
 
-// The disk-pressure describes run the loop against inert crud/guard stubs;
-// every other suite in this file runs the REAL crud module (its pass-through
-// spies above must keep observing) and the REAL guard. Registrations are
-// call-time branched on a flag only the folded describes set.
-const crudLive = { ...conversationCrud };
-const guardLive = { ...diskPressureGuard };
-let diskPressureMocksActive = false;
-let fixtureConversationId = "conv-123";
-mock.module("../daemon/disk-pressure-guard.js", () => ({
-  ...guardLive,
-  getDiskPressureStatus: (
-    ...args: Parameters<typeof guardLive.getDiskPressureStatus>
-  ) =>
-    diskPressureMocksActive
-      ? diskPressureStatus
-      : guardLive.getDiskPressureStatus(...args),
-}));
-mock.module("../persistence/conversation-crud.js", () => ({
-  ...crudLive,
-  setConversationProcessingStartedAt: (
-    ...args: Parameters<typeof crudLive.setConversationProcessingStartedAt>
-  ) => {
-    if (diskPressureMocksActive) {
-      return;
-    }
-    return crudLive.setConversationProcessingStartedAt(...args);
-  },
-  isConversationProcessing: (
-    ...args: Parameters<typeof crudLive.isConversationProcessing>
-  ) =>
-    diskPressureMocksActive
-      ? false
-      : crudLive.isConversationProcessing(...args),
-  getConversation: (...args: Parameters<typeof crudLive.getConversation>) =>
-    diskPressureMocksActive
-      ? ({
-          id: fixtureConversationId,
-          conversationType: "background",
-          source: "memory",
-        } as never)
-      : crudLive.getConversation(...args),
-  getLastUserTimestampBefore: (
-    ...args: Parameters<typeof crudLive.getLastUserTimestampBefore>
-  ) =>
-    diskPressureMocksActive ? 0 : crudLive.getLastUserTimestampBefore(...args),
-  getMessageById: (...args: Parameters<typeof crudLive.getMessageById>) =>
-    diskPressureMocksActive ? null : crudLive.getMessageById(...args),
-  getConversationOriginChannel: (
-    ...args: Parameters<typeof crudLive.getConversationOriginChannel>
-  ) =>
-    diskPressureMocksActive
-      ? null
-      : crudLive.getConversationOriginChannel(...args),
-  getConversationOriginInterface: (
-    ...args: Parameters<typeof crudLive.getConversationOriginInterface>
-  ) =>
-    diskPressureMocksActive
-      ? null
-      : crudLive.getConversationOriginInterface(...args),
-  resolveOverrideProfile: (
-    ...args: Parameters<typeof crudLive.resolveOverrideProfile>
-  ) =>
-    diskPressureMocksActive ? null : crudLive.resolveOverrideProfile(...args),
-  provenanceFromTrustContext: (
-    ...args: Parameters<typeof crudLive.provenanceFromTrustContext>
-  ) =>
-    diskPressureMocksActive
-      ? ({} as never)
-      : crudLive.provenanceFromTrustContext(...args),
-  setConversationHistoryStrippedAt: (
-    ...args: Parameters<typeof crudLive.setConversationHistoryStrippedAt>
-  ) => {
-    if (diskPressureMocksActive) {
-      return;
-    }
-    return crudLive.setConversationHistoryStrippedAt(...args);
-  },
-  updateConversationContextWindow: (
-    ...args: Parameters<typeof crudLive.updateConversationContextWindow>
-  ) => {
-    if (diskPressureMocksActive) {
-      return;
-    }
-    return crudLive.updateConversationContextWindow(...args);
-  },
-  updateConversationSlackContextWatermark: (
-    ...args: Parameters<typeof crudLive.updateConversationSlackContextWatermark>
-  ) => {
-    if (diskPressureMocksActive) {
-      return;
-    }
-    return crudLive.updateConversationSlackContextWatermark(...args);
-  },
-  reserveMessage: (...args: Parameters<typeof crudLive.reserveMessage>) =>
-    diskPressureMocksActive
-      ? ({ id: "msg-reserve" } as never)
-      : crudLive.reserveMessage(...args),
-}));
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { getSqlite } from "../persistence/db-connection.js";
+async function seedBackground(id: string) {
+  await initializeDb();
+  seedHistory(id, []);
+  getSqlite().run(
+    "UPDATE conversations SET conversation_type='background',source='memory' WHERE id=?",
+    [id],
+  );
+}
 
 /**
  * Regression test for ATL-1009: clear `processing_started_at` on fatal
@@ -8915,15 +8723,8 @@ function makeCtxConversationAgentLoopFatalCleanup(
 }
 
 describe("runAgentLoopImpl fatal-failure cleanup (ATL-1009)", () => {
-  beforeEach(() => {
-    diskPressureMocksActive = true;
-    fixtureConversationId = "conv-fatal";
-    diskPressureStatus = disabledDiskPressureStatus;
-  });
-
-  afterEach(() => {
-    diskPressureMocksActive = false;
-    fixtureConversationId = "conv-123";
+  beforeEach(async () => {
+    await seedBackground("conv-fatal");
   });
 
   test("clears the processing flag before the turn-boundary commit, so a commit that throws cannot latch it", async () => {
@@ -8987,15 +8788,8 @@ describe("runAgentLoopImpl fatal-failure cleanup (ATL-1009)", () => {
 // ---------------------------------------------------------------------------
 
 describe("runAgentLoopImpl per-turn view state", () => {
-  beforeEach(() => {
-    diskPressureMocksActive = true;
-    fixtureConversationId = "conv-fatal";
-    diskPressureStatus = disabledDiskPressureStatus;
-  });
-
-  afterEach(() => {
-    diskPressureMocksActive = false;
-    fixtureConversationId = "conv-123";
+  beforeEach(async () => {
+    await seedBackground("conv-fatal");
   });
   test("clears the reported visible app at turn end so a later turn cannot inherit it", async () => {
     const events: AssistantEvent[] = [];
@@ -9010,5 +8804,299 @@ describe("runAgentLoopImpl per-turn view state", () => {
 
     expect(ctx.visibleAppId).toBeUndefined();
     expect(ctx.currentTurnVisibleAppId).toBeUndefined();
+  });
+});
+
+const endTurn = (text: string): ProviderResponse => ({
+  content: [{ type: "text", text }],
+  model: "mock-model",
+  usage: { inputTokens: 1, outputTokens: 1 },
+  stopReason: "end_turn",
+});
+
+const toolUseTurn = (
+  blocks: Array<{ id: string; name: string }>,
+): ProviderResponse => ({
+  content: [
+    { type: "text", text: "working" },
+    ...blocks.map((b) => ({
+      type: "tool_use" as const,
+      id: b.id,
+      name: b.name,
+      input: {},
+    })),
+  ],
+  model: "mock-model",
+  usage: { inputTokens: 1, outputTokens: 1 },
+  stopReason: "tool_use",
+});
+
+describe("AgentLoop — exclusive tool deferral", () => {
+  // The loop reads exclusivity straight from the registry (`getTool(name)
+  // ?.exclusive`), so seed a registered tool the loop can look up. Other tool
+  // names in these turns are absent from the registry, so they read as
+  // non-exclusive — exactly the mixed state the deferral logic branches on.
+  beforeAll(() => {
+    registerTool({
+      name: "exclusive_tool",
+      description: "Exclusive test tool",
+      category: "test",
+      defaultRiskLevel: RiskLevel.Low,
+      executionTarget: "sandbox",
+      exclusive: true,
+      input_schema: { type: "object", properties: {}, required: [] },
+      async execute(
+        _input: Record<string, unknown>,
+        _context: ToolContext,
+      ): Promise<ToolExecutionResult> {
+        return { content: "ok", isError: false };
+      },
+    });
+  });
+
+  function toolResults(history: { content: ContentBlock[] }[]) {
+    return history
+      .flatMap((m) => m.content)
+      .filter(
+        (b): b is Extract<ContentBlock, { type: "tool_result" }> =>
+          b.type === "tool_result",
+      );
+  }
+
+  const baseRun = {
+    requestId: "req-excl",
+    onEvent: () => {},
+    callSite: "mainAgent" as const,
+    trust: { sourceChannel: "cadet" as const, trustClass: "unknown" as const },
+  };
+
+  test("runs the exclusive tool alone and defers sibling calls un-run", async () => {
+    const { provider } = createMockProvider([
+      toolUseTurn([
+        { id: "call-exclusive", name: "exclusive_tool" },
+        { id: "call-edit", name: "write_file" },
+      ]),
+      endTurn("done"),
+    ]);
+
+    const executed: string[] = [];
+    const loop = new AgentLoop({
+      provider,
+      systemPrompt: "sys",
+      conversationId: "excl-1",
+      tools: [
+        {
+          name: "exclusive_tool",
+          description: "",
+          input_schema: { type: "object" },
+        },
+        {
+          name: "write_file",
+          description: "",
+          input_schema: { type: "object" },
+        },
+      ],
+      toolExecutor: async (name) => {
+        executed.push(name);
+        return { content: `ran ${name}`, isError: false };
+      },
+    });
+
+    const { history } = await loop.run({
+      ...baseRun,
+      messages: [{ role: "user", content: [{ type: "text", text: "do it" }] }],
+    });
+
+    // Only the exclusive tool actually executed.
+    expect(executed).toEqual(["exclusive_tool"]);
+
+    const results = toolResults(history);
+    const exclusiveResult = results.find(
+      (b) => b.tool_use_id === "call-exclusive",
+    )!;
+    const editResult = results.find((b) => b.tool_use_id === "call-edit")!;
+
+    // The exclusive tool ran; the sibling came back un-run (not an error) so the
+    // model can re-issue it after reading the guidance.
+    expect(exclusiveResult.content).toBe("ran exclusive_tool");
+    expect(editResult.content).toContain("not run");
+    expect(editResult.content).toContain("exclusive_tool");
+    expect(editResult.is_error).toBe(false);
+  });
+
+  test("runs sibling tools normally when no exclusive tool is present", async () => {
+    const { provider } = createMockProvider([
+      toolUseTurn([
+        { id: "call-read", name: "read_file" },
+        { id: "call-write", name: "write_file" },
+      ]),
+      endTurn("done"),
+    ]);
+
+    const executed: string[] = [];
+    const loop = new AgentLoop({
+      provider,
+      systemPrompt: "sys",
+      conversationId: "excl-2",
+      tools: [
+        {
+          name: "read_file",
+          description: "",
+          input_schema: { type: "object" },
+        },
+        {
+          name: "write_file",
+          description: "",
+          input_schema: { type: "object" },
+        },
+      ],
+      toolExecutor: async (name) => {
+        executed.push(name);
+        return { content: `ran ${name}`, isError: false };
+      },
+    });
+
+    const { history } = await loop.run({
+      ...baseRun,
+      messages: [{ role: "user", content: [{ type: "text", text: "do it" }] }],
+    });
+
+    // Both non-exclusive tools ran; nothing was deferred.
+    expect(executed.sort()).toEqual(["read_file", "write_file"]);
+    for (const result of toolResults(history)) {
+      expect(result.content).not.toContain("not run");
+    }
+  });
+});
+
+describe("AgentLoop: duplicate tool_use ids", () => {
+  function blocksOfType<T extends ContentBlock["type"]>(
+    history: Array<{ content: ContentBlock[] }>,
+    type: T,
+  ): Array<Extract<ContentBlock, { type: T }>> {
+    return history
+      .flatMap((m) => m.content)
+      .filter((b): b is Extract<ContentBlock, { type: T }> => b.type === type);
+  }
+
+  function buildLoop(
+    provider: ReturnType<typeof createMockProvider>["provider"],
+    conversationId: string,
+    executed: string[],
+  ) {
+    return new AgentLoop({
+      provider,
+      systemPrompt: "sys",
+      conversationId,
+      tools: [
+        {
+          name: "read_file",
+          description: "",
+          input_schema: { type: "object" },
+        },
+      ],
+      toolExecutor: async (name) => {
+        executed.push(name);
+        return { content: `ran ${name}`, isError: false };
+      },
+    });
+  }
+
+  const baseRun = {
+    requestId: "req-dedup",
+    onEvent: () => {},
+    callSite: "mainAgent" as const,
+    trust: { sourceChannel: "cadet" as const, trustClass: "unknown" as const },
+    messages: [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "go" }],
+      },
+    ],
+  };
+
+  /** A call the provider emits twice under one id runs a single time. */
+  test("executes a call id once when the provider emits it twice", async () => {
+    // GIVEN a provider turn carrying the same tool_use id twice
+    const { provider } = createMockProvider([
+      toolUseTurn([
+        { id: "call-dup", name: "read_file" },
+        { id: "call-dup", name: "read_file" },
+      ]),
+      endTurn("done"),
+    ]);
+
+    // WHEN the loop runs the turn
+    const executed: string[] = [];
+    const toolUseEventIds: string[] = [];
+    const { history } = await buildLoop(provider, "dedup-1", executed).run({
+      ...baseRun,
+      onEvent: (event) => {
+        if (event.type === "tool_use") {
+          toolUseEventIds.push(event.id);
+        }
+      },
+    });
+
+    // THEN the tool runs once and the client sees one tool_use
+    expect(executed).toEqual(["read_file"]);
+    expect(toolUseEventIds).toEqual(["call-dup"]);
+
+    // AND history stays well-formed: providers require one tool_result per
+    // tool_use id, so the coalesced copy must not survive into history.
+    const toolUses = blocksOfType(history, "tool_use");
+    expect(toolUses.map((b) => b.id)).toEqual(["call-dup"]);
+    const results = blocksOfType(history, "tool_result");
+    expect(results.map((b) => b.tool_use_id)).toEqual(["call-dup"]);
+    expect(results[0]!.content).toBe("ran read_file");
+    expect(results[0]!.is_error).toBe(false);
+  });
+
+  /** Two independent calls of one tool are not collapsed by name. */
+  test("runs repeat calls of one tool when their ids differ", async () => {
+    // GIVEN a provider turn calling one tool twice under distinct ids
+    const { provider } = createMockProvider([
+      toolUseTurn([
+        { id: "call-a", name: "read_file" },
+        { id: "call-b", name: "read_file" },
+      ]),
+      endTurn("done"),
+    ]);
+
+    // WHEN the loop runs the turn
+    const executed: string[] = [];
+    const { history } = await buildLoop(provider, "dedup-2", executed).run(
+      baseRun,
+    );
+
+    // THEN both calls execute and each gets its own result
+    expect(executed).toEqual(["read_file", "read_file"]);
+    expect(
+      blocksOfType(history, "tool_result").map((b) => b.tool_use_id),
+    ).toEqual(["call-a", "call-b"]);
+  });
+
+  /** An id-less call still executes, under a generated id. */
+  test("assigns a call id when the provider emits a tool_use without one", async () => {
+    // GIVEN a provider turn whose tool_use block carries no id
+    const { provider } = createMockProvider([
+      toolUseTurn([{ id: "", name: "read_file" }]),
+      endTurn("done"),
+    ]);
+
+    // WHEN the loop runs the turn
+    const executed: string[] = [];
+    const { history } = await buildLoop(provider, "dedup-3", executed).run(
+      baseRun,
+    );
+
+    // THEN the call executes under a generated id its result correlates to
+    expect(executed).toEqual(["read_file"]);
+    const toolUses = blocksOfType(history, "tool_use");
+    expect(toolUses).toHaveLength(1);
+    expect(toolUses[0]!.id.length).toBeGreaterThan(0);
+    expect(
+      blocksOfType(history, "tool_result").map((b) => b.tool_use_id),
+    ).toEqual([toolUses[0]!.id]);
   });
 });

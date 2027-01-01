@@ -1,3 +1,5 @@
+import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
+useMemorySecureKeys();
 /**
  * Tests for the `assistant plugins` CLI command's declared-schedules consent
  * and surfacing.
@@ -19,67 +21,66 @@
  *   - install prints a setup-skill hint when `skills/setup` or
  *     `skills/<name>-setup` is present on the installed tree
  *
- * The installers are replaced by fakes that stage a fixture tree and run the
- * real `confirmStagedOrAbort` gate, so the command's consent callback is
- * exercised against a real on-disk staged tree via the real
- * `detectPluginSurfaces` walk.
+ * Local archives and Git checkouts drive the staging, consent and install paths.
  */
-
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import readline from "node:readline";
+import { Readable, Writable } from "node:stream";
+import { afterAll, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import type { ConfirmPromptOptions } from "../lib/confirm-prompt.js";
-import type { PluginInspection } from "../lib/inspect-plugin.js";
-import type {
-  InstallPluginDeps,
-  InstallPluginOptions,
-  InstallPluginResult,
-} from "../lib/install-from-github.js";
-import type { PluginSearchMatch } from "../lib/search-plugins.js";
-import type {
-  PluginUpgradeResult,
-  UpgradePluginDeps,
-  UpgradePluginOptions,
-} from "../lib/upgrade-plugin.js";
+import { useCliRequests } from "../../__tests__/requests-mock.js";
+import { mockHttp } from "../../__tests__/requests-mock.js";
+import { invalidatePluginCatalogCache } from "../lib/plugin-catalog-cache.js";
+import type { PluginUpgradeResult } from "../lib/upgrade-plugin.js";
 import type { CliCommandRunResult } from "./__tests__/cli-test-harness.js";
 import { runCliCommand } from "./__tests__/cli-test-harness.js";
+
+const ipc = useCliRequests();
 
 // ---------------------------------------------------------------------------
 // Mock state
 // ---------------------------------------------------------------------------
 
-let confirmCalls: Array<{
-  question: string;
-  refuseNonInteractiveMessage: string;
-  /** Where the prompt line itself is written; undefined = readline's default. */
-  stdout: NodeJS.WritableStream | undefined;
-}> = [];
-let confirmResults: Array<"confirmed" | "denied" | "non-interactive"> = [];
+const confirmCalls: Array<{ question: string; stdout: unknown }> = [];
+const savedTTY = process.stdin.isTTY;
+let answer = "yes";
+const createInterface = readline.createInterface;
+const prompt = spyOn(readline, "createInterface").mockImplementation(
+  (options) => {
+    const call = {
+      question: "",
+      stdout: "output" in options ? options.output : undefined,
+    };
+    confirmCalls.push(call);
+    return createInterface({
+      input: Readable.from([answer + "\n"]),
+      terminal: false,
+      output: new Writable({
+        write(chunk, _encoding, done) {
+          call.question += chunk.toString();
+          done();
+        },
+      }),
+    });
+  },
+);
+afterAll(() => prompt.mockRestore());
 
-/** Written into each fake install's staging dir before the consent gate runs. */
+/** Written into the checkout and archive before the consent gate runs. */
 let stageFixture: ((stagingDir: string) => void) | null = null;
 
-let installPluginCalls: InstallPluginOptions[] = [];
-let platformInstallCalls: Array<{ name: string; force?: boolean }> = [];
-let upgradePluginCalls: UpgradePluginOptions[] = [];
-let catalogMatches: PluginSearchMatch[] = [];
+import { cpSync, readdirSync, readFileSync, statSync } from "node:fs";
+
+import { useGitCheckout } from "../../__tests__/helpers/plugin-git.js";
+import { makeTar } from "../../__tests__/helpers/tar-fixtures.js";
+import { getWorkspacePluginsDir } from "../../util/layout.js";
+const git = useGitCheckout();
+const downloads: string[] = [];
 let catalogError: Error | null = null;
 const CATALOG_COMMIT = "a".repeat(40);
-
-function githubCatalogMatch(name: string): PluginSearchMatch {
-  return {
-    name,
-    path: `github:example-org/${name}@${CATALOG_COMMIT}`,
-    category: null,
-    source: {
-      kind: "github",
-      repo: `example-org/${name}`,
-      ref: CATALOG_COMMIT,
-    },
-  };
-}
 
 /**
  * Queued daemon IPC responses. The default (empty queue) is a transport
@@ -93,126 +94,9 @@ let ipcResults: Array<{
   statusCode?: number;
 }> = [];
 
-let inspectResult: PluginInspection | null = null;
-
-/** On-disk tree returned as the fake install `target` so post-install walks work. */
+/** Optional setup skills included in the source tree. */
 let installTarget: string | null = null;
 const installTargetDirs: string[] = [];
-
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-
-mock.module("../lib/confirm-prompt.js", () => ({
-  confirmPrompt: async (opts: ConfirmPromptOptions) => {
-    confirmCalls.push({
-      question: opts.question,
-      refuseNonInteractiveMessage: opts.refuseNonInteractiveMessage,
-      stdout: opts.stdout,
-    });
-    return confirmResults.shift() ?? "confirmed";
-  },
-}));
-
-const realGithub = await import("../lib/install-from-github.js");
-const realPlatform = await import("../lib/install-from-cloud.js");
-const realInspect = await import("../lib/inspect-plugin.js");
-const realUpgrade = await import("../lib/upgrade-plugin.js");
-const realCliClient = await import("../../ipc/cli-client.js");
-
-/**
- * Stage the fixture tree and run the real staged-install consent gate, so a
- * decline aborts exactly like production. Shared by the fake install and
- * fake upgrade.
- */
-async function stageAndConfirm(
-  name: string,
-  confirmStaged: InstallPluginDeps["confirmStaged"],
-): Promise<void> {
-  const stagingDir = mkdtempSync(join(tmpdir(), "plugins-cmd-staging-"));
-  try {
-    stageFixture?.(stagingDir);
-    await realGithub.confirmStagedOrAbort(name, stagingDir, confirmStaged);
-  } finally {
-    rmSync(stagingDir, { recursive: true, force: true });
-  }
-}
-
-/** Fake install: run the consent gate, then return a canned success result. */
-async function runFakeInstall(
-  name: string,
-  deps: Pick<InstallPluginDeps, "confirmStaged"> | undefined,
-): Promise<InstallPluginResult> {
-  await stageAndConfirm(name, deps?.confirmStaged);
-  return {
-    name,
-    target: installTarget ?? `/plugins/${name}`,
-    fileCount: 3,
-    ref: "main",
-    commit: "a".repeat(40),
-    committedAt: null,
-  };
-}
-
-mock.module("../lib/install-from-github.js", () => ({
-  ...realGithub,
-  installPlugin: async (
-    opts: InstallPluginOptions,
-    deps: InstallPluginDeps,
-  ) => {
-    installPluginCalls.push(opts);
-    return runFakeInstall(opts.name, deps);
-  },
-}));
-
-mock.module("../lib/install-from-cloud.js", () => ({
-  ...realPlatform,
-  installPluginViaPlatform: async (
-    opts: { name: string; force?: boolean },
-    deps: Pick<InstallPluginDeps, "confirmStaged">,
-  ) => {
-    platformInstallCalls.push(opts);
-    return runFakeInstall(opts.name, deps);
-  },
-}));
-
-mock.module("../lib/plugin-catalog-cache.js", () => ({
-  getPluginCatalog: async () => {
-    if (catalogError) {
-      throw catalogError;
-    }
-    return { ref: "main", matches: catalogMatches };
-  },
-}));
-
-mock.module("../lib/inspect-plugin.js", () => ({
-  ...realInspect,
-  inspectPlugin: async () => {
-    if (!inspectResult) {
-      throw new Error("inspectResult fixture not set");
-    }
-    return inspectResult;
-  },
-}));
-
-/** Fake upgrade: run the consent gate, then return a canned upgraded result. */
-mock.module("../lib/upgrade-plugin.js", () => ({
-  ...realUpgrade,
-  upgradePlugin: async (
-    opts: UpgradePluginOptions,
-    deps: UpgradePluginDeps,
-  ): Promise<PluginUpgradeResult> => {
-    upgradePluginCalls.push(opts);
-    await stageAndConfirm(opts.name, deps.confirmStaged);
-    return upgradedResult(opts.name);
-  },
-}));
-
-mock.module("../../ipc/cli-client.js", () => ({
-  ...realCliClient,
-  cliIpcCall: async () =>
-    ipcResults.shift() ?? { ok: false, error: "daemon unreachable" },
-}));
 
 function upgradedResult(name: string): PluginUpgradeResult {
   return {
@@ -231,10 +115,6 @@ function upgradedResult(name: string): PluginUpgradeResult {
     provenanceWasUnknown: false,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Import module under test (after mocks)
-// ---------------------------------------------------------------------------
 
 const { registerPluginsCommand } = await import("./plugins.js");
 
@@ -270,25 +150,71 @@ function stageSchedule(
 }
 
 function runCommand(args: string[]): Promise<CliCommandRunResult> {
+  const dir = git.tree();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "example", version: "1.0.0" }),
+  );
+  stageFixture?.(dir);
+  if (installTarget) {
+    cpSync(installTarget, dir, { recursive: true });
+  }
+  if (args[1] === "upgrade" && !ipcResults.length) {
+    const local = join(getWorkspacePluginsDir(), "example");
+    mkdirSync(local, { recursive: true });
+    writeFileSync(
+      join(local, "package.json"),
+      JSON.stringify({ name: "example", version: "0.1.0" }),
+    );
+  }
   return runCliCommand(registerPluginsCommand, args);
 }
 
 const savedIsPlatform = process.env.IS_CLOUD;
 
 beforeEach(() => {
-  confirmCalls = [];
-  confirmResults = [];
+  ipc.on(
+    "plugins_upgrade",
+    () => ipcResults.shift() ?? { ok: false, error: "daemon unreachable" },
+  );
+  confirmCalls.length = 0;
+  process.stdin.isTTY = true;
+  answer = "yes";
   stageFixture = null;
-  installPluginCalls = [];
-  platformInstallCalls = [];
-  upgradePluginCalls = [];
-  catalogMatches = [
-    githubCatalogMatch("example"),
-    githubCatalogMatch("imessage"),
-  ];
+  downloads.length = 0;
+  invalidatePluginCatalogCache();
+  mockHttp().on(/\/v1\/plugins\/([^/]+)\/install\//, ({ url }) => {
+    downloads.push(url);
+    const tree = git.tree();
+    const entries = readdirSync(tree, { recursive: true, encoding: "utf8" })
+      .filter((name) => statSync(join(tree, name)).isFile())
+      .map((name) => ({
+        name,
+        content: readFileSync(join(tree, name), "utf8"),
+      }));
+    return new Response(Uint8Array.from(makeTar(entries)), {
+      headers: {
+        "x-plugin-ref": CATALOG_COMMIT,
+        "x-plugin-repo": "example-org/example",
+      },
+    });
+  });
+  mockHttp().on(/\/v1\/plugins\/$/, () => {
+    if (catalogError) {
+      return Response.json({ error: catalogError.message }, { status: 503 });
+    }
+    return Response.json({
+      plugins: ["example", "imessage"].map((name) => ({
+        name,
+        repo: "example-org/" + name,
+        ref: CATALOG_COMMIT,
+      })),
+    });
+  });
   catalogError = null;
   ipcResults = [];
-  inspectResult = null;
+
   installTarget = null;
   // Platform features on by default, so a plain name install takes the
   // platform-tarball branch.
@@ -296,10 +222,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.stdin.isTTY = savedTTY;
   for (const dir of installTargetDirs) {
     rmSync(dir, { recursive: true, force: true });
   }
   installTargetDirs.length = 0;
+  for (const name of ["example", "example-repo", "imessage"]) {
+    rmSync(join(getWorkspacePluginsDir(), name), {
+      recursive: true,
+      force: true,
+    });
+  }
   if (savedIsPlatform === undefined) {
     delete process.env.IS_CLOUD;
   } else {
@@ -314,7 +247,6 @@ afterEach(() => {
 describe("plugins install - declared-schedules consent", () => {
   test("lists declared schedules and prompts before finalizing", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["confirmed"];
 
     const r = await runCommand(["plugins", "install", "example"]);
 
@@ -337,12 +269,12 @@ describe("plugins install - declared-schedules consent", () => {
       r.stdout.indexOf('Installed plugin "example"'),
     );
     expect(r.exitCode).toBe(0);
-    expect(platformInstallCalls.length).toBe(1);
+    expect(downloads.length).toBe(1);
   });
 
   test("declining cancels the install cleanly", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["denied"];
+    answer = "no";
 
     const r = await runCommand(["plugins", "install", "example"]);
 
@@ -354,7 +286,7 @@ describe("plugins install - declared-schedules consent", () => {
 
   test("a non-interactive refusal exits 1", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["non-interactive"];
+    process.stdin.isTTY = false;
 
     const r = await runCommand(["plugins", "install", "example"]);
 
@@ -388,7 +320,6 @@ describe("plugins install - declared-schedules consent", () => {
 
   test("a direct GitHub install is gated too, after the untrusted warning", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["confirmed"];
 
     const r = await runCommand([
       "plugins",
@@ -396,8 +327,7 @@ describe("plugins install - declared-schedules consent", () => {
       "https://github.com/example-owner/example-repo",
     ]);
 
-    expect(installPluginCalls.length).toBe(1);
-    expect(installPluginCalls[0]!.directSource).toBeDefined();
+    expect(git.commands()).toContain("example-owner/example-repo");
     expect(confirmCalls.length).toBe(1);
     expect(r.stderr).toContain("unreviewed GitHub source");
 
@@ -420,7 +350,6 @@ describe("plugins install - declared-schedules consent", () => {
       "sneaky",
       "0 9 * * *\u001b[2J\u001b]0;pwned\u0007 SAFE",
     );
-    confirmResults = ["confirmed"];
 
     const r = await runCommand(["plugins", "install", "example"]);
 
@@ -434,7 +363,6 @@ describe("plugins install - declared-schedules consent", () => {
 
   test("caps listing cell width so a long expression cannot flood the prompt", async () => {
     stageFixture = stageSchedule("wall", `0 9 * * * ${"x".repeat(200)}`);
-    confirmResults = ["confirmed"];
 
     const r = await runCommand(["plugins", "install", "example"]);
 
@@ -447,12 +375,11 @@ describe("plugins install - declared-schedules consent", () => {
     // A name needs the cloud catalog to resolve; an unclaimed name refuses
     // before any install machinery runs.
     stageFixture = writeScheduleFixture;
-    confirmResults = ["confirmed"];
 
     const r = await runCommand(["plugins", "install", "caveman"]);
 
-    expect(platformInstallCalls.length).toBe(0);
-    expect(installPluginCalls.length).toBe(0);
+    expect(downloads.length).toBe(0);
+    expect(git.commands()).toBe("");
     expect(confirmCalls.length).toBe(0);
     expect(r.stdout + r.stderr).toContain(
       'Plugin "caveman" is not in the marketplace catalog.',
@@ -465,10 +392,8 @@ describe("plugins install - declared-schedules consent", () => {
 
     const r = await runCommand(["plugins", "install", "example"]);
 
-    expect(installPluginCalls).toHaveLength(0);
-    expect(platformInstallCalls).toEqual([
-      { name: "example", force: undefined },
-    ]);
+    expect(git.commands()).toBe("");
+    expect(downloads[0]).toContain("/v1/plugins/example/install/");
     expect(r.exitCode).toBe(0);
   });
 });
@@ -476,11 +401,10 @@ describe("plugins install - declared-schedules consent", () => {
 describe("plugins upgrade - declared-schedules consent (local fallback)", () => {
   test("lists declared schedules and prompts before finalizing", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["confirmed"];
 
     const r = await runCommand(["plugins", "upgrade", "example"]);
 
-    expect(upgradePluginCalls.length).toBe(1);
+    expect(git.commands()).toContain(CATALOG_COMMIT);
     expect(r.stdout).toContain('Plugin "example" declares 2 schedules:');
     expect(r.stdout).toContain("daily-report");
     expect(r.stdout).toContain("cleanup");
@@ -494,7 +418,7 @@ describe("plugins upgrade - declared-schedules consent (local fallback)", () => 
 
   test("declining cancels the upgrade cleanly", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["denied"];
+    answer = "no";
 
     const r = await runCommand(["plugins", "upgrade", "example"]);
 
@@ -506,7 +430,7 @@ describe("plugins upgrade - declared-schedules consent (local fallback)", () => 
 
   test("a non-interactive refusal exits 1", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["non-interactive"];
+    process.stdin.isTTY = false;
 
     const r = await runCommand(["plugins", "upgrade", "example"]);
 
@@ -549,7 +473,7 @@ describe("plugins upgrade - declared-schedules consent (local fallback)", () => 
 
   test("--json keeps the prompt and the cancellation off stdout", async () => {
     stageFixture = writeScheduleFixture;
-    confirmResults = ["denied"];
+    answer = "no";
 
     const r = await runCommand(["plugins", "upgrade", "example", "--json"]);
 
@@ -583,7 +507,7 @@ describe("plugins upgrade - declared-schedules consent (local fallback)", () => 
 
     const r = await runCommand(["plugins", "upgrade", "example"]);
 
-    expect(upgradePluginCalls.length).toBe(0);
+    expect(git.commands()).toBe("");
     expect(confirmCalls.length).toBe(0);
     expect(r.stdout).toContain('Upgraded "example"');
     expect(r.exitCode).toBe(0);
@@ -669,41 +593,17 @@ describe("plugins upgrade - declared-schedules consent (local fallback)", () => 
 });
 
 describe("plugins inspect - schedules surface", () => {
-  /** Minimal installed-plugin inspection carrying the given surfaces block. */
-  function inspectionWithSurfaces(
-    surfaces: PluginInspection["surfaces"],
-  ): PluginInspection {
-    return {
-      name: "example",
-      installed: true,
-      status: "not-in-marketplace",
-      local: {
-        target: "/plugins/example",
-        commit: null,
-        committedAt: null,
-        version: null,
-        description: null,
-        installedAt: null,
-        source: null,
-        localChanges: null,
-        issues: [],
-      },
-      remote: null,
-      remoteError: null,
-      surfaces,
-    };
-  }
-
+  const dir = join(process.env.CADET_WORKSPACE_DIR!, "plugins", "example");
+  beforeEach(() => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "example", version: "1.0.0" }),
+    );
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
   test("renders declared schedules with cadence and mode", async () => {
-    inspectResult = inspectionWithSurfaces({
-      skills: [],
-      hooks: [],
-      tools: ["do_thing"],
-      schedules: [
-        { name: "daily-report", cadence: "0 9 * * *", mode: "execute" },
-        { name: "cleanup", cadence: "0 0 * * 0", mode: "script" },
-      ],
-    });
+    writeScheduleFixture(dir);
 
     const r = await runCommand(["plugins", "inspect", "example"]);
 
@@ -721,18 +621,7 @@ describe("plugins inspect - schedules surface", () => {
   });
 
   test("renders an RRULE cadence as the raw expression", async () => {
-    inspectResult = inspectionWithSurfaces({
-      skills: [],
-      hooks: [],
-      tools: [],
-      schedules: [
-        {
-          name: "weekly",
-          cadence: "RRULE:FREQ=WEEKLY;BYDAY=MO",
-          mode: "execute",
-        },
-      ],
-    });
+    stageSchedule("weekly", "RRULE:FREQ=WEEKLY;BYDAY=MO")(dir);
 
     const r = await runCommand(["plugins", "inspect", "example"]);
 

@@ -1,6 +1,662 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, mock, test } from "bun:test";
 
+import {
+  type UserPromptSubmitContext,
+  VOICE_ESCALATION_CONTINUATION_MESSAGE_KIND,
+} from "@mycadet/plugin-api";
+import pino from "pino";
+
+import { seedHistory } from "../../../../__tests__/helpers/conversation-history.js";
+import { useConversationRegistry } from "../../../../__tests__/helpers/conversation-registry.js";
+import { setConfig } from "../../../../__tests__/helpers/set-config.js";
+import type { AssistantEvent } from "../../../../api/index.js";
+import { ESCALATION_CONTINUATION_CONTENT } from "../../../../calls/voice-triage-escalate.js";
+import type { AssistantConfig } from "../../../../config/schema.js";
+import type { Conversation } from "../../../../daemon/conversation.js";
+import { getMessageById } from "../../../../persistence/conversation-crud.js";
+import {
+  getMemorySqlite,
+  getSqlite,
+} from "../../../../persistence/db-connection.js";
+/**
+ * Tests for the default `user-prompt-submit` hook (memory retrieval +
+ * runtime injection).
+ *
+ * Covers the retrieval behavior, the side effects the hook owns (injected-block
+ * metadata, recall log, `memory_recalled` event), trust gating, the runtime
+ * injection the hook applies for every actor (and the assembled-block persist),
+ * error propagation, and abort-signal forwarding. The hook resolves each
+ * registered conversation by ID, including its memory graph and abort signal.
+ * Registered injectors supply blocks to the real assembly and persistence path.
+ */
+import { initializeDb } from "../../../../persistence/db-init.js";
+import type { QdrantSparseVector } from "../../../../persistence/embeddings/qdrant-client.js";
+import type { Message } from "../../../../providers/types.js";
+import { setBroadcastOverrideForTesting } from "../../../../runtime/assistant-event-hub.js";
+import { ConversationGraphMemory } from "../graph/conversation-graph-memory.js";
+import userPromptSubmitMemoryRetrieval from "./user-prompt-submit.js";
 import { shouldRunLegacyMemoryRetrieval } from "./user-prompt-submit.js";
+await initializeDb();
+function recalls() {
+  return getMemorySqlite()!
+    .query(
+      "select conversation_id as conversationId, reason from memory_recall_logs",
+    )
+    .all();
+}
+function metadata(id: string) {
+  const raw = getMessageById(id)?.metadata;
+  return raw ? JSON.parse(raw) : null;
+}
+import { afterEach } from "bun:test";
+
+import {
+  registerPluginInjectors,
+  unregisterPluginInjectors,
+} from "../../../injector-registry.js";
+import type { InjectionBlock } from "../../../types.js";
+let block: InjectionBlock | null = null;
+let pointerText = "";
+const produce = mock(async (_ctx: unknown, _messages?: Message[]) => block);
+beforeEach(() => {
+  block = null;
+  pointerText = "";
+  registerPluginInjectors("test-runtime", [
+    { name: "context", order: 1, produce },
+    {
+      name: "pointer",
+      order: 2,
+      produce: async () =>
+        pointerText
+          ? {
+              id: "memory-v3-pointer",
+              text: pointerText,
+              placement: "after-memory-prefix",
+            }
+          : null,
+    },
+  ]);
+});
+afterEach(() => unregisterPluginInjectors("test-runtime"));
+function selectMemory(text = "") {
+  setConfig("memory", { enabled: true, v3: { live: true } });
+  block = {
+    id: "memory-v3",
+    placement: "after-memory-prefix",
+    text: text ? "<memory>\n" + text + "\n</memory>" : "",
+    meta: { memoryV3Commit: () => {} },
+  };
+}
+const registry = useConversationRegistry();
+
+// The hook publishes `memory_recalled` (and forwards the sink into
+// `prepareMemory` for `memory_status`) through the shared `broadcastMessage`
+// hub. Stub it so tests can assert what the hook emits.
+const broadcastMessageMock = mock((_msg: unknown) => {});
+setBroadcastOverrideForTesting(broadcastMessageMock);
+
+/** Canonical metrics payload the graph retriever attaches to a real hit. */
+function mockGraphMemory(
+  overrides: Partial<ConversationGraphMemory>,
+): ConversationGraphMemory {
+  const memory = new ConversationGraphMemory("test-graph-memory");
+  memory.dispose();
+  return Object.assign(memory, overrides);
+}
+
+function makeMetrics() {
+  return {
+    embeddingProvider: "openai",
+    embeddingModel: "text-embedding-3-small",
+    semanticHits: 2,
+    mergedCount: 3,
+    selectedCount: 1,
+    tier1Count: 1,
+    tier2Count: 0,
+    hybridSearchLatencyMs: 5,
+    sparseVectorUsed: true,
+    topCandidates: [
+      {
+        nodeId: "node-1",
+        type: "fact",
+        score: 0.9,
+        semanticSimilarity: 0.8,
+        recencyBoost: 0.1,
+      },
+    ],
+    queryContext: "query-context",
+  };
+}
+
+/**
+ * Fake graph-memory whose `prepareMemory` returns a canonical result. The hook
+ * unpacks this return value onto `ctx.latestMessages` and records the selected
+ * PKB query pair back onto the handle via `recordPkbQueryVectors`, so tests
+ * can assert those outputs by comparing object identity.
+ */
+function makeFakeGraphMemory(overrides?: {
+  messages?: Message[];
+  injectedTokens?: number;
+  injectedBlockText?: string | null;
+  metrics?: ReturnType<typeof makeMetrics> | null;
+  queryVector?: number[];
+  sparseVector?: QdrantSparseVector;
+  userQueryVector?: number[];
+  userQuerySparseVector?: QdrantSparseVector;
+}): {
+  memory: ConversationGraphMemory;
+  prepareMemoryMock: ReturnType<typeof mock>;
+  recordPkbQueryVectorsMock: ReturnType<typeof mock>;
+} {
+  const returnValue = {
+    runMessages: overrides?.messages ?? [],
+    injectedTokens: overrides?.injectedTokens ?? 0,
+    latencyMs: 0,
+    mode: "none" as const,
+    injectedBlockText:
+      overrides?.injectedBlockText === undefined
+        ? null
+        : overrides.injectedBlockText,
+    metrics: overrides?.metrics ?? null,
+    queryVector: overrides?.queryVector,
+    sparseVector: overrides?.sparseVector,
+    userQueryVector: overrides?.userQueryVector,
+    userQuerySparseVector: overrides?.userQuerySparseVector,
+  };
+  const prepareMemoryMock = mock(async () => returnValue);
+  const recordPkbQueryVectorsMock = mock(() => {});
+  const memory = mockGraphMemory({
+    prepareMemory: prepareMemoryMock,
+    recordPkbQueryVectors: recordPkbQueryVectorsMock,
+  });
+  return { memory, prepareMemoryMock, recordPkbQueryVectorsMock };
+}
+
+function makeHookCtx(
+  overrides: Partial<UserPromptSubmitContext> = {},
+): UserPromptSubmitContext {
+  const id = overrides.userMessageId ?? "msg-test";
+  const stale = { memoryV3SpotlightBlock: "old", memoryV3PointerBlock: "old" };
+  getSqlite().run("DELETE FROM messages WHERE id = ?", [id]);
+  seedHistory(overrides.conversationId ?? "conv-test", [
+    {
+      id,
+      role: "user",
+      content: "hello",
+      metadata:
+        id === "msg-44"
+          ? JSON.stringify({ ...stale, memoryV3InjectedBlock: "frozen" })
+          : ["msg-43", "msg-46"].includes(id)
+            ? JSON.stringify(stale)
+            : null,
+    },
+  ]);
+  return {
+    conversationId: "conv-test",
+    userMessageId: "msg-test",
+    logger: pino({ enabled: false }),
+    latestMessages: [],
+    requestId: "req-test",
+    isNonInteractive: false,
+    modelProfileKey: "balanced",
+    prompt: "",
+    originalMessages: [],
+    broadcast: () => {},
+    ...overrides,
+  };
+}
+
+/**
+ * Install a fake live conversation for the hook to self-resolve by id: the
+ * graph handle, abort signal, and trust class all come from here rather than
+ * the hook context.
+ */
+function installConversation(
+  graphMemory: ConversationGraphMemory,
+  opts?: {
+    conversationId?: string;
+    trusted?: boolean;
+    abortController?: AbortController;
+  },
+): Conversation {
+  return registry.register(opts?.conversationId ?? "conv-test", {
+    graphMemory,
+    trustContext: {
+      sourceChannel: "cadet",
+      trustClass: opts?.trusted === false ? "unknown" : "guardian",
+    },
+    abortController: opts?.abortController ?? new AbortController(),
+  });
+}
+
+beforeEach(() => {
+  getMemorySqlite()!.exec("delete from memory_recall_logs");
+  produce.mockClear();
+
+  broadcastMessageMock.mockReset();
+
+  setConfig("memory", { enabled: true, v3: { live: false } });
+});
+
+describe("user-prompt-submit hook (memory retrieval)", () => {
+  test("does not run on a memory-retrospective wake", async () => {
+    const { memory, prepareMemoryMock, recordPkbQueryVectorsMock } =
+      makeFakeGraphMemory();
+    const conversation = installConversation(memory, {
+      trusted: true,
+      conversationId: "conv-retro",
+    });
+    conversation.currentCallSite = "memoryRetrospective";
+    const ctx = makeHookCtx({ conversationId: "conv-retro" });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).not.toHaveBeenCalled();
+    expect(recordPkbQueryVectorsMock).not.toHaveBeenCalled();
+    expect(produce).not.toHaveBeenCalled();
+    expect(metadata("msg-test")).toBeNull();
+  });
+
+  test("voice front door skips serial legacy retrieval", async () => {
+    const { memory, prepareMemoryMock, recordPkbQueryVectorsMock } =
+      makeFakeGraphMemory();
+    const conversation = installConversation(memory, {
+      trusted: true,
+      conversationId: "conv-voice",
+    });
+    conversation.currentCallSite = "voiceFrontDoor";
+    const ctx = makeHookCtx({ conversationId: "conv-voice" });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).not.toHaveBeenCalled();
+    expect(recordPkbQueryVectorsMock).toHaveBeenCalledWith(
+      undefined,
+      undefined,
+    );
+    expect(produce).toHaveBeenCalledTimes(1);
+  });
+
+  test("voice escalation continuation routes legacy retrieval on the preceding user message", async () => {
+    const { memory, prepareMemoryMock } = makeFakeGraphMemory();
+    installConversation(memory, { trusted: true });
+    const latestMessages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<info>\ncarried context\n</info>" },
+          {
+            type: "text",
+            text: "<turn_context>\nturn context\n</turn_context>",
+          },
+          { type: "text", text: "What is my preferred editor?" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Let me check that." }],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Continue the answer." }],
+      },
+    ];
+    const ctx = makeHookCtx({
+      latestMessages,
+      isHiddenPrompt: true,
+      prompt: ESCALATION_CONTINUATION_CONTENT,
+      messageKind: VOICE_ESCALATION_CONTINUATION_MESSAGE_KIND,
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).toHaveBeenCalledTimes(1);
+    expect(prepareMemoryMock.mock.calls[0]?.[0]).toBe(latestMessages);
+    expect(prepareMemoryMock.mock.calls[0]?.[4]).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "What is my preferred editor?" }],
+      },
+    ]);
+  });
+
+  test("generic hidden prompts route legacy retrieval on their own content", async () => {
+    const { memory, prepareMemoryMock } = makeFakeGraphMemory();
+    installConversation(memory, { trusted: true });
+    const latestMessages: Message[] = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Visible caller message" }],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Hidden prompt content" }],
+      },
+    ];
+    const ctx = makeHookCtx({
+      latestMessages,
+      isHiddenPrompt: true,
+      prompt: "Hidden prompt content",
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).toHaveBeenCalledTimes(1);
+    expect(prepareMemoryMock.mock.calls[0]?.[4]).toBe(latestMessages);
+  });
+
+  test("adopts the injected run messages when the actor is trusted", async () => {
+    const injected: Message[] = [
+      { role: "user", content: [{ type: "text", text: "injected" }] },
+    ];
+    const { memory, prepareMemoryMock } = makeFakeGraphMemory({
+      messages: injected,
+    });
+    installConversation(memory, { trusted: true });
+    const ctx = makeHookCtx();
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).toHaveBeenCalledTimes(1);
+    // The hook adopts the retriever's injected message array verbatim —
+    // consumers in the agent loop rely on that identity.
+    expect(ctx.latestMessages).toBe(injected);
+  });
+
+  test("selects the user-query dense/sparse pair when present, else the summary pair", async () => {
+    const userDense = [1, 1, 1];
+    const userSparse: QdrantSparseVector = { indices: [0], values: [1] };
+    const summaryDense = [2, 2, 2];
+    const summarySparse: QdrantSparseVector = { indices: [1], values: [2] };
+
+    const withUserQuery = makeFakeGraphMemory({
+      queryVector: summaryDense,
+      sparseVector: summarySparse,
+      userQueryVector: userDense,
+      userQuerySparseVector: userSparse,
+    });
+    installConversation(withUserQuery.memory, { trusted: true });
+    const userCtx = makeHookCtx();
+    await userPromptSubmitMemoryRetrieval(userCtx);
+    // User-query pair wins — never crossed with the summary signal — and is
+    // recorded back onto the graph handle for the PKB-reminder injector.
+    expect(withUserQuery.recordPkbQueryVectorsMock).toHaveBeenCalledWith(
+      userDense,
+      userSparse,
+    );
+
+    const summaryOnly = makeFakeGraphMemory({
+      queryVector: summaryDense,
+      sparseVector: summarySparse,
+    });
+    installConversation(summaryOnly.memory, { trusted: true });
+    const summaryCtx = makeHookCtx();
+    await userPromptSubmitMemoryRetrieval(summaryCtx);
+    expect(summaryOnly.recordPkbQueryVectorsMock).toHaveBeenCalledWith(
+      summaryDense,
+      summarySparse,
+    );
+  });
+
+  test("applies runtime injection on the retrieved history and persists the assembled blocks", async () => {
+    const retrieved: Message[] = [
+      { role: "user", content: [{ type: "text", text: "retrieved" }] },
+    ];
+    const { memory } = makeFakeGraphMemory({ messages: retrieved });
+    block = { id: "unified-turn-context", text: "tc-block" };
+    installConversation(memory, { trusted: true });
+    const ctx = makeHookCtx({ userMessageId: "msg-77" });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    // Injection runs on the retrieved history; its result becomes the working
+    // list the loop reads back.
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(produce.mock.calls[0]?.[1]).toBe(retrieved);
+    expect(JSON.stringify(ctx.latestMessages)).toContain("tc-block");
+    // The assembled blocks are persisted onto the user message metadata.
+    expect(metadata("msg-77")).toMatchObject({
+      turnContextBlock: "tc-block",
+    });
+  });
+
+  test("applies runtime injection for untrusted actors despite skipping retrieval", async () => {
+    const { memory, prepareMemoryMock } = makeFakeGraphMemory();
+    const seeded: Message[] = [
+      { role: "user", content: [{ type: "text", text: "seeded" }] },
+    ];
+    installConversation(memory, { trusted: false });
+    const ctx = makeHookCtx({ latestMessages: seeded });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    // The memory-graph step is gated on trust, but injection runs for everyone
+    // — on the seeded history, since no retrieval replaced it.
+    expect(prepareMemoryMock).not.toHaveBeenCalled();
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(produce.mock.calls[0]?.[1]).toBe(seeded);
+  });
+
+  test("skips graph retrieval and side effects for untrusted actors", async () => {
+    const { memory, prepareMemoryMock, recordPkbQueryVectorsMock } =
+      makeFakeGraphMemory();
+    const seeded: Message[] = [
+      { role: "user", content: [{ type: "text", text: "seeded" }] },
+    ];
+    installConversation(memory, { trusted: false });
+    const ctx = makeHookCtx({ latestMessages: seeded });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(prepareMemoryMock).not.toHaveBeenCalled();
+    // No graph retrieval ran: the working array stays the seeded input and no
+    // PKB query pair is recorded onto the graph handle.
+    expect(ctx.latestMessages).toBe(seeded);
+    expect(recordPkbQueryVectorsMock).not.toHaveBeenCalled();
+    expect(recalls()).toHaveLength(0);
+    expect(metadata("msg-test")).toBeNull();
+  });
+
+  test("persists injected block, recall log, and emits memory_recalled", async () => {
+    const { memory } = makeFakeGraphMemory({
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      injectedBlockText: "injected-block",
+      metrics: makeMetrics(),
+    });
+    installConversation(memory, { trusted: true, conversationId: "conv-42" });
+    const ctx = makeHookCtx({
+      userMessageId: "msg-42",
+      conversationId: "conv-42",
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(metadata("msg-42")).toMatchObject({
+      memoryInjectedBlock: "injected-block",
+    });
+    expect(recalls()).toHaveLength(1);
+    expect(recalls()[0]).toMatchObject({
+      conversationId: "conv-42",
+      reason: "graph:none",
+    });
+    // The `memory_recalled` summary publishes through the shared broadcast hub.
+    expect(broadcastMessageMock).toHaveBeenCalledTimes(1);
+    expect(broadcastMessageMock.mock.calls[0]?.[0]).toMatchObject({
+      type: "memory_recalled",
+    });
+  });
+
+  test("memory-v3 live persists the assembled v3 card without a v2 block", async () => {
+    const { memory } = makeFakeGraphMemory({
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      injectedBlockText: "v2-block-superseded",
+      metrics: makeMetrics(),
+    });
+    installConversation(memory, { trusted: true });
+    selectMemory("header\n\n# memory/concepts/page-a.md\nhead");
+    const ctx = makeHookCtx({
+      latestMessages: [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      userMessageId: "msg-43",
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    // Strict: an `undefined` value is a deletion the merge must carry, and
+    // `toEqual` would ignore it.
+    expect(metadata("msg-43")).toEqual({
+      memoryV3InjectedBlock: "header\n\n# memory/concepts/page-a.md\nhead",
+      memoryV3InjectedBlockFormat: 2,
+    });
+  });
+
+  test("memory-v3 active with a pointer → the pointer is persisted and replaces a retried row's old one", async () => {
+    const { memory } = makeFakeGraphMemory({
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      injectedBlockText: null,
+      metrics: makeMetrics(),
+    });
+    installConversation(memory, { trusted: true });
+    const pointer =
+      "<memory_pointer>\nAlready in context above, relevant again this turn:\nmemory/concepts/page-c.md\n</memory_pointer>";
+    selectMemory();
+    pointerText = pointer;
+    const ctx = makeHookCtx({
+      latestMessages: [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      userMessageId: "msg-46",
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    // An all-repeat turn: the row's frozen block key is untouched (no
+    // `memoryV3InjectedBlock` in the update), the pointer is written over
+    // whatever the row held, the legacy spotlight key is dropped.
+    expect(metadata("msg-46")).toEqual({ memoryV3PointerBlock: pointer });
+  });
+
+  test("memory-v3 with no new entries preserves the frozen block", async () => {
+    // All-repeat turn: v2 was stripped (superseded) and v3 attached nothing
+    // new — the row must rehydrate with no memory block, matching live state.
+    const { memory } = makeFakeGraphMemory({
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      injectedBlockText: "v2-block-superseded",
+      metrics: makeMetrics(),
+    });
+    installConversation(memory, { trusted: true });
+    selectMemory();
+    const ctx = makeHookCtx({
+      latestMessages: [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      userMessageId: "msg-44",
+    });
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(metadata("msg-44")).toEqual({ memoryV3InjectedBlock: "frozen" });
+  });
+
+  test("v2 block is already persisted when runtime assembly throws (no loss window)", async () => {
+    // Regression guard for the v2 path: with the v3 shadow flag on, assembly
+    // includes a seconds-long selector LLM call. If the process dies or the
+    // turn aborts in that window, the v2 block must already be in metadata —
+    // v2's activation store claimed its pages during retrieval, and a
+    // claimed-but-never-persisted block is absent from history on reload AND
+    // suppressed until compaction.
+    const { memory } = makeFakeGraphMemory({
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      injectedBlockText: "v2-block",
+      metrics: makeMetrics(),
+    });
+    installConversation(memory, { trusted: true });
+    produce.mockImplementationOnce(async () => {
+      throw new Error("assembly failed");
+    });
+    const ctx = makeHookCtx({ userMessageId: "msg-45" });
+
+    await expect(userPromptSubmitMemoryRetrieval(ctx)).rejects.toThrow(
+      "assembly failed",
+    );
+    expect(metadata("msg-45")).toMatchObject({
+      memoryInjectedBlock: "v2-block",
+    });
+  });
+
+  test("skips metadata persist when no block text is injected", async () => {
+    const { memory } = makeFakeGraphMemory({ injectedBlockText: null });
+    installConversation(memory, { trusted: true });
+    const ctx = makeHookCtx();
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(metadata("msg-test")).toBeNull();
+    // The recall log is still written even without an injected block.
+    expect(recalls()).toHaveLength(1);
+  });
+
+  test("propagates errors from prepareMemory rather than swallowing them", async () => {
+    // Memory is critical — failures must surface to the caller (the agent
+    // loop) rather than silently degrading to an empty graph result.
+    const failingPrepare = mock(
+      (
+        _msgs: Message[],
+        _cfg: AssistantConfig,
+        _signal: AbortSignal,
+        _onEvent: (msg: AssistantEvent) => void,
+      ) => Promise.reject(new Error("retrieval failed")),
+    );
+    const graphMemory = mockGraphMemory({
+      prepareMemory: failingPrepare,
+    });
+    installConversation(graphMemory, { trusted: true });
+    const ctx = makeHookCtx();
+
+    await expect(userPromptSubmitMemoryRetrieval(ctx)).rejects.toThrow(
+      "retrieval failed",
+    );
+  });
+
+  test("forwards the conversation abort signal into prepareMemory", async () => {
+    // The hook hands the live conversation's abort signal straight to
+    // `prepareMemory` so an external cancel aborts the underlying retrieval.
+    let capturedSignal: AbortSignal | undefined;
+    const prepareMemoryMock = mock(
+      async (
+        _msgs: Message[],
+        _cfg: AssistantConfig,
+        signal: AbortSignal,
+        _onEvent: (msg: AssistantEvent) => void,
+      ) => {
+        capturedSignal = signal;
+        return {
+          runMessages: [],
+          injectedTokens: 0,
+          latencyMs: 0,
+          mode: "none" as const,
+          injectedBlockText: null,
+          metrics: null,
+        };
+      },
+    );
+    const graphMemory = mockGraphMemory({
+      prepareMemory: prepareMemoryMock,
+      recordPkbQueryVectors: mock(() => {}),
+    });
+    const controller = new AbortController();
+    installConversation(graphMemory, {
+      trusted: true,
+      abortController: controller,
+    });
+    const ctx = makeHookCtx();
+
+    await userPromptSubmitMemoryRetrieval(ctx);
+
+    expect(capturedSignal).toBe(controller.signal);
+  });
+});
 
 /**
  * Legacy (v1/v2) graph-memory retrieval is the deprecated path — the gate

@@ -7,64 +7,28 @@ import assert from "node:assert/strict";
  * client must supply a matching `x-cadet-client-id` header or be rejected
  * with 400 (missing) or 403 (mismatch).
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 
-// ── Module mocks ─────────────────────────────────────────────────────
-
-process.env.DISABLE_HTTP_AUTH = "true";
-
+import { HostBashProxy } from "../../daemon/host-bash-proxy.js";
+import { initializeDb } from "../../persistence/db-init.js";
 import type { PendingInteraction } from "../pending-interactions.js";
+import {
+  clear as clearPendingInteractions,
+  get as getPendingInteraction,
+  register as registerPendingInteraction,
+} from "../pending-interactions.js";
 
-// Stored pending interactions keyed by requestId.
-const pendingStore = new Map<string, PendingInteraction>();
-const resolvedIds: string[] = [];
+await initializeDb();
 
-mock.module("../pending-interactions.js", () => ({
-  get: (requestId: string) => pendingStore.get(requestId),
-  resolvePendingInteraction: (requestId: string) => {
-    const entry = pendingStore.get(requestId);
-    if (entry) {
-      pendingStore.delete(requestId);
-      resolvedIds.push(requestId);
-    }
-    return entry;
-  },
-}));
-
-interface ResolveCall {
-  requestId: string;
-  result: {
-    stdout: string;
-    stderr: string;
-    exitCode: number | null;
-    timedOut: boolean;
-  };
-}
-
-const resolveSpy: ResolveCall[] = [];
-
-mock.module("../../daemon/host-bash-proxy.js", () => ({
-  HostBashProxy: {
-    get instance() {
-      return {
-        resolveResult(
-          requestId: string,
-          result: {
-            stdout: string;
-            stderr: string;
-            exitCode: number | null;
-            timedOut: boolean;
-          },
-        ) {
-          // resolveResult() internally calls pendingInteractions.resolvePendingInteraction() in the real
-          // implementation; simulate that here so resolvedIds assertions still hold.
-          resolvedIds.push(requestId);
-          resolveSpy.push({ requestId, result });
-        },
-      };
-    },
-  },
-}));
+const resolveSpy = spyOn(HostBashProxy.instance, "resolveResult");
 
 // Stored actor-principal-id keyed by clientId, populated by tests.
 const clientActorPrincipals = new Map<string, string>();
@@ -74,8 +38,6 @@ setHubClientsForTesting({
   getActorPrincipalIdForClient: (clientId: string) =>
     clientActorPrincipals.get(clientId),
 });
-
-// ── Real imports (after mocks) ───────────────────────────────────────
 
 import {
   setBroadcastOverrideForTesting,
@@ -88,9 +50,12 @@ import {
   NotFoundError,
 } from "./errors.js";
 import { ROUTES } from "./host-bash-routes.js";
+afterEach(() => clearPendingInteractions());
 
 afterAll(() => {
-  mock.restore();
+  resolveSpy.mockRestore();
+  setBroadcastOverrideForTesting();
+  setHubClientsForTesting();
 });
 
 const handleHostBashResult = ROUTES.find(
@@ -101,7 +66,7 @@ const handleHostBashResult = ROUTES.find(
 
 function registerPending(
   requestId: string,
-  overrides: Partial<PendingInteraction> = {},
+  overrides: Partial<Omit<PendingInteraction, "kind">> = {},
 ): void {
   // Mirror the production proxy behavior: capture the target's actor
   // principal at registration time so the result-route check compares
@@ -111,7 +76,7 @@ function registerPending(
     (overrides.targetClientId
       ? clientActorPrincipals.get(overrides.targetClientId)
       : undefined);
-  pendingStore.set(requestId, {
+  registerPendingInteraction(requestId, {
     conversationId: "conv-1",
     kind: "host_bash",
     ...overrides,
@@ -133,9 +98,7 @@ function bashBody(requestId: string): Record<string, unknown> {
 
 describe("handleHostBashResult", () => {
   beforeEach(() => {
-    pendingStore.clear();
-    resolvedIds.length = 0;
-    resolveSpy.length = 0;
+    resolveSpy.mockClear();
     clientActorPrincipals.clear();
   });
 
@@ -152,8 +115,8 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("accepts when header is absent", async () => {
@@ -165,8 +128,8 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
   });
 
@@ -185,9 +148,9 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolveSpy[0].requestId).toBe(requestId);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy.mock.calls[0][0]).toBe(requestId);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("trims whitespace from x-cadet-client-id before comparing", async () => {
@@ -224,8 +187,8 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("throws ForbiddenError (403) when submitting actor does not match target client's actor", () => {
@@ -259,8 +222,7 @@ describe("handleHostBashResult", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
 
     test("throws ForbiddenError (403) when x-cadet-actor-principal-id header is missing entirely", () => {
@@ -288,8 +250,7 @@ describe("handleHostBashResult", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
 
     test("throws ForbiddenError (403) when target client has no stored actor principal", () => {
@@ -312,54 +273,24 @@ describe("handleHostBashResult", () => {
     });
   });
 
-  // ── Fill-if-missing: persisted target healed after registration ────
-  //
-  // A request registered while the target's SSE record had no principal
-  // persists `targetActorPrincipalId: undefined`. Once the SSE self-heal
-  // fills the hub record, the result route re-reads the live record,
-  // but ONLY when the persisted value is missing.
-
-  describe("targeted request - missing persisted target principal fills from the live hub record", () => {
-    test("accepts a matching submitter when the hub record was healed after registration", async () => {
-      const requestId = "req-healed-target";
-      // Registered pre-heal: hub had no principal, so nothing was persisted.
+  describe("persisted target identity", () => {
+    test("a later hub identity cannot authorize a request registered without a principal", () => {
+      const requestId = "req-missing-target";
       registerPending(requestId, { targetClientId: "client-abc" });
-      // SSE self-heal fills the hub record afterwards.
       clientActorPrincipals.set("client-abc", "principal-shared");
-
-      const result = await handleHostBashResult({
-        body: bashBody(requestId),
-        headers: {
-          "x-cadet-client-id": "client-abc",
-          "x-cadet-actor-principal-id": "principal-shared",
-        },
-      });
-
-      expect(result).toEqual({ accepted: true });
-      expect(resolvedIds).toContain(requestId);
-    });
-
-    test("still throws ForbiddenError (403) for a submitter with a different principal than the healed target", () => {
-      const requestId = "req-healed-target-mismatch";
-      registerPending(requestId, { targetClientId: "client-abc" });
-      clientActorPrincipals.set("client-abc", "principal-victim");
-
       expect(() =>
         handleHostBashResult({
           body: bashBody(requestId),
           headers: {
             "x-cadet-client-id": "client-abc",
-            "x-cadet-actor-principal-id": "principal-attacker",
+            "x-cadet-actor-principal-id": "principal-shared",
           },
         }),
       ).toThrow(ForbiddenError);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
 
     test("a present persisted principal always wins over the live hub record", () => {
-      // The fill is missing-only: a persisted value captured at registration
-      // is never overridden, so a submitter matching only the (different)
-      // live record is still rejected.
       const requestId = "req-persisted-wins";
       registerPending(requestId, {
         targetClientId: "client-abc",
@@ -392,8 +323,8 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
-      expect(resolvedIds).toContain(requestId);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(getPendingInteraction(requestId)).toBeUndefined();
     });
 
     test("rejects a different actor when the pending request recorded a source actor", () => {
@@ -422,7 +353,7 @@ describe("handleHostBashResult", () => {
       });
 
       expect(result).toEqual({ accepted: true });
-      expect(resolveSpy).toHaveLength(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -458,8 +389,7 @@ describe("handleHostBashResult", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -507,8 +437,7 @@ describe("handleHostBashResult", () => {
         // expected
       });
 
-      expect(resolvedIds).not.toContain(requestId);
-      expect(pendingStore.has(requestId)).toBe(true);
+      expect(getPendingInteraction(requestId)).toBeDefined();
     });
   });
 
@@ -534,7 +463,7 @@ describe("handleHostBashResult", () => {
 
   test("throws ConflictError when pending interaction is not host_bash kind", () => {
     const requestId = "req-wrong-kind";
-    pendingStore.set(requestId, {
+    registerPendingInteraction(requestId, {
       conversationId: "conv-1",
       kind: "confirmation",
     });
@@ -549,9 +478,7 @@ describe("handleHostBashResult", () => {
 
 describe("handleHostBashResult: request body validation", () => {
   beforeEach(() => {
-    pendingStore.clear();
-    resolvedIds.length = 0;
-    resolveSpy.length = 0;
+    resolveSpy.mockClear();
     clientActorPrincipals.clear();
   });
 
@@ -577,8 +504,8 @@ describe("handleHostBashResult: request body validation", () => {
       }),
     ).toThrow(BadRequestError);
 
-    expect(resolveSpy).toHaveLength(0);
-    expect(pendingStore.has(requestId)).toBe(true);
+    expect(resolveSpy).toHaveBeenCalledTimes(0);
+    expect(getPendingInteraction(requestId)).toBeDefined();
   });
 
   test("accepts a null exitCode (process terminated by a signal)", async () => {
@@ -590,7 +517,7 @@ describe("handleHostBashResult: request body validation", () => {
     });
 
     expect(result).toEqual({ accepted: true });
-    expect(resolveSpy[0].result.exitCode).toBeNull();
+    expect(resolveSpy.mock.calls[0][1].exitCode).toBeNull();
   });
 
   test("tolerates unknown keys", async () => {
@@ -602,7 +529,7 @@ describe("handleHostBashResult: request body validation", () => {
     });
 
     expect(result).toEqual({ accepted: true });
-    expect(resolveSpy[0].result).toEqual({
+    expect(resolveSpy.mock.calls[0][1]).toEqual({
       stdout: "hello\n",
       stderr: "",
       exitCode: 0,

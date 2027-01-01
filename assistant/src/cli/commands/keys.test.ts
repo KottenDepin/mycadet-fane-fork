@@ -12,78 +12,19 @@
  *   - delete forwards the caller's force choice to the daemon client
  *   - an in-use refusal points at the --force escape hatch
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-
-import { Command } from "commander";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { useMemorySecureKeys } from "../../__tests__/helpers/secure-keys.js";
-import type {
-  deleteSecureKeyViaDaemon,
-  setSecureKeyViaDaemon,
-} from "../lib/daemon-credential-client.js";
-
-// ---------------------------------------------------------------------------
-// Mock state
-// ---------------------------------------------------------------------------
-
-interface DeleteResultStub {
-  result: "deleted" | "not-found" | "error";
-  error?: string;
-  code?: string;
-}
-
-let mockSetSecureKeyViaDaemon = mock<typeof setSecureKeyViaDaemon>(() =>
-  Promise.resolve({ ok: true }),
-);
-let mockDeleteSecureKeyViaDaemon = mock<typeof deleteSecureKeyViaDaemon>(
-  (): Promise<DeleteResultStub> => Promise.resolve({ result: "deleted" }),
-);
-
-// ---------------------------------------------------------------------------
-// Mocks — must be declared before importing the module under test
-// ---------------------------------------------------------------------------
-
-mock.module("../lib/daemon-credential-client.js", () => ({
-  setSecureKeyViaDaemon: mockSetSecureKeyViaDaemon,
-  deleteSecureKeyViaDaemon: mockDeleteSecureKeyViaDaemon,
-}));
-
-const loggedErrors: string[] = [];
-
-mock.module("../../util/logger.js", () => ({
-  getLogger: () => ({
-    info: () => {},
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-  }),
-  getCliLogger: () => ({
-    info: () => {},
-    warn: () => {},
-    error: (message: unknown) => {
-      loggedErrors.push(String(message));
-    },
-    debug: () => {},
-  }),
-}));
-
-// ---------------------------------------------------------------------------
-// Setup
-// ---------------------------------------------------------------------------
-
+import { useCliRequests } from "../../__tests__/requests-mock.js";
+import { runCliCommand } from "./__tests__/cli-test-harness.js";
+const ipc = useCliRequests();
 let savedConversationId: string | undefined;
 let savedSkillContextJson: string | undefined;
 
 beforeEach(() => {
   // Any stray direct secure-keys write lands in memory, not the vault.
   useMemorySecureKeys();
-  mockSetSecureKeyViaDaemon = mock<typeof setSecureKeyViaDaemon>(() =>
-    Promise.resolve({ ok: true }),
-  );
-  mockDeleteSecureKeyViaDaemon = mock<typeof deleteSecureKeyViaDaemon>(
-    (): Promise<DeleteResultStub> => Promise.resolve({ result: "deleted" }),
-  );
-  loggedErrors.length = 0;
+  ipc.on(/^secrets_(add|delete)$/, { ok: true, result: { success: true } });
   savedConversationId = process.env.__CONVERSATION_ID;
   savedSkillContextJson = process.env.__SKILL_CONTEXT_JSON;
   delete process.env.__CONVERSATION_ID;
@@ -110,38 +51,9 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 async function runKeysCommand(...args: string[]) {
-  mock.module("../lib/daemon-credential-client.js", () => ({
-    setSecureKeyViaDaemon: mockSetSecureKeyViaDaemon,
-    deleteSecureKeyViaDaemon: mockDeleteSecureKeyViaDaemon,
-  }));
-
   const { registerKeysCommand } = await import("./keys.js");
 
-  const stdoutChunks: string[] = [];
-  const stderrChunks: string[] = [];
-  const origStdoutWrite = process.stdout.write.bind(process.stdout);
-  const origStderrWrite = process.stderr.write.bind(process.stderr);
-  process.stdout.write = (chunk: unknown) => {
-    stdoutChunks.push(typeof chunk === "string" ? chunk : String(chunk));
-    return true;
-  };
-  process.stderr.write = (chunk: unknown) => {
-    stderrChunks.push(typeof chunk === "string" ? chunk : String(chunk));
-    return true;
-  };
-
-  try {
-    const program = new Command();
-    program.exitOverride();
-    program.configureOutput({ writeErr: () => {}, writeOut: () => {} });
-    registerKeysCommand(program);
-    await program.parseAsync(["node", "assistant", ...args]);
-  } finally {
-    process.stdout.write = origStdoutWrite;
-    process.stderr.write = origStderrWrite;
-  }
-
-  return { stdout: stdoutChunks.join(""), stderr: stderrChunks.join("") };
+  return runCliCommand(registerKeysCommand, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,15 +64,15 @@ describe("assistant keys set (agent-shell guard)", () => {
   test("refuses inline key when __CONVERSATION_ID is set", async () => {
     process.env.__CONVERSATION_ID = "conv-123";
 
-    const { stderr } = await runKeysCommand(
+    const { stderr, exitCode } = await runKeysCommand(
       "keys",
       "set",
       "acme",
       "sk-inline-secret",
     );
 
-    expect(mockSetSecureKeyViaDaemon).not.toHaveBeenCalled();
-    expect(process.exitCode).toBe(1);
+    expect(ipc.calls()).toEqual([]);
+    expect(exitCode).toBe(1);
     expect(stderr).toContain("own terminal");
     expect(stderr).toContain("--generated");
   });
@@ -170,22 +82,22 @@ describe("assistant keys set (agent-shell guard)", () => {
       conversationId: "conv-456",
     });
 
-    const { stderr } = await runKeysCommand(
+    const { stderr, exitCode } = await runKeysCommand(
       "keys",
       "set",
       "acme",
       "sk-inline-secret",
     );
 
-    expect(mockSetSecureKeyViaDaemon).not.toHaveBeenCalled();
-    expect(process.exitCode).toBe(1);
+    expect(ipc.calls()).toEqual([]);
+    expect(exitCode).toBe(1);
     expect(stderr).toContain("own terminal");
   });
 
   test("--generated bypasses the guard from an agent shell", async () => {
     process.env.__CONVERSATION_ID = "conv-123";
 
-    await runKeysCommand(
+    const { exitCode } = await runKeysCommand(
       "keys",
       "set",
       "acme",
@@ -193,23 +105,38 @@ describe("assistant keys set (agent-shell guard)", () => {
       "--generated",
     );
 
-    expect(mockSetSecureKeyViaDaemon).toHaveBeenCalledTimes(1);
-    const [type, provider, value] = mockSetSecureKeyViaDaemon.mock.calls[0];
-    expect(type).toBe("api_key");
-    expect(provider).toBe("acme");
-    expect(value).toBe("machine-obtained-value");
-    expect(process.exitCode).toBe(0);
+    expect(ipc.calls()).toEqual([
+      {
+        method: "secrets_add",
+        params: {
+          body: {
+            type: "api_key",
+            name: "acme",
+            value: "machine-obtained-value",
+          },
+        },
+      },
+    ]);
+    expect(exitCode).toBe(0);
   });
 
   test("stores inline key from a user terminal (no agent markers)", async () => {
-    await runKeysCommand("keys", "set", "acme", "user-terminal-value");
+    const { exitCode } = await runKeysCommand(
+      "keys",
+      "set",
+      "acme",
+      "user-terminal-value",
+    );
 
-    expect(mockSetSecureKeyViaDaemon).toHaveBeenCalledTimes(1);
-    const [type, provider, value] = mockSetSecureKeyViaDaemon.mock.calls[0];
-    expect(type).toBe("api_key");
-    expect(provider).toBe("acme");
-    expect(value).toBe("user-terminal-value");
-    expect(process.exitCode).toBe(0);
+    expect(ipc.calls()).toEqual([
+      {
+        method: "secrets_add",
+        params: {
+          body: { type: "api_key", name: "acme", value: "user-terminal-value" },
+        },
+      },
+    ]);
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -221,38 +148,43 @@ describe("assistant keys delete (in-use guard)", () => {
   test("deletes without force by default", async () => {
     // GIVEN a stored key no connection depends on
     // WHEN the key is deleted without --force
-    await runKeysCommand("keys", "delete", "acme");
+    const { exitCode } = await runKeysCommand("keys", "delete", "acme");
 
     // THEN the daemon is asked for a non-forced delete
-    expect(mockDeleteSecureKeyViaDaemon).toHaveBeenCalledTimes(1);
-    const [type, provider, force] = mockDeleteSecureKeyViaDaemon.mock.calls[0];
-    expect(type).toBe("api_key");
-    expect(provider).toBe("acme");
-    expect(force).toBe(false);
-    expect(process.exitCode).toBe(0);
+    expect(ipc.calls()).toEqual([
+      {
+        method: "secrets_delete",
+        params: { body: { type: "api_key", name: "acme" } },
+      },
+    ]);
+    expect(exitCode).toBe(0);
   });
 
   test("--force carries explicit intent to the daemon", async () => {
     // GIVEN a caller who accepts breaking dependent connections
     // WHEN --force is passed
-    await runKeysCommand("keys", "delete", "acme", "--force");
+    const { exitCode } = await runKeysCommand(
+      "keys",
+      "delete",
+      "acme",
+      "--force",
+    );
 
+    expect(exitCode).toBe(0);
     // THEN the daemon receives the force flag
-    const [, , force] = mockDeleteSecureKeyViaDaemon.mock.calls[0];
-    expect(force).toBe(true);
+    expect(ipc.lastCall("secrets_delete")?.params).toEqual({
+      body: { type: "api_key", name: "acme", force: true },
+    });
   });
 
   test("names dependent connections and points at --force when refused", async () => {
     // GIVEN a key an LLM provider connection resolves its auth through
-    mockDeleteSecureKeyViaDaemon = mock(
-      (): Promise<DeleteResultStub> =>
-        Promise.resolve({
-          result: "error",
-          code: "CREDENTIAL_IN_USE",
-          error:
-            'Credential credential/acme/api_key is in use by connection "acme-router".',
-        }),
-    );
+    ipc.on("secrets_delete", {
+      ok: false,
+      errorCode: "CREDENTIAL_IN_USE",
+      error:
+        'Credential credential/acme/api_key is in use by connection "acme-router".',
+    });
     const exitCalls: number[] = [];
     const origExit = process.exit;
     process.exit = (code?: number | string | null): never => {
@@ -262,16 +194,18 @@ describe("assistant keys delete (in-use guard)", () => {
 
     // WHEN the delete is attempted without --force
     try {
-      await runKeysCommand("keys", "delete", "acme");
-    } catch (err) {
-      expect(err).toHaveProperty("message", "__exit__");
+      const { stderr, exitCode } = await runKeysCommand(
+        "keys",
+        "delete",
+        "acme",
+      );
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain('connection "acme-router"');
+      expect(stderr).toContain("keys delete acme --force");
     } finally {
       process.exit = origExit;
     }
 
-    // THEN the refusal names the connection and suggests the escape hatch
     expect(exitCalls).toEqual([1]);
-    expect(loggedErrors.join("\n")).toContain('connection "acme-router"');
-    expect(loggedErrors.join("\n")).toContain("keys delete acme --force");
   });
 });

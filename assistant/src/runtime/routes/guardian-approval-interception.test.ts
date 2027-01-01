@@ -20,26 +20,31 @@ import {
   test,
 } from "bun:test";
 
-const _conversationMocks = new Map<string, unknown>();
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => _conversationMocks.get(id),
-}));
+import { useConversationRegistry } from "../../__tests__/helpers/conversation-registry.js";
+import { useGuardianDeliveryRequests } from "../../__tests__/helpers/guardian-delivery-requests.js";
+
+const registry = useConversationRegistry();
 
 // Anchored guardian principal, driven per-test to exercise the guardian
 // principal gate (undefined = anchor unresolvable).
 let _anchorPrincipalId: string | undefined;
-mock.module("../local-actor-identity.js", () => ({
-  findLocalGuardianPrincipalId: async () => _anchorPrincipalId,
-}));
-
+useGuardianDeliveryRequests(() =>
+  _anchorPrincipalId
+    ? [
+        {
+          channelType: "cadet",
+          contactId: "guardian",
+          address: _anchorPrincipalId,
+          principalId: _anchorPrincipalId,
+          status: "active",
+        },
+      ]
+    : [],
+);
 import type { TrustVerdict } from "@mycadet/gateway-client";
 import { z } from "zod";
 
-import {
-  handleChannelInbound,
-  setAdapterProcessMessage,
-} from "../../__tests__/helpers/channel-test-adapter.js";
-import { asConversation } from "../../__tests__/helpers/mock-conversation.js";
+import { handleChannelInbound } from "../../__tests__/helpers/channel-test-adapter.js";
 import * as providers from "../../messaging/providers/index.js";
 import { getDb } from "../../persistence/db-connection.js";
 import { initializeDb } from "../../persistence/db-init.js";
@@ -63,11 +68,10 @@ function registerPendingInteraction(
   input: Record<string, unknown> = TOOL_INPUT,
 ): ReturnType<typeof mock> {
   const handleConfirmationResponse = mock(() => {});
-  const _mockSession = asConversation({
+  registry.register(conversationId, {
     handleConfirmationResponse,
     ensureActorScopedHistory: async () => {},
   });
-  _conversationMocks.set(conversationId, _mockSession);
 
   pendingInteractions.register(requestId, {
     conversationId,
@@ -385,12 +389,6 @@ describe("approval interception trust-class gates", () => {
   });
 });
 
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => _conversationMocks.get(id),
-}));
-mock.module("../local-actor-identity.js", () => ({
-  findLocalGuardianPrincipalId: async () => _anchorPrincipalId,
-}));
 /**
  * Approval-card editing after a button decision, across channels.
  *
@@ -504,9 +502,6 @@ describe("approval card edit after a button decision", () => {
   });
 });
 
-mock.module("../../daemon/conversation-registry.js", () => ({
-  findConversation: (id: string) => _conversationMocks.get(id),
-}));
 /**
  * The inbound handoff of the approval-card message id, driven through the
  * real handler.
@@ -518,8 +513,6 @@ mock.module("../../daemon/conversation-registry.js", () => ({
  * `handleChannelInbound` exactly as the gateway forwards it, and the edit
  * must address the message id the wire carried.
  */
-
-process.env.DISABLE_HTTP_AUTH = "true";
 
 await initializeDb();
 
@@ -593,11 +586,10 @@ function registerPendingInteractionFor(
   requestId: string,
   conversationId: string = CARD_EDIT_CONVERSATION_ID,
 ): void {
-  const _mockSession = asConversation({
+  registry.register(conversationId, {
     handleConfirmationResponse: mock(() => {}),
     ensureActorScopedHistory: async () => {},
   });
-  _conversationMocks.set(conversationId, _mockSession);
 
   pendingInteractions.register(requestId, {
     conversationId,
@@ -628,8 +620,7 @@ describe("approval-card edit: inbound message-id handoff", () => {
   beforeEach(() => {
     resetTables();
     pendingInteractions.clear();
-    _conversationMocks.clear();
-    setAdapterProcessMessage(undefined);
+
     editSpy = spyOn(providers, "editChannelMessage").mockResolvedValue({
       ok: true,
     });

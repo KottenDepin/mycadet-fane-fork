@@ -115,6 +115,10 @@ export const NOTIFICATION_SOURCE_EVENT_NAMES = [
   },
   { id: "activity.complete", description: "Background activity finished" },
   {
+    id: "workflow.interrupted",
+    description: "An assistant restart cut short one or more workflow runs",
+  },
+  {
     id: "activity.failed",
     description:
       "Background job execution failed (model_provider, exception, or timeout)",
@@ -133,6 +137,11 @@ export const NOTIFICATION_SOURCE_EVENT_NAMES = [
     id: "telegram.webhook_health_alert",
     description:
       "Telegram webhook is not delivering (unregistered, or failing per getWebhookInfo)",
+  },
+  {
+    id: "channel.message_failed",
+    description:
+      "Channel message could not be processed or its reply delivered, and retries have stopped",
   },
 ] as const;
 
@@ -272,7 +281,7 @@ export interface NotificationSignal<TEventName extends string = string> {
    * for flows where the conversation IS the interaction surface — e.g.
    * guardian.question, tool grant requests, ingress access requests. Passive
    * notifications (scheduler fired, watcher alert, activity complete, etc.)
-   * should leave this unset; they surface via the home feed and link back
+   * should leave this unset; they surface via the notification inbox and link back
    * to their originating conversation via `sourceContextId`.
    */
   requiresConversation?: boolean;

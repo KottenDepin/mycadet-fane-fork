@@ -1287,8 +1287,6 @@ describe("parseAssistantEvent", () => {
   });
 
   test("preserves originClientId verbatim and rejects invalid values", () => {
-    // GIVEN a non-empty originClientId — the canonical schema keeps it
-    // verbatim; the daemon stamps a clean header value, so no trimming.
     const verbatim = parseEvent({
       type: "sync_changed",
       tags: [SYNC_TAGS.assistantAvatar],
@@ -1508,39 +1506,6 @@ describe("parseAssistantEvent", () => {
     });
   });
 
-  // The announcement a stopped watch session is waiting on. It reaches the
-  // surface through the bus rather than the chat handler, so parsing is the
-  // whole of what the stream owes it.
-  test("parses watch_retro_completed (not unknown)", () => {
-    const event = parseEvent({
-      type: "watch_retro_completed",
-      sessionId: "sess-1",
-      conversationId: "conv-1",
-      reportReady: true,
-    });
-    expect(event).toEqual({
-      type: "watch_retro_completed",
-      sessionId: "sess-1",
-      conversationId: "conv-1",
-      reportReady: true,
-    });
-  });
-
-  // Whether there is anything to read is the whole of the decision the surface
-  // makes on receipt, so an announcement without it is not one.
-  test("returns unknown watch_retro_completed when reportReady is missing", () => {
-    const data = {
-      type: "watch_retro_completed",
-      sessionId: "sess-1",
-      conversationId: "conv-1",
-    };
-    expect(parseEvent(data)).toMatchObject({
-      type: "unknown",
-      rawType: "watch_retro_completed",
-      data,
-    });
-  });
-
   test("returns unknown open_conversation event when conversationId is missing", () => {
     const data = { type: "open_conversation", focus: true };
     const event = parseEvent(data);
@@ -1585,8 +1550,6 @@ describe("parseAssistantEvent", () => {
     });
 
     test("parses the warning state (added by canonicalization)", () => {
-      // GIVEN a snapshot in the `warning` state — a value the legacy web
-      // type omitted but the daemon contract has always emitted.
       const event = parseEvent({
         type: "disk_pressure_status_changed",
         status: { ...criticalStatus, state: "warning" },
@@ -1652,8 +1615,6 @@ describe("parseAssistantEvent", () => {
     });
 
     test("falls through to unknown for a flat (statusless) payload", () => {
-      // GIVEN a flat payload with status fields hoisted to the top level —
-      // a shape the daemon never emits (it always nests under `status`).
       const event = parseEvent({
         type: "disk_pressure_status_changed",
         ...criticalStatus,
@@ -1702,8 +1663,6 @@ describe("parseAssistantEvent", () => {
     });
 
     test("falls through to unknown when conversationId is missing", () => {
-      // GIVEN a payload lacking the required conversationId — the parser
-      // never grafts the envelope routing key onto a canonical event.
       const event = parseEvent({
         type: "document_editor_update",
         surfaceId: "surface-1",
@@ -1908,7 +1867,7 @@ describe("parseAssistantEvent", () => {
       }
     });
 
-    test("drops to unknown when messageId is missing — the anchor id is the entire payload", () => {
+    test("drops to unknown when messageId is missing - the anchor id is the entire payload", () => {
       // `assistant_turn_start` exists solely to communicate the
       // pre-allocated row id. Without it, the event carries no information
       // worth surfacing to the reducer. Falling back to `unknown` keeps the
@@ -1966,7 +1925,7 @@ describe("parseAssistantEvent", () => {
       });
     });
 
-    test("parses with only the required text — synthetic echo shape", () => {
+    test("parses with only the required text - synthetic echo shape", () => {
       // GIVEN a synthetic echo (surface-action prompt) with no ids
       // WHEN parsed
       const event = parseEvent({
@@ -1982,7 +1941,7 @@ describe("parseAssistantEvent", () => {
       }
     });
 
-    test("drops to unknown when text is missing — text is the payload", () => {
+    test("drops to unknown when text is missing - text is the payload", () => {
       // GIVEN an echo missing its required `text`
       // WHEN parsed
       const event = parseEvent({
@@ -2399,9 +2358,6 @@ describe("parseAssistantEvent", () => {
         conversationId: "conv-1",
         inputTokens: 100,
         outputTokens: 50,
-        // Part of the canonical schema since the daemon began exposing
-        // per-call cache counts — passes through, unlike the legacy
-        // cachedInputTokens field above.
         cacheCreationInputTokens: 5,
         totalInputTokens: 100,
         totalOutputTokens: 50,
@@ -2574,10 +2530,6 @@ describe("parseAssistantEvent", () => {
       data,
     });
   });
-
-  // ---------------------------------------------------------------------
-  // conversation_list_invalidated (retired — always parses as unknown)
-  // ---------------------------------------------------------------------
 
   test("returns unknown for conversation_list_invalidated regardless of reason", () => {
     for (const reason of [
@@ -3491,10 +3443,6 @@ describe("envelope format parsing", () => {
   });
 
   test("envelope conversationId is NOT grafted onto a conversation-scoped canonical event", () => {
-    // `document_editor_update` declares `conversationId` as required on the
-    // inner message. When the inner omits it, the parser does NOT rescue the
-    // event with the envelope-level routing key — it falls through to unknown.
-    // This is the drift `@mycadet/assistant-api` exists to prevent.
     const event = parseEvent({
       conversationId: "conv-from-envelope",
       message: {
@@ -3527,33 +3475,26 @@ describe("envelope format parsing", () => {
   });
 
   test("envelope-level conversationId is NOT stamped onto strict-schema events", () => {
-    // relationship_state_updated is a global event whose strict wire schema
+    // home_feed_updated is a global event whose strict wire schema
     // doesn't declare conversationId. Stamping the envelope-derived value
     // onto it is the drift `@mycadet/assistant-api` exists to prevent.
     const event = parseEvent({
       conversationId: "should-be-ignored",
       message: {
-        type: "relationship_state_updated",
+        type: "home_feed_updated",
+        newItemCount: 1,
         updatedAt: "2026-05-26T00:00:00Z",
       },
     });
     expect(event).toEqual({
-      type: "relationship_state_updated",
+      type: "home_feed_updated",
+      newItemCount: 1,
       updatedAt: "2026-05-26T00:00:00Z",
     });
     expect("conversationId" in event).toBe(false);
   });
 
   test("schema-parsed events: envelope conversationId is NOT grafted onto the typed event", () => {
-    // open_url declares `conversationId` as an OPTIONAL field on the
-    // inner message. When the emit site omits it (CLI signal-file
-    // broadcasts, global flows), the schema still validates and the
-    // typed event simply has no conversationId — the parser never
-    // grafts the envelope-level routing key onto schema-parsed events.
-    // Drift between envelope and typed event is exactly what
-    // `@mycadet/assistant-api` exists to prevent. Downstream routing
-    // that needs conversation scope reads the envelope at the SSE
-    // pipe, not from the typed event.
     const event = parseEvent({
       conversationId: "conv-from-envelope",
       message: {

@@ -510,9 +510,7 @@ avatar.
 ### Device QA checklist
 
 Native rendering needs a physical device with Play services and a data-only
-push from a lower environment. This local checklist supplements the canonical
-[notification avatar and local delivery QA ledger](../../docs/notification-avatar-local-qa.md),
-which owns statuses, compatibility cases, and rollout gates. Verify:
+push from a lower environment. Verify the following on device.
 
 - Killed, background, and foreground delivery each post exactly one banner,
   never two.
@@ -624,6 +622,13 @@ environment variables:
 | `CADET_ANDROID_KEY_ALIAS`         | Upload key alias                                     |
 | `CADET_ANDROID_KEY_PASSWORD`      | Upload key password                                  |
 | `CADET_ANDROID_REQUIRE_SIGNING`   | Set to `true` to reject an unsigned bundle           |
+
+Android assigns version codes in GitHub publication order, separately for
+dev and production. Code 1 corresponds to `v0.14.2-dev.202612301457.cb0c676`
+for dev and `v0.14.2` for production. Each subsequent published release in
+that channel adds one. Keep published releases in place to preserve the count.
+Retrying the same tag reuses its code, so publish a new release if Play has
+already accepted that code.
 
 Local debug builds and CI do not need signing credentials. A release build is
 unsigned when no signing input is supplied. Supplying only part of the signing

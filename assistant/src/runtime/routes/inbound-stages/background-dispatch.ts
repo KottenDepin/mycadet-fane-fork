@@ -43,7 +43,6 @@ import {
   isDeduplicatedDeliveryOwnedBySibling,
   markDeliveryDelivered,
   markProcessed,
-  recordProcessingFailure,
 } from "../../../persistence/delivery-status.js";
 import { resolveGuardianName } from "../../../prompts/user-reference.js";
 import { getLogger } from "../../../util/logger.js";
@@ -53,6 +52,8 @@ import {
   getApprovalInfoByConversation,
   getChannelApprovalPrompt,
 } from "../../channel-approvals.js";
+import { reportProcessingFailure } from "../../channel-dead-letter-alert.js";
+import { deliverReplyViaCallback } from "../../channel-reply-delivery.js";
 import { createChannelReplySession } from "../../channel-reply-session.js";
 import { finalizeEventDelivery } from "../../finalize-event-delivery.js";
 import { deliverChannelReply } from "../../gateway-client.js";
@@ -149,6 +150,7 @@ export interface BackgroundProcessingParams {
  */
 export function processChannelMessageInBackground(
   params: BackgroundProcessingParams,
+  deliver = deliverReplyViaCallback,
 ): void {
   const {
     processMessage,
@@ -361,7 +363,7 @@ export function processChannelMessageInBackground(
           // best-effort turn is simply lost.
           return;
         }
-        recordProcessingFailure(eventId, err);
+        reportProcessingFailure(eventId, err);
         return;
       }
 
@@ -408,19 +410,22 @@ export function processChannelMessageInBackground(
         markDeliveryDelivered(eventId);
       } else if (replyCallbackUrl) {
         try {
-          await finalizeEventDelivery({
-            eventId,
-            conversationId,
-            externalChatId,
-            replyCallbackUrl,
-            assistantId,
-            replyMessageId,
-            userMessageId,
-            replySession,
-            ...(recoveredStreamMessageTs
-              ? { priorStreamMessageTs: recoveredStreamMessageTs }
-              : {}),
-          });
+          await finalizeEventDelivery(
+            {
+              eventId,
+              conversationId,
+              externalChatId,
+              replyCallbackUrl,
+              assistantId,
+              replyMessageId,
+              userMessageId,
+              replySession,
+              ...(recoveredStreamMessageTs
+                ? { priorStreamMessageTs: recoveredStreamMessageTs }
+                : {}),
+            },
+            deliver,
+          );
         } catch (err) {
           log.error(
             { err, conversationId },

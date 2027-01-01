@@ -76,10 +76,12 @@ import {
   notificationDecisions,
   notificationDeliveries,
   notificationEvents,
+  notificationInbox,
+  notificationInboxState,
   notificationPreferences,
 } from "./notifications.js";
 import { oauthApps, oauthConnections, oauthProviders } from "./oauth.js";
-import { watchTimelineEntries } from "./watch.js";
+import { pendingInteractions } from "./pending-interactions.js";
 import { workflowJournal, workflowRuns } from "./workflows.js";
 
 /**
@@ -141,10 +143,13 @@ export const schema = {
   notificationDecisions,
   notificationDeliveries,
   notificationEvents,
+  notificationInbox,
+  notificationInboxState,
   notificationPreferences,
   oauthApps,
   oauthConnections,
   oauthProviders,
+  pendingInteractions,
   processedCallbacks,
   providerConnections,
   publishedPages,
@@ -152,7 +157,6 @@ export const schema = {
   sharedAppLinks,
   telemetryEvents,
   toolInvocations,
-  watchTimelineEntries,
   watcherEvents,
   watchers,
   workflowJournal,

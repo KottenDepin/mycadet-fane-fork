@@ -9,7 +9,8 @@ import {
 import { useStickyProfiles } from "@/assistant/use-sticky-profiles";
 
 import {
-  effectiveModelProfiles,
+  composerProfileCatalogOptions,
+  modelProfiles,
   favoriteModelProfiles,
   serializeComposerWrite,
 } from "@/domains/chat/utils/composer-configuration";
@@ -20,8 +21,6 @@ import {
   configGetQueryKey,
   conversationsByIdGetOptions,
   conversationsByIdGetQueryKey,
-  inferenceProfilesGetOptions,
-  inferenceProfilesGetQueryKey,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import {
   composerSettingsPatch,
@@ -30,7 +29,6 @@ import {
 import type {
   ComposerSettingsGetResponse,
   ConfigGetResponse,
-  InferenceProfilesGetResponse,
 } from "@/generated/daemon/types.gen";
 import {
   assistantCapabilityOptions,
@@ -51,21 +49,6 @@ const DEFAULT_PREFERENCES: ComposerSettingsGetResponse["preferences"] = {
   lastAutonomy: null,
 };
 
-/**
- * use-model-profile-selection — the composer's model profile picker: the
- * current profile plus the write that changes it (optimistically, then parked
- * as a draft's pending profile or serialized as the row's inference profile,
- * with the choice recorded in the composer preferences — the daemon wire keys
- * stay `lastModeId`/`favoriteModeIds`). The autonomy hook's twin — the
- * settings menu is its only call site, and the selection state lives here
- * rather than in the composer configuration context. The in-flight write
- * counts against the composer store's `selectionSaving` so the composer's
- * send gate keeps holding sends during a profile change.
- */
-/**
- * The model profile picker's selection surface — what the settings menu
- * renders from.
- */
 export type ModelProfileSelection = ReturnType<typeof useModelProfileSelection>;
 
 export function useModelProfileSelection() {
@@ -101,18 +84,15 @@ export function useModelProfileSelection() {
     config.data?.llm,
     assistantId,
   );
-  // Fane fork: list from the effective catalog so the code-resolved default
-  // profiles are offered on an own-key install (see `effectiveModelProfiles`).
-  const supportsEffectiveCatalog = useSupportsInferenceProfiles();
-  const effectiveCatalog = useQuery({
-    ...inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
-    enabled: supportsEffectiveCatalog,
-    staleTime: 30_000,
+  const supportsCatalog = useSupportsInferenceProfiles();
+  const catalogOptions = composerProfileCatalogOptions(assistantId);
+  const { data: catalog } = useQuery({
+    ...catalogOptions,
+    enabled: supportsCatalog,
   });
-  const catalogProfiles = effectiveCatalog.data?.profiles;
   const allProfiles = useMemo<ProfilePickerEntry[]>(
-    () => effectiveModelProfiles(profiles, profileOrder, catalogProfiles),
-    [profiles, profileOrder, catalogProfiles],
+    () => modelProfiles(profiles, profileOrder, catalog?.profiles),
+    [profiles, profileOrder, catalog],
   );
   const requireOwnProviderAndModel = useSupportsCompleteProfileSnapshots();
   const [optimistic, setOptimistic] = useState<{
@@ -232,14 +212,6 @@ export function useModelProfileSelection() {
     preferencesAvailable: settings.isSuccess,
   };
 
-  /**
-   * The preferences leg of a selection: waits for the write to settle, then
-   * records the choice as `lastModeId` (+ its favorite standing) in the
-   * composer settings — only when the assistant supports preferences and the
-   * session that started the selection is still the one on screen. Enqueued
-   * at selection time so cross-chat settling selections record `lastModeId`
-   * in selection order — the latest choice wins.
-   */
   async function saveLastModelProfile(
     selection: Promise<void>,
     picked: string,
@@ -278,17 +250,15 @@ export function useModelProfileSelection() {
       const llm = queryClient.getQueryData<ConfigGetResponse>(
         configGetQueryKey({ path: { assistant_id: assistantId } }),
       )?.llm;
-      const catalog = llm?.profiles
-        ? effectiveModelProfiles(
-            llm.profiles,
-            llm.profileOrder ?? [],
-            queryClient.getQueryData<InferenceProfilesGetResponse>(
-              inferenceProfilesGetQueryKey({
-                path: { assistant_id: assistantId },
-              }),
-            )?.profiles,
-          )
-        : allProfiles;
+      const effective = queryClient.getQueryData(catalogOptions.queryKey);
+      const catalog =
+        effective || llm?.profiles
+          ? modelProfiles(
+              llm?.profiles ?? {},
+              llm?.profileOrder ?? [],
+              effective?.profiles,
+            )
+          : allProfiles;
       const result = await composerSettingsPatch({
         path: { assistant_id: assistantId },
         body: {

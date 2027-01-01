@@ -24,7 +24,6 @@ import {
 } from "@/domains/chat/components/surfaces/wake-card-presentation";
 import { openDetailSheetFromTrigger } from "@/domains/chat/utils/open-detail-sheet-from-trigger";
 import { useViewerStore } from "@/stores/viewer-store";
-import { WatchRetroSurface } from "@/domains/chat/components/surfaces/watch-retro-surface";
 import { cn } from "@/utils/misc";
 import { useTranslation } from "@/i18n";
 
@@ -112,13 +111,6 @@ function normalizedTitle(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-/**
- * Status glyph shown left of the task title: a green check-in-circle for
- * completed, a red exclamation-in-circle for failed, and a spinner while in
- * progress. Pending/waiting render no glyph — a bare title reads cleaner
- * than a placeholder circle. A visually hidden label keeps the status
- * available to assistive tech.
- */
 function TitleStatusIcon({ status }: { status: string | undefined }) {
   const { label, colorClass } = getStatusConfig(status);
   const iconClass = cn("h-4 w-4 shrink-0", colorClass);
@@ -182,15 +174,6 @@ function StepIcon({ status }: { status: string | undefined }) {
 // Task progress template
 // ---------------------------------------------------------------------------
 
-/**
- * The counter-style task_progress fallback only makes sense when the template
- * data actually carries usable `{ completed, total }` counters. Malformed
- * template data — e.g. a model emitting `steps` as an object instead of an
- * array, which fails `isTaskProgressSurface` — must not fall through to a
- * meaningless "0 / 0 tasks · 0%" bar; the card degrades to its plain body
- * instead. `completed` may be absent (treated as 0 by the bar), `total` must
- * coerce to a finite positive number.
- */
 function hasUsableProgressCounters(
   templateData: Record<string, unknown>,
 ): boolean {
@@ -241,9 +224,6 @@ function TaskStepList({
         // while it runs.
         const showDetailOnRight = !!step.detail;
         return (
-          // The number badge and status icon center against the *title
-          // line*, not the label+detail block — the detail lives outside the
-          // `items-center` row, indented past the 24px badge + 10px gap.
           <div key={step.id || index} className="py-2 first:pt-0 last:pb-0">
             <div className="flex items-center gap-2.5">
               <span className="inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-md bg-[var(--tag-bg-neutral)] px-1.5 text-label-medium-default tabular-nums text-[var(--content-tertiary)]">
@@ -388,21 +368,6 @@ export function CardSurface({
   // unchecked cast or a re-declared local interface.
   const parsed = CardSurfaceDataSchema.safeParse(surface.data);
   const data = parsed.success ? parsed.data : {};
-
-  // Routed before every other template so a retro always reaches its own
-  // renderer. A client that predates the template falls through to the plain
-  // card below and shows the title, subtitle and body the retro also sets,
-  // which is the whole point of shipping it as a template rather than as a
-  // surface type of its own.
-  if (data.template === "watch_retro" && data.templateData) {
-    return (
-      <WatchRetroSurface
-        surface={surface}
-        templateData={data.templateData}
-        onAction={onAction}
-      />
-    );
-  }
 
   const isWeather = data.template === "weather_forecast" && data.templateData;
   const isTaskProgress =

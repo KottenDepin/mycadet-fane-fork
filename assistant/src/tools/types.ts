@@ -522,7 +522,6 @@ export const ToolDefinitionSchema = z.object({
    * Implementation invoked when the model calls the tool. Optional
    * because some `ToolDefinition` instances are schema-only (e.g.
    * {@link ../memory/graph/tools.graphRememberDefinition},
-   * {@link ../messaging/style-analyzer.storeStyleAnalysisTool},
    * {@link ../memory/v2/sweep-job.SWEEP_TOOL}) — handed to providers as
    * a function-calling schema without ever being registered for
    * execution. Closures can't cross IPC, so the wire path drops this
@@ -543,9 +542,7 @@ export const ToolDefinitionSchema = z.object({
    * When true, this tool runs alone in its turn. If the model emits it
    * alongside other tool calls, the agent loop executes only this one and
    * defers the siblings — returning them un-run with a benign notice — so the
-   * model incorporates this tool's output before acting on anything else. The
-   * `advisor` tool sets this so its guidance lands before the agent commits to
-   * a path. Default false (the loop runs sibling calls concurrently as usual).
+   * model incorporates this tool's output before acting on anything else.
    */
   exclusive: z.boolean().optional(),
 });

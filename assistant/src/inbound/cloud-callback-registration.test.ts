@@ -1,19 +1,15 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
-import type { RegisterWebhookRouteIpcParams } from "@mycadet/gateway-client";
+import type { RegisterWebhookRouteIpcResponse } from "@mycadet/gateway-client/gateway-ipc-contracts";
 import { z } from "zod";
 
 import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
 import { useFaultableSecureKeyMap } from "../__tests__/helpers/secure-keys.js";
-import { setIngressPublicBaseUrl } from "../config/env.js";
-import type { IpcRegisterWebhookRouteResult } from "../ipc/gateway-client.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useTestEnv } from "../__tests__/helpers/test-env.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
+import { setCloudAssistantId } from "../config/env.js";
 import { credentialKey } from "../security/credential-key.js";
-
-let mockIsPlatform = true;
-let mockCloudBaseUrl = "";
-let mockCloudAssistantId = "";
-let mockConfig: { ingress?: { publicBaseUrl?: string; enabled?: boolean } } =
-  {};
 
 const REGISTERED_ROUTE = {
   path: "/webhooks/twilio/voice",
@@ -24,52 +20,13 @@ const REGISTERED_ROUTE = {
   lastRegisteredAt: 1,
 };
 
-let mockRegisterWebhookRouteResult: IpcRegisterWebhookRouteResult = {
-  ok: true,
-  disabled: false,
-  route: REGISTERED_ROUTE,
-};
-let ipcRegisterCalls: RegisterWebhookRouteIpcParams[] = [];
-
-// Bun shares mocked modules across test files in a combined run, so each mock
-// spreads the real module and overrides only what this file drives. Replacing
-// a module wholesale drops the exports peer tests import from it and breaks
-// their ESM named-import validation whenever this mock wins evaluation.
-const actualEnvRegistry = await import("../config/env-registry.js");
-mock.module("../config/env-registry.js", () => ({
-  ...actualEnvRegistry,
-  getIsCloud: () => mockIsPlatform,
-}));
-
-const actualEnv = await import("../config/env.js");
-mock.module("../config/env.js", () => ({
-  ...actualEnv,
-  resolveCloudBaseUrl: () => mockCloudBaseUrl,
-  getCloudAssistantId: () => mockCloudAssistantId,
-}));
-
-const actualGatewayClient = await import("../ipc/gateway-client.js");
-mock.module("../ipc/gateway-client.js", () => ({
-  ...actualGatewayClient,
-  ipcRegisterWebhookRoute: async (input: RegisterWebhookRouteIpcParams) => {
-    ipcRegisterCalls.push(input);
-    return mockRegisterWebhookRouteResult;
-  },
-}));
+const gateway = useGatewayRequests();
 
 // The REAL secure-keys module pinned to a faultable memory backend: the
 // unreachable toggle simulates a dead vault, seeds are real credential keys.
 const { store: secureKeyStore, setAllUnreachable } = useFaultableSecureKeyMap();
 
-const actualLoader = await import("../config/loader.js");
-mock.module("../config/loader.js", () => ({
-  ...actualLoader,
-  getConfig: () => mockConfig,
-}));
-
 const originalFetch = globalThis.fetch;
-const originalEnvCredential = process.env.ASSISTANT_API_KEY;
-
 const {
   registerCallbackRoute,
   resolveCallbackUrl,
@@ -78,31 +35,25 @@ const {
 
 const { PublicIngressDisabledError } = await import("./public-ingress-urls.js");
 
+useTestEnv("IS_CLOUD", "ASSISTANT_API_KEY");
+beforeEach(() => {
+  setConfig("cloud", { baseUrl: "https://platform.example.com" });
+  setConfig("ingress", {});
+  secureKeyStore.clear();
+  setAllUnreachable(false);
+});
+afterEach(() => {
+  setCloudAssistantId(undefined);
+  globalThis.fetch = originalFetch;
+});
+
 describe("platform callback registration", () => {
   beforeEach(() => {
-    mockIsPlatform = true;
-    mockCloudBaseUrl = "";
-    mockCloudAssistantId = "";
-    secureKeyStore.clear();
-    setAllUnreachable(false);
-    mockConfig = {};
-    setIngressPublicBaseUrl(undefined);
-    delete process.env.ASSISTANT_API_KEY;
-    globalThis.fetch = originalFetch;
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    if (originalEnvCredential === undefined) {
-      delete process.env.ASSISTANT_API_KEY;
-    } else {
-      process.env.ASSISTANT_API_KEY = originalEnvCredential;
-    }
+    process.env.IS_CLOUD = "true";
   });
 
   test("resolves managed callback context from stored credentials", async () => {
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "11111111-2222-4333-8444-555555555555";
+    setCloudAssistantId("11111111-2222-4333-8444-555555555555");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-managed-key",
@@ -119,9 +70,8 @@ describe("platform callback registration", () => {
   });
 
   test("self-hosted assistant with stored credentials is enabled without IS_CLOUD", async () => {
-    mockIsPlatform = false;
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "22222222-3333-4444-8555-666666666666";
+    delete process.env.IS_CLOUD;
+    setCloudAssistantId("22222222-3333-4444-8555-666666666666");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-self-hosted-key",
@@ -139,8 +89,7 @@ describe("platform callback registration", () => {
 
   test("uses ASSISTANT_API_KEY env fallback when stored credential is missing", async () => {
     process.env.ASSISTANT_API_KEY = "env-key";
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "33333333-4444-4555-8666-777777777777";
+    setCloudAssistantId("33333333-4444-4555-8666-777777777777");
 
     const context = await resolveCloudCallbackRegistrationContext();
 
@@ -152,8 +101,7 @@ describe("platform callback registration", () => {
   });
 
   test("reports the key as missing when the store answers and holds none", async () => {
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "44444444-5555-4666-8777-888888888888";
+    setCloudAssistantId("44444444-5555-4666-8777-888888888888");
 
     const context = await resolveCloudCallbackRegistrationContext();
 
@@ -166,8 +114,7 @@ describe("platform callback registration", () => {
     // A client that provisions a key when it sees none must not be told
     // "none" by a daemon whose store did not answer.
     setAllUnreachable(true);
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "44444444-5555-4666-8777-888888888888";
+    setCloudAssistantId("44444444-5555-4666-8777-888888888888");
 
     const context = await resolveCloudCallbackRegistrationContext();
 
@@ -179,8 +126,7 @@ describe("platform callback registration", () => {
   test("an environment key counts as present even when the store did not answer", async () => {
     setAllUnreachable(true);
     process.env.ASSISTANT_API_KEY = "env-key";
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "44444444-5555-4666-8777-888888888888";
+    setCloudAssistantId("44444444-5555-4666-8777-888888888888");
 
     const context = await resolveCloudCallbackRegistrationContext();
 
@@ -189,8 +135,7 @@ describe("platform callback registration", () => {
   });
 
   test("registerCallbackRoute falls back to assistant API key auth", async () => {
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "11111111-2222-4333-8444-555555555555";
+    setCloudAssistantId("11111111-2222-4333-8444-555555555555");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-managed-key",
@@ -233,12 +178,9 @@ describe("platform callback registration", () => {
   });
 
   test("self-hosted registerCallbackRoute sends configured callback_base_url", async () => {
-    mockIsPlatform = false;
-    mockConfig = {
-      ingress: { publicBaseUrl: "https://my-assistant.example.com" },
-    };
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "22222222-3333-4444-8555-666666666666";
+    delete process.env.IS_CLOUD;
+    setConfig("ingress", { publicBaseUrl: "https://my-assistant.example.com" });
+    setCloudAssistantId("22222222-3333-4444-8555-666666666666");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-self-hosted-key",
@@ -275,12 +217,10 @@ describe("platform callback registration", () => {
     ).resolves.toBe("https://my-assistant.example.com/v1/gateway/callbacks/x/");
   });
 
-  test("self-hosted registerCallbackRoute sends detected module-level callback_base_url", async () => {
-    mockIsPlatform = false;
-    mockConfig = {};
-    setIngressPublicBaseUrl("https://detected.example.com/");
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "22222222-3333-4444-8555-666666666666";
+  test("self-hosted registerCallbackRoute sends normalized configured callback_base_url", async () => {
+    delete process.env.IS_CLOUD;
+    setConfig("ingress", { publicBaseUrl: "https://detected.example.com/" });
+    setCloudAssistantId("22222222-3333-4444-8555-666666666666");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-self-hosted-key",
@@ -318,10 +258,8 @@ describe("platform callback registration", () => {
   });
 
   test("self-hosted registerCallbackRoute omits callback_base_url when no ingress is available", async () => {
-    mockIsPlatform = false;
-    mockConfig = {};
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "22222222-3333-4444-8555-666666666666";
+    delete process.env.IS_CLOUD;
+    setCloudAssistantId("22222222-3333-4444-8555-666666666666");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-self-hosted-key",
@@ -362,10 +300,8 @@ describe("platform callback registration", () => {
   });
 
   test("cloud-managed registerCallbackRoute omits callback_base_url even when ingress exists", async () => {
-    mockIsPlatform = true;
-    mockConfig = { ingress: { publicBaseUrl: "https://tunnel.example.com" } };
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "11111111-2222-4333-8444-555555555555";
+    setConfig("ingress", { publicBaseUrl: "https://tunnel.example.com" });
+    setCloudAssistantId("11111111-2222-4333-8444-555555555555");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-managed-key",
@@ -428,8 +364,7 @@ describe("resolveCallbackUrl resolution order", () => {
   }
 
   function seedCloudCredentials(): void {
-    mockCloudBaseUrl = "https://platform.example.com";
-    mockCloudAssistantId = "11111111-2222-4333-8444-555555555555";
+    setCloudAssistantId("11111111-2222-4333-8444-555555555555");
     secureKeyStore.set(
       credentialKey("cadet", "assistant_api_key"),
       "ast-managed-key",
@@ -437,20 +372,12 @@ describe("resolveCallbackUrl resolution order", () => {
   }
 
   let registerCalls: number;
+  let registration: RegisterWebhookRouteIpcResponse | undefined;
 
   beforeEach(() => {
-    mockIsPlatform = false;
-    mockCloudBaseUrl = "";
-    mockCloudAssistantId = "";
-    secureKeyStore.clear();
-    setAllUnreachable(false);
-    mockConfig = {};
-    setIngressPublicBaseUrl(undefined);
-    delete process.env.ASSISTANT_API_KEY;
     registerCalls = 0;
-    ipcRegisterCalls = [];
-    mockRegisterWebhookRouteResult = {
-      ok: true,
+    gateway.on("register_webhook_route", () => registration);
+    registration = {
       disabled: false,
       route: REGISTERED_ROUTE,
     };
@@ -470,12 +397,8 @@ describe("resolveCallbackUrl resolution order", () => {
     );
   });
 
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
   test("a pod claims the subpath and uses the published URL", async () => {
-    mockIsPlatform = true;
+    process.env.IS_CLOUD = "true";
     seedCloudCredentials();
 
     await expect(
@@ -490,7 +413,9 @@ describe("resolveCallbackUrl resolution order", () => {
       "https://tunnel.example.com/assistant-1/webhooks/twilio/voice",
     );
     expect(registerCalls).toBe(0);
-    expect(ipcRegisterCalls).toEqual([
+    expect(
+      gateway.calls("register_webhook_route").map((call) => call.params),
+    ).toEqual([
       {
         path: "/webhooks/twilio/voice",
         type: "twilio_voice",
@@ -500,8 +425,8 @@ describe("resolveCallbackUrl resolution order", () => {
   });
 
   test("a refused claim falls back to the cloud", async () => {
-    mockIsPlatform = true;
-    mockRegisterWebhookRouteResult = { ok: true, disabled: true };
+    process.env.IS_CLOUD = "true";
+    registration = { disabled: true };
     seedCloudCredentials();
 
     await expect(
@@ -512,12 +437,12 @@ describe("resolveCallbackUrl resolution order", () => {
       ),
     ).resolves.toBe(PLATFORM_URL);
     expect(registerCalls).toBe(1);
-    expect(ipcRegisterCalls).toHaveLength(1);
+    expect(gateway.callCount("register_webhook_route")).toBe(1);
   });
 
   test("an unreachable gateway falls back to the cloud", async () => {
-    mockIsPlatform = true;
-    mockRegisterWebhookRouteResult = { ok: false, reason: "no_response" };
+    process.env.IS_CLOUD = "true";
+    registration = undefined;
     seedCloudCredentials();
 
     await expect(
@@ -528,22 +453,22 @@ describe("resolveCallbackUrl resolution order", () => {
       ),
     ).resolves.toBe(PLATFORM_URL);
     expect(registerCalls).toBe(1);
-    expect(ipcRegisterCalls).toHaveLength(1);
+    expect(gateway.callCount("register_webhook_route")).toBe(1);
   });
 
   test("a pod with no published URL still registers with the cloud", async () => {
-    mockIsPlatform = true;
+    process.env.IS_CLOUD = "true";
     seedCloudCredentials();
 
     await expect(
       resolveCallbackUrl(noIngress, "webhooks/twilio/voice", "twilio_voice"),
     ).resolves.toBe(PLATFORM_URL);
     expect(registerCalls).toBe(1);
-    expect(ipcRegisterCalls).toEqual([]);
+    expect(gateway.callCount("register_webhook_route")).toBe(0);
   });
 
   test("a pod with ingress disabled falls back instead of throwing", async () => {
-    mockIsPlatform = true;
+    process.env.IS_CLOUD = "true";
     seedCloudCredentials();
 
     await expect(
@@ -554,7 +479,7 @@ describe("resolveCallbackUrl resolution order", () => {
       ),
     ).resolves.toBe(PLATFORM_URL);
     expect(registerCalls).toBe(1);
-    expect(ipcRegisterCalls).toEqual([]);
+    expect(gateway.callCount("register_webhook_route")).toBe(0);
   });
 
   test("self-hosted opt-out still surfaces on a pod", async () => {
@@ -568,7 +493,7 @@ describe("resolveCallbackUrl resolution order", () => {
       ),
     ).rejects.toThrow("Public ingress is disabled");
     expect(registerCalls).toBe(0);
-    expect(ipcRegisterCalls).toEqual([]);
+    expect(gateway.callCount("register_webhook_route")).toBe(0);
   });
 
   test("a self-hosted ingress URL is not claimed on the gateway", async () => {
@@ -581,7 +506,7 @@ describe("resolveCallbackUrl resolution order", () => {
         "twilio_voice",
       ),
     ).resolves.toBe("https://tunnel.example.com/webhooks/twilio/voice");
-    expect(ipcRegisterCalls).toEqual([]);
+    expect(gateway.callCount("register_webhook_route")).toBe(0);
   });
 
   test("a configured ingress wins over platform connectivity", async () => {
@@ -595,7 +520,7 @@ describe("resolveCallbackUrl resolution order", () => {
       ),
     ).resolves.toBe("https://tunnel.example.com/webhooks/twilio/voice");
     expect(registerCalls).toBe(0);
-    expect(ipcRegisterCalls).toEqual([]);
+    expect(gateway.callCount("register_webhook_route")).toBe(0);
   });
 
   test("a cloud-connected assistant with no ingress registers with the cloud", async () => {

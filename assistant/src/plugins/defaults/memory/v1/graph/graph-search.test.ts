@@ -1,71 +1,45 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../../../../__tests__/helpers/json-object-schema.js";
+import { useMemoryCollection } from "../../../../../__tests__/helpers/qdrant-requests.js";
 import { setConfig } from "../../../../../__tests__/helpers/set-config.js";
+import { _resetQdrantBreaker } from "../../../../../persistence/embeddings/qdrant-circuit-breaker.js";
 
 // This test exercises the v1 graph search path. `config.memory.v2.enabled`
 // (default `true`) makes graph-search short-circuit to keep traffic off
 // the legacy collection — force it off so the v1 path stays under test.
 setConfig("memory", { v2: { enabled: false } });
 
-let breakerOpen = false;
 const hybridSearchCalls: Array<{
-  denseVector: number[];
-  sparseVector: { indices: number[]; values: number[] };
   filter?: unknown;
-  limit: number;
-  prefetchLimit?: number;
+  prefetch?: Array<{ limit: number }>;
 }> = [];
-const searchCalls: Array<{
-  vector: number[];
-  limit: number;
-  filter?: unknown;
-}> = [];
-
-mock.module(
-  "../../../../../persistence/embeddings/qdrant-circuit-breaker.js",
-  () => ({
-    isQdrantBreakerOpen: () => breakerOpen,
-    withQdrantBreaker: async <T>(fn: () => Promise<T>): Promise<T> => fn(),
-    shouldAllowQdrantProbe: () => true,
-    _resetQdrantBreaker: () => {},
-    QdrantCircuitOpenError: class extends Error {},
-  }),
-);
-
-mock.module("../../../../../persistence/embeddings/qdrant-client.js", () => ({
-  getQdrantClient: () => ({
-    hybridSearch: async (params: {
-      denseVector: number[];
-      sparseVector: { indices: number[]; values: number[] };
-      filter?: unknown;
-      limit: number;
-      prefetchLimit?: number;
-    }) => {
-      hybridSearchCalls.push(params);
-      return [];
-    },
-    search: async (
-      vector: number[],
-      limit: number,
-      filter?: Record<string, unknown>,
-    ) => {
-      searchCalls.push({ vector, limit, filter });
-      return [];
-    },
-  }),
-  initQdrantClient: () => {},
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-  CadetQdrantClient: class {},
-}));
+const searchCalls: Array<{ filter?: unknown }> = [];
+useMemoryCollection({
+  query(_name, body) {
+    hybridSearchCalls.push(
+      z
+        .object({
+          filter: z.unknown(),
+          prefetch: z.array(z.object({ limit: z.number() })),
+        })
+        .parse(body),
+    );
+    return { points: [] };
+  },
+  search(_name, body) {
+    searchCalls.push(z.object({ filter: z.unknown() }).parse(body));
+    return [];
+  },
+});
 
 const { searchGraphNodes } = await import("./graph-search.js");
 
 describe("searchGraphNodes — _meta filter parity", () => {
   beforeEach(() => {
-    breakerOpen = false;
+    _resetQdrantBreaker();
     hybridSearchCalls.length = 0;
     searchCalls.length = 0;
   });
@@ -104,7 +78,7 @@ describe("searchGraphNodes — _meta filter parity", () => {
 
 describe("searchGraphNodes — prefetch floor", () => {
   beforeEach(() => {
-    breakerOpen = false;
+    _resetQdrantBreaker();
     hybridSearchCalls.length = 0;
     searchCalls.length = 0;
   });
@@ -116,7 +90,7 @@ describe("searchGraphNodes — prefetch floor", () => {
     });
 
     expect(hybridSearchCalls).toHaveLength(1);
-    expect(hybridSearchCalls[0]?.prefetchLimit).toBe(200);
+    expect(hybridSearchCalls[0]?.prefetch?.[0]?.limit).toBe(200);
   });
 
   test("hybrid prefetchLimit scales with limit when limit*10 exceeds floor", async () => {
@@ -126,6 +100,6 @@ describe("searchGraphNodes — prefetch floor", () => {
     });
 
     expect(hybridSearchCalls).toHaveLength(1);
-    expect(hybridSearchCalls[0]?.prefetchLimit).toBe(500);
+    expect(hybridSearchCalls[0]?.prefetch?.[0]?.limit).toBe(500);
   });
 });

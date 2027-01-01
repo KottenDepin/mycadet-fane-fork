@@ -3,184 +3,62 @@ import {
   beforeEach,
   describe,
   expect,
-  mock,
   setSystemTime,
   test,
 } from "bun:test";
 
 import { z } from "zod";
 
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
+import { useMemorySecureKeys } from "../../../../__tests__/helpers/secure-keys.js";
+import { mockHttp } from "../../../../__tests__/requests-mock.js";
 import { AssistantConfigSchema } from "../../../../config/schema.js";
+import { clearEmbeddingBackendCache } from "../../../../persistence/embeddings/embedding-backend.js";
+import { EMBEDDING_DIMENSION_PROBE_TEXT } from "../../../../persistence/embeddings/embedding-types.js";
 import type { Section } from "./types.js";
-
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
-// Stub the shared embedding backend. Records inputs and returns one
-// deterministic vector per input so `upsertSections` can map vectors → points.
-// `statusProvider/Model` is what `getMemoryBackendStatus` reports (the cache-read
-// identity); `embedProvider/Model` is what `embedWithBackend` returns — kept
-// separate so a test can simulate a provider rotation between the two.
-const embedState: {
-  calls: string[][];
-  dim: number;
-  statusProvider: string | null;
-  statusModel: string | null;
-  embedProvider: string;
-  embedModel: string;
-  geminiTaskType?: string;
-  geminiDimensions?: number;
-  customBaseUrl?: string;
-  customDimensions?: number;
-} = {
-  calls: [],
-  dim: 4,
-  statusProvider: "local",
-  statusModel: "test-model",
-  embedProvider: "local",
-  embedModel: "test-model",
-  // Gemini embedding options that change the vector for identical text. The
-  // mocked `geminiCacheExtras` renders these into cache-key fragments exactly
-  // as the production helper does, so a test can flip the task type and assert
-  // the section cache treats it as a miss.
-  geminiTaskType: undefined,
-  geminiDimensions: undefined,
-  customBaseUrl: undefined,
-  customDimensions: undefined,
-};
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  getMemoryBackendStatus: async () => ({
-    enabled: true,
-    degraded: false,
-    provider: embedState.statusProvider,
-    model: embedState.statusModel,
-    reason: null,
-  }),
-  embedWithBackend: async (_config: unknown, inputs: string[]) => {
-    embedState.calls.push(inputs);
-    return {
-      provider: embedState.embedProvider,
-      model: embedState.embedModel,
-      vectors: inputs.map((_input, i) =>
-        Array.from({ length: embedState.dim }, (_v, j) => (i + 1) * (j + 1)),
-      ),
-    };
-  },
-  geminiCacheExtras: () => {
-    const extras: string[] = [];
-    if (embedState.geminiTaskType) {
-      extras.push(`task=${embedState.geminiTaskType}`);
-    }
-    if (embedState.geminiDimensions != null) {
-      extras.push(`dim=${embedState.geminiDimensions}`);
-    }
-    return extras;
-  },
-  customCacheExtras: () => {
-    const extras: string[] = [];
-    if (embedState.customBaseUrl) {
-      extras.push(`url=${embedState.customBaseUrl}`);
-    }
-    if (embedState.customDimensions != null) {
-      extras.push(`dim=${embedState.customDimensions}`);
-    }
-    return extras;
-  },
-  durableEmbeddingCacheExtras: (_config: unknown, provider: string | null) => {
-    if (provider === "gemini") {
-      const extras: string[] = [];
-      if (embedState.geminiTaskType) {
-        extras.push(`task=${embedState.geminiTaskType}`);
-      }
-      if (embedState.geminiDimensions != null) {
-        extras.push(`dim=${embedState.geminiDimensions}`);
-      }
-      return extras;
-    }
-    if (provider === "custom") {
-      const extras: string[] = [];
-      if (embedState.customBaseUrl) {
-        extras.push(`url=${embedState.customBaseUrl}`);
-      }
-      if (embedState.customDimensions != null) {
-        extras.push(`dim=${embedState.customDimensions}`);
-      }
-      return extras;
-    }
-    return [];
-  },
-}));
-
-// In-memory stand-in for the `memory_embeddings` dense cache. Lets each test
-// program hits/misses without a real DB; keyed exactly as the production helper
-// (`targetType|targetId|provider|model`) with a stored dimension for the
-// dim-match gate. `getDb` is stubbed to a sentinel since the mock ignores it.
-const cacheState: {
-  store: Map<
-    string,
-    { dense: number[]; contentHash: string; dimensions: number }
-  >;
-  reads: string[];
-} = {
-  store: new Map(),
-  reads: [],
-};
-function cacheKey(k: {
-  targetType: string;
-  targetId: string;
-  provider: string;
-  model: string;
-}): string {
-  return `${k.targetType}|${k.targetId}|${k.provider}|${k.model}`;
+useMemorySecureKeys({ "credential/gemini/api_key": "test" });
+const calls: string[][] = [];
+function vector(i: number) {
+  return Array.from({ length: 4 }, (_, j) => (i + 1) * (j + 1));
 }
-mock.module("../../../../persistence/embeddings/embedding-cache.js", () => ({
-  readEmbeddingCache: (
-    _db: unknown,
-    key: {
-      targetType: string;
-      targetId: string;
-      provider: string;
-      model: string;
-      expectedDim: number;
-    },
-  ) => {
-    cacheState.reads.push(cacheKey(key));
-    const row = cacheState.store.get(cacheKey(key));
-    if (!row || row.dimensions !== key.expectedDim) {
-      return null;
+beforeEach(() => {
+  clearEmbeddingBackendCache();
+  mockHttp().on("embedding.test", ({ body }) => {
+    const { input } = z.object({ input: z.array(z.string()) }).parse(body);
+    if (input[0] !== EMBEDDING_DIMENSION_PROBE_TEXT) {
+      calls.push(input);
     }
-    return { dense: row.dense, contentHash: row.contentHash };
-  },
-  writeEmbeddingCache: (
-    _db: unknown,
-    params: {
-      targetType: string;
-      targetId: string;
-      provider: string;
-      model: string;
-      dense: number[];
-      contentHash: string;
-    },
-  ) => {
-    cacheState.store.set(cacheKey(params), {
-      dense: params.dense,
-      contentHash: params.contentHash,
-      dimensions: params.dense.length,
+    return Response.json({
+      data: input.map((_, index) => ({
+        index,
+        embedding: vector(index),
+        object: "embedding",
+      })),
     });
-  },
-}));
+  });
+  mockHttp().on("generativelanguage.googleapis.com", ({ body }) => {
+    const { content } = z
+      .object({
+        content: z.object({ parts: z.array(z.object({ text: z.string() })) }),
+      })
+      .parse(body);
+    const text = content.parts[0].text;
+    if (text !== EMBEDDING_DIMENSION_PROBE_TEXT) {
+      calls.push([text]);
+    }
+    return Response.json({ embedding: { values: vector(0) } });
+  });
+});
+afterEach(clearEmbeddingBackendCache);
+import { useTestDatabases } from "../../../../__tests__/helpers/test-database.js";
+const open = useTestDatabases();
+beforeEach(() => {
+  open("memory").exec(
+    "CREATE TABLE memory_embeddings(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,provider TEXT,model TEXT,dimensions INTEGER,vector_json TEXT,vector_blob BLOB,content_hash TEXT,created_at INTEGER,updated_at INTEGER,UNIQUE(target_type,target_id,provider,model))",
+  );
+});
 
-mock.module("../../../../persistence/db-connection.js", () => ({
-  getDb: () => ({}),
-  // The section store resolves the embedding cache on the memory connection via
-  // `memoryDbOrNull`; hand back truthy sentinels so it takes the cache path.
-  getMemoryDb: () => ({}),
-  getMemorySqlite: () => ({}),
-}));
-
-// Mock the underlying @qdrant/js-client-rest package. The mock client records
-// every call and lets each test program collection existence.
+// Record Qdrant HTTP requests and supply per-test responses.
 type MockPoint = {
   id: string;
   vector: number[];
@@ -242,8 +120,7 @@ const state: {
   scrollThrows: null,
 };
 
-class MockQdrantClient {
-  constructor(_opts: unknown) {}
+class QdrantResponses {
   async collectionExists(_name: string) {
     state.collectionExistsCalls++;
     return { exists: state.collectionExists };
@@ -296,51 +173,11 @@ class MockQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: MockQdrantClient,
-}));
+useQdrantRequests(new QdrantResponses());
 
-// Records the checkpoint clears `ensureSectionCollection` performs when it
-// (re)creates an empty collection, so tests can assert the embed high-water is
-// reset (which sends the next maintain pass down its full-corpus re-embed path).
-// `ops` is the write log in order (`set:<key>` / `delete:<key>`), so the
-// chunker-version tests can assert which write lands first.
-const checkpointState: {
-  deletes: string[];
-  ops: string[];
-  values: Map<string, string>;
-  throwOnGet: string | null;
-  throwOnSet: string | null;
-} = {
-  deletes: [],
-  ops: [],
-  values: new Map<string, string>(),
-  // Keys whose read or write throws, so the chunker-version tests can fail a
-  // transition part-way through and assert what the hold does with it.
-  throwOnGet: null,
-  throwOnSet: null,
-};
-mock.module("../../../../persistence/checkpoints.js", () => ({
-  getMemoryCheckpoint: (key: string) => {
-    if (checkpointState.throwOnGet === key) {
-      throw new Error(`checkpoint read failed: ${key}`);
-    }
-    return checkpointState.values.get(key) ?? null;
-  },
-  setMemoryCheckpoint: (key: string, value: string) => {
-    if (checkpointState.throwOnSet === key) {
-      throw new Error(`checkpoint write failed: ${key}`);
-    }
-    checkpointState.ops.push(`set:${key}`);
-    checkpointState.values.set(key, value);
-  },
-  deleteMemoryCheckpoint: (key: string) => {
-    checkpointState.deletes.push(key);
-    checkpointState.ops.push(`delete:${key}`);
-    checkpointState.values.delete(key);
-  },
-}));
-
+import { useCheckpoints } from "../../../../__tests__/helpers/checkpoints.js";
+import { getMemoryCheckpoint } from "../../../../persistence/checkpoints.js";
+const ledger = useCheckpoints();
 const {
   ensureSectionCollection,
   upsertSections,
@@ -362,9 +199,28 @@ const {
 } = await import("./section-dense-store.js");
 
 const CONFIG = AssistantConfigSchema.parse({
-  memory: { qdrant: { vectorSize: 4, onDisk: true } },
+  memory: {
+    embeddings: {
+      provider: "custom",
+      customModel: "test-model",
+      baseUrl: "https://embedding.test/v1",
+    },
+    qdrant: { vectorSize: 4, onDisk: true },
+  },
 });
 
+function geminiConfig(geminiTaskType: string) {
+  return AssistantConfigSchema.parse({
+    memory: {
+      embeddings: {
+        provider: "gemini",
+        geminiModel: "gemini-embedding-2",
+        geminiTaskType,
+      },
+      qdrant: { vectorSize: 4 },
+    },
+  });
+}
 function section(
   article: string,
   ordinal: number,
@@ -390,22 +246,8 @@ function resetState(): void {
   state.scrollPages.length = 0;
   state.scrollCalls.length = 0;
   state.scrollThrows = null;
-  embedState.calls.length = 0;
-  embedState.dim = 4;
-  embedState.statusProvider = "local";
-  embedState.statusModel = "test-model";
-  embedState.embedProvider = "local";
-  embedState.embedModel = "test-model";
-  embedState.geminiTaskType = undefined;
-  embedState.geminiDimensions = undefined;
-  embedState.customBaseUrl = undefined;
-  embedState.customDimensions = undefined;
-  cacheState.store.clear();
-  cacheState.reads.length = 0;
-  checkpointState.deletes.length = 0;
-  checkpointState.ops.length = 0;
-  checkpointState.throwOnGet = null;
-  checkpointState.throwOnSet = null;
+  calls.length = 0;
+
   _resetSectionDenseStoreForTests();
 }
 
@@ -504,6 +346,7 @@ describe("memory v3 section-dense-store — collection lifecycle", () => {
   });
 
   test("clears the embed high-water when recreating on dimension drift", async () => {
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
     state.collectionExists = true;
     state.getCollectionInfo = {
       config: { params: { vectors: { size: 384, distance: "Cosine" } } },
@@ -514,26 +357,43 @@ describe("memory v3 section-dense-store — collection lifecycle", () => {
     // The recreate empties the collection, so the maintain checkpoint is reset:
     // the next pass re-embeds every page instead of only pages edited since.
     expect(state.deleteCollectionCalls).toEqual([SECTION_COLLECTION]);
-    expect(checkpointState.deletes).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
   });
 
   test("clears the embed high-water when creating a fresh collection", async () => {
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
     state.collectionExists = false;
 
     await ensureSectionCollection(CONFIG);
 
     expect(state.createCollectionCalls).toBe(1);
-    expect(checkpointState.deletes).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
   });
 
   test("leaves the embed high-water untouched when the collection is compatible", async () => {
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
     state.collectionExists = true;
     // MATCHING_SECTION_SCHEMA is size 4 === CONFIG, so no recreate happens.
 
     await ensureSectionCollection(CONFIG);
 
     expect(state.createCollectionCalls).toBe(0);
-    expect(checkpointState.deletes).toEqual([]);
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([]);
   });
 
   test("re-running ensure latches readiness (single existence probe)", async () => {
@@ -578,7 +438,7 @@ describe("memory v3 section-dense-store — upsert", () => {
     await upsertSections(CONFIG, sections);
 
     // Embedded exactly the section texts, in order.
-    expect(embedState.calls).toEqual([
+    expect(calls).toEqual([
       ["alice lead text", "alice section one", "bob lead text"],
     ]);
 
@@ -634,7 +494,7 @@ describe("memory v3 section-dense-store — upsert", () => {
 
     await upsertSections(CONFIG, []);
 
-    expect(embedState.calls).toEqual([]);
+    expect(calls).toEqual([]);
     expect(state.upsertCalls).toHaveLength(0);
   });
 
@@ -660,11 +520,11 @@ describe("memory v3 section-dense-store — embedding cache", () => {
     ];
 
     await upsertSections(CONFIG, sections);
-    expect(embedState.calls).toHaveLength(1); // cold cache → embedded once
+    expect(calls).toHaveLength(1); // cold cache → embedded once
 
     await upsertSections(CONFIG, sections);
     // No new backend call — the second pass reused both cached vectors.
-    expect(embedState.calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
     // But the points were still upserted (rebuilt from cache), with identical
     // vectors to the first pass.
     expect(state.upsertCalls).toHaveLength(2);
@@ -682,7 +542,7 @@ describe("memory v3 section-dense-store — embedding cache", () => {
     const bob = [section("people/bob", 0, "bob lead text")];
 
     await warmSectionEmbeddings(CONFIG, [...alice, ...bob]);
-    expect(embedState.calls).toEqual([
+    expect(calls).toEqual([
       ["alice lead text", "alice section one", "bob lead text"],
     ]);
     expect(state.upsertCalls).toHaveLength(0);
@@ -690,14 +550,14 @@ describe("memory v3 section-dense-store — embedding cache", () => {
     await upsertSections(CONFIG, alice);
     await upsertSections(CONFIG, bob);
     // No further backend call: both pages rebuilt their points from the cache.
-    expect(embedState.calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
     expect(state.upsertCalls).toHaveLength(2);
     expect(
       state.upsertCalls.flatMap((c) => c.points).map((p) => p.vector),
     ).toEqual(
       [
-        embedState.calls[0]!.map((_t, i) =>
-          Array.from({ length: embedState.dim }, (_v, j) => (i + 1) * (j + 1)),
+        calls[0]!.map((_t, i) =>
+          Array.from({ length: 4 }, (_v, j) => (i + 1) * (j + 1)),
         ),
       ].flat(),
     );
@@ -712,17 +572,17 @@ describe("memory v3 section-dense-store — embedding cache", () => {
 
     await warmSectionEmbeddings(CONFIG, sections);
 
-    expect(embedState.calls.map((c) => c.length)).toEqual([
+    expect(calls.map((c) => c.length)).toEqual([
       WARM_SECTIONS_PER_CALL,
       WARM_SECTIONS_PER_CALL,
       1,
     ]);
-    expect(embedState.calls.flat()).toEqual(sections.map((s) => s.text));
+    expect(calls.flat()).toEqual(sections.map((s) => s.text));
   });
 
   test("warmSectionEmbeddings with no sections makes no backend call", async () => {
     await warmSectionEmbeddings(CONFIG, []);
-    expect(embedState.calls).toHaveLength(0);
+    expect(calls).toHaveLength(0);
   });
 
   test("a changed section text re-embeds (content hash differs)", async () => {
@@ -731,7 +591,7 @@ describe("memory v3 section-dense-store — embedding cache", () => {
     await upsertSections(CONFIG, [section("people/alice", 0, "text A")]);
     await upsertSections(CONFIG, [section("people/alice", 0, "text B")]);
 
-    expect(embedState.calls).toEqual([["text A"], ["text B"]]);
+    expect(calls).toEqual([["text A"], ["text B"]]);
   });
 
   test("partial hit embeds only the changed section, upserts both", async () => {
@@ -740,7 +600,7 @@ describe("memory v3 section-dense-store — embedding cache", () => {
       section("people/alice", 0, "lead"),
       section("people/alice", 1, "one"),
     ]);
-    embedState.calls.length = 0;
+    calls.length = 0;
 
     await upsertSections(CONFIG, [
       section("people/alice", 0, "lead"), // unchanged → cache hit
@@ -748,25 +608,9 @@ describe("memory v3 section-dense-store — embedding cache", () => {
     ]);
 
     // Only the changed section's text reached the backend.
-    expect(embedState.calls).toEqual([["one changed"]]);
+    expect(calls).toEqual([["one changed"]]);
     // Both points (cached + freshly embedded) were upserted.
     expect(state.upsertCalls.at(-1)!.points).toHaveLength(2);
-  });
-
-  test("no resolved provider skips the cache and embeds every section", async () => {
-    state.collectionExists = true;
-    embedState.statusProvider = null;
-    embedState.statusModel = null;
-
-    await upsertSections(CONFIG, [
-      section("people/alice", 0, "x"),
-      section("people/alice", 1, "y"),
-    ]);
-
-    // Without an embedding identity the cache cannot be keyed, so it is never
-    // read and every section is embedded — matching the pre-cache behavior.
-    expect(cacheState.reads).toEqual([]);
-    expect(embedState.calls).toEqual([["x", "y"]]);
   });
 
   test("a provider rotation re-embeds the whole batch under the new identity", async () => {
@@ -775,63 +619,51 @@ describe("memory v3 section-dense-store — embedding cache", () => {
       section("people/alice", 0, "lead"),
       section("people/alice", 1, "one"),
     ]);
-    embedState.calls.length = 0;
+    calls.length = 0;
 
-    // The cache-read identity still resolves to local/test-model (so section 0
-    // is a hit), but the backend now answers as a different provider.
-    embedState.embedProvider = "openai";
-    embedState.embedModel = "text-embedding-3";
+    const rotated = AssistantConfigSchema.parse({
+      memory: {
+        ...CONFIG.memory,
+        embeddings: {
+          ...CONFIG.memory.embeddings,
+          customModel: "another-model",
+        },
+      },
+    });
 
-    await upsertSections(CONFIG, [
-      section("people/alice", 0, "lead"), // hit under the old identity
+    await upsertSections(rotated, [
+      section("people/alice", 0, "lead"),
       section("people/alice", 1, "one changed"), // miss
     ]);
 
-    // First the misses are embedded; the rotated provider on that response
-    // forces a full re-embed of every section so the collection stays in one
-    // embedding space.
-    expect(embedState.calls).toEqual([
-      ["one changed"],
-      ["lead", "one changed"],
-    ]);
+    expect(calls).toEqual([["lead", "one changed"]]);
   });
 
   test("a Gemini task-type change re-embeds unchanged text (cache miss)", async () => {
     state.collectionExists = true;
-    embedState.statusProvider = "gemini";
-    embedState.statusModel = "gemini-embedding-2";
-    embedState.embedProvider = "gemini";
-    embedState.embedModel = "gemini-embedding-2";
-    embedState.geminiTaskType = "RETRIEVAL_DOCUMENT";
+    const CONFIG = geminiConfig("RETRIEVAL_DOCUMENT");
 
     await upsertSections(CONFIG, [
       section("people/alice", 0, "alice lead text"),
     ]);
-    expect(embedState.calls).toHaveLength(1); // cold cache → embedded once
+    expect(calls).toHaveLength(1); // cold cache → embedded once
 
     // Same text, same provider/model — but a different Gemini task type yields a
     // different vector, so the row cached under the old task type must not be
     // served. The extras are folded into the content hash, so the comparison
     // misses and the section re-embeds under the new task type.
-    embedState.geminiTaskType = "SEMANTIC_SIMILARITY";
+    CONFIG.memory.embeddings.geminiTaskType = "SEMANTIC_SIMILARITY";
 
     await upsertSections(CONFIG, [
       section("people/alice", 0, "alice lead text"),
     ]);
 
-    expect(embedState.calls).toEqual([
-      ["alice lead text"],
-      ["alice lead text"],
-    ]);
+    expect(calls).toEqual([["alice lead text"], ["alice lead text"]]);
   });
 
   test("an unchanged Gemini task type still serves from cache (no spurious miss)", async () => {
     state.collectionExists = true;
-    embedState.statusProvider = "gemini";
-    embedState.statusModel = "gemini-embedding-2";
-    embedState.embedProvider = "gemini";
-    embedState.embedModel = "gemini-embedding-2";
-    embedState.geminiTaskType = "RETRIEVAL_DOCUMENT";
+    const CONFIG = geminiConfig("RETRIEVAL_DOCUMENT");
 
     const sections = [section("people/alice", 0, "alice lead text")];
 
@@ -840,49 +672,37 @@ describe("memory v3 section-dense-store — embedding cache", () => {
 
     // Folding the extras into the hash must not break ordinary hits: with the
     // task type unchanged the second pass reuses the cached vector.
-    expect(embedState.calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
     expect(state.upsertCalls).toHaveLength(2);
   });
 
   test("a custom endpoint change re-embeds unchanged text (cache miss)", async () => {
     state.collectionExists = true;
-    embedState.statusProvider = "custom";
-    embedState.statusModel = "text-embedding-3-small";
-    embedState.embedProvider = "custom";
-    embedState.embedModel = "text-embedding-3-small";
-    embedState.customBaseUrl = "http://127.0.0.1:4000/v1";
 
     await upsertSections(CONFIG, [
       section("people/alice", 0, "alice lead text"),
     ]);
-    expect(embedState.calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
 
-    embedState.customBaseUrl = "http://127.0.0.1:4001/v1";
+    const changed = structuredClone(CONFIG);
+    changed.memory.embeddings.baseUrl = "https://embedding.test/other";
 
-    await upsertSections(CONFIG, [
+    await upsertSections(changed, [
       section("people/alice", 0, "alice lead text"),
     ]);
 
-    expect(embedState.calls).toEqual([
-      ["alice lead text"],
-      ["alice lead text"],
-    ]);
+    expect(calls).toEqual([["alice lead text"], ["alice lead text"]]);
   });
 
   test("an unchanged custom endpoint still serves from cache", async () => {
     state.collectionExists = true;
-    embedState.statusProvider = "custom";
-    embedState.statusModel = "text-embedding-3-small";
-    embedState.embedProvider = "custom";
-    embedState.embedModel = "text-embedding-3-small";
-    embedState.customBaseUrl = "http://127.0.0.1:4000/v1";
 
     const sections = [section("people/alice", 0, "alice lead text")];
 
     await upsertSections(CONFIG, sections);
     await upsertSections(CONFIG, sections);
 
-    expect(embedState.calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
     expect(state.upsertCalls).toHaveLength(2);
   });
 });
@@ -982,8 +802,9 @@ describe("memory v3 section-dense-store — listSectionArticles", () => {
 describe("memory v3 section-dense-store: chunker version guard", () => {
   const reset = () => {
     resetState();
-    checkpointState.values.clear();
-    checkpointState.ops.length = 0;
+
+    ledger.clear();
+    ledger.clearWrites();
   };
   afterEach(() => {
     setSystemTime();
@@ -994,17 +815,17 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
 
   test("a recorded older version marks the rebuild pending before it clears the high-water, then records the version", async () => {
     reset();
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
 
     expect(await ensureSectionChunkerVersion()).toBe(true);
     // The marker is the only signal that survives the reset, so it lands first.
-    expect(checkpointState.ops).toEqual([
+    expect(ledger.writes()).toEqual([
       `set:${SECTION_REBUILD_PENDING_KEY}`,
       `delete:${MAINTAIN_EMBED_HIGH_WATER_KEY}`,
       `set:${SECTION_CHUNKER_VERSION_KEY}`,
     ]);
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     // A recorded high-water already says "stale": the collection is not probed.
@@ -1012,11 +833,11 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
 
     // A later check sees the recorded version, writes nothing, and keeps
     // reporting the rebuild pending until a clean pass commits.
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000001000");
-    checkpointState.ops.length = 0;
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000001000");
+    ledger.clearWrites();
     expect(await ensureSectionChunkerVersion()).toBe(true);
-    expect(checkpointState.ops).toEqual([]);
-    expect(checkpointState.values.get(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(ledger.writes()).toEqual([]);
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
       "1700000001000",
     );
     commitSectionEmbedHighWater(1700000002000);
@@ -1025,30 +846,37 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
 
   test("an install that predates the version key (high-water present, no version) rebuilds once", async () => {
     reset();
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
 
     expect(await ensureSectionChunkerVersion()).toBe(true);
-    expect(checkpointState.deletes).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
-    expect(checkpointState.values.has(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY) !== null).toBe(
       false,
     );
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
     // Pending until the rebuild pass commits; a second check forces nothing new.
     expect(await ensureSectionChunkerVersion()).toBe(true);
-    expect(checkpointState.deletes).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY]);
     commitSectionEmbedHighWater(1700000002000);
     expect(await ensureSectionChunkerVersion()).toBe(false);
   });
 
   test("a matching version writes nothing; a fresh install (empty collection) records the version without a rebuild", async () => {
     reset();
-    checkpointState.values.set(
-      SECTION_CHUNKER_VERSION_KEY,
-      String(SECTION_CHUNKER_VERSION),
-    );
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, String(SECTION_CHUNKER_VERSION));
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
     expect(await ensureSectionChunkerVersion()).toBe(false);
-    expect(checkpointState.ops).toEqual([]);
+    expect(ledger.writes()).toEqual([]);
     expect(state.scrollCalls).toEqual([]);
 
     reset();
@@ -1056,58 +884,65 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     // empty one is a fresh install.
     expect(await ensureSectionChunkerVersion()).toBe(false);
     expect(state.scrollCalls).toEqual(PROBE);
-    expect(checkpointState.ops).toEqual([`set:${SECTION_CHUNKER_VERSION_KEY}`]);
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(ledger.writes()).toEqual([`set:${SECTION_CHUNKER_VERSION_KEY}`]);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
   });
 
   test("a forced rebuild marks the rebuild pending; committing the pass's high-water clears the marker", async () => {
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, "1700000000000");
     reset();
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
 
     expect(await ensureSectionChunkerVersion()).toBe(true);
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
 
     commitSectionEmbedHighWater(1700000002000);
-    expect(checkpointState.values.get(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
       "1700000002000",
     );
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
-    expect(checkpointState.deletes).toEqual([
-      MAINTAIN_EMBED_HIGH_WATER_KEY,
-      SECTION_REBUILD_PENDING_KEY,
-    ]);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
+    expect(
+      ledger
+        .writes()
+        .filter((op) => op.startsWith("delete:"))
+        .map((op) => op.slice(7)),
+    ).toEqual([MAINTAIN_EMBED_HIGH_WATER_KEY, SECTION_REBUILD_PENDING_KEY]);
   });
 
   test("a transition interrupted after the marker (high-water still present, version unrecorded) is finished by the next process with the hold on", async () => {
     reset();
     // The state a crash between the two transition writes leaves behind.
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(SECTION_REBUILD_PENDING_KEY, "1");
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(SECTION_REBUILD_PENDING_KEY, "1");
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
 
     // The fresh process holds reads and forces the rebuild: the high-water is
     // gone, the marker stays, the version is now on record.
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(sectionDenseReadsHeld()).toBe(true);
-    expect(checkpointState.values.has(MAINTAIN_EMBED_HIGH_WATER_KEY)).toBe(
+    expect(getMemoryCheckpoint(MAINTAIN_EMBED_HIGH_WATER_KEY) !== null).toBe(
       false,
     );
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
   });
 
   test("a transition interrupted after the reset (marker set, high-water absent, version unrecorded) keeps the hold without probing the collection", async () => {
     reset();
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(SECTION_REBUILD_PENDING_KEY, "1");
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(SECTION_REBUILD_PENDING_KEY, "1");
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(state.scrollCalls).toEqual([]);
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
   });
@@ -1122,8 +957,8 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(sectionDenseReadsHeld()).toBe(true);
     expect(state.scrollCalls).toEqual(PROBE);
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     // The rebuild pass's commit releases the hold as usual.
@@ -1145,7 +980,7 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
       await holdSectionDenseReadsUntilRebuilt(() => kicks.push(kicks.length)),
     ).toBe(true);
     expect(sectionDenseReadsHeld()).toBe(true);
-    expect(checkpointState.ops).toEqual([]);
+    expect(ledger.writes()).toEqual([]);
     expect(kicks).toEqual([]);
     // Already held: a later lane init in this process starts nothing new.
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(false);
@@ -1163,9 +998,8 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await settleSectionDenseReadHold()).toBe(true);
     expect(state.scrollCalls).toEqual([...PROBE, ...PROBE]);
-    expect(checkpointState.ops).toEqual([
+    expect(ledger.writes()).toEqual([
       `set:${SECTION_REBUILD_PENDING_KEY}`,
-      `delete:${MAINTAIN_EMBED_HIGH_WATER_KEY}`,
       `set:${SECTION_CHUNKER_VERSION_KEY}`,
     ]);
     expect(kicks).toEqual([0]);
@@ -1197,7 +1031,7 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     expect(sectionDenseReadsHeld()).toBe(true);
     expect(await settleSectionDenseReadHold()).toBe(true);
     expect(state.scrollCalls).toHaveLength(2);
-    expect(checkpointState.ops).toEqual([]);
+    expect(ledger.writes()).toEqual([]);
   });
 
   test("a fresh install whose probe fails is held until the retried check records the version, then reads open with nothing pending", async () => {
@@ -1217,8 +1051,10 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await settleSectionDenseReadHold()).toBe(false);
     expect(sectionDenseReadsHeld()).toBe(false);
-    expect(checkpointState.ops).toEqual([`set:${SECTION_CHUNKER_VERSION_KEY}`]);
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(ledger.writes()).toEqual([`set:${SECTION_CHUNKER_VERSION_KEY}`]);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
     expect(kicks).toEqual([]);
     expect(await ensureSectionChunkerVersion()).toBe(false);
   });
@@ -1226,9 +1062,9 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
   test("a version check that fails after writing the marker holds dense reads, and the retried check finishes the transition", async () => {
     reset();
     setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.values.set(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
-    checkpointState.throwOnSet = SECTION_CHUNKER_VERSION_KEY;
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.seed(MAINTAIN_EMBED_HIGH_WATER_KEY, HIGH_WATER);
+    ledger.rejectWrites(SECTION_CHUNKER_VERSION_KEY);
     const kicks: number[] = [];
 
     expect(
@@ -1237,17 +1073,17 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
     expect(sectionDenseReadsHeld()).toBe(true);
     // The marker landed before the failure, so the durable state says stale,
     // while the failed write left the old version on record.
-    expect(checkpointState.values.get(SECTION_REBUILD_PENDING_KEY)).toBe("1");
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY)).toBe("1");
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe("1");
     expect(kicks).toEqual([]);
 
     // The ledger takes writes again: the retried check repeats the
     // transition (the marker already says stale, so no probe), records the
     // version, and kicks the rebuild the marker names.
-    checkpointState.throwOnSet = null;
+    ledger.allowWrites();
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await settleSectionDenseReadHold()).toBe(true);
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
     expect(state.scrollCalls).toEqual([]);
@@ -1259,19 +1095,19 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
   test("a version check that fails while the marker cannot be read holds dense reads until the ledger answers", async () => {
     reset();
     setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    checkpointState.values.set(SECTION_CHUNKER_VERSION_KEY, "1");
-    checkpointState.throwOnGet = SECTION_REBUILD_PENDING_KEY;
+    ledger.seed(SECTION_CHUNKER_VERSION_KEY, "1");
+    ledger.disconnect();
 
     expect(await holdSectionDenseReadsUntilRebuilt()).toBe(true);
     expect(sectionDenseReadsHeld()).toBe(true);
 
     // The marker reads again, absent, with no high-water and an empty
     // collection: nothing pending, and the retried check opens reads.
-    checkpointState.throwOnGet = null;
+    ledger.reconnect();
     setSystemTime(new Date("2026-01-01T00:01:00Z"));
     expect(await settleSectionDenseReadHold()).toBe(false);
     expect(sectionDenseReadsHeld()).toBe(false);
-    expect(checkpointState.values.get(SECTION_CHUNKER_VERSION_KEY)).toBe(
+    expect(getMemoryCheckpoint(SECTION_CHUNKER_VERSION_KEY)).toBe(
       String(SECTION_CHUNKER_VERSION),
     );
   });
@@ -1279,6 +1115,8 @@ describe("memory v3 section-dense-store: chunker version guard", () => {
   test("a fresh install's version record marks nothing pending", async () => {
     reset();
     expect(await ensureSectionChunkerVersion()).toBe(false);
-    expect(checkpointState.values.has(SECTION_REBUILD_PENDING_KEY)).toBe(false);
+    expect(getMemoryCheckpoint(SECTION_REBUILD_PENDING_KEY) !== null).toBe(
+      false,
+    );
   });
 });

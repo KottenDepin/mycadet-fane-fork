@@ -1,42 +1,41 @@
+import Database from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import { drizzle } from "drizzle-orm/bun-sqlite";
+
+import {
+  createJobTable,
+  queuedJobs,
+} from "../../../../../__tests__/helpers/memory-job-queue.js";
+import {
+  clearStoredDb,
+  setStoredDb,
+} from "../../../../../persistence/db-singleton.js";
+import { schema } from "../../../../../persistence/schema/index.js";
+import { rebuildIndexJob } from "./index-maintenance.js";
+
+function enqueuedJobs() {
+  return queuedJobs().map(({ type, payload }) => ({ type, payload }));
+}
 /**
  * Verifies that rebuildIndexJob enqueues embed jobs for graph nodes and
  * semantic triggers alongside segments, summaries, and media.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
 // ── Mocks ────────────────────────────────────────────────────────────
-
-// Track enqueued jobs
-const enqueuedJobs: Array<{ type: string; payload: Record<string, unknown> }> =
-  [];
-
-mock.module("../../../../../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: (type: string, payload: Record<string, unknown>) => {
-    enqueuedJobs.push({ type, payload });
-  },
-}));
-
-mock.module(
-  "../../../../../persistence/embeddings/embedding-backend.js",
-  () => ({
-    selectedBackendSupportsMultimodal: async () => false,
-  }),
-);
-
 // ── In-memory SQLite ─────────────────────────────────────────────────
-
-import Database from "bun:sqlite";
-
-import { drizzle } from "drizzle-orm/bun-sqlite";
-
-import { schema } from "../../../../../persistence/schema/index.js";
 
 let db: ReturnType<typeof drizzle>;
 let sqlite: Database;
 
 function createTestDb() {
   sqlite = new Database(":memory:");
-  db = drizzle(sqlite, { schema });
+  createJobTable(sqlite);
+  const connection = drizzle(sqlite, { schema });
+  db = connection;
+  clearStoredDb("main");
+  clearStoredDb("memory");
+  setStoredDb("main", connection, () => sqlite.close());
+  setStoredDb("memory", connection, () => {});
 
   // Create minimal tables needed by rebuildIndexJob
   sqlite.exec(`
@@ -119,19 +118,15 @@ function createTestDb() {
 // The graph cluster now lives on the memory connection, which rebuildIndexJob
 // reads through memoryDbOrNull. Point both handles at the single in-memory db
 // that holds every table this test creates.
-mock.module("../../../../../persistence/db-connection.js", () => ({
-  getDb: () => db,
-  getMemoryDb: () => db,
-  getMemorySqlite: () => sqlite,
-}));
+afterEach(() => {
+  clearStoredDb("memory");
+  clearStoredDb("main");
+});
 
 // ── Tests ────────────────────────────────────────────────────────────
 
-import { rebuildIndexJob } from "./index-maintenance.js";
-
 describe("rebuildIndexJob", () => {
   beforeEach(() => {
-    enqueuedJobs.length = 0;
     createTestDb();
   });
 
@@ -198,7 +193,9 @@ describe("rebuildIndexJob", () => {
 
     await rebuildIndexJob();
 
-    const graphJobs = enqueuedJobs.filter((j) => j.type === "embed_graph_node");
+    const graphJobs = enqueuedJobs().filter(
+      (j) => j.type === "embed_graph_node",
+    );
     expect(graphJobs).toHaveLength(2);
     expect(graphJobs.map((j) => j.payload.nodeId).sort()).toEqual([
       "node-1",
@@ -255,7 +252,7 @@ describe("rebuildIndexJob", () => {
 
     await rebuildIndexJob();
 
-    const triggerJobs = enqueuedJobs.filter(
+    const triggerJobs = enqueuedJobs().filter(
       (j) => j.type === "graph_trigger_embed",
     );
     expect(triggerJobs).toHaveLength(1);

@@ -1,3 +1,17 @@
+import { seedConceptPage } from "../__tests__/helpers/concept-pages.js";
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../__tests__/helpers/embedding-requests.js";
+import { useMemoryCollection } from "../__tests__/helpers/qdrant-requests.js";
+const embeddingCalls = useEmbeddingRequests();
+useMemoryCollection({
+  search: () => [],
+  query: () => ({
+    points: [{ score: 0.97, payload: { slug: "reply-style" } }],
+  }),
+  scroll: () => ({ points: [], next_page_offset: null }),
+});
 /**
  * Unit tests for the ephemeral workflow leaf runner.
  *
@@ -11,132 +25,77 @@
  * - No persistence: a leaf run creates no conversation rows and no workspace
  *   files.
  */
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 import { setConfig } from "../__tests__/helpers/set-config.js";
 import { RiskLevel } from "../tools/tool-types.js";
+import { getWorkspacePromptPath } from "../util/layout.js";
 
 // ---------------------------------------------------------------------------
-// Mocks — defined before importing the module under test.
-// ---------------------------------------------------------------------------
-
-// The leaf runner reads `llm.activeProfile` (persona override resolution),
-// `llm.profiles` (profile validation), and `memory.enabled` (persona memory
-// pipeline) via the real config loader; tests seed those via `setConfig`. The
-// default inference profiles (`balanced`, `cost-optimized`) always resolve from
-// the code catalog, so only `activeProfile` needs seeding, and `memory.enabled`
-// defaults to true.
-
-// Persona path — identity system prompt. A sentinel marks the persona prompt
-// so tests can assert identity was assembled (vs. the anonymous task prompt).
-const PERSONA_IDENTITY_PROMPT = "PERSONA_IDENTITY_SYSTEM_PROMPT";
-const buildSystemPrompt = mock(() => PERSONA_IDENTITY_PROMPT);
-mock.module("../prompts/system-prompt.js", () => ({ buildSystemPrompt }));
-
-// Persona path — memory-injection pipeline. The mock records construction and
-// `prepareMemory` calls, and prepends a sentinel `<memory>` block so tests can
-// assert the pipeline ran and its output reached the provider.
-const MEMORY_BLOCK_TEXT = "INJECTED_MEMORY_BLOCK";
-let graphMemoryInstances = 0;
-let prepareMemoryCalls = 0;
-let disposeCalls = 0;
-class MockConversationGraphMemory {
-  constructor(_conversationId: string) {
-    graphMemoryInstances += 1;
-  }
-  async prepareMemory(
-    messages: Array<{ role: string; content: unknown[] }>,
-  ): Promise<{ runMessages: unknown[] }> {
-    prepareMemoryCalls += 1;
-    const [first, ...rest] = messages;
-    const injected = {
-      role: first?.role ?? "user",
-      content: [
-        { type: "text", text: MEMORY_BLOCK_TEXT },
-        ...(first?.content ?? []),
-      ],
-    };
-    return { runMessages: [injected, ...rest] };
-  }
-  dispose(): void {
-    disposeCalls += 1;
-  }
-}
-mock.module(
-  "../plugins/defaults/memory/graph/conversation-graph-memory.js",
-  () => ({
-    ConversationGraphMemory: MockConversationGraphMemory,
-  }),
+const PERSONA_IDENTITY_PROMPT = "Leaf Test Assistant";
+writeFileSync(
+  getWorkspacePromptPath("IDENTITY.md"),
+  "**Name:** " + PERSONA_IDENTITY_PROMPT + "\n",
 );
 
+const MEMORY_BLOCK_TEXT = "INJECTED_MEMORY_BLOCK";
+seedConceptPage("reply-style", MEMORY_BLOCK_TEXT);
 setBroadcastOverrideForTesting(() => {});
 
-// Captures the most recent provider resolution + sendMessage invocation so
-// tests can assert on call site, overrideProfile, tool_choice, and signal.
-interface SendCall {
-  messages: unknown;
-  options: {
-    tools?: Array<{ name: string; input_schema?: unknown }>;
-    systemPrompt?: string;
-    config?: {
-      callSite?: string;
-      overrideProfile?: string;
-      tool_choice?: { type: string; name: string };
-    };
-    signal?: AbortSignal;
-  };
+import {
+  rejectRequest,
+  useAnthropicRequests,
+} from "../__tests__/helpers/anthropic-requests.js";
+import { anthropicStream } from "../__tests__/helpers/anthropic-stream.js";
+import { llmUsageEvents } from "../persistence/schema/infrastructure.js";
+const serve = useAnthropicRequests("workflowLeaf");
+const requestSchema = z.object({
+  model: z.string(),
+  messages: z.array(z.unknown()),
+  tools: z
+    .array(z.object({ name: z.string(), input_schema: z.unknown() }))
+    .optional(),
+  system: z.array(z.object({ text: z.string() })).optional(),
+  tool_choice: z.unknown(),
+});
+let requests: z.infer<typeof requestSchema>[] = [];
+let responseQueue: unknown[] = [];
+function configureProfiles(activeProfile?: string) {
+  const profile = (model: string) => ({
+    model,
+    source: "user",
+    provider: "anthropic",
+    provider_connection: "test-anthropic",
+  });
+  setConfig("llm", {
+    activeProfile,
+    profiles: {
+      primary: profile("claude-sonnet-4-6"),
+      economy: profile("claude-haiku-4-5"),
+      persona: profile("claude-opus-4-6"),
+    },
+    callSites: { workflowLeaf: { profile: "primary" } },
+  });
 }
-
-let lastResolveOpts:
-  | { overrideProfile?: string; usageRunId?: string }
-  | undefined;
-let lastSendCall: SendCall | undefined;
-
-// Programmable provider response. Each test sets this before invoking runLeaf.
-// For multi-turn tool-path runs it can be a queue consumed per call.
-let responseQueue: Array<unknown> = [];
-
-const sendMessage = mock(
-  async (messages: unknown, options: SendCall["options"]): Promise<unknown> => {
-    lastSendCall = { messages, options };
-    if (options.signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    const next = responseQueue.shift();
-    if (next === undefined) {
-      throw new Error("test: responseQueue exhausted");
-    }
-    return next;
-  },
-);
-
-const getConfiguredProvider = mock(
-  async (
-    _callSite: string,
-    opts: { overrideProfile?: string; usageRunId?: string } = {},
-  ) => {
-    lastResolveOpts = opts;
-    return { name: "test-provider", sendMessage };
-  },
-);
-
-mock.module("../providers/provider-send-message.js", () => ({
-  getConfiguredProvider,
-  // Real helper re-exported by the module under test; reimplement minimally.
-  extractToolUse: (response: { content: Array<{ type: string }> }) =>
-    response.content.find((b) => b.type === "tool_use"),
-}));
-
-// ---------------------------------------------------------------------------
-// Module under test (after mocks).
-// ---------------------------------------------------------------------------
-
+function usageIds() {
+  return getDb()
+    .select({ id: llmUsageEvents.runId })
+    .from(llmUsageEvents)
+    .all()
+    .map((x) => x.id);
+}
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
 import { conversations } from "../persistence/schema/conversations.js";
@@ -157,18 +116,30 @@ function countConversations(): number {
 }
 
 beforeEach(() => {
-  sendMessage.mockClear();
-  getConfiguredProvider.mockClear();
-  buildSystemPrompt.mockClear();
-  lastResolveOpts = undefined;
-  lastSendCall = undefined;
+  setConfig("memory", {
+    ...embeddingConfig,
+    v2: { enabled: true, router: { enabled: false } },
+    v3: { live: false },
+  });
+  requests = [];
   responseQueue = [];
-  graphMemoryInstances = 0;
-  prepareMemoryCalls = 0;
-  disposeCalls = 0;
-  // Reset to defaults each test (all tests share one workspace config.json):
-  // no active profile, memory enabled by default.
-  setConfig("llm", {});
+  getDb().delete(llmUsageEvents).run();
+  serve(({ body }) => {
+    requests.push(requestSchema.parse(body));
+    const next = responseQueue.shift();
+    if (!next) {
+      return rejectRequest("responseQueue exhausted");
+    }
+    const reply = z
+      .object({
+        content: z.array(z.record(z.string(), z.unknown())),
+        usage: z.object({ inputTokens: z.number(), outputTokens: z.number() }),
+        stopReason: z.string(),
+      })
+      .parse(next);
+    return anthropicStream(reply.content, reply.usage, reply.stopReason);
+  });
+  configureProfiles();
 });
 
 describe("runLeaf — schema path", () => {
@@ -203,11 +174,11 @@ describe("runLeaf — schema path", () => {
     expect(result.toolCallCount).toBe(0);
 
     // Forced tool choice on the synthetic tool.
-    expect(lastSendCall?.options.config?.tool_choice).toEqual({
+    expect(requests.at(-1)?.tool_choice).toEqual({
       type: "tool",
       name: "emit_result",
     });
-    const tool = lastSendCall?.options.tools?.[0];
+    const tool = requests.at(-1)?.tools?.[0];
     expect(tool?.name).toBe("emit_result");
     // input_schema is derived from the Zod schema (no $schema key).
     expect(tool?.input_schema).toBeDefined();
@@ -252,7 +223,7 @@ describe("runLeaf — schema path", () => {
 
     expect(result.output).toEqual({ answer: "yes", score: 7 });
     // The JSON Schema is used verbatim as the synthetic tool's input_schema.
-    const tool = lastSendCall?.options.tools?.[0];
+    const tool = requests.at(-1)?.tools?.[0];
     expect(tool?.name).toBe("emit_result");
     expect(tool?.input_schema).toMatchObject({
       type: "object",
@@ -318,8 +289,8 @@ describe("runLeaf — profile override", () => {
     await expect(
       runLeaf({ prompt: "x", schema, profile: "nope", trustContext }),
     ).rejects.toBeInstanceOf(WorkflowUnknownProfileError);
-    // Provider never resolved — failed before the call.
-    expect(getConfiguredProvider).not.toHaveBeenCalled();
+    // No provider request — failed before the call.
+    expect(requests).toHaveLength(0);
   });
 
   test("known profile is forwarded as overrideProfile", async () => {
@@ -343,18 +314,10 @@ describe("runLeaf — profile override", () => {
     await runLeaf({
       prompt: "x",
       schema,
-      profile: "cost-optimized",
+      profile: "economy",
       trustContext,
     });
-    expect(lastResolveOpts?.overrideProfile).toBe("cost-optimized");
-    // The override must ALSO ride on the per-call send config. The schema path
-    // sets `callSite`, and CallSiteConfiguredProvider only injects its stored
-    // override when the per-call config omits `callSite` — so without an
-    // explicit pass-through the leaf silently resolves the default profile.
-    expect(lastSendCall?.options.config?.callSite).toBe("workflowLeaf");
-    expect(lastSendCall?.options.config?.overrideProfile).toBe(
-      "cost-optimized",
-    );
+    expect(requests.at(-1)?.model).toBe("claude-haiku-4-5");
   });
 
   test("no profile sends config without an overrideProfile", async () => {
@@ -376,8 +339,7 @@ describe("runLeaf — profile override", () => {
     ];
 
     await runLeaf({ prompt: "x", schema, trustContext });
-    expect(lastResolveOpts?.overrideProfile).toBeUndefined();
-    expect(lastSendCall?.options.config?.overrideProfile).toBeUndefined();
+    expect(requests.at(-1)?.model).toBe("claude-sonnet-4-6");
   });
 });
 
@@ -461,7 +423,7 @@ describe("runLeaf — tool path", () => {
     expect(result.outputTokens).toBe(7);
 
     // The loop restricts execution to exactly the supplied tools.
-    expect(lastSendCall?.options.tools?.map((t) => t.name)).toEqual([
+    expect(requests.at(-1)?.tools?.map((t) => t.name)).toEqual([
       "allowed_tool",
     ]);
 
@@ -593,8 +555,8 @@ describe("runLeaf — tool path", () => {
     expect(result.toolCallCount).toBe(0);
     // The send went out with an empty tool list (the agent-loop path), not a
     // forced-tool-choice schema call.
-    expect(lastSendCall?.options.tools ?? []).toEqual([]);
-    expect(lastSendCall?.options.config?.tool_choice).toBeUndefined();
+    expect(requests.at(-1)?.tools ?? []).toEqual([]);
+    expect(requests.at(-1)?.tool_choice).toBeUndefined();
   });
 });
 
@@ -623,7 +585,7 @@ describe("runLeaf — spend attribution", () => {
       trustContext,
     });
 
-    expect(lastResolveOpts?.usageRunId).toBe("wf-run-7");
+    expect(usageIds()).toContain("wf-run-7");
   });
 
   test("a tool leaf bills its calls to the workflow run", async () => {
@@ -643,7 +605,7 @@ describe("runLeaf — spend attribution", () => {
       trustContext,
     });
 
-    expect(lastResolveOpts?.usageRunId).toBe("wf-run-8");
+    expect(usageIds()).toContain("wf-run-8");
   });
 
   test("a leaf outside a run bills to no run", async () => {
@@ -658,7 +620,7 @@ describe("runLeaf — spend attribution", () => {
 
     await runLeaf({ prompt: "x", tools: [], trustContext });
 
-    expect(lastResolveOpts).not.toHaveProperty("usageRunId");
+    expect(usageIds()).toEqual([null]);
   });
 });
 
@@ -666,7 +628,7 @@ describe("runLeaf — tool path fails loud on empty output", () => {
   test("rethrows a swallowed provider rejection instead of returning empty", async () => {
     // The agent loop does not throw out of run() on a provider rejection — it
     // emits an `error` event and returns with no assistant text. An empty
-    // responseQueue makes the mocked provider reject on the first call, which
+    // responseQueue makes the provider fixture reject on the first call, which
     // the real AgentLoop swallows. Before the fix runToolLeaf returned
     // `{ output: "" }` (a phantom success the engine scored as completed); now
     // the leaf rethrows the captured error so the engine journals it failed.
@@ -746,7 +708,7 @@ describe("runLeaf — persona path", () => {
   };
 
   test("injects identity system prompt and runs the memory pipeline", async () => {
-    setConfig("llm", { activeProfile: "balanced" });
+    configureProfiles("persona");
     const schema = z.object({ a: z.string() });
     responseQueue = [personaResponse];
 
@@ -759,14 +721,14 @@ describe("runLeaf — persona path", () => {
     });
 
     // Identity system prompt assembled and handed to the provider.
-    expect(buildSystemPrompt).toHaveBeenCalledTimes(1);
-    expect(lastSendCall?.options.systemPrompt).toBe(PERSONA_IDENTITY_PROMPT);
+    expect(
+      requests
+        .at(-1)
+        ?.system?.map((x) => x.text)
+        .join(" "),
+    ).toContain(PERSONA_IDENTITY_PROMPT);
 
-    // Memory pipeline ran (constructed, queried, and disposed) and its
-    // injected block reached the provider as the user message's first block.
-    expect(graphMemoryInstances).toBe(1);
-    expect(prepareMemoryCalls).toBe(1);
-    expect(disposeCalls).toBe(1);
+    expect(embeddingCalls.length).toBeGreaterThan(0);
     const messages = z
       .array(
         z.looseObject({
@@ -775,25 +737,25 @@ describe("runLeaf — persona path", () => {
           ),
         }),
       )
-      .parse(lastSendCall?.messages);
-    expect(messages[0]?.content[0]?.text).toBe(MEMORY_BLOCK_TEXT);
+      .parse(requests.at(-1)?.messages);
+    expect(messages[0]?.content[0]?.text).toContain(MEMORY_BLOCK_TEXT);
 
     // No conversation row — persona keeps the no-persistence guarantee.
     expect(countConversations()).toBe(before);
   });
 
   test("resolves the workspace active profile by default", async () => {
-    setConfig("llm", { activeProfile: "balanced" });
+    configureProfiles("persona");
     const schema = z.object({ a: z.string() });
     responseQueue = [personaResponse];
 
     await runLeaf({ prompt: "x", schema, persona: true, trustContext });
 
-    expect(lastResolveOpts?.overrideProfile).toBe("balanced");
+    expect(requests.at(-1)?.model).toBe("claude-opus-4-6");
   });
 
   test("explicit profile beats the persona active-profile default", async () => {
-    setConfig("llm", { activeProfile: "balanced" });
+    configureProfiles("persona");
     const schema = z.object({ a: z.string() });
     responseQueue = [personaResponse];
 
@@ -801,11 +763,11 @@ describe("runLeaf — persona path", () => {
       prompt: "x",
       schema,
       persona: true,
-      profile: "cost-optimized",
+      profile: "economy",
       trustContext,
     });
 
-    expect(lastResolveOpts?.overrideProfile).toBe("cost-optimized");
+    expect(requests.at(-1)?.model).toBe("claude-haiku-4-5");
   });
 
   test("missing active profile falls through (no override)", async () => {
@@ -816,11 +778,11 @@ describe("runLeaf — persona path", () => {
 
     await runLeaf({ prompt: "x", schema, persona: true, trustContext });
 
-    expect(lastResolveOpts?.overrideProfile).toBeUndefined();
+    expect(requests.at(-1)?.model).toBe("claude-sonnet-4-6");
   });
 
   test("anonymous leaf carries no identity and skips the memory pipeline", async () => {
-    setConfig("llm", { activeProfile: "balanced" });
+    configureProfiles("persona");
     const schema = z.object({ a: z.string() });
     responseQueue = [personaResponse];
 
@@ -828,13 +790,14 @@ describe("runLeaf — persona path", () => {
 
     // Anonymous path is unchanged: minimal task prompt, no identity assembly,
     // no memory pipeline, no active-profile override.
-    expect(buildSystemPrompt).not.toHaveBeenCalled();
-    expect(graphMemoryInstances).toBe(0);
-    expect(prepareMemoryCalls).toBe(0);
-    expect(lastSendCall?.options.systemPrompt).not.toBe(
-      PERSONA_IDENTITY_PROMPT,
-    );
-    expect(lastResolveOpts?.overrideProfile).toBeUndefined();
+    expect(embeddingCalls).toHaveLength(0);
+    expect(
+      requests
+        .at(-1)
+        ?.system?.map((x) => x.text)
+        .join(" "),
+    ).not.toContain(PERSONA_IDENTITY_PROMPT);
+    expect(requests.at(-1)?.model).toBe("claude-sonnet-4-6");
   });
 
   test("persona leaf skips the memory pipeline for an untrusted actor", async () => {
@@ -842,11 +805,8 @@ describe("runLeaf — persona path", () => {
     // untrusted (non-guardian) actor: the persona leaf still gets the identity
     // system prompt, but NO private memory is retrieved — mirroring the main
     // turn's `resolveTrustClass(...) === "guardian"` gate before prepareMemory.
-    // Force the HTTP-auth dev bypass off so trustClass actually decides.
-    const savedAuth = process.env.DISABLE_HTTP_AUTH;
-    delete process.env.DISABLE_HTTP_AUTH;
     try {
-      setConfig("llm", { activeProfile: "balanced" });
+      configureProfiles("persona");
       const schema = z.object({ a: z.string() });
       responseQueue = [personaResponse];
 
@@ -860,11 +820,14 @@ describe("runLeaf — persona path", () => {
 
       // Identity is still assembled (the assistant's stable identity is not
       // private user content)…
-      expect(buildSystemPrompt).toHaveBeenCalledTimes(1);
-      expect(lastSendCall?.options.systemPrompt).toBe(PERSONA_IDENTITY_PROMPT);
+      expect(
+        requests
+          .at(-1)
+          ?.system?.map((x) => x.text)
+          .join(" "),
+      ).toContain(PERSONA_IDENTITY_PROMPT);
       // …but the memory pipeline never ran, so no private memory was injected.
-      expect(graphMemoryInstances).toBe(0);
-      expect(prepareMemoryCalls).toBe(0);
+      expect(embeddingCalls).toHaveLength(0);
       const messages = z
         .array(
           z.looseObject({
@@ -873,18 +836,9 @@ describe("runLeaf — persona path", () => {
             ),
           }),
         )
-        .parse(lastSendCall?.messages);
-      expect(messages[0]?.content[0]?.text).not.toBe(MEMORY_BLOCK_TEXT);
+        .parse(requests.at(-1)?.messages);
+      expect(messages[0]?.content[0]?.text).not.toContain(MEMORY_BLOCK_TEXT);
     } finally {
-      if (savedAuth === undefined) {
-        delete process.env.DISABLE_HTTP_AUTH;
-      } else {
-        process.env.DISABLE_HTTP_AUTH = savedAuth;
-      }
     }
   });
-});
-
-afterAll(() => {
-  mock.restore();
 });

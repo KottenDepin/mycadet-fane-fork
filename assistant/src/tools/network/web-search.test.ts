@@ -1,9 +1,21 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+
+import pino from "pino";
+import { z } from "zod";
 
 import { fetchMock } from "../../__tests__/helpers/fetch-mock.js";
+import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
 import { useMemorySecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
+import { mockHttp } from "../../__tests__/requests-mock.js";
+import { FireworksProvider } from "../../providers/fireworks/client.js";
+import { GeminiProvider } from "../../providers/gemini/client.js";
+import { OpenAIChatCompletionsProvider } from "../../providers/openai/chat-completions-provider.js";
+import { OpenAIResponsesProvider } from "../../providers/openai/responses-provider.js";
+import type { ContentBlock, Message } from "../../providers/types.js";
 import { credentialKey } from "../../security/credential-key.js";
+import { isPlainObject } from "../../util/object.js";
+import { ToolDefinition } from "../tool-types.js";
 import { WEB_SEARCH_BACKEND_FAILURE_MESSAGE } from "./web-search-error.js";
 
 // The REAL secure-keys module pinned to a live memory backend; tests seed the
@@ -35,8 +47,181 @@ function seedWebSearch(
   });
 }
 
-// Import after the mocks above so the module under test sees them.
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function userMsg(text: string): Message {
+  return { role: "user", content: [{ type: "text", text }] };
+}
+
+/** A conversation with web search blocks in history (as Anthropic would produce). */
+function webSearchConversation(): Message[] {
+  return [
+    userMsg("Search for something"),
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "server_tool_use",
+          id: "stu_abc123",
+          name: "web_search",
+          input: { query: "test query" },
+        } satisfies ContentBlock,
+        {
+          type: "text",
+          text: "Here are the results.",
+        } satisfies ContentBlock,
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "web_search_tool_result",
+          tool_use_id: "stu_abc123",
+          content: [
+            {
+              type: "web_search_result",
+              url: "https://example.com",
+              title: "Example",
+              encrypted_content: "enc_abc",
+            },
+          ],
+        } satisfies ContentBlock,
+      ],
+    },
+    userMsg("Thanks, now do something else"),
+  ];
+}
+
+/** A message containing only a web_search_tool_result block (edge case). */
+function webSearchResultOnlyMessage(): Message[] {
+  return [
+    userMsg("Search for something"),
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "server_tool_use",
+          id: "stu_only",
+          name: "web_search",
+          input: { query: "lonely query" },
+        } satisfies ContentBlock,
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "web_search_tool_result",
+          tool_use_id: "stu_only",
+          content: [
+            {
+              type: "web_search_result",
+              url: "https://example.com",
+              title: "Example",
+              encrypted_content: "enc_xyz",
+            },
+          ],
+        } satisfies ContentBlock,
+      ],
+    },
+  ];
+}
+
+const sampleTools: ToolDefinition[] = [
+  {
+    name: "file_read",
+    description: "Read a file",
+    input_schema: { type: "object", properties: { path: { type: "string" } } },
+  },
+  {
+    name: "web_search",
+    description: "Search the web",
+    input_schema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Exercise the provider SDKs and inspect their serialized HTTP requests.
+function stream(...frames: unknown[]) {
+  return new Response(
+    frames.map((f) => "data: " + JSON.stringify(f) + "\n\n").join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+const part = z.looseObject({ type: z.string(), text: z.string().optional() });
+const responsesBody = z.object({
+  input: z.array(
+    z.looseObject({
+      type: z.string(),
+      role: z.string().optional(),
+      content: z.array(part).optional(),
+    }),
+  ),
+  tools: z.array(z.record(z.string(), z.unknown())).optional(),
+});
+const chatBody = z.object({
+  messages: z.array(
+    z.looseObject({
+      role: z.string(),
+      content: z.union([z.string(), z.array(part)]).nullish(),
+      tool_calls: z.array(z.unknown()).optional(),
+    }),
+  ),
+  tools: z
+    .array(
+      z.looseObject({
+        type: z.string(),
+        function: z.looseObject({
+          name: z.string(),
+          description: z.string().optional(),
+        }),
+      }),
+    )
+    .optional(),
+});
+const geminiBody = z.object({
+  contents: z.array(
+    z.object({
+      role: z.string(),
+      parts: z.array(
+        z.looseObject({
+          text: z.string().optional(),
+          functionCall: z.unknown().optional(),
+        }),
+      ),
+    }),
+  ),
+});
+function requestBody(endpoint: string) {
+  const calls = mockHttp()
+    .calls()
+    .filter((c) => c.url.includes(endpoint));
+  expect(calls).toHaveLength(1);
+  return calls[0]!.body;
+}
+
+const capturedWarnLogs: Record<string, unknown>[] = [];
+
+// Capture structured backend warnings only from the web search logger.
+const logger = await import("../../util/logger.js");
+const getLogger = logger.getLogger;
+const searchLogger = pino({ enabled: false });
+searchLogger.warn = (fields: unknown) => {
+  if (isPlainObject(fields)) {
+    capturedWarnLogs.push(fields);
+  }
+};
+const loggerSpy = spyOn(logger, "getLogger").mockImplementation((name) =>
+  name === "web-search" ? searchLogger : getLogger(name),
+);
 const { webSearchTool } = await import("./web-search.js");
+loggerSpy.mockRestore();
 
 describe("web_search tool", () => {
   let originalFetch: typeof globalThis.fetch;
@@ -1414,5 +1599,1465 @@ describe("web_search tool", () => {
     expect(result.isError).toBe(true);
     expect(result.content).toContain("Web search failed");
     expect(result.content).toContain("connection refused");
+  });
+});
+function executeWebSearch(input: Record<string, unknown>) {
+  return webSearchTool.execute(input, {
+    conversationId: "web-search-test",
+    workingDir: "/tmp",
+    trustClass: "guardian",
+  });
+}
+
+function executeWebSearchWithSignal(
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+) {
+  return webSearchTool.execute(input, {
+    conversationId: "web-search-test",
+    workingDir: "/tmp",
+    trustClass: "guardian",
+    signal,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Responses API provider tests
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — OpenAI (Responses API)", () => {
+  beforeEach(() => {
+    mockHttp().on("/responses", () =>
+      stream(
+        { type: "response.output_text.delta", delta: "OK" },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp-1",
+            model: "gpt-4o",
+            status: "completed",
+            output: [],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        },
+      ),
+    );
+  });
+
+  test("degrades server_tool_use in assistant message to text placeholder in Responses input", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const input = responsesBody.parse(requestBody("/responses")).input;
+
+    const assistantItems = input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    const hasWebSearchPlaceholder = assistantItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "output_text" &&
+          part.text?.includes("[Web search: web_search]"),
+      ),
+    );
+    expect(hasWebSearchPlaceholder).toBe(true);
+
+    const hasResultsText = assistantItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "output_text" &&
+          part.text?.includes("Here are the results."),
+      ),
+    );
+    expect(hasResultsText).toBe(true);
+  });
+
+  test("degrades web_search_tool_result in user message to text placeholder in Responses input", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const input = responsesBody.parse(requestBody("/responses")).input;
+
+    const userItems = input.filter(
+      (item) => item.type === "message" && item.role === "user",
+    );
+    const hasWebSearchResult = userItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "input_text" && part.text === "[Web search results]",
+      ),
+    );
+    expect(hasWebSearchResult).toBe(true);
+  });
+
+  test("handles message containing only web_search_tool_result", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchResultOnlyMessage());
+
+    const input = responsesBody.parse(requestBody("/responses")).input;
+
+    const assistantItems = input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    const hasWebSearchPlaceholder = assistantItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "output_text" &&
+          part.text?.includes("[Web search: web_search]"),
+      ),
+    );
+    expect(hasWebSearchPlaceholder).toBe(true);
+
+    const userItems = input.filter(
+      (item) => item.type === "message" && item.role === "user",
+    );
+    const hasWebSearchResult = userItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "input_text" && part.text === "[Web search results]",
+      ),
+    );
+    expect(hasWebSearchResult).toBe(true);
+  });
+
+  test("does not produce function_call items for server_tool_use blocks", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const input = responsesBody.parse(requestBody("/responses")).input;
+
+    const functionCallItems = input.filter(
+      (item) => item.type === "function_call",
+    );
+    expect(functionCallItems).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OpenAI Responses API — native web search tool mapping
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — OpenAI (Responses API, native mode)", () => {
+  beforeEach(() => {
+    mockHttp().on("/responses", () =>
+      stream(
+        { type: "response.output_text.delta", delta: "OK" },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp-1",
+            model: "gpt-4o",
+            status: "completed",
+            output: [],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        },
+      ),
+    );
+  });
+
+  test("maps web_search to native web_search_preview tool when useNativeWebSearch is enabled", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o", {
+      useNativeWebSearch: true,
+    });
+
+    const tools = [
+      {
+        name: "file_read",
+        description: "Read a file",
+        input_schema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+        },
+      },
+      {
+        name: "web_search",
+        description: "Search the web",
+        input_schema: {
+          type: "object",
+          properties: { query: { type: "string" } },
+        },
+      },
+    ];
+
+    await provider.sendMessage([userMsg("Search for something")], {
+      tools,
+    });
+
+    const sentTools = responsesBody.parse(requestBody("/responses")).tools!;
+    expect(sentTools).toHaveLength(2);
+    // Non-web-search tools stay as function tools
+    expect(sentTools[0]).toMatchObject({ type: "function", name: "file_read" });
+    // web_search is replaced with native hosted tool
+    expect(sentTools[1]).toEqual({ type: "web_search_preview" });
+  });
+
+  test("still degrades web search history blocks in native mode", async () => {
+    const provider = new OpenAIResponsesProvider("sk-test", "gpt-4o", {
+      useNativeWebSearch: true,
+    });
+    await provider.sendMessage(webSearchConversation());
+
+    const input = responsesBody.parse(requestBody("/responses")).input;
+
+    // server_tool_use in assistant history is still degraded to text placeholder
+    const assistantItems = input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    const hasWebSearchPlaceholder = assistantItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "output_text" &&
+          part.text?.includes("[Web search: web_search]"),
+      ),
+    );
+    expect(hasWebSearchPlaceholder).toBe(true);
+
+    // web_search_tool_result in user history is still degraded to text placeholder
+    const userItems = input.filter(
+      (item) => item.type === "message" && item.role === "user",
+    );
+    const hasWebSearchResult = userItems.some((item) =>
+      item.content?.some(
+        (part) =>
+          part.type === "input_text" && part.text === "[Web search results]",
+      ),
+    );
+    expect(hasWebSearchResult).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OpenAI Chat Completions compatibility provider tests
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — OpenAI Chat Completions (compatibility)", () => {
+  beforeEach(() => {
+    mockHttp().on("/chat/completions", () =>
+      stream({
+        choices: [
+          { index: 0, delta: { content: "OK" }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+        model: "gpt-4o",
+      }),
+    );
+  });
+
+  test("degrades server_tool_use in assistant message to text placeholder", async () => {
+    const provider = new OpenAIChatCompletionsProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const messages = chatBody.parse(requestBody("/chat/completions")).messages;
+
+    const assistantMsg = messages.find((m) => m.role === "assistant");
+    expect(assistantMsg).toBeDefined();
+    expect(assistantMsg!.content).toContain("[Web search: web_search]");
+    expect(assistantMsg!.content).toContain("Here are the results.");
+  });
+
+  test("degrades web_search_tool_result in user message to text placeholder", async () => {
+    const provider = new OpenAIChatCompletionsProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const messages = chatBody.parse(requestBody("/chat/completions")).messages;
+
+    const userMsgs = messages.filter((m) => m.role === "user");
+    const hasWebSearchResult = userMsgs.some((m) => {
+      if (typeof m.content === "string") {
+        return false;
+      }
+      if (Array.isArray(m.content)) {
+        return m.content.some(
+          (part) =>
+            part.type === "text" && part.text === "[Web search results]",
+        );
+      }
+      return false;
+    });
+    expect(hasWebSearchResult).toBe(true);
+  });
+
+  test("does not produce tool_calls for server_tool_use blocks", async () => {
+    const provider = new OpenAIChatCompletionsProvider("sk-test", "gpt-4o");
+    await provider.sendMessage(webSearchConversation());
+
+    const messages = chatBody.parse(requestBody("/chat/completions")).messages;
+
+    const assistantMsg = messages.find((m) => m.role === "assistant");
+    expect(assistantMsg).toBeDefined();
+    expect(assistantMsg!.tool_calls).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fireworks provider tests
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — Fireworks", () => {
+  beforeEach(() => {
+    mockHttp().on("/chat/completions", () =>
+      stream({
+        choices: [
+          { index: 0, delta: { content: "OK" }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+        model: "gpt-4o",
+      }),
+    );
+  });
+
+  test("keeps web_search as an app-executed function tool for managed Brave fallback", async () => {
+    const provider = new FireworksProvider(
+      "fw-test",
+      "accounts/fireworks/models/kimi-k2p6",
+    );
+
+    await provider.sendMessage([userMsg("Search for something")], {
+      tools: sampleTools,
+    });
+
+    const tools = chatBody.parse(requestBody("/chat/completions")).tools!;
+
+    expect(tools).toHaveLength(2);
+    expect(tools[1]).toMatchObject({
+      type: "function",
+      function: {
+        name: "web_search",
+        description: "Search the web",
+      },
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gemini provider tests
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — Gemini", () => {
+  beforeEach(() => {
+    mockHttp().on("streamGenerateContent", () =>
+      stream({
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "OK" }] },
+            finishReason: "STOP",
+          },
+        ],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+        modelVersion: "gemini-2.0-flash",
+      }),
+    );
+  });
+
+  test("degrades server_tool_use in model message to text placeholder", async () => {
+    const provider = new GeminiProvider("key-test", "gemini-2.0-flash");
+    await provider.sendMessage(webSearchConversation());
+
+    const contents = geminiBody.parse(
+      requestBody("streamGenerateContent"),
+    ).contents;
+
+    const modelContent = contents.find((c) => c.role === "model");
+    expect(modelContent).toBeDefined();
+
+    const webSearchPart = modelContent!.parts.find(
+      (p) => p.text === "[Web search: web_search]",
+    );
+    expect(webSearchPart).toBeDefined();
+
+    const textPart = modelContent!.parts.find(
+      (p) => p.text === "Here are the results.",
+    );
+    expect(textPart).toBeDefined();
+  });
+
+  test("degrades web_search_tool_result in user message to text placeholder", async () => {
+    const provider = new GeminiProvider("key-test", "gemini-2.0-flash");
+    await provider.sendMessage(webSearchConversation());
+
+    const contents = geminiBody.parse(
+      requestBody("streamGenerateContent"),
+    ).contents;
+
+    const userContents = contents.filter((c) => c.role === "user");
+    const hasWebSearchResult = userContents.some((c) =>
+      c.parts.some((p) => p.text === "[Web search results]"),
+    );
+    expect(hasWebSearchResult).toBe(true);
+  });
+
+  test("handles message containing only web_search_tool_result", async () => {
+    const provider = new GeminiProvider("key-test", "gemini-2.0-flash");
+    await provider.sendMessage(webSearchResultOnlyMessage());
+
+    const contents = geminiBody.parse(
+      requestBody("streamGenerateContent"),
+    ).contents;
+
+    const modelContent = contents.find((c) => c.role === "model");
+    expect(modelContent).toBeDefined();
+    const webSearchPart = modelContent!.parts.find(
+      (p) => p.text === "[Web search: web_search]",
+    );
+    expect(webSearchPart).toBeDefined();
+
+    const userContents = contents.filter((c) => c.role === "user");
+    const hasWebSearchResult = userContents.some((c) =>
+      c.parts.some((p) => p.text === "[Web search results]"),
+    );
+    expect(hasWebSearchResult).toBe(true);
+  });
+
+  test("does not produce functionCall parts for server_tool_use blocks", async () => {
+    const provider = new GeminiProvider("key-test", "gemini-2.0-flash");
+    await provider.sendMessage(webSearchConversation());
+
+    const contents = geminiBody.parse(
+      requestBody("streamGenerateContent"),
+    ).contents;
+
+    const modelContent = contents.find((c) => c.role === "model");
+    expect(modelContent).toBeDefined();
+    const functionCallParts = modelContent!.parts.filter(
+      (p) => p.functionCall !== undefined,
+    );
+    expect(functionCallParts).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// App-side provider backend-failure normalization (ATL-727)
+// ---------------------------------------------------------------------------
+
+describe("Cross-Provider Web Search — app-side backend failure normalization", () => {
+  let originalFetch: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    seedWebSearch(undefined, "brave");
+    setKey("brave", "test-key");
+    capturedWarnLogs.length = 0;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  function backendFailureLog() {
+    return capturedWarnLogs.find(
+      (entry) => entry.event === "web_search_backend_failure",
+    );
+  }
+
+  test("503 from provider yields friendly recoverable copy in content + errorMessage, logs raw 503, no body leak", async () => {
+    const rawBody = '{"error":"upstream exploded","trace":"do-not-leak"}';
+    globalThis.fetch = fetchMock(
+      async () => new Response(rawBody, { status: 503 }),
+    );
+
+    const result = await executeWebSearch({ query: "needle in a haystack" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta?.errorMessage).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    expect(meta?.results).toEqual([]);
+    expect(meta?.resultCount).toBe(0);
+
+    const logEntry = backendFailureLog();
+    expect(logEntry).toBeDefined();
+    expect(logEntry!.provider).toBe("brave");
+    expect(logEntry!.errorCategory).toBe("backend_unavailable");
+    expect(logEntry!.fallbackShown).toBe(true);
+    expect(logEntry!.queryLength).toBe("needle in a haystack".length);
+    expect(String(logEntry!.rawDetail)).toContain("503");
+    // Provider diagnostic body is preserved in internal telemetry rawDetail.
+    expect(String(logEntry!.rawDetail)).toContain("upstream exploded");
+    expect(String(logEntry!.rawDetail)).toContain("do-not-leak");
+
+    // Raw provider body must never reach user-facing fields.
+    expect(result.content).not.toContain("upstream exploded");
+    expect(result.content).not.toContain("do-not-leak");
+    expect(meta?.errorMessage).not.toContain("upstream exploded");
+    expect(meta?.errorMessage).not.toContain("do-not-leak");
+  });
+
+  test("thrown network error yields the same friendly backend result", async () => {
+    globalThis.fetch = fetchMock(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const result = await executeWebSearch({ query: "offline" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    expect(result.activityMetadata?.webSearch?.errorMessage).toBe(
+      WEB_SEARCH_BACKEND_FAILURE_MESSAGE,
+    );
+    const logEntry = backendFailureLog();
+    expect(logEntry).toBeDefined();
+    expect(logEntry!.errorCategory).toBe("backend_unavailable");
+    expect(result.content).not.toContain("fetch failed");
+  });
+
+  test("401 invalid-key preserves the specific message, not the backend copy", async () => {
+    globalThis.fetch = fetchMock(
+      async () => new Response("Unauthorized", { status: 401 }),
+    );
+
+    const result = await executeWebSearch({ query: "bad key" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("Invalid or expired Brave Search API key");
+    expect(result.content).not.toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    expect(result.activityMetadata?.webSearch?.errorMessage).not.toBe(
+      WEB_SEARCH_BACKEND_FAILURE_MESSAGE,
+    );
+    expect(backendFailureLog()).toBeUndefined();
+  });
+
+  test("HTTP 200 with zero results stays a success (unchanged)", async () => {
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(JSON.stringify({ web: { results: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const result = await executeWebSearch({ query: "no hits" });
+
+    expect(result.isError).toBe(false);
+    expect(result.activityMetadata?.webSearch?.errorMessage).toBeUndefined();
+    expect(result.content).toContain("No results found");
+    expect(backendFailureLog()).toBeUndefined();
+  });
+
+  test("post-retry 429 yields the friendly recoverable copy and preserves body in rawDetail", async () => {
+    const rawBody = '{"error":"quota burned","retryHint":"do-not-leak-429"}';
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(rawBody, {
+          status: 429,
+          headers: { "retry-after": "0.01" },
+        }),
+    );
+
+    const result = await executeWebSearch({ query: "rate limited" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta?.errorMessage).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+    const logEntry = backendFailureLog();
+    expect(logEntry).toBeDefined();
+    expect(logEntry!.errorCategory).toBe("rate_limited");
+    expect(String(logEntry!.rawDetail)).toContain("429");
+    // Provider diagnostic body is preserved in internal telemetry rawDetail.
+    expect(String(logEntry!.rawDetail)).toContain("quota burned");
+    expect(String(logEntry!.rawDetail)).toContain("do-not-leak-429");
+
+    // Raw provider body must never reach user-facing fields.
+    expect(result.content).not.toContain("quota burned");
+    expect(result.content).not.toContain("do-not-leak-429");
+    expect(meta?.errorMessage).not.toContain("quota burned");
+    expect(meta?.errorMessage).not.toContain("do-not-leak-429");
+  });
+
+  test("caller abort re-throws instead of producing a backend failure (no telemetry)", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    // A caller-aborted request surfaces an AbortError from fetch.
+    globalThis.fetch = fetchMock(async () => {
+      const abortError = new Error("The operation was aborted");
+      abortError.name = "AbortError";
+      throw abortError;
+    });
+
+    // The cancellation must re-throw so the executor's abort handling takes
+    // over — NOT resolve to the friendly backend-failure result.
+    await expect(
+      executeWebSearchWithSignal({ query: "cancel me" }, controller.signal),
+    ).rejects.toThrow();
+
+    // No spurious backend-failure telemetry for a user/external cancellation.
+    expect(backendFailureLog()).toBeUndefined();
+  });
+});
+
+type Provider = "brave" | "perplexity" | "tavily";
+
+function executeProviderSearch(
+  input: Record<string, unknown>,
+  provider: Provider,
+) {
+  seedWebSearch(undefined, provider);
+  return executeWebSearch(input);
+}
+
+describe("WebSearchTool", () => {
+  beforeEach(() => {
+    // Fresh keys per test — no-key tests clear the store for their duration
+    // and every test starts with all three providers seeded.
+    for (const [service, value] of Object.entries({
+      brave: "brave-key",
+      perplexity: "pplx-key",
+      tavily: "tvly-key",
+    })) {
+      setKey(service, value);
+    }
+  });
+
+  describe("API key resolution", () => {
+    test("returns error when no API key is configured (brave)", async () => {
+      secureKeys.clear();
+      const http = mockHttp();
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("No web search API key configured");
+      // No key anywhere in the fallback chain — nothing is called.
+      expect(http.callCount()).toBe(0);
+    });
+
+    test("returns error when no API key is configured (perplexity)", async () => {
+      secureKeys.clear();
+      const http = mockHttp();
+
+      const result = await executeProviderSearch(
+        { query: "test" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("No web search API key configured");
+      expect(http.callCount()).toBe(0);
+    });
+
+    test("returns error when no API key is configured (tavily)", async () => {
+      secureKeys.clear();
+      const http = mockHttp();
+
+      const result = await executeProviderSearch({ query: "test" }, "tavily");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("No web search API key configured");
+      expect(http.callCount()).toBe(0);
+    });
+  });
+
+  describe("input validation", () => {
+    test("rejects missing query", async () => {
+      const http = mockHttp();
+
+      const result = await executeProviderSearch({}, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("query is required");
+      expect(http.callCount()).toBe(0);
+    });
+
+    test("rejects non-string query", async () => {
+      const http = mockHttp();
+
+      const result = await executeProviderSearch({ query: 123 }, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("query is required");
+      expect(http.callCount()).toBe(0);
+    });
+  });
+
+  describe("Brave parameter handling", () => {
+    test("clamps count to valid range", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      await executeProviderSearch({ query: "test", count: 50 }, "brave");
+      expect(http.lastCall()?.url).toContain("count=20");
+
+      await executeProviderSearch({ query: "test", count: -5 }, "brave");
+      expect(http.lastCall()?.url).toContain("count=1");
+    });
+
+    test("clamps offset to valid range", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      await executeProviderSearch({ query: "test", offset: 20 }, "brave");
+      expect(http.lastCall()?.url).toContain("offset=9");
+    });
+
+    test("includes freshness when valid", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      await executeProviderSearch({ query: "test", freshness: "pw" }, "brave");
+      expect(http.lastCall()?.url).toContain("freshness=pw");
+    });
+
+    test("ignores invalid freshness values", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      await executeProviderSearch(
+        { query: "test", freshness: "invalid" },
+        "brave",
+      );
+      expect(http.lastCall()?.url).not.toContain("freshness");
+    });
+  });
+
+  describe("Brave API responses", () => {
+    test("formats results correctly", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: {
+          web: {
+            results: [
+              {
+                title: "Test Result",
+                url: "https://example.com",
+                description: "A test result",
+              },
+              {
+                title: "Another Result",
+                url: "https://other.com",
+                description: "Another one",
+                age: "2 days ago",
+              },
+            ],
+          },
+        },
+      });
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Test Result");
+      expect(result.content).toContain("https://example.com");
+      expect(result.content).toContain("A test result");
+      expect(result.content).toContain("Another Result");
+      expect(result.content).toContain("2 days ago");
+    });
+
+    test("handles empty results", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      const result = await executeProviderSearch(
+        { query: "noresults" },
+        "brave",
+      );
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("No results found");
+    });
+
+    test("handles missing web field", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", { status: 200, body: {} });
+
+      const result = await executeProviderSearch({ query: "empty" }, "brave");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("No results found");
+    });
+
+    test("handles 401 unauthorized", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", { status: 401, body: "Unauthorized" });
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("Invalid or expired");
+    });
+
+    test("retries on 429 and succeeds", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", [
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 200,
+          body: {
+            web: {
+              results: [
+                {
+                  title: "Result",
+                  url: "https://example.com",
+                  description: "Found it",
+                },
+              ],
+            },
+          },
+        },
+      ]);
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Found it");
+      expect(http.callCount()).toBe(3);
+    });
+
+    test("returns the friendly backend copy after exhausting 429 retries", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 429,
+        body: "Too Many Requests",
+        headers: { "Retry-After": "0.01" },
+      });
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+      // DEFAULT_MAX_RETRIES = 3 → the initial attempt plus three retries.
+      expect(http.callCount()).toBe(4);
+    });
+
+    test("respects Retry-After header on 429", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", [
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        { status: 200, body: { web: { results: [] } } },
+      ]);
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(false);
+      expect(http.callCount()).toBe(2);
+    });
+
+    test("surfaces the friendly backend copy on network errors", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", new TypeError("fetch failed"));
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(true);
+      expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+      expect(http.callCount()).toBe(1);
+    });
+
+    test("sends correct headers", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: { web: { results: [] } },
+      });
+
+      await executeProviderSearch({ query: "test" }, "brave");
+      const req = http.lastCall();
+      expect(req?.headers["X-Subscription-Token"]).toBe("brave-key");
+      expect(req?.headers["Accept"]).toBe("application/json");
+    });
+
+    test("includes extra_snippets in output", async () => {
+      const http = mockHttp();
+      http.on("api.search.brave.com", {
+        status: 200,
+        body: {
+          web: {
+            results: [
+              {
+                title: "Snippet Test",
+                url: "https://example.com",
+                description: "Main description",
+                extra_snippets: ["Extra snippet 1", "Extra snippet 2"],
+              },
+            ],
+          },
+        },
+      });
+
+      const result = await executeProviderSearch({ query: "test" }, "brave");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Extra snippet 1");
+      expect(result.content).toContain("Extra snippet 2");
+    });
+  });
+
+  describe("Perplexity API responses", () => {
+    test("formats results with citations", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", {
+        status: 200,
+        body: {
+          choices: [
+            {
+              message: {
+                content: "Perplexity found this information about the topic.",
+              },
+            },
+          ],
+          citations: [
+            "https://example.com/source1",
+            "https://example.com/source2",
+          ],
+        },
+      });
+
+      const result = await executeProviderSearch(
+        { query: "test" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Perplexity found this information");
+      expect(result.content).toContain("https://example.com/source1");
+      expect(result.content).toContain("https://example.com/source2");
+    });
+
+    test("handles empty response", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", {
+        status: 200,
+        body: { choices: [{ message: { content: "" } }] },
+      });
+
+      const result = await executeProviderSearch(
+        { query: "noresults" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("No results found");
+    });
+
+    test("handles 401 unauthorized", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", { status: 401, body: "Unauthorized" });
+
+      const result = await executeProviderSearch(
+        { query: "test" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("Invalid or expired");
+    });
+
+    test("sends correct headers and body", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", {
+        status: 200,
+        body: { choices: [{ message: { content: "result" } }] },
+      });
+
+      await executeProviderSearch({ query: "test query" }, "perplexity");
+      const req = http.lastCall();
+      expect(req?.headers["Authorization"]).toBe("Bearer pplx-key");
+      expect(req?.headers["Content-Type"]).toBe("application/json");
+      const body = z
+        .looseObject({
+          model: z.string(),
+          messages: z.array(z.looseObject({ content: z.string() })),
+        })
+        .parse(req?.body);
+      expect(body.model).toBe("sonar");
+      expect(body.messages[0]?.content).toBe("test query");
+    });
+
+    test("retries on 429 and succeeds", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", [
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 200,
+          body: { choices: [{ message: { content: "Found it" } }] },
+        },
+      ]);
+
+      const result = await executeProviderSearch(
+        { query: "test" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Found it");
+      expect(http.callCount()).toBe(3);
+    });
+
+    test("surfaces the friendly backend copy on network errors", async () => {
+      const http = mockHttp();
+      http.on("api.perplexity.ai", new TypeError("fetch failed"));
+
+      const result = await executeProviderSearch(
+        { query: "test" },
+        "perplexity",
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+      expect(http.callCount()).toBe(1);
+    });
+  });
+
+  describe("Tavily API responses", () => {
+    test("formats results", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", {
+        status: 200,
+        body: {
+          results: [
+            {
+              title: "Tavily Result",
+              url: "https://example.com/tavily",
+              content: "A Tavily search snippet.",
+              score: 0.9234,
+            },
+          ],
+        },
+      });
+
+      const result = await executeProviderSearch({ query: "test" }, "tavily");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Tavily Result");
+      expect(result.content).toContain("https://example.com/tavily");
+      expect(result.content).toContain("A Tavily search snippet");
+      expect(result.content).toContain("Score: 0.923");
+    });
+
+    test("handles empty response", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", { status: 200, body: { results: [] } });
+
+      const result = await executeProviderSearch(
+        { query: "noresults" },
+        "tavily",
+      );
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("No results found");
+    });
+
+    test("maps count and freshness into the Tavily request body", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", { status: 200, body: { results: [] } });
+
+      await executeProviderSearch(
+        { query: "test query", count: 50, freshness: "pw" },
+        "tavily",
+      );
+      const req = http.lastCall();
+      expect(req?.headers.Authorization).toBe("Bearer tvly-key");
+      expect(req?.headers["Content-Type"]).toBe("application/json");
+      const body = jsonObjectSchema.parse(req?.body);
+      expect(body.query).toBe("test query");
+      expect(body.search_depth).toBe("advanced");
+      expect(body.max_results).toBe(20);
+      expect(body.time_range).toBe("week");
+    });
+
+    test("omits invalid freshness values", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", { status: 200, body: { results: [] } });
+
+      await executeProviderSearch(
+        { query: "test query", freshness: "invalid" },
+        "tavily",
+      );
+      const body = jsonObjectSchema.parse(http.lastCall()?.body);
+      expect(body.time_range).toBeUndefined();
+    });
+
+    test("handles 401 unauthorized", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", { status: 401, body: "Unauthorized" });
+
+      const result = await executeProviderSearch({ query: "test" }, "tavily");
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("Invalid or expired");
+    });
+
+    test("retries on 429 and succeeds", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", [
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 429,
+          body: "Too Many Requests",
+          headers: { "Retry-After": "0.01" },
+        },
+        {
+          status: 200,
+          body: {
+            results: [
+              {
+                title: "Found it",
+                url: "https://example.com/found",
+                content: "Found it with Tavily",
+              },
+            ],
+          },
+        },
+      ]);
+
+      const result = await executeProviderSearch({ query: "test" }, "tavily");
+      expect(result.isError).toBe(false);
+      expect(result.content).toContain("Found it with Tavily");
+      expect(http.callCount()).toBe(3);
+    });
+
+    test("surfaces the friendly backend copy on network errors", async () => {
+      const http = mockHttp();
+      http.on("api.tavily.com", new TypeError("fetch failed"));
+
+      const result = await executeProviderSearch({ query: "test" }, "tavily");
+      expect(result.isError).toBe(true);
+      expect(result.content).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+      expect(http.callCount()).toBe(1);
+    });
+  });
+});
+
+const BRAVE_KEY = credentialKey("brave", "api_key");
+const PERPLEXITY_KEY = credentialKey("perplexity", "api_key");
+const TAVILY_KEY = credentialKey("tavily", "api_key");
+
+describe("web_search activity metadata", () => {
+  let originalFetch: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    seedWebSearch(undefined, "perplexity");
+    secureKeys.delete(BRAVE_KEY);
+    secureKeys.delete(PERPLEXITY_KEY);
+    secureKeys.delete(TAVILY_KEY);
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  // Return type is `any` so assertions can poke at provider-specific
+  // metadata shapes without narrowing at every site.
+  function execute(input: Record<string, unknown>): any {
+    return webSearchTool.execute(input, {
+      conversationId: "test-conversation",
+      workingDir: "/tmp",
+      trustClass: "unknown",
+    });
+  }
+
+  // ---- Brave --------------------------------------------------------------
+
+  test("Brave populates webSearch metadata on success", async () => {
+    seedWebSearch(undefined, "brave");
+    secureKeys.set(BRAVE_KEY, "brave-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            web: {
+              results: [
+                {
+                  title: "Brave One",
+                  url: "https://example.com/one",
+                  description: "First Brave result",
+                  age: "1 day ago",
+                },
+                {
+                  title: "Brave Two",
+                  url: "https://other.example.org/two",
+                  description: "Second result",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "brave query" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("brave");
+    expect(meta.query).toBe("brave query");
+    expect(meta.resultCount).toBe(2);
+    expect(typeof meta.durationMs).toBe("number");
+    expect(meta.errorMessage).toBeUndefined();
+    expect(meta.results[0].rank).toBe(1);
+    expect(meta.results[0].title).toBe("Brave One");
+    expect(meta.results[0].url).toBe("https://example.com/one");
+    expect(meta.results[0].domain).toBe("example.com");
+    expect(meta.results[0].snippet).toBe("First Brave result");
+    expect(meta.results[0].age).toBe("1 day ago");
+    expect(meta.results[1].rank).toBe(2);
+    expect(meta.results[1].domain).toBe("other.example.org");
+  });
+
+  test("Brave populates errorMessage and empty results on auth failure", async () => {
+    seedWebSearch(undefined, "brave");
+    secureKeys.set(BRAVE_KEY, "bad-key");
+    globalThis.fetch = fetchMock(
+      async () => new Response("Forbidden", { status: 403 }),
+    );
+
+    const result = await execute({ query: "brave fail" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("brave");
+    expect(meta.resultCount).toBe(0);
+    expect(meta.results).toEqual([]);
+    expect(meta.errorMessage).toContain("Invalid or expired Brave Search");
+  });
+
+  // ---- Perplexity ---------------------------------------------------------
+
+  test("Perplexity populates webSearch metadata from citations", async () => {
+    secureKeys.set(PERPLEXITY_KEY, "pplx-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "answer text" } }],
+            citations: [
+              "https://typescriptlang.org/docs",
+              "https://example.com/article",
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "perplexity query" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("perplexity");
+    expect(meta.query).toBe("perplexity query");
+    expect(meta.resultCount).toBe(2);
+    expect(meta.results[0].rank).toBe(1);
+    expect(meta.results[0].url).toBe("https://typescriptlang.org/docs");
+    expect(meta.results[0].domain).toBe("typescriptlang.org");
+    expect(meta.results[0].title).toBe("");
+    expect(meta.results[0].snippet).toBeUndefined();
+    expect(meta.results[1].domain).toBe("example.com");
+  });
+
+  test("Perplexity populates errorMessage on rate-limit exhaustion", async () => {
+    secureKeys.set(PERPLEXITY_KEY, "pplx-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response("Too Many Requests", {
+          status: 429,
+          headers: { "retry-after": "0.01" },
+        }),
+    );
+
+    const result = await execute({ query: "rate limited" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("perplexity");
+    expect(meta.resultCount).toBe(0);
+    expect(meta.results).toEqual([]);
+    // Post-retry rate limits now surface the centralized friendly recoverable
+    // copy (ATL-727) rather than provider-specific rate-limit wording.
+    expect(meta.errorMessage).toBe(WEB_SEARCH_BACKEND_FAILURE_MESSAGE);
+  });
+
+  // ---- Tavily -------------------------------------------------------------
+
+  test("Tavily populates webSearch metadata with favicon and score", async () => {
+    seedWebSearch(undefined, "tavily");
+    secureKeys.set(TAVILY_KEY, "tvly-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: "Tavily One",
+                url: "https://docs.example.com/page",
+                content: "Tavily snippet text",
+                score: 0.87,
+                favicon: "https://docs.example.com/favicon.ico",
+              },
+              {
+                title: "Tavily Two",
+                url: "https://blog.example.org/post",
+                content: "Second tavily content",
+                score: 0.42,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "tavily query" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("tavily");
+    expect(meta.resultCount).toBe(2);
+    expect(meta.results[0].rank).toBe(1);
+    expect(meta.results[0].title).toBe("Tavily One");
+    expect(meta.results[0].url).toBe("https://docs.example.com/page");
+    expect(meta.results[0].domain).toBe("docs.example.com");
+    expect(meta.results[0].faviconUrl).toBe(
+      "https://docs.example.com/favicon.ico",
+    );
+    expect(meta.results[0].snippet).toBe("Tavily snippet text");
+    expect(meta.results[0].score).toBe(0.87);
+    // PR 5 backfills a synthesized favicon URL via Google s2 when the
+    // provider doesn't supply one, so this result now has a faviconUrl too.
+    expect(meta.results[1].faviconUrl).toContain("google.com/s2/favicons");
+    expect(meta.results[1].score).toBe(0.42);
+  });
+
+  test("Tavily falls back to url for missing title", async () => {
+    seedWebSearch(undefined, "tavily");
+    secureKeys.set(TAVILY_KEY, "tvly-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: "https://example.net/article",
+                content: "No title here",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "no title" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.results[0].title).toBe("https://example.net/article");
+    expect(meta.results[0].domain).toBe("example.net");
+  });
+
+  test("Tavily falls back to url for empty string title", async () => {
+    seedWebSearch(undefined, "tavily");
+    secureKeys.set(TAVILY_KEY, "tvly-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: "",
+                url: "https://example.net/empty-title",
+                content: "Empty title",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "empty title" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.results[0].title).toBe("https://example.net/empty-title");
+  });
+
+  test("Tavily falls back to url for whitespace-only title", async () => {
+    seedWebSearch(undefined, "tavily");
+    secureKeys.set(TAVILY_KEY, "tvly-key");
+    globalThis.fetch = fetchMock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: "   ",
+                url: "https://example.net/whitespace-title",
+                content: "Whitespace title",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const result = await execute({ query: "whitespace title" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.results[0].title).toBe("https://example.net/whitespace-title");
+  });
+
+  test("Tavily populates errorMessage on auth failure", async () => {
+    seedWebSearch(undefined, "tavily");
+    secureKeys.set(TAVILY_KEY, "bad-key");
+    globalThis.fetch = fetchMock(
+      async () => new Response("Unauthorized", { status: 401 }),
+    );
+
+    const result = await execute({ query: "tavily fail" });
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("tavily");
+    expect(meta.resultCount).toBe(0);
+    expect(meta.results).toEqual([]);
+    expect(meta.errorMessage).toContain("Invalid or expired Tavily");
+  });
+
+  // ---- Top-level error paths ---------------------------------------------
+
+  test("top-level catch populates activityMetadata with errorMessage", async () => {
+    seedWebSearch(undefined, "perplexity");
+    secureKeys.set(PERPLEXITY_KEY, "pplx-key");
+    globalThis.fetch = fetchMock(async () => {
+      throw new Error("network down");
+    });
+
+    const result = await execute({ query: "catch query" });
+    expect(result.isError).toBe(true);
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("perplexity");
+    expect(meta.query).toBe("catch query");
+    expect(meta.resultCount).toBe(0);
+    expect(meta.results).toEqual([]);
+    expect(meta.errorMessage).toContain("network down");
+    expect(typeof meta.durationMs).toBe("number");
+  });
+
+  test("no-API-key branch populates activityMetadata with errorMessage", async () => {
+    seedWebSearch(undefined, "perplexity");
+    // All provider keys remain undefined from beforeEach.
+
+    const result = await execute({ query: "no key query" });
+    expect(result.isError).toBe(true);
+    const meta = result.activityMetadata?.webSearch;
+    expect(meta).toBeDefined();
+    expect(meta.provider).toBe("perplexity");
+    expect(meta.query).toBe("no key query");
+    expect(meta.resultCount).toBe(0);
+    expect(meta.results).toEqual([]);
+    expect(meta.errorMessage).toContain("No web search API key configured");
+    expect(typeof meta.durationMs).toBe("number");
   });
 });

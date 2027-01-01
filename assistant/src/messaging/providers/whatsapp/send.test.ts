@@ -1,9 +1,75 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type { ApprovalUIMetadata } from "@mycadet/gateway-client";
+import { z } from "zod";
 
-import type { RuntimeAttachmentMetadata } from "../../../runtime/http-types.js";
+import { useAttachments } from "../../../__tests__/helpers/attachments.js";
+import { useMemorySecureKeys } from "../../../__tests__/helpers/secure-keys.js";
+import { useWorkspaceDatabase } from "../../../__tests__/helpers/workspace-database.js";
+import { mockHttp } from "../../../__tests__/requests-mock.js";
+import type { ConversationMessageAttachment } from "../../../api/responses/conversation-message.js";
+import { credentialKey } from "../../../security/credential-key.js";
 import type { CallbackContext } from "../channel-transport.js";
+
+useWorkspaceDatabase();
+beforeEach(() => {
+  useMemorySecureKeys({
+    [credentialKey("whatsapp", "phone_number_id")]: "test-id",
+    [credentialKey("whatsapp", "access_token")]: "test-token",
+  });
+  const http = mockHttp();
+  http.on("/test-id/media", ({ body }) => {
+    if (!(body instanceof FormData)) {
+      throw new Error("Expected multipart upload");
+    }
+    const blob = body.get("file");
+    if (!(blob instanceof File)) {
+      throw new Error("Expected file");
+    }
+    uploads.push({
+      blob,
+      filename: blob.name,
+      mimeType: String(body.get("type")),
+    });
+    if (rejectUploadOf.has(blob.name)) {
+      return Response.json(
+        { error: { message: "invalid file" } },
+        { status: 400 },
+      );
+    }
+    return Response.json({ id: "media-" + uploads.length });
+  });
+  http.on("/test-id/messages", ({ body }) => {
+    const message = z
+      .looseObject({ type: z.string(), to: z.string() })
+      .parse(body);
+    const data = message[message.type];
+    if (message.type === "text") {
+      sent.push({
+        kind: "text",
+        body: z.object({ body: z.string() }).parse(data).body,
+      });
+    } else if (message.type === "interactive") {
+      sent.push({
+        kind: "interactive",
+        body: z.object({ body: z.object({ text: z.string() }) }).parse(data)
+          .body.text,
+      });
+    } else {
+      const { id, filename } = z
+        .object({ id: z.string(), filename: z.string().optional() })
+        .parse(data);
+      mediaMessages.push({
+        to: message.to,
+        mediaType: message.type,
+        mediaId: id,
+        filename,
+      });
+    }
+    return Response.json(apiResult());
+  });
+});
+const { storeHolds, watchReads } = useAttachments();
 
 // The Cloud API answers every accepted send with the id it assigned. The stubs
 // hand back a fresh id per call so the tests can tell which post each id
@@ -21,9 +87,6 @@ const mediaMessages: Array<{
 }> = [];
 // Filenames whose upload the stubbed Cloud API rejects.
 const rejectUploadOf = new Set<string>();
-// Bytes the stubbed attachment store holds, keyed by attachment id.
-let storeContents: Record<string, Buffer> = {};
-const storeReads: string[] = [];
 
 function apiResult() {
   if (respondWithoutIds) {
@@ -35,44 +98,6 @@ function apiResult() {
     messages: [{ id: `wamid.${nextId++}` }],
   };
 }
-
-mock.module("./api.js", () => ({
-  sendWhatsAppTextMessage: async (_to: string, text: string) => {
-    sent.push({ kind: "text", body: text });
-    return apiResult();
-  },
-  sendWhatsAppInteractiveMessage: async (_to: string, body: string) => {
-    sent.push({ kind: "interactive", body });
-    return apiResult();
-  },
-  sendWhatsAppMediaMessage: async (
-    to: string,
-    mediaType: string,
-    mediaId: string,
-    filename?: string,
-  ) => {
-    mediaMessages.push({ to, mediaType, mediaId, filename });
-    return apiResult();
-  },
-  uploadWhatsAppMedia: async (
-    blob: Blob,
-    filename: string,
-    mimeType: string,
-  ) => {
-    uploads.push({ blob, filename, mimeType });
-    if (rejectUploadOf.has(filename)) {
-      throw new Error("WhatsApp API error (400): invalid media");
-    }
-    return { id: `media-${uploads.length}` };
-  },
-}));
-
-mock.module("../../../persistence/attachments-store.js", () => ({
-  getAttachmentContent: (attachmentId: string) => {
-    storeReads.push(attachmentId);
-    return storeContents[attachmentId] ?? null;
-  },
-}));
 
 const { sendWhatsAppAttachments, sendWhatsAppReply } =
   await import("./send.js");
@@ -94,8 +119,6 @@ beforeEach(() => {
   uploads.length = 0;
   mediaMessages.length = 0;
   rejectUploadOf.clear();
-  storeContents = {};
-  storeReads.length = 0;
 });
 
 describe("sendWhatsAppReply acknowledged ids", () => {
@@ -185,7 +208,7 @@ describe("sendWhatsAppAttachments", () => {
     filename: string,
     mimeType: string,
     sizeBytes = 3,
-  ): RuntimeAttachmentMetadata {
+  ): ConversationMessageAttachment {
     return { id, filename, mimeType, sizeBytes, kind: "file" };
   }
 
@@ -193,11 +216,11 @@ describe("sendWhatsAppAttachments", () => {
     sent.filter((s) => s.kind === "text").map((s) => s.body);
 
   test("uploads the stored bytes and posts them as the matching media type", async () => {
-    storeContents = {
+    storeHolds({
       "att-1": Buffer.from("jpg"),
       "att-2": Buffer.from("mp4"),
       "att-3": Buffer.from("pdf"),
-    };
+    });
 
     const result = await sendWhatsAppAttachments(TO, [
       attachment("att-1", "photo.jpg", "image/jpeg"),
@@ -213,8 +236,8 @@ describe("sendWhatsAppAttachments", () => {
     expect(await uploads[0]?.blob.text()).toBe("jpg");
     // Each message references the id its own upload returned.
     expect(mediaMessages).toEqual([
-      { to: TO, mediaType: "image", mediaId: "media-1", filename: "photo.jpg" },
-      { to: TO, mediaType: "video", mediaId: "media-2", filename: "clip.mp4" },
+      { to: TO, mediaType: "image", mediaId: "media-1" },
+      { to: TO, mediaType: "video", mediaId: "media-2" },
       {
         to: TO,
         mediaType: "document",
@@ -231,13 +254,14 @@ describe("sendWhatsAppAttachments", () => {
   });
 
   test("skips an attachment whose declared size is over the cap without reading it", async () => {
-    storeContents = { "att-1": Buffer.from("mp4") };
+    storeHolds({ "att-1": Buffer.from("mp4") });
 
+    const readCount = watchReads("att-1");
     const result = await sendWhatsAppAttachments(TO, [
       attachment("att-1", "huge.mp4", "video/mp4", MAX_ATTACHMENT_BYTES + 1),
     ]);
 
-    expect(storeReads).toEqual([]);
+    expect(readCount()).toBe(0);
     expect(uploads).toHaveLength(0);
     expect(notices()).toEqual([
       "1 attachment(s) could not be delivered: huge.mp4",
@@ -247,7 +271,7 @@ describe("sendWhatsAppAttachments", () => {
 
   test("skips an attachment whose stored bytes are over the cap", async () => {
     // The declared size understates what the store actually holds.
-    storeContents = { "att-1": Buffer.alloc(MAX_ATTACHMENT_BYTES + 1) };
+    storeHolds({ "att-1": Buffer.alloc(MAX_ATTACHMENT_BYTES + 1) });
 
     const result = await sendWhatsAppAttachments(TO, [
       attachment("att-1", "long.mp4", "video/mp4"),
@@ -261,11 +285,13 @@ describe("sendWhatsAppAttachments", () => {
   });
 
   test("reports an attachment the store has no content for", async () => {
+    storeHolds({ "att-1": null });
+    const readCount = watchReads("att-1");
     const result = await sendWhatsAppAttachments(TO, [
       attachment("att-1", "missing.txt", "text/plain"),
     ]);
 
-    expect(storeReads).toEqual(["att-1"]);
+    expect(readCount()).toBe(1);
     expect(uploads).toHaveLength(0);
     expect(notices()).toEqual([
       "1 attachment(s) could not be delivered: missing.txt",
@@ -274,11 +300,11 @@ describe("sendWhatsAppAttachments", () => {
   });
 
   test("keeps sending after one upload fails and names only the failure", async () => {
-    storeContents = {
+    storeHolds({
       "att-1": Buffer.from("a"),
       "att-2": Buffer.from("b"),
       "att-3": Buffer.from("c"),
-    };
+    });
     rejectUploadOf.add("b.txt");
 
     const result = await sendWhatsAppAttachments(TO, [

@@ -1,9 +1,4 @@
 {
-  "advisorProfileRow": {
-    "chooseProfilePlaceholder": "Elegir perfil…",
-    "description": "El perfil que tu asistente consulta para una segunda opinión cuando quiere revisar un plan o su propio trabajo.",
-    "title": "Asesor"
-  },
   "aiProviderPicker": {
     "defaultEntryMeta": "Predeterminado"
   },
@@ -457,7 +452,6 @@
     "emptySearch": "Ninguna acción coincide con tu búsqueda."
   },
   "overridesDetailPanel": {
-    "advisorSection": "Asesor",
     "bulkChange": "Cambio masivo",
     "bulkChangeNoCandidatesTitle": "Ninguna acción usa actualmente un perfil",
     "bulkChangeUnsavedTitle": "Guarda o restablece tus cambios primero",
@@ -867,8 +861,7 @@
       "batch": "Transcripción de archivos",
       "dictation": "Dictado",
       "liveVoice": "Voz en vivo",
-      "telephony": "Llamadas",
-      "watch": "Observación"
+      "telephony": "Llamadas"
     },
     "title": "Por función"
   },
@@ -1204,6 +1197,10 @@
     "percentValue": "{percent}%",
     "centsValue": "{cents} ¢",
     "playEnd": "Reproducir tono final"
+  },
+  "desktopNotificationSettingsCard": {
+    "title": "Notificaciones del sistema",
+    "deniedDescription": "Las notificaciones están bloqueadas. Permite las notificaciones de Cadet en los ajustes del sistema."
   },
   "browserNotificationSettingsCard": {
     "title": "Notificaciones del navegador",

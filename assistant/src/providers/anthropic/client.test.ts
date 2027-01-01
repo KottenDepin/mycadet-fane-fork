@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { describe, expect, test } from "bun:test";
-import { beforeEach, mock } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
-import type Anthropic from "@anthropic-ai/sdk";
+import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
+import { resolveInlineBlockArray } from "../../persistence/message-content-file.js";
 import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../prompts/cache-boundary.js";
 import { ToolDefinition } from "../../tools/tool-types.js";
 import { createAbortReason } from "../../util/abort-reasons.js";
@@ -67,12 +67,20 @@ function serverToolUseBlock(id: string): Anthropic.ContentBlock {
  * one once exhausted). Both the plain and beta endpoints share the recorder —
  * which endpoint fires depends on the model's beta set.
  */
-function stubProvider(responses: Anthropic.Message[]): {
-  provider: AnthropicProvider;
-  calls: Array<{ messages: Array<{ role: string; content: unknown }> }>;
-} {
-  const provider = new AnthropicProvider("test-key", "claude-opus-4-6");
+function stubProvider(
+  responses: Anthropic.Message[],
+  model = "claude-opus-4-6",
+) {
+  const provider = recordRequests(new AnthropicProvider("test-key", model));
   const wireSchema = z.object({
+    betas: z.array(z.string()).optional(),
+    thinking: z
+      .object({
+        type: z.string().optional(),
+        budget_tokens: z.number().optional(),
+        block_binding: z.unknown().optional(),
+      })
+      .optional(),
     messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
   });
   const calls: Array<z.infer<typeof wireSchema>> = [];
@@ -260,19 +268,75 @@ const fakeResponse = {
   stop_reason: "end_turn",
 };
 
-class FakeAPIError extends Error {
-  status: number | undefined;
-  headers: Map<string, string> = new Map();
-  error: unknown;
-  constructor(status: number | undefined, message: string, body?: unknown) {
-    super(message);
-    this.status = status;
-    this.error = body;
-    this.name = "APIError";
+class FakeAPIError extends Anthropic.APIError {
+  constructor(status: number | undefined, message: string, body?: object) {
+    super(status, body, message, new Headers());
+    this.message = message;
   }
 }
+function recordRouter(
+  provider: import("../openrouter/client.js").OpenRouterProvider,
+) {
+  recordRequests(provider["getAnthropicInner"]());
+  return provider;
+}
+function recordRequests(provider: AnthropicProvider) {
+  const client = provider["client"];
+  lastConstructorArgs = {
+    apiKey: client.apiKey,
+    authToken: client.authToken,
+    baseURL: client.baseURL,
+  };
+  const stream = (
+    params: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ) => {
+    lastStreamParams = JSON.parse(JSON.stringify(params));
+    _lastStreamOptions = options ?? null;
+    const handlers: Record<string, ((...args: unknown[]) => void)[]> = {};
+    return {
+      on(event: string, cb: (...args: unknown[]) => void) {
+        (handlers[event] ??= []).push(cb);
+        return this;
+      },
+      async finalMessage() {
+        if (nextThrown) {
+          throw nextThrown;
+        }
+        if (scriptedStream) {
+          for (const event of scriptedStream) {
+            if (event.kind === "text") {
+              for (const cb of handlers["text"] ?? []) {
+                cb(event.text);
+              }
+            } else if (event.kind === "blockStart") {
+              for (const cb of handlers["streamEvent"] ?? []) {
+                cb({
+                  type: "content_block_start",
+                  content_block: { type: event.blockType ?? "text" },
+                });
+              }
+            } else if (event.kind === "blockStop") {
+              for (const cb of handlers["streamEvent"] ?? []) {
+                cb({ type: "content_block_stop" });
+              }
+            }
+          }
+        } else {
+          // Default: a single "Hello" text event (preserves existing tests).
+          for (const cb of handlers["text"] ?? []) {
+            cb("Hello");
+          }
+        }
+        return fakeResponse;
+      },
+    };
+  };
 
-// Import after mocking
+  Object.assign(client.messages, { stream });
+  Object.assign(client.beta.messages, { stream });
+  return provider;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -357,7 +421,9 @@ describe("AnthropicProvider — Cache-Control Characterization", () => {
     _lastStreamOptions = null;
     lastConstructorArgs = null;
     scriptedStream = null;
-    provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
   });
 
   // -----------------------------------------------------------------------
@@ -573,9 +639,8 @@ describe("AnthropicProvider — Cache-Control Characterization", () => {
   test("strips ttl from a caller's block cache_control and omits the beta for Haiku", async () => {
     // Haiku doesn't support the extended-cache-ttl beta, so a caller-stamped
     // 1h ttl on a message block must be stripped before sending.
-    const haiku = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-haiku-4-5-20251001",
+    const haiku = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-haiku-4-5-20251001"),
     );
     await haiku.sendMessage([
       {
@@ -2820,9 +2885,11 @@ describe("AnthropicProvider — Cloud Proxy Fallback", () => {
   });
 
   test("constructor passes baseURL to Anthropic SDK when provided", () => {
-    new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
-      baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
-    });
+    recordRequests(
+      new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
+        baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
+      }),
+    );
 
     expect(lastConstructorArgs).not.toBeNull();
     expect(lastConstructorArgs!.apiKey).toBe("managed-key");
@@ -2832,17 +2899,21 @@ describe("AnthropicProvider — Cloud Proxy Fallback", () => {
   });
 
   test("constructor does not set baseURL when option is omitted", () => {
-    new AnthropicProvider("sk-ant-user-key", "claude-sonnet-4-6");
+    recordRequests(
+      new AnthropicProvider("sk-ant-user-key", "claude-sonnet-4-6"),
+    );
 
     expect(lastConstructorArgs).not.toBeNull();
     expect(lastConstructorArgs!.apiKey).toBe("sk-ant-user-key");
-    expect(lastConstructorArgs!.baseURL).toBeUndefined();
+    expect(lastConstructorArgs!.baseURL).toBe("https://api.anthropic.com");
   });
 
   test("managed mode provider preserves tool-pairing behavior", async () => {
-    const provider = new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
-      baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
-    });
+    const provider = recordRequests(
+      new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
+        baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
+      }),
+    );
 
     const messages: Message[] = [
       userMsg("Read file"),
@@ -2860,9 +2931,11 @@ describe("AnthropicProvider — Cloud Proxy Fallback", () => {
   });
 
   test("managed mode provider preserves cache-control behavior", async () => {
-    const provider = new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
-      baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
-    });
+    const provider = recordRequests(
+      new AnthropicProvider("managed-key", "claude-sonnet-4-6", {
+        baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/anthropic",
+      }),
+    );
 
     await provider.sendMessage([userMsg("Hi")], {
       tools: sampleTools,
@@ -2891,7 +2964,9 @@ describe("AnthropicProvider - internal attachment id", () => {
 
   beforeEach(() => {
     lastStreamParams = null;
-    provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
   });
 
   test("drops _attachmentId from image and file blocks", async () => {
@@ -2949,9 +3024,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
     lastStreamParams = null;
     _lastStreamOptions = null;
     lastConstructorArgs = null;
-    provider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-haiku-4-5-20251001",
+    provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-haiku-4-5-20251001"),
     );
   });
 
@@ -2982,9 +3056,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
   });
 
   test("non-Haiku provider respects caller max_tokens without clamping", async () => {
-    const sonnetProvider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-sonnet-4-6",
+    const sonnetProvider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
     );
     await sonnetProvider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3024,9 +3097,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
   });
 
   test('effort: "none" omits output_config.effort on non-Haiku models', async () => {
-    const sonnetProvider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-sonnet-4-6",
+    const sonnetProvider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
     );
     await sonnetProvider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3040,9 +3112,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
   });
 
   test("effort is omitted for Sonnet 4.5, which rejects the parameter", async () => {
-    const sonnet45Provider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-sonnet-4-5-20250929",
+    const sonnet45Provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-5-20250929"),
     );
     await sonnet45Provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3058,9 +3129,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
   test("effort is omitted for OpenRouter's dotted Sonnet 4.5 id", async () => {
     // OpenRouter delegates `anthropic/*` models to this provider under
     // dotted ids, so the exclusion must survive that spelling.
-    const openRouterProvider = new AnthropicProvider(
-      "sk-or-test",
-      "anthropic/claude-sonnet-4.5",
+    const openRouterProvider = recordRequests(
+      new AnthropicProvider("sk-or-test", "anthropic/claude-sonnet-4.5"),
     );
     await openRouterProvider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3074,9 +3144,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
     // Opus 4.5 shares Sonnet 4.5's generation (and its
     // adaptiveThinkingUnsupported flag) but accepts effort on the wire, so
     // the exclusion must stay narrow rather than family-wide.
-    const opus45Provider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-opus-4-5-20251101",
+    const opus45Provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-opus-4-5-20251101"),
     );
     await opus45Provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3087,9 +3156,8 @@ describe("AnthropicProvider — Haiku Model Gating", () => {
   });
 
   test("effort is forwarded for Sonnet 4.6", async () => {
-    const sonnet46Provider = new AnthropicProvider(
-      "sk-ant-test",
-      "claude-sonnet-4-6",
+    const sonnet46Provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
     );
     await sonnet46Provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
@@ -3113,9 +3181,8 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
 
   test("anthropic/ models are routed to Anthropic Messages API with Bearer auth", async () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
-    const provider = new OpenRouterProvider(
-      "or-key",
-      "anthropic/claude-sonnet-4.6",
+    const provider = recordRouter(
+      new OpenRouterProvider("or-key", "anthropic/claude-sonnet-4.6"),
     );
     await provider.sendMessage([userMsg("hi")], {
       systemPrompt: "You are helpful.",
@@ -3132,12 +3199,10 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
 
   test("custom baseURL has trailing /v1 stripped for Messages API", async () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
-    const provider = new OpenRouterProvider(
-      "ast-key",
-      "anthropic/claude-opus-4.6",
-      {
+    const provider = recordRouter(
+      new OpenRouterProvider("ast-key", "anthropic/claude-opus-4.6", {
         baseURL: "https://test-cloud.mycadet.ai/v1/runtime-proxy/openrouter/v1",
-      },
+      }),
     );
     await provider.sendMessage([userMsg("hi")]);
 
@@ -3148,9 +3213,8 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
 
   test("thinking config flows through to Anthropic Messages API natively", async () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
-    const provider = new OpenRouterProvider(
-      "or-key",
-      "anthropic/claude-sonnet-4.6",
+    const provider = recordRouter(
+      new OpenRouterProvider("or-key", "anthropic/claude-sonnet-4.6"),
     );
     await provider.sendMessage([userMsg("hi")], {
       config: { thinking: { type: "adaptive" } },
@@ -3167,9 +3231,8 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
 
   test("disabled thinking config flows through to Anthropic Messages API natively", async () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
-    const provider = new OpenRouterProvider(
-      "or-key",
-      "anthropic/claude-sonnet-4.6",
+    const provider = recordRouter(
+      new OpenRouterProvider("or-key", "anthropic/claude-sonnet-4.6"),
     );
     await provider.sendMessage([userMsg("hi")], {
       config: { thinking: { type: "disabled" } },
@@ -3181,9 +3244,8 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
 
   test("sends OpenRouter app-attribution headers on Anthropic-compatible requests", async () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
-    const provider = new OpenRouterProvider(
-      "or-key",
-      "anthropic/claude-sonnet-4.6",
+    const provider = recordRouter(
+      new OpenRouterProvider("or-key", "anthropic/claude-sonnet-4.6"),
     );
     await provider.sendMessage([userMsg("hi")], {
       config: {
@@ -3211,7 +3273,9 @@ describe("OpenRouterProvider — Anthropic dispatch", () => {
     const { OpenRouterProvider } = await import("../openrouter/client.js");
     // Default model is non-Anthropic, but the request overrides with an
     // Anthropic model — dispatch must honour the request-level model.
-    const provider = new OpenRouterProvider("or-key", "x-ai/grok-4");
+    const provider = recordRouter(
+      new OpenRouterProvider("or-key", "x-ai/grok-4"),
+    );
     await provider.sendMessage([userMsg("hi")], {
       config: { model: "anthropic/claude-haiku-4.5" },
     });
@@ -3233,7 +3297,9 @@ describe("AnthropicProvider — thinking block send-time filtering", () => {
     _lastStreamOptions = null;
     lastConstructorArgs = null;
     scriptedStream = null;
-    provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
   });
 
   function assistantThinkingMsg(
@@ -3499,7 +3565,9 @@ describe("AnthropicProvider — deprecated sampling params (temperature / top_p 
     "anthropic/claude-fable-5.1",
   ]) {
     test(`strips temperature, top_p, and top_k for ${model}`, async () => {
-      const provider = new AnthropicProvider("sk-ant-test", model);
+      const provider = recordRequests(
+        new AnthropicProvider("sk-ant-test", model),
+      );
       await provider.sendMessage([userMsg("Hi")], {
         systemPrompt: "You are helpful.",
         config: { temperature: 0, top_p: 0.95, top_k: 40 },
@@ -3513,7 +3581,9 @@ describe("AnthropicProvider — deprecated sampling params (temperature / top_p 
   // opus-4-6 / sonnet-4-6 still accept the params — they must pass through,
   // including `temperature: 0` (a value check, not truthiness).
   test("forwards temperature (including 0), top_p, and top_k for opus-4-6", async () => {
-    const provider = new AnthropicProvider("sk-ant-test", "claude-opus-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-opus-4-6"),
+    );
     await provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
       config: { temperature: 0, top_p: 0.95, top_k: 40 },
@@ -3524,7 +3594,9 @@ describe("AnthropicProvider — deprecated sampling params (temperature / top_p 
   });
 
   test("forwards temperature, top_p, and top_k for sonnet-4-6", async () => {
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
     await provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
       config: { temperature: 0.7, top_p: 0.9, top_k: 20 },
@@ -3537,7 +3609,9 @@ describe("AnthropicProvider — deprecated sampling params (temperature / top_p 
   // A per-call model override targeting a deprecating model must win over the
   // provider's default (accepting) model.
   test("strips params when a per-call model override deprecates them", async () => {
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
     await provider.sendMessage([userMsg("Hi")], {
       systemPrompt: "You are helpful.",
       config: {
@@ -3553,75 +3627,13 @@ describe("AnthropicProvider — deprecated sampling params (temperature / top_p 
   });
 });
 
-mock.module("@anthropic-ai/sdk", () => ({
-  default: class MockAnthropic {
-    static APIError = FakeAPIError;
-    constructor(args: Record<string, unknown>) {
-      lastConstructorArgs = { ...args };
-    }
-    #streamImpl = (
-      params: Record<string, unknown>,
-      options?: Record<string, unknown>,
-    ) => {
-      lastStreamParams = JSON.parse(JSON.stringify(params));
-      _lastStreamOptions = options ?? null;
-      const handlers: Record<string, ((...args: unknown[]) => void)[]> = {};
-      return {
-        on(event: string, cb: (...args: unknown[]) => void) {
-          (handlers[event] ??= []).push(cb);
-          return this;
-        },
-        async finalMessage() {
-          if (nextThrown) {
-            throw nextThrown;
-          }
-          if (scriptedStream) {
-            for (const event of scriptedStream) {
-              if (event.kind === "text") {
-                for (const cb of handlers["text"] ?? []) {
-                  cb(event.text);
-                }
-              } else if (event.kind === "blockStart") {
-                for (const cb of handlers["streamEvent"] ?? []) {
-                  cb({
-                    type: "content_block_start",
-                    content_block: { type: event.blockType ?? "text" },
-                  });
-                }
-              } else if (event.kind === "blockStop") {
-                for (const cb of handlers["streamEvent"] ?? []) {
-                  cb({ type: "content_block_stop" });
-                }
-              }
-            }
-          } else {
-            // Default: a single "Hello" text event (preserves existing tests).
-            for (const cb of handlers["text"] ?? []) {
-              cb("Hello");
-            }
-          }
-          return fakeResponse;
-        },
-      };
-    };
-    messages = {
-      stream: this.#streamImpl.bind(this),
-    };
-    beta = {
-      messages: {
-        stream: this.#streamImpl.bind(this),
-      },
-    };
-  },
-}));
-
 // ---------------------------------------------------------------------------
 // Mock Anthropic SDK — inject a throwing stream so we can assert on the
 // message format produced by the client's error-mapping path (JARVIS-390).
 // ---------------------------------------------------------------------------
 
 /** Anthropic error body shape: `{ type: "error", error: { type, message } }`. */
-function anthropicBody(type: string, message?: string): unknown {
+function anthropicBody(type: string, message?: string) {
   return { type: "error", error: { type, message: message ?? "" } };
 }
 
@@ -3636,7 +3648,9 @@ describe("AnthropicProvider — error message formatting (JARVIS-390)", () => {
     // Reproduces the abort/mid-stream path where `error.status` is undefined.
     nextThrown = new FakeAPIError(undefined, "Request was aborted.");
 
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
 
     try {
       await provider.sendMessage([userMsg("hi")]);
@@ -3657,7 +3671,9 @@ describe("AnthropicProvider — error message formatting (JARVIS-390)", () => {
       "Billing issue: your credit balance is too low.",
     );
 
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
 
     try {
       await provider.sendMessage([userMsg("hi")]);
@@ -3679,7 +3695,9 @@ describe("AnthropicProvider — semantic reason stamping", () => {
 
   async function reasonFor(error: FakeAPIError): Promise<ProviderError> {
     nextThrown = error;
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
     try {
       await provider.sendMessage([userMsg("hi")]);
       throw new Error("expected sendMessage to throw");
@@ -3840,7 +3858,9 @@ describe("AnthropicProvider — semantic reason stamping", () => {
         "prompt is too long: 250000 tokens > 200000 maximum",
       ),
     );
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
     try {
       await provider.sendMessage([userMsg("hi")]);
       throw new Error("expected sendMessage to throw");
@@ -3861,7 +3881,9 @@ describe("AnthropicProvider — semantic reason stamping", () => {
     const controller = new AbortController();
     controller.abort(abortReason);
     nextThrown = new FakeAPIError(undefined, "Request was aborted.");
-    const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
+    const provider = recordRequests(
+      new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6"),
+    );
     try {
       await provider.sendMessage([userMsg("hi")], {
         signal: controller.signal,
@@ -3872,5 +3894,157 @@ describe("AnthropicProvider — semantic reason stamping", () => {
       expect(err.reason).toBeUndefined();
       expect(err.abortReason).toBe(abortReason);
     }
+  });
+});
+
+/**
+ * Characterization: the provider send boundary is a field-by-field
+ * reconstruction whitelist, so persisted-block metadata that future mention
+ * work might attach (rider fields on text blocks, custom block types) can
+ * never leak to the provider wire. Pins the guarantees LUM-3023's projection
+ * design relies on:
+ *  - extra fields on a known block type are dropped (text rebuilt as
+ *    `{type, text}` only),
+ *  - unknown block types are dropped entirely rather than serialized,
+ *  - the failure mode is silent omission, never a provider-rejected payload.
+ *
+ * These tests pin current behavior; nothing here changes it.
+ */
+
+async function sendAndCapture(
+  blocks: ContentBlock[],
+): Promise<Array<{ role: string; content: Array<Record<string, unknown>> }>> {
+  lastStreamParams = null;
+  scriptedStream = null;
+  nextThrown = null;
+  const provider = recordRequests(
+    new AnthropicProvider("test-key", "claude-sonnet-4-6"),
+  );
+  const messages: Message[] = [{ role: "user", content: blocks }];
+  await provider.sendMessage(messages);
+  return z
+    .array(
+      z.looseObject({ role: z.string(), content: z.array(jsonObjectSchema) }),
+    )
+    .parse(lastStreamParams!.messages);
+}
+
+describe("provider serializer leak audit", () => {
+  test("rider fields on a text block never reach the wire", async () => {
+    const augmented = {
+      type: "text" as const,
+      text: "transcribed words",
+      _ingressAugmentation: "transcription",
+    };
+    const sent = await sendAndCapture([
+      augmented,
+      { type: "text", text: "caption body" },
+    ]);
+
+    const userMsg = sent.find((m) => m.role === "user");
+    expect(userMsg).toBeDefined();
+    for (const block of userMsg!.content) {
+      expect(block).not.toHaveProperty("_ingressAugmentation");
+    }
+    // The rider-bearing block still ships as plain text: silent field drop,
+    // not block loss.
+    const texts = userMsg!.content
+      .filter((b) => b.type === "text")
+      .map((b) => b.text);
+    expect(texts).toContain("transcribed words");
+    expect(texts).toContain("caption body");
+    expect(JSON.stringify(lastStreamParams)).not.toContain(
+      "_ingressAugmentation",
+    );
+  });
+
+  test("unknown block types are repaired to visible text, never serialized as themselves", async () => {
+    const block = { type: "slack_mention_source", rawText: "<#C0123DEST>" };
+    const restored = resolveInlineBlockArray([
+      block,
+      { type: "text", text: "visible text" },
+    ]);
+    // The unmodeled kind surfaces as visible content — a text block carrying
+    // its serialized payload — never as a type the union doesn't model.
+    const repaired = restored[0];
+    expect(repaired).toHaveProperty("type", "text");
+    expect(repaired?.type === "text" && JSON.parse(repaired.text)).toEqual(
+      block,
+    );
+    const sent = await sendAndCapture(restored);
+
+    const userMsg = sent.find((m) => m.role === "user");
+    expect(userMsg).toBeDefined();
+    expect(
+      userMsg!.content.some((b) => b.type === "slack_mention_source"),
+    ).toBe(false);
+    expect(
+      userMsg!.content.some(
+        (b) => b.type === "text" && b.text === "visible text",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("thinking-block binding controls", () => {
+  test("requests carry the binding beta and drop stale blocks instead of failing", async () => {
+    const { provider, calls } = stubProvider(
+      [makeMessage({ stop_reason: "end_turn", content: [textBlock("ok")] })],
+      "claude-fable-5-2",
+    );
+    await provider.sendMessage(
+      [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      { config: { thinking: { type: "adaptive" } } },
+    );
+    expect(calls.length).toBe(1);
+    expect(calls[0].betas).toContain("thinking-binding-controls-2026-08-01");
+    const thinking = calls[0].thinking!;
+    expect(thinking.block_binding).toEqual({
+      prefix_mismatch_behavior: "drop_block",
+    });
+  });
+
+  test("the original thinking config fields survive the merge", async () => {
+    const { provider, calls } = stubProvider(
+      [makeMessage({ stop_reason: "end_turn", content: [textBlock("ok")] })],
+      "claude-fable-5-2",
+    );
+    await provider.sendMessage(
+      [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      { config: { thinking: { type: "enabled", budget_tokens: 2048 } } },
+    );
+    const thinking = calls[0].thinking!;
+    expect(thinking.type).toBe("enabled");
+    expect(thinking.budget_tokens).toBe(2048);
+    expect(thinking.block_binding).toEqual({
+      prefix_mismatch_behavior: "drop_block",
+    });
+  });
+
+  test("calls without thinking carry no block_binding", async () => {
+    const { provider, calls } = stubProvider(
+      [makeMessage({ stop_reason: "end_turn", content: [textBlock("ok")] })],
+      "claude-fable-5-2",
+    );
+    await provider.sendMessage([
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+    ]);
+    expect(calls[0].thinking).toBeUndefined();
+    // The binding beta still rides (it is inert without thinking blocks).
+    expect(calls[0].betas).toContain("thinking-binding-controls-2026-08-01");
+  });
+
+  test("Haiku requests stay on the plain endpoint without the binding field", async () => {
+    const { provider, calls } = stubProvider(
+      [makeMessage({ stop_reason: "end_turn", content: [textBlock("ok")] })],
+      "claude-haiku-4-5",
+    );
+    await provider.sendMessage(
+      [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      { config: { thinking: { type: "adaptive" } } },
+    );
+    expect(calls[0].betas).toBeUndefined();
+    const thinking = calls[0].thinking;
+    expect(thinking?.block_binding).toBeUndefined();
   });
 });

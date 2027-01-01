@@ -6,41 +6,20 @@
  * dependency). The lazy loader must warn once and report unavailability, and
  * writeTraitsAndRenderAvatar must return `native_unavailable` so the HTTP
  * layer can respond 503 instead of 500.
- *
- * Bun's `mock.module` evaluates factories eagerly on re-registration, which
- * makes it awkward to flip a module between "throws" and "returns fake
- * export" across tests in the same file. We instead install a single
- * throwing mock at module scope for the require-path test, and use the
- * `__setResvgCacheForTests` / `__resetResvgCacheForTests` hooks to drive the
- * rest of the cases deterministically.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 
+import { captureLogs } from "../__tests__/helpers/capture-logs.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 
 type LogCall = { bindings: unknown; msg: string };
 const warnCalls: LogCall[] = [];
 
-mock.module("../util/logger.js", () => ({
-  getLogger: () => ({
-    warn: (bindings: unknown, msg: string) => {
-      warnCalls.push({ bindings, msg });
-    },
-    info: () => {},
-    error: () => {},
-    debug: () => {},
-    trace: () => {},
-    fatal: () => {},
-  }),
-}));
-
-// Install a throwing @resvg/resvg-js mock at module scope. Bun only calls
-// this factory the first time the module is required within the test worker;
-// later `require` calls return whatever was produced by that first call (or
-// throw, if the factory threw). That's exactly what we want for the
-// "require fails" test below.
-mock.module("@resvg/resvg-js", () => {
-  throw new Error("Cannot require module @resvg/resvg-js-darwin-x64");
+captureLogs((level, args) => {
+  if (level !== "warn") {
+    return;
+  }
+  warnCalls.push({ bindings: args[0], msg: String(args[1]) });
 });
 
 describe("resvg-lazy — require failure path", () => {
@@ -53,9 +32,15 @@ describe("resvg-lazy — require failure path", () => {
   test("real require failure triggers warn log with platform context", async () => {
     const { isResvgAvailable } = await import("./resvg-lazy.js");
 
-    // Call twice — caching must prevent a duplicate warn.
-    expect(isResvgAvailable()).toBe(false);
-    expect(isResvgAvailable()).toBe(false);
+    const load = spyOn(process, "dlopen").mockImplementation(() => {
+      throw new Error("Native addon unavailable");
+    });
+    try {
+      expect(isResvgAvailable()).toBe(false);
+      expect(isResvgAvailable()).toBe(false);
+    } finally {
+      load.mockRestore();
+    }
 
     expect(warnCalls.length).toBe(1);
     const call = warnCalls[0]!;

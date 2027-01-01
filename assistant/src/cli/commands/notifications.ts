@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 
-import type { FeedItem } from "../../api/responses/home.js";
+import type { FeedItem } from "../../api/responses/notification-inbox.js";
 import {
   cliIpcCall,
   exitCodeFromIpcResult,
@@ -25,7 +25,7 @@ import {
 // Local types & helpers
 // ---------------------------------------------------------------------------
 
-interface ListHomeFeedPayload {
+interface ListNotificationInboxPayload {
   items: FeedItem[];
   total: number;
   returned: number;
@@ -70,7 +70,7 @@ function parseBoundedInt(
   return { value: n };
 }
 
-function renderFeedItemsHuman(payload: ListHomeFeedPayload): void {
+function renderFeedItemsHuman(payload: ListNotificationInboxPayload): void {
   if (payload.items.length === 0) {
     log.info("No notifications match the filters.");
     return;
@@ -274,8 +274,8 @@ export function registerNotificationsCommand(program: Command): void {
             // conversation it originated from.
             const originatingConversationId = tryResolveConversationId();
 
-            // The signal's `sourceContextId` doubles as the home-feed's
-            // navigation target — `resolveHomeFeedMirror` looks it up via
+            // The signal's `sourceContextId` doubles as the notification-inbox's
+            // navigation target — `resolveNotificationInboxMirror` looks it up via
             // `getConversation()` and only renders a "Go to Convo" button
             // when it resolves to a real row. Prefer the conversation the
             // CLI was invoked from (env-derived) so notifications emitted
@@ -499,18 +499,17 @@ export function registerNotificationsCommand(program: Command): void {
               body.offset = offset.value;
             }
 
-            const result = await cliIpcCall<ListHomeFeedPayload>(
-              "list_home_feed",
-              { body },
-            );
-
-            if (!result.ok) {
-              writeOutput(cmd, { ok: false, error: result.error });
-              process.exitCode = exitCodeFromIpcResult(result);
+            const {
+              listNotificationInbox,
+              listNotificationInboxRequestSchema,
+            } = await import("../../notifications/list-inbox.js");
+            const parsed = listNotificationInboxRequestSchema.safeParse(body);
+            if (!parsed.success) {
+              writeOutput(cmd, { ok: false, error: parsed.error.message });
+              process.exitCode = 2;
               return;
             }
-
-            const payload = result.result!;
+            const payload = listNotificationInbox(parsed.data);
             writeOutput(cmd, { ok: true, ...payload });
 
             if (!shouldOutputJson(cmd)) {

@@ -4,42 +4,36 @@
  * deliverable (NOT source-active suppressed) and carry the option payload the
  * broadcaster renders; identity guards skip emission rather than misroute.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { GuardianRequestWire } from "@mycadet/gateway-client";
-import { z } from "zod";
 
-import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
 import type { TrustContext } from "../daemon/trust-context-types.js";
-
-const emitSignalMock = mock(
-  (_params: Record<string, unknown>): Promise<Record<string, unknown>> =>
-    Promise.resolve({ signalId: "sig-1", deliveryResults: [] }),
-);
-const recordCardDeliveryMock = mock((_params: Record<string, unknown>) =>
-  Promise.resolve(undefined),
-);
-const recordDeliveriesMock = mock((_params: Record<string, unknown>) =>
-  Promise.resolve(),
-);
+import { initializeDb } from "../persistence/db-init.js";
 
 let binding: { guardianExternalUserId: string } | null = null;
 
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: emitSignalMock,
-}));
-mock.module("../notifications/guardian-delivery-recorder.js", () => ({
-  recordApprovalCardDelivery: recordCardDeliveryMock,
-  recordGuardianRequestDeliveries: recordDeliveriesMock,
-}));
-mock.module("./channel-verification-service.js", () => ({
-  getGuardianBinding: () => Promise.resolve(binding),
-}));
-// The cadet-card pin mirrors the target conversation's source; no DB here,
-// so resolve "conversation not found" and let the helper fall back to "user".
-mock.module("../persistence/conversation-crud.js", () => ({
-  getConversation: () => null,
-}));
+useGuardianDeliveryRequests(() =>
+  binding
+    ? [
+        {
+          channelType: "telegram",
+          contactId: "binding-1",
+          address: binding.guardianExternalUserId,
+          externalChatId: "guardian-chat-1",
+          principalId: "prin-guardian",
+          status: "active",
+        },
+      ]
+    : [],
+);
+// No matching conversation, so the card falls back to the user source.
+await initializeDb();
 
 const { bridgeQuestionRequestToGuardian } =
   await import("./question-request-guardian-bridge.js");
@@ -100,9 +94,8 @@ const question = {
 };
 
 beforeEach(() => {
-  emitSignalMock.mockClear();
-  recordCardDeliveryMock.mockClear();
-  recordDeliveriesMock.mockClear();
+  clearSignals();
+
   binding = { guardianExternalUserId: "tg-guardian" };
 });
 
@@ -116,17 +109,10 @@ describe("bridgeQuestionRequestToGuardian", () => {
     });
 
     expect(result).toMatchObject({ bridged: true });
-    expect(emitSignalMock).toHaveBeenCalledTimes(1);
-    const signal = z
-      .looseObject({
-        attentionHints: jsonObjectSchema,
-        contextPayload: jsonObjectSchema,
-        conversationAffinityHint: z.record(z.string(), z.string()).optional(),
-      })
-      .parse(emitSignalMock.mock.calls[0]?.[0]);
-    // The in-app card is pinned to the conversation the question was asked
-    // in — never left to LLM conversation routing.
-    expect(signal.conversationAffinityHint).toEqual({ cadet: "conv-1" });
+    const signals = recordedSignals("guardian.question");
+    expect(signals).toHaveLength(1);
+    const signal = signals[0];
+    expect(signal.sourceContextId).toBe("conv-1");
     // REGRESSION PIN: visibleInSourceNow is a hard suppression pre-gate in
     // emitNotificationSignal. The question card is the channel's ONLY way to
     // display the parked prompt — a true here silently suppresses every
@@ -155,7 +141,7 @@ describe("bridgeQuestionRequestToGuardian", () => {
       skipped: true,
       reason: "no_guardian_binding",
     });
-    expect(emitSignalMock).not.toHaveBeenCalled();
+    expect(recordedSignals()).toEqual([]);
   });
 
   test("skips emission when the binding identity no longer matches (rebind guard)", async () => {
@@ -170,6 +156,6 @@ describe("bridgeQuestionRequestToGuardian", () => {
       skipped: true,
       reason: "binding_identity_mismatch",
     });
-    expect(emitSignalMock).not.toHaveBeenCalled();
+    expect(recordedSignals()).toEqual([]);
   });
 });

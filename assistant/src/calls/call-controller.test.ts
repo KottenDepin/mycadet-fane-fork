@@ -10,21 +10,16 @@ import {
 
 import { z } from "zod";
 
-import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-
-process.env.DISABLE_HTTP_AUTH = "true";
-
 // Guardian requests/deliveries are created through the gateway client; serve
-// that surface from the in-memory sim so dispatch never opens IPC.
+// that surface from the in-memory sim over the test gateway socket.
 import {
   bridgeState,
-  gatewayGuardianRequestsStoreBridge,
+  useGuardianRequestStore,
 } from "../__tests__/helpers/gateway-guardian-requests-store-bridge.js";
+import { useGuardianDeliveryRequests } from "../__tests__/helpers/guardian-delivery-requests.js";
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 
-mock.module(
-  "../channels/gateway-guardian-requests.js",
-  () => gatewayGuardianRequestsStoreBridge,
-);
+useGuardianRequestStore();
 
 // ── Config ──────────────────────────────────────────────────────────
 // These tests run against the real config loader. `getConfig()` returns the
@@ -55,39 +50,43 @@ function seedDefaultResolvableKeys(): void {
   }
 }
 
-// Managed-speech defaulting reaches the cloud client and the credential
-// store. The controller tests drive the bridge mock on a microtask budget, so
-// the configured providers stand as the effective ones here.
-mock.module("../config/cloud-speech-defaults.js", () => ({
-  resolveEffectiveSpeechProviders: async (config?: {
-    services: { stt: { provider: string }; tts: { provider: string } };
-  }) => {
-    const services = (config ?? getConfig()).services;
-    return { stt: services.stt.provider, tts: services.tts.provider };
-  },
-}));
-
-mock.module("../security/credential-key.js", () => ({
-  credentialKey: (...args: string[]) => args.join("/"),
-}));
-
-// ── Call constants mock ──────────────────────────────────────────────
+// Shorten call deadlines at the timer boundary while keeping the real call policy.
 
 let mockConsultationTimeoutMs = 90_000;
 let mockSilenceTimeoutMs = 30_000;
-let mockEndCallListenWindowMs = 0;
+let mockEndCallListenWindowMs: number | null = null;
 let mockEndCallDrainMaxWaitMs = 15_000;
 
-import * as realCallConstants from "./call-constants.js";
+import { afterEach } from "bun:test";
 
-mock.module("./call-constants.js", () => ({
-  ...realCallConstants,
-  getMaxCallDurationMs: () => 12 * 60 * 1000,
-  getUserConsultationTimeoutMs: () => mockConsultationTimeoutMs,
-  getSilenceTimeoutMs: () => mockSilenceTimeoutMs,
-  getEndCallListenWindowMs: () => mockEndCallListenWindowMs,
-  getEndCallDrainMaxWaitMs: () => mockEndCallDrainMaxWaitMs,
-}));
+import {
+  CALLER_SILENCE_NUDGE_MS,
+  END_CALL_DRAIN_MAX_WAIT_MS,
+  END_CALL_LISTEN_WINDOW_MS,
+} from "./call-constants.js";
+const realTimer = globalThis.setTimeout;
+beforeEach(() => {
+  getConfig().calls.userConsultTimeoutSeconds = 90;
+  globalThis.setTimeout = new Proxy(realTimer, {
+    apply(target, receiver, args) {
+      const [cb, ms, ...rest] = args;
+      const delay =
+        ms === END_CALL_LISTEN_WINDOW_MS && mockEndCallListenWindowMs !== null
+          ? mockEndCallListenWindowMs
+          : ms === END_CALL_DRAIN_MAX_WAIT_MS
+            ? mockEndCallDrainMaxWaitMs
+            : ms === CALLER_SILENCE_NUDGE_MS
+              ? mockSilenceTimeoutMs
+              : ms === 90_000
+                ? mockConsultationTimeoutMs
+                : ms;
+      return Reflect.apply(target, receiver, [cb, delay, ...rest]);
+    },
+  });
+});
+afterEach(() => {
+  globalThis.setTimeout = realTimer;
+});
 
 // ── Voice session bridge mock ────────────────────────────────────────
 
@@ -131,45 +130,21 @@ function createMockVoiceTurn(tokens: string[]) {
   };
 }
 
-let mockStartVoiceTurn: Mock<any>;
-
-// ── Notification pipeline mock (prevent async handle leaks from fire-and-forget dispatches) ──
-
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: async () => ({
-    signalId: "mock-signal",
-    deduplicated: false,
-    dispatched: true,
-    reason: "mocked",
-    deliveryResults: [],
-  }),
-}));
+const mockStartVoiceTurn: Mock<any> = mock(
+  createMockVoiceTurn(["Hello", " there"]),
+);
 
 // Guardian principalId is resolved from the gateway binding reader. Mirror the
 // cadet binding seeded by resetTables so guardian dispatch can resolve it.
-mock.module("../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => [
-    {
-      channelType: "cadet",
-      contactId: "guardian-cadet",
-      principalId: "test-principal-id",
-      address: "local",
-      status: "active",
-    },
-  ],
-  guardianForChannel: (
-    list: Array<{ channelType: string; status: string }>,
-    channelType: string,
-  ) => list.find((g) => g.channelType === channelType && g.status === "active"),
-  anyGuardian: (list: unknown[]) => list[0],
-}));
-
-mock.module("./voice-session-bridge.js", () => {
-  mockStartVoiceTurn = mock(createMockVoiceTurn(["Hello", " there"]));
-  return {
-    startVoiceTurn: (...args: unknown[]) => mockStartVoiceTurn(...args),
-  };
-});
+useGuardianDeliveryRequests(() => [
+  {
+    channelType: "cadet",
+    contactId: "guardian-cadet",
+    principalId: "test-principal-id",
+    address: "local",
+    status: "active",
+  },
+]);
 
 // ── TTS provider override setup ──────────────────────────────────────
 // Install test adapters that shadow the static catalog adapters so
@@ -228,8 +203,6 @@ function registerTestTtsProviders(): void {
 
 // Register providers immediately so they're available for all tests
 registerTestTtsProviders();
-
-// ── Import source modules after all mocks are registered ────────────
 
 import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
 import { createGuardianBinding } from "../__tests__/helpers/create-guardian-binding.js";
@@ -459,6 +432,7 @@ function setupController(
     });
   }
   const controller = new CallController(session.id, transport, task ?? null, {
+    startVoiceTurn: mockStartVoiceTurn,
     assistantId: opts?.assistantId,
     trustContext: opts?.trustContext,
     resolveSynthesisLanguage: opts?.resolveSynthesisLanguage,
@@ -507,12 +481,9 @@ function setupControllerWithOrigin(task?: string) {
     startedAt: Date.now() - 30_000,
   });
   const transport = createMockTransport();
-  const controller = new CallController(
-    session.id,
-    transport,
-    task ?? null,
-    {},
-  );
+  const controller = new CallController(session.id, transport, task ?? null, {
+    startVoiceTurn: mockStartVoiceTurn,
+  });
   return { session, relay: transport, controller };
 }
 
@@ -526,7 +497,8 @@ describe("call-controller", () => {
     // Reset consultation timeout to the default (long) value
     mockConsultationTimeoutMs = 90_000;
     mockSilenceTimeoutMs = 30_000;
-    mockEndCallListenWindowMs = 0;
+    // The guardian IPC deadline also uses 2000 ms. Only shorten it in teardown tests.
+    mockEndCallListenWindowMs = null;
     mockEndCallDrainMaxWaitMs = 15_000;
     // Reset TTS config to defaults so per-test mutations don't leak.
     const cfg = getConfig();
@@ -769,12 +741,14 @@ describe("call-controller", () => {
   // ── END_CALL pattern ──────────────────────────────────────────────
 
   test("END_CALL pattern: detects marker, calls endSession, updates status to completed", async () => {
+    mockEndCallListenWindowMs = 0;
     mockStartVoiceTurn.mockImplementation(
       createMockVoiceTurn(["Thank you for calling, goodbye! ", "[END_CALL]"]),
     );
     const { session, relay, controller } = setupController();
 
     await controller.handleCallerUtterance("That is all, thanks");
+    await pollUntil(() => relay.endCalled);
 
     // endSession should have been called
     expect(relay.endCalled).toBe(true);
@@ -1322,8 +1296,7 @@ describe("call-controller", () => {
     );
     expect(accepted).toBe(true);
 
-    // Give the fire-and-forget LLM call time to complete
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => relay.endCalled, 5000);
 
     // Step 3: Verify call completed
     const endSession = getCallSession(session.id);
@@ -2019,8 +1992,7 @@ describe("call-controller", () => {
     const accepted = await controller.handleUserAnswer("Yes, cancel it");
     expect(accepted).toBe(true);
 
-    // Give fire-and-forget turns time to complete
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => relay.endCalled, 5000);
 
     // The answer turn should have fired
     expect(
@@ -2140,10 +2112,10 @@ describe("call-controller", () => {
   });
 
   test("consultation timeout: marks linked guardian action request as timed out", async () => {
-    mockConsultationTimeoutMs = 200;
+    mockConsultationTimeoutMs = 1000;
 
     // Trigger ASK_GUARDIAN to start a consultation
-    mockStartVoiceTurn.mockImplementation(
+    mockStartVoiceTurn.mockImplementationOnce(
       createMockVoiceTurn(["Let me check. [ASK_GUARDIAN: What time works?]"]),
     );
     const { session, controller } = setupController();
@@ -2161,18 +2133,16 @@ describe("call-controller", () => {
       expect(pendingRequest).not.toBeNull();
       expect(pendingRequest!.status).toBe("pending");
 
-      // Set up mock for the timeout-generated turn
-      mockStartVoiceTurn.mockImplementation(
-        createMockVoiceTurn([
-          "I'm sorry, I couldn't reach them. Would you like a callback?",
-        ]),
-      );
-
       // Poll until the consultation timeout fires and expires the request
       await pollUntil(() => {
         const req = bridgeState.getRequest(pendingRequest!.id);
-        return req?.status === "expired";
-      });
+        return (
+          req?.status === "expired" &&
+          getCallEvents(session.id).some(
+            (e) => e.eventType === "guardian_consultation_timed_out",
+          )
+        );
+      }, 4000);
 
       // Event should be recorded
       const events = getCallEvents(session.id);
@@ -2280,8 +2250,8 @@ describe("call-controller", () => {
 
     await controller.handleCallerUtterance("Send an email to Bob");
 
-    // Give the async dispatchGuardianQuestion a tick to create the request
-    await new Promise((r) => setTimeout(r, 10));
+    // Wait for dispatchGuardianQuestion to create the request.
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     // Controller returns to idle (non-blocking); consultation tracked separately
     expect(controller.getState()).toBe("idle");
@@ -2321,7 +2291,7 @@ describe("call-controller", () => {
     const { session, controller } = setupController("Send email");
 
     await controller.handleCallerUtterance("Send it");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const request1 = pendingRequestByCallSession(session.id);
     expect(request1).not.toBeNull();
@@ -2347,7 +2317,7 @@ describe("call-controller", () => {
     const { session, controller } = setupController("Book appointment");
 
     await controller.handleCallerUtterance("I need to schedule something");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     // Verify the guardian action request has NO tool metadata
     const pendingRequest = pendingRequestByCallSession(session.id);
@@ -2402,7 +2372,7 @@ describe("call-controller", () => {
     const { session, relay, controller } = setupController("Send a message");
 
     await controller.handleCallerUtterance("Send it");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     // Controller returns to idle (non-blocking); consultation tracked separately
     expect(controller.getState()).toBe("idle");
@@ -2439,7 +2409,7 @@ describe("call-controller", () => {
     const { session, controller } = setupController("Test fallback");
 
     await controller.handleCallerUtterance("Do something");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const pendingRequest = pendingRequestByCallSession(session.id);
     expect(pendingRequest).not.toBeNull();
@@ -2523,7 +2493,7 @@ describe("call-controller", () => {
     mockStartVoiceTurn.mockImplementation(
       createMockVoiceTurn(["Let me check. [ASK_GUARDIAN: What time works?]"]),
     );
-    const { controller } = setupController();
+    const { controller, session } = setupController();
     try {
       await controller.handleCallerUtterance("Book me in");
       expect(controller.getPendingConsultationQuestionId()).not.toBeNull();
@@ -2534,7 +2504,11 @@ describe("call-controller", () => {
       );
 
       // Poll until the consultation timeout clears the pending consultation
-      await pollUntil(() => !controller.getPendingConsultationQuestionId());
+      await pollUntil(() =>
+        getCallEvents(session.id).some(
+          (e) => e.eventType === "guardian_consultation_timed_out",
+        ),
+      );
 
       // A late answer should be rejected
       const lateResult = await controller.handleUserAnswer("3pm is fine");
@@ -2593,7 +2567,7 @@ describe("call-controller", () => {
     );
     const { session, controller } = setupController();
     await controller.handleCallerUtterance("Schedule please");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const firstQuestionId = controller.getPendingConsultationQuestionId();
     expect(firstQuestionId).not.toBeNull();
@@ -2639,7 +2613,7 @@ describe("call-controller", () => {
     );
     const { session, controller } = setupController("Send email");
     await controller.handleCallerUtterance("Send email to Bob");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const firstQuestionId = controller.getPendingConsultationQuestionId();
     expect(firstQuestionId).not.toBeNull();
@@ -2679,7 +2653,7 @@ describe("call-controller", () => {
     );
     const { session, controller } = setupController("Process request");
     await controller.handleCallerUtterance("Send email");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const firstRequest = pendingRequestByCallSession(session.id);
     expect(firstRequest).not.toBeNull();
@@ -2699,7 +2673,10 @@ describe("call-controller", () => {
     await controller.handleCallerUtterance(
       "Actually, create a calendar event instead",
     );
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(
+      () =>
+        pendingRequestByCallSession(session.id)?.toolName === "calendar_create",
+    );
 
     // New consultation should be active
     const secondRequest = pendingRequestByCallSession(session.id);
@@ -2730,7 +2707,7 @@ describe("call-controller", () => {
     );
     const { session, controller } = setupController("Send email");
     await controller.handleCallerUtterance("Send email to Bob");
-    await new Promise((r) => setTimeout(r, 10));
+    await pollUntil(() => !!pendingRequestByCallSession(session.id));
 
     const firstRequest = pendingRequestByCallSession(session.id);
     expect(firstRequest).not.toBeNull();
@@ -2867,6 +2844,7 @@ describe("call-controller", () => {
   // ── Pointer message regression tests ─────────────────────────────
 
   test("END_CALL marker writes completed pointer to origin conversation", async () => {
+    mockEndCallListenWindowMs = 0;
     mockStartVoiceTurn.mockImplementation(
       createMockVoiceTurn(["Goodbye! [END_CALL]"]),
     );
@@ -2894,6 +2872,7 @@ describe("call-controller", () => {
     // For this test, we check that when the session has an
     // initiatedFromConversationId and startedAt, the completion pointer
     // is written with a duration.
+    mockEndCallListenWindowMs = 0;
     mockStartVoiceTurn.mockImplementation(
       createMockVoiceTurn(["Goodbye! [END_CALL]"]),
     );
@@ -2963,6 +2942,7 @@ describe("call-controller", () => {
     const { session, relay, controller } = setupController();
 
     await controller.handleCallerUtterance("Goodbye");
+    await pollUntil(() => relay.endCalled, 5000);
 
     expect(relay.endCalled).toBe(true);
     const updatedSession = getCallSession(session.id);
@@ -5184,6 +5164,8 @@ describe("call-controller", () => {
      * was rolled back.
      */
     function mockHoldingBridge(answer = "Sure, checking Cleveland now.") {
+      // The provider commit timer shares the listen-window duration.
+      mockEndCallListenWindowMs = null;
       const legs: { content: string; unifiedVerdict: boolean }[] = [];
       const discarded: string[] = [];
       mockStartVoiceTurn.mockImplementation(

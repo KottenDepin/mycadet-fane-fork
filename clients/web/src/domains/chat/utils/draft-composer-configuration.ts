@@ -3,13 +3,13 @@ import type { QueryClient } from "@tanstack/react-query";
 import { isDispatchableProfile } from "@/assistant/profile-pickers";
 import { useComposerStore } from "@/domains/chat/composer-store";
 import {
-  effectiveModelProfiles,
+  composerProfileCatalogOptions,
+  modelProfiles,
   type Autonomy,
 } from "@/domains/chat/utils/composer-configuration";
 import {
   composerSettingsGetOptions,
   configGetOptions,
-  inferenceProfilesGetOptions,
 } from "@/generated/daemon/@tanstack/react-query.gen";
 import type {
   ComposerSettingsGetResponse,
@@ -17,6 +17,7 @@ import type {
   InferenceProfileSummary,
 } from "@/generated/daemon/types.gen";
 import { assistantCapabilityOptions } from "@/hooks/use-assistant-capability";
+import { supportsInferenceProfiles } from "@/lib/backwards-compat/use-supports-inference-profiles";
 import { getGlobalThresholds } from "@/lib/threshold-api";
 import { useConversationStore } from "@/stores/conversation-store";
 
@@ -32,9 +33,7 @@ export function initializeDraftComposerConfiguration(
   llm: ConfigGetResponse["llm"],
   globalThreshold: Autonomy,
   preferences?: ComposerSettingsGetResponse["preferences"],
-  // Fane fork: the effective catalog, so a remembered default profile
-  // (`balanced`, ...) is recognized on an own-key install.
-  catalog?: readonly InferenceProfileSummary[],
+  effectiveProfiles?: readonly InferenceProfileSummary[],
 ) {
   const store = useConversationStore.getState();
   if (
@@ -43,10 +42,10 @@ export function initializeDraftComposerConfiguration(
   ) {
     return;
   }
-  const profiles = effectiveModelProfiles(
+  const profiles = modelProfiles(
     llm?.profiles ?? {},
     llm?.profileOrder ?? [],
-    catalog,
+    effectiveProfiles,
   );
   const preferred = profiles.find(
     (entry) => entry.name === preferences?.lastModeId,
@@ -99,11 +98,11 @@ export async function resolveDraftComposerConfiguration(
           composerSettingsGetOptions({ path: { assistant_id: assistantId } }),
         )
       : undefined,
-    queryClient
-      .ensureQueryData(
-        inferenceProfilesGetOptions({ path: { assistant_id: assistantId } }),
-      )
-      .catch(() => undefined),
+    supportsPreferences && supportsInferenceProfiles(assistantId)
+      ? queryClient
+          .ensureQueryData(composerProfileCatalogOptions(assistantId))
+          .catch(() => undefined)
+      : undefined,
   ]);
   if (useComposerStore.getState().sessionGeneration !== sessionGeneration) {
     throw new Error("Composer context changed");

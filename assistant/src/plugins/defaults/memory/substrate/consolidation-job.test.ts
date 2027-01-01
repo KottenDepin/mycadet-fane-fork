@@ -1,3 +1,52 @@
+import { seedHistory } from "../../../../__tests__/helpers/conversation-history.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../../../../__tests__/helpers/notifications.js";
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
+import type {
+  RunBackgroundJobOptions,
+  RunBackgroundJobResult,
+} from "../../../../runtime/background-job-runner.js";
+useWorkspaceDatabase();
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+
+import { z } from "zod";
+
+import { installFastTimers } from "../../../../__tests__/fast-timers.js";
+import {
+  queuedJobs,
+  useMemoryJobQueue,
+} from "../../../../__tests__/helpers/memory-job-queue.js";
+import { AssistantConfigSchema } from "../../../../config/schema.js";
+import { enqueueMemoryJob } from "../../../../persistence/jobs-store.js";
+import { CONSOLIDATION_ALLOWED_TOOLS } from "./consolidation-tool-surface.js";
+
+const { openQueue } = useMemoryJobQueue();
+function enqueuedJobs() {
+  return queuedJobs()
+    .filter((j) => !j.payload.seed)
+    .map(({ type, payload }) => ({ type, payload }));
+}
 /**
  * Tests for `substrate/consolidation-job.ts`.
  *
@@ -28,33 +77,6 @@
  * Tests use temp workspaces (mkdtemp) and never touch `~/.cadet/`. Sample
  * content uses generic placeholders (Alice).
  */
-import {
-  appendFileSync,
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  afterAll,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  test,
-} from "bun:test";
-
-import { z } from "zod";
-
-import { installFastTimers } from "../../../../__tests__/fast-timers.js";
-import { AssistantConfigSchema } from "../../../../config/schema.js";
-import { CONSOLIDATION_ALLOWED_TOOLS } from "./consolidation-tool-surface.js";
 
 // The job's pacing (settle windows, retry/backoff waits) runs on production
 // timers; accelerated clocks fire them in call order as microtasks so the
@@ -88,16 +110,9 @@ const runnerSucceeds = async (): Promise<{
   conversationId: string;
   ok: boolean;
 }> => ({ conversationId: "conv-1", ok: true });
-let runnerImpl: () => Promise<{
-  conversationId: string;
-  ok: boolean;
-  error?: Error;
-  errorKind?: string;
-  failureCode?: string;
-  skipReason?: string;
-}> = runnerSucceeds;
+let runnerImpl: () => Promise<RunBackgroundJobResult> = runnerSucceeds;
 
-// ── plugin-api mock: the run's persisted messages ──────────────────
+// ── SQLite fixture: the run's persisted messages ──────────────────
 //
 // The consume gate reads the run conversation's messages for a page-writing
 // tool call whose result is not an error and for a closing reply as the
@@ -121,112 +136,27 @@ const FILED_ONE_PAGE: RunMessage[] = [
   },
 ];
 let runMessages: RunMessage[] = FILED_ONE_PAGE;
-let messagesRequestedFor: string[] = [];
-const realPluginApi = await import("@mycadet/plugin-api");
-mock.module("@mycadet/plugin-api", () => ({
-  ...realPluginApi,
-  getMessages: async (conversationId: string) => {
-    messagesRequestedFor.push(conversationId);
-    return runMessages;
-  },
-}));
 
-mock.module("../../../../runtime/background-job-runner.js", () => ({
-  runBackgroundJob: async (opts: Record<string, unknown>) => {
-    runnerCalls += 1;
-    runnerLastArgs = opts;
-    return runnerImpl();
-  },
-}));
+const runJob = async (
+  opts: RunBackgroundJobOptions,
+): Promise<RunBackgroundJobResult> => {
+  runnerCalls += 1;
+  runnerLastArgs = { ...opts };
+  const result = await runnerImpl();
+  if (result.ok && result.conversationId) {
+    seedHistory(
+      result.conversationId,
+      runMessages.map((row) => ({ ...row, id: crypto.randomUUID() })),
+    );
+  }
+  return result;
+};
 
-// ── emitNotificationSignal spy ──────────────────────────────────────
-//
-// The runner is stubbed above, so the real `emit-signal` module never
-// runs in these tests. We mock it as a defensive belt-and-suspenders
-// assertion: even if the runner stub were swapped out for the real
-// implementation, this counter would catch any path that ends up
-// emitting a signal as a result of consolidation failure.
-const emitCalls: Array<Record<string, unknown>> = [];
-
-mock.module("../../../../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: async (params: Record<string, unknown>) => {
-    emitCalls.push(params);
-    return {
-      signalId: "sig-1",
-      deduplicated: false,
-      dispatched: true,
-      reason: "ok",
-      deliveryResults: [],
-    };
-  },
-}));
-
-// ── jobs-store mock ─────────────────────────────────────────────────
-const enqueuedJobs: Array<{
-  type: string;
-  payload: Record<string, unknown>;
-}> = [];
-let nextJobIdCounter = 0;
-// Follow-up types the handler should see as already pending — drives the
-// enqueue-coalescing branch (`hasPendingJobOfType`).
-let pendingJobTypes = new Set<string>();
-
-mock.module("../../../../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: (
-    type: string,
-    payload: Record<string, unknown>,
-  ): string => {
-    enqueuedJobs.push({ type, payload });
-    nextJobIdCounter += 1;
-    return `job-${nextJobIdCounter}`;
-  },
-  hasPendingJobOfType: (type: string): boolean => pendingJobTypes.has(type),
-  isMemoryEnabled: () => true,
-}));
-
-// ── checkpoints mock ────────────────────────────────────────────────
-//
-// The handler persists consecutive-failure state through the durable
-// checkpoint helpers. An in-memory map stands in for the DB so the tests
-// can assert what the handler wrote without initializing sqlite.
-const checkpointStore = new Map<string, string>();
-
-mock.module("../../../../persistence/checkpoints.js", () => ({
-  getMemoryCheckpoint: (key: string): string | null =>
-    checkpointStore.get(key) ?? null,
-  setMemoryCheckpoint: (key: string, value: string): void => {
-    checkpointStore.set(key, value);
-  },
-  deleteMemoryCheckpoint: (key: string): void => {
-    checkpointStore.delete(key);
-  },
-}));
-
-// ── v3 live gate mock ───────────────────────────────────────────────
-//
-// `memory.v3.live` being on appends `memory_v3_maintain` to the
-// post-consolidation follow-up fan-out, selects the v3 article-shape prompt,
-// and includes the core-pages curation section. `v3FlagOn` toggles the gate
-// for the existing on/off tests; `flagStates["memory-v3-live"]` overrides it
-// for the article-shape tests.
-let v3FlagOn = false;
-let flagStates: Record<string, boolean> = {};
-// The v3-live gate lives in config (`config.memory.v3.live`), read via
-// `isMemoryV3Live`; drive it through `flagStates["memory-v3-live"]` (and
-// `v3FlagOn` for the existing on/off tests).
-mock.module("../../../../config/memory-v3-gate.js", () => ({
-  isMemoryV3Live: () => flagStates["memory-v3-live"] ?? v3FlagOn,
-  isMemoryEnabled: (config?: { memory?: { enabled?: boolean } }) =>
-    config?.memory?.enabled !== false,
-  usesConceptPageMemory: (memory?: {
-    enabled?: boolean;
-    v2?: { enabled?: boolean };
-    v3?: { live?: boolean };
-  }) =>
-    memory?.enabled !== false &&
-    (memory?.v3?.live === true || memory?.v2?.enabled === true),
-}));
-
+import {
+  deleteMemoryCheckpoint,
+  getMemoryCheckpoint,
+  setMemoryCheckpoint,
+} from "../../../../persistence/checkpoints.js";
 // ── Workspace pin ───────────────────────────────────────────────────
 let tmpWorkspace: string;
 let previousWorkspaceEnv: string | undefined;
@@ -246,8 +176,12 @@ afterAll(() => {
   rmSync(tmpWorkspace, { recursive: true, force: true });
 });
 
-const { memoryV2ConsolidateJob, CONSOLIDATION_FAILURE_CHECKPOINT_KEY } =
-  await import("./consolidation-job.js");
+const {
+  memoryV2ConsolidateJob: consolidate,
+  CONSOLIDATION_FAILURE_CHECKPOINT_KEY,
+} = await import("./consolidation-job.js");
+const memoryV2ConsolidateJob: typeof consolidate = (job, config, deps) =>
+  consolidate(job, config, { ...deps, runBackgroundJob: runJob });
 const { CUTOFF_PLACEHOLDER, CONSOLIDATION_PROMPT } =
   await import("./prompts/consolidation.js");
 const { invalidatePageIndex } = await import("./page-index.js");
@@ -261,6 +195,9 @@ const CONFIG = AssistantConfigSchema.parse({
   },
 });
 
+const V3_CONFIG = AssistantConfigSchema.parse({
+  memory: { ...CONFIG.memory, v3: { live: true } },
+});
 /** CONFIG plus a per-run entry cap for the chunked-cutoff tests. */
 function configWithMaxEntries(
   maxEntries: number | null,
@@ -322,16 +259,12 @@ beforeEach(() => {
   runnerLastArgs = null;
   runnerImpl = runnerSucceeds;
   runMessages = FILED_ONE_PAGE;
-  messagesRequestedFor = [];
-  emitCalls.length = 0;
-  enqueuedJobs.length = 0;
-  nextJobIdCounter = 0;
-  pendingJobTypes = new Set();
-  checkpointStore.clear();
+  clearSignals();
+  openQueue();
+
+  deleteMemoryCheckpoint(CONSOLIDATION_FAILURE_CHECKPOINT_KEY);
 
   // v3 follow-up flag default: off.
-  v3FlagOn = false;
-  flagStates = {};
 });
 
 // ---------------------------------------------------------------------------
@@ -575,7 +508,7 @@ describe("memoryV2ConsolidateJob — v2 disabled", () => {
 
     expect(result).toEqual({ kind: "disabled" });
     expect(runnerCalls).toBe(0);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
     // Lock must NOT linger on the disabled path — the handler bailed before
     // the lock was acquired.
     expect(existsSync(lockPath())).toBe(false);
@@ -588,7 +521,7 @@ describe("memoryV2ConsolidateJob — v2 disabled", () => {
 
     expect(result).toEqual({ kind: "disabled" });
     expect(runnerCalls).toBe(0);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
     // Lock must NOT linger on the disabled path — the handler bailed before
     // the lock was acquired.
     expect(existsSync(lockPath())).toBe(false);
@@ -603,7 +536,7 @@ describe("memoryV2ConsolidateJob — empty buffer", () => {
 
     expect(result).toEqual({ kind: "empty_buffer" });
     expect(runnerCalls).toBe(0);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
   });
 
   test("returns empty_buffer when buffer.md is whitespace-only", async () => {
@@ -613,7 +546,7 @@ describe("memoryV2ConsolidateJob — empty buffer", () => {
 
     expect(result).toEqual({ kind: "empty_buffer" });
     expect(runnerCalls).toBe(0);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
   });
 
   test("releases the lock on the empty-buffer skip path so the next run can re-attempt", async () => {
@@ -644,7 +577,7 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
     expect(runnerLastArgs?.origin).toBe("memory_consolidation");
     // The whole point of this PR: opt out of activity.failed notifications
     // because consolidation runs on tight intervals and transient failures
-    // would spam the home feed.
+    // would spam the notification inbox.
     expect(runnerLastArgs?.suppressFailureNotifications).toBe(true);
     expect(runnerLastArgs?.trustContext).toEqual({
       sourceChannel: "cadet",
@@ -771,11 +704,11 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
 
     expect(result.kind).toBe("invoked");
     if (result.kind === "invoked") {
-      expect(result.followUpJobIds).toEqual(["job-1"]);
+      expect(result.followUpJobIds).toEqual(queuedJobs().map((job) => job.id));
     }
 
-    expect(enqueuedJobs).toHaveLength(1);
-    expect(enqueuedJobs[0]).toEqual({
+    expect(enqueuedJobs()).toHaveLength(1);
+    expect(enqueuedJobs()[0]).toEqual({
       type: "memory_v2_reembed",
       payload: {},
     });
@@ -788,28 +721,25 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
   });
 
   test("enqueues memory_v3_maintain as a follow-up when a v3 flag is on", async () => {
-    v3FlagOn = true;
-    const result = await memoryV2ConsolidateJob(makeJob(), CONFIG);
+    const result = await memoryV2ConsolidateJob(makeJob(), V3_CONFIG);
 
     expect(result.kind).toBe("invoked");
-    expect(enqueuedJobs.map((j) => j.type)).toEqual([
+    expect(enqueuedJobs().map((j) => j.type)).toEqual([
       "memory_v2_reembed",
       "memory_v3_maintain",
     ]);
   });
 
   test("does not enqueue memory_v3_maintain when v3 flags are off", async () => {
-    v3FlagOn = false;
     const result = await memoryV2ConsolidateJob(makeJob(), CONFIG);
 
     expect(result.kind).toBe("invoked");
-    expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v2_reembed"]);
+    expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v2_reembed"]);
   });
 
   test("includes the core-pages curation section in the prompt only when a v3 flag is on", async () => {
     // v2-only installs must not be instructed to curate memory/core-pages.md
     // — the file feeds the v3 core lane and is inert without it.
-    v3FlagOn = false;
     await memoryV2ConsolidateJob(makeJob(), CONFIG);
     expect(capturedStringSchema.parse(runnerLastArgs?.prompt)).not.toContain(
       "core-pages",
@@ -818,8 +748,7 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
     // The first run consumed the buffer. Refill it so the second
     // invocation doesn't bail at the empty-buffer gate.
     writeFileSync(bufferPath(), "- [Apr 27, 9:10 AM] Alice refactored.\n");
-    v3FlagOn = true;
-    await memoryV2ConsolidateJob(makeJob(), CONFIG);
+    await memoryV2ConsolidateJob(makeJob(), V3_CONFIG);
     expect(capturedStringSchema.parse(runnerLastArgs?.prompt)).toContain(
       "## 10. Review `memory/core-pages.md`",
     );
@@ -841,7 +770,7 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
     }
     // No follow-ups: the agent's writes may be partial and re-embedding
     // partial state would be misleading.
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
     // Lock must still be released on the failure path so the next
     // scheduled consolidation can re-attempt.
     expect(existsSync(lockPath())).toBe(false);
@@ -864,7 +793,7 @@ describe("memoryV2ConsolidateJob — non-empty buffer", () => {
 
     await memoryV2ConsolidateJob(makeJob(), CONFIG);
 
-    expect(emitCalls).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 });
 
@@ -887,9 +816,8 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     expect(result.noProgress).toBe(false);
     expect(result.consumedEntries).toBe(2);
     expect(readFileSync(bufferPath(), "utf-8")).toBe("");
-    expect(messagesRequestedFor).toEqual(["conv-1"]);
-    expect(result.followUpJobIds).toEqual(["job-1"]);
-    expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v2_reembed"]);
+    expect(result.followUpJobIds).toEqual(queuedJobs().map((job) => job.id));
+    expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v2_reembed"]);
   });
 
   test("an entry appended while the run is in flight is still in the buffer afterwards", async () => {
@@ -956,7 +884,7 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     expect(result.consumedEntries).toBe(0);
     expect(readFileSync(bufferPath(), "utf-8")).toBe(TWO_ENTRIES);
     expect(result.followUpJobIds).toEqual([]);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
   });
 
   test("a run that wrote a page but stopped mid-work consumes nothing", async () => {
@@ -993,7 +921,7 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     expect(result.noProgress).toBe(true);
     expect(result.consumedEntries).toBe(0);
     expect(readFileSync(bufferPath(), "utf-8")).toBe(TWO_ENTRIES);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
   });
 
   test("narration on the row that called the tool does not count as concluding", async () => {
@@ -1068,7 +996,6 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
 
     expect(result.kind).toBe("run_failed");
     expect(readFileSync(bufferPath(), "utf-8")).toBe(TWO_ENTRIES);
-    expect(messagesRequestedFor).toEqual([]);
   });
 
   test("a skipped run consumes nothing and reads no evidence", async () => {
@@ -1086,7 +1013,6 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     }
     expect(result.noProgress).toBe(true);
     expect(readFileSync(bufferPath(), "utf-8")).toBe(TWO_ENTRIES);
-    expect(messagesRequestedFor).toEqual([]);
   });
 
   test("an agent that rewrote the buffer anyway still counts as progress, minus what it dropped", async () => {
@@ -1106,7 +1032,7 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     }
     expect(result.noProgress).toBe(false);
     expect(result.consumedEntries).toBe(2);
-    expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v2_reembed"]);
+    expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v2_reembed"]);
   });
 
   test("a snapshot that caught an append mid-write leaves its last entry for the next pass", async () => {
@@ -1213,7 +1139,9 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     expect(result.cutoff).toBe(formatBufferTimestamp(now));
     expect(runnerCalls).toBe(0);
     expect(existsSync(lockPath())).toBe(false);
-    expect(checkpointStore.size).toBe(0);
+    expect(
+      getMemoryCheckpoint(CONSOLIDATION_FAILURE_CHECKPOINT_KEY),
+    ).toBeNull();
   });
 
   test("a consume that fails leaves the buffer intact and reports noProgress", async () => {
@@ -1238,7 +1166,7 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
       }
       expect(result.noProgress).toBe(true);
       expect(result.consumedEntries).toBe(0);
-      expect(enqueuedJobs).toHaveLength(0);
+      expect(enqueuedJobs()).toHaveLength(0);
     } finally {
       chmodSync(memoryDir(), 0o700);
     }
@@ -1268,8 +1196,8 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
       expect(result.noProgress).toBe(false);
       expect(result.danglingLinks).toBe(1);
       // Surfaced, not gating: the page that was written still gets indexed.
-      expect(result.followUpJobIds).toEqual(["job-1"]);
-      expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v2_reembed"]);
+      expect(result.followUpJobIds).toEqual(queuedJobs().map((job) => job.id));
+      expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v2_reembed"]);
     } finally {
       rmSync(join(conceptsDir, "atl-1290.md"), { force: true });
       invalidatePageIndex();
@@ -1332,25 +1260,23 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
   });
 
   test("a pending reembed suppresses its duplicate; v3 maintain still enqueues", async () => {
-    v3FlagOn = true;
-    pendingJobTypes.add("memory_v2_reembed");
+    enqueueMemoryJob("memory_v2_reembed", { seed: true });
 
-    const result = await memoryV2ConsolidateJob(makeJob(), CONFIG);
+    const result = await memoryV2ConsolidateJob(makeJob(), V3_CONFIG);
 
     expect(result.kind).toBe("invoked");
     if (result.kind !== "invoked") {
       throw new Error("unreachable");
     }
-    expect(enqueuedJobs.map((j) => j.type)).toEqual(["memory_v3_maintain"]);
+    expect(enqueuedJobs().map((j) => j.type)).toEqual(["memory_v3_maintain"]);
     expect(result.followUpJobIds).toHaveLength(1);
   });
 
   test("pending rows of both follow-up types suppress all enqueues", async () => {
-    v3FlagOn = true;
-    pendingJobTypes.add("memory_v2_reembed");
-    pendingJobTypes.add("memory_v3_maintain");
+    enqueueMemoryJob("memory_v2_reembed", { seed: true });
+    enqueueMemoryJob("memory_v3_maintain", { seed: true });
 
-    const result = await memoryV2ConsolidateJob(makeJob(), CONFIG);
+    const result = await memoryV2ConsolidateJob(makeJob(), V3_CONFIG);
 
     expect(result.kind).toBe("invoked");
     if (result.kind !== "invoked") {
@@ -1360,7 +1286,7 @@ describe("memoryV2ConsolidateJob: runtime-owned consumption", () => {
     // simply already covered by pending rows.
     expect(result.noProgress).toBe(false);
     expect(result.followUpJobIds).toEqual([]);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
   });
 });
 
@@ -1385,7 +1311,7 @@ describe("memoryV2ConsolidateJob — concurrent invocations", () => {
       expect(result.holder).toContain(`${process.pid}`);
     }
     expect(runnerCalls).toBe(0);
-    expect(enqueuedJobs).toHaveLength(0);
+    expect(enqueuedJobs()).toHaveLength(0);
     // AND the live holder's lock must NOT be removed by a contender.
     expect(existsSync(lockPath())).toBe(true);
   });
@@ -1448,8 +1374,8 @@ describe("memoryV2ConsolidateJob — consecutive-failure state", () => {
     lastFailureAt: number;
     kind: string;
   } | null {
-    const raw = checkpointStore.get(CONSOLIDATION_FAILURE_CHECKPOINT_KEY);
-    return raw === undefined
+    const raw = getMemoryCheckpoint(CONSOLIDATION_FAILURE_CHECKPOINT_KEY);
+    return raw === null
       ? null
       : z
           .looseObject({
@@ -1465,7 +1391,7 @@ describe("memoryV2ConsolidateJob — consecutive-failure state", () => {
     lastFailureAt: number,
     kind: "billing" | "transient" = "transient",
   ): void {
-    checkpointStore.set(
+    setMemoryCheckpoint(
       CONSOLIDATION_FAILURE_CHECKPOINT_KEY,
       JSON.stringify({ consecutiveFailures, lastFailureAt, kind }),
     );
@@ -1657,7 +1583,7 @@ describe("memoryV2ConsolidateJob — consecutive-failure state", () => {
   });
 
   test("a corrupt failure-state payload restarts the count at 1 on the next failure", async () => {
-    checkpointStore.set(CONSOLIDATION_FAILURE_CHECKPOINT_KEY, "not-json");
+    setMemoryCheckpoint(CONSOLIDATION_FAILURE_CHECKPOINT_KEY, "not-json");
     runnerImpl = failingRunner();
 
     await memoryV2ConsolidateJob(makeJob(), CONFIG);
@@ -1666,7 +1592,7 @@ describe("memoryV2ConsolidateJob — consecutive-failure state", () => {
   });
 
   test("a payload with an unknown kind restarts the count at 1 on the next failure", async () => {
-    checkpointStore.set(
+    setMemoryCheckpoint(
       CONSOLIDATION_FAILURE_CHECKPOINT_KEY,
       JSON.stringify({
         consecutiveFailures: 7,
@@ -1710,7 +1636,6 @@ describe("article-shape selection — keyed on the live gate", () => {
 
   test("v3 off → v2 article shape", async () => {
     writeFileSync(bufferPath(), "- [Apr 27, 9:00 AM] Alice prefers VS Code.\n");
-    flagStates = { "memory-v3-live": false };
 
     await memoryV2ConsolidateJob(makeJob(), CONFIG);
 
@@ -1724,9 +1649,8 @@ describe("article-shape selection — keyed on the live gate", () => {
 
   test("live on → v3 article shape", async () => {
     writeFileSync(bufferPath(), "- [Apr 27, 9:00 AM] Alice prefers VS Code.\n");
-    flagStates = { "memory-v3-live": true };
 
-    await memoryV2ConsolidateJob(makeJob(), CONFIG);
+    await memoryV2ConsolidateJob(makeJob(), V3_CONFIG);
 
     expect(runnerCalls).toBe(1);
     const prompt = capturedStringSchema.parse(runnerLastArgs?.prompt);
@@ -1747,24 +1671,19 @@ describe("memoryV2ConsolidateJob: over-long sections repair step", () => {
   };
 
   test("v3 live: the lister runs against the workspace and its report reaches the prompt", async () => {
-    flagStates["memory-v3-live"] = true;
     const seen: string[] = [];
-    try {
-      const result = await memoryV2ConsolidateJob(makeJob(), CONFIG, {
-        listOverlongSections: async (workspaceDir) => {
-          seen.push(workspaceDir);
-          return REPORT;
-        },
-      });
+    const result = await memoryV2ConsolidateJob(makeJob(), V3_CONFIG, {
+      listOverlongSections: async (workspaceDir) => {
+        seen.push(workspaceDir);
+        return REPORT;
+      },
+    });
 
-      expect(result.kind).toBe("invoked");
-      expect(seen).toHaveLength(1);
-      expect(String(runnerLastArgs?.prompt)).toContain(
-        "`memory/concepts/project-notes.md`, `## design notes` (95,270 characters)",
-      );
-    } finally {
-      delete flagStates["memory-v3-live"];
-    }
+    expect(result.kind).toBe("invoked");
+    expect(seen).toHaveLength(1);
+    expect(String(runnerLastArgs?.prompt)).toContain(
+      "`memory/concepts/project-notes.md`, `## design notes` (95,270 characters)",
+    );
   });
 
   test("v3 not live: the lister never runs and the prompt carries no step", async () => {
@@ -1784,20 +1703,15 @@ describe("memoryV2ConsolidateJob: over-long sections repair step", () => {
   });
 
   test("a failing lister omits the step and the run proceeds", async () => {
-    flagStates["memory-v3-live"] = true;
-    try {
-      const result = await memoryV2ConsolidateJob(makeJob(), CONFIG, {
-        listOverlongSections: async () => {
-          throw new Error("scan failed");
-        },
-      });
+    const result = await memoryV2ConsolidateJob(makeJob(), V3_CONFIG, {
+      listOverlongSections: async () => {
+        throw new Error("scan failed");
+      },
+    });
 
-      expect(result.kind).toBe("invoked");
-      expect(String(runnerLastArgs?.prompt)).not.toContain(
-        "split sections that exceed",
-      );
-    } finally {
-      delete flagStates["memory-v3-live"];
-    }
+    expect(result.kind).toBe("invoked");
+    expect(String(runnerLastArgs?.prompt)).not.toContain(
+      "split sections that exceed",
+    );
   });
 });

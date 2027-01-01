@@ -1,3 +1,13 @@
+import { seedConceptPage } from "../../../../__tests__/helpers/concept-pages.js";
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { getOrCreateRerankBackend } from "./rerank-local.js";
+import { _resetRerankCacheForTests } from "./reranker.js";
+const embedCalls = useEmbeddingRequests({
+  dimension: () => (state.dimensionAvailable ? 3 : 1),
+});
 /**
  * Tests for `memory/v2/activation.ts` — per-turn activation update.
  *
@@ -10,12 +20,12 @@
  *   - `selectInjections`: top-K rank, deterministic tie-break, delta against
  *      `everInjected`.
  *
- * Hermetic by design: the embedding backend, qdrant client, and `getConfig`
- * are mocked at the module level so the suite never starts a real backend.
+ * Embedding and Qdrant requests use HTTP fixtures.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
 import {
   type AssistantConfig,
   AssistantConfigSchema,
@@ -25,16 +35,7 @@ import {
 // Module-level mocks (registered before `await import("../activation.js")`).
 // ---------------------------------------------------------------------------
 
-const realQdrantClient =
-  await import("../../../../persistence/embeddings/qdrant-client.js");
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  ...realQdrantClient,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
 const state: {
-  embedCalls: Array<{ inputs: unknown[] }>;
-  embedReturn: number[][];
   dimensionAvailable: boolean;
   queryResponses: {
     dense: Array<{
@@ -51,8 +52,6 @@ const state: {
     filter: unknown;
   }>;
 } = {
-  embedCalls: [],
-  embedReturn: [[0.1, 0.2, 0.3]],
   dimensionAvailable: true,
   /**
    * Programmable Qdrant query response queues — one per channel. Each test
@@ -66,23 +65,7 @@ const state: {
   queryCalls: [],
 };
 
-const realEmbeddingBackend =
-  await import("../../../../persistence/embeddings/embedding-backend.js");
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  ...realEmbeddingBackend,
-  isEmbeddingDimensionAvailable: async () => state.dimensionAvailable,
-  embedWithBackend: async (_config: AssistantConfig, inputs: unknown[]) => {
-    state.embedCalls.push({ inputs });
-    return {
-      provider: "local",
-      model: "test-model",
-      vectors: state.embedReturn,
-    };
-  },
-}));
-
-class MockQdrantClient {
-  constructor(_opts: unknown) {}
+class QdrantResponses {
   async collectionExists(_name: string) {
     return { exists: true };
   }
@@ -110,15 +93,8 @@ class MockQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: MockQdrantClient,
-}));
+useQdrantRequests(new QdrantResponses());
 
-// Reranker mock — keeps the activation tests hermetic when rerank.enabled is
-// flipped on by an integration case. Tests stage `rerankState.scores` to
-// program the boost outcome. The activation pipeline now passes both the
-// user-channel and assistant-channel queries into a single rerank call, so
-// `rerankState.calls` records the full `queries` array per invocation.
 const rerankState: {
   scores: Map<string, number> | null;
   calls: Array<{ queries: string[]; candidates: string[] }>;
@@ -126,31 +102,6 @@ const rerankState: {
   scores: null,
   calls: [],
 };
-mock.module("./reranker.js", () => ({
-  rerankCandidates: async (
-    queries: readonly string[],
-    candidates: readonly string[],
-  ): Promise<Array<Map<string, number>>> => {
-    rerankState.calls.push({
-      queries: [...queries],
-      candidates: [...candidates],
-    });
-    return queries.map(() => {
-      if (rerankState.scores === null) {
-        return new Map();
-      }
-      const out = new Map<string, number>();
-      for (const slug of candidates) {
-        const v = rerankState.scores.get(slug);
-        if (v !== undefined) {
-          out.set(slug, v);
-        }
-      }
-      return out;
-    });
-  },
-  _resetRerankCacheForTests: () => {},
-}));
 
 // Static `import type` is fine — types erase, so they don't run module-init
 // code that would race the mocks above.
@@ -165,26 +116,19 @@ const { _resetMemoryV2QdrantForTests } = await import("../substrate/qdrant.js");
 // ---------------------------------------------------------------------------
 
 function resetState(): void {
-  state.embedCalls.length = 0;
-  state.embedReturn = [[0.1, 0.2, 0.3]];
   state.dimensionAvailable = true;
   state.queryResponses.dense.length = 0;
   state.queryResponses.sparse.length = 0;
   state.queryCalls.length = 0;
   rerankState.scores = null;
   rerankState.calls.length = 0;
-  // Bun's `mock.module` persists across files in the same process, so the
-  // qdrant module's `_client` singleton may already hold a MockQdrantClient
-  // instance from a sibling test file (e.g. sim.test.ts). Resetting the
-  // cache AND any latched readiness forces a fresh `new QdrantClient()` —
-  // which under our mock above resolves to *this* file's MockQdrantClient.
   _resetMemoryV2QdrantForTests();
 }
 
 /**
  * Build a minimal AssistantConfig with the v2 weights `simBatch` and the
  * activation pipeline reach for. All non-v2 fields are irrelevant — the
- * embedding backend and qdrant client are mocked.
+ * embedding and Qdrant endpoints return HTTP fixtures.
  */
 function makeConfig(
   overrides: Partial<{
@@ -200,6 +144,7 @@ function makeConfig(
 ): AssistantConfig {
   const config = AssistantConfigSchema.parse({
     memory: {
+      ...embeddingConfig,
       v2: {
         d: 0.3,
         c_user: 0.3,
@@ -260,8 +205,28 @@ function stageHybridResponse(
   });
 }
 
-beforeEach(resetState);
-afterEach(resetState);
+let restoreWorker: (() => void) | undefined;
+beforeEach(() => {
+  resetState();
+  _resetRerankCacheForTests();
+  const dtype = AssistantConfigSchema.parse({}).memory.v2.rerank.dtype;
+  const worker = spyOn(
+    getOrCreateRerankBackend("test-model", dtype),
+    "score",
+  ).mockImplementation(async (queries, passages) => {
+    const slugs = passages.map((p) => p.split("\n")[0]);
+    rerankState.calls.push({
+      queries: [...new Set(queries)],
+      candidates: [...new Set(slugs)],
+    });
+    return slugs.map((slug) => rerankState.scores?.get(slug) ?? 0);
+  });
+  restoreWorker = () => worker.mockRestore();
+});
+afterEach(() => {
+  restoreWorker?.();
+  resetState();
+});
 
 // ---------------------------------------------------------------------------
 // selectCandidates
@@ -280,7 +245,7 @@ describe("selectCandidates", () => {
     expect(out.fromPrior.size).toBe(0);
     expect(out.fromAnn.size).toBe(0);
     // No turn text → no embedding call, no Qdrant call.
-    expect(state.embedCalls).toHaveLength(0);
+    expect(embedCalls).toHaveLength(0);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -400,7 +365,7 @@ describe("selectCandidates", () => {
     });
 
     // No dense embed round-trip was paid.
-    expect(state.embedCalls).toHaveLength(0);
+    expect(embedCalls).toHaveLength(0);
     // Only the two sparse channels hit Qdrant; the dense channels were skipped
     // (empty dense vector → sparse-only query).
     expect(state.queryCalls.map((c) => c.using).sort()).toEqual([
@@ -468,7 +433,7 @@ describe("computeOwnActivation", () => {
     });
     expect(out.activation.size).toBe(0);
     expect(out.breakdown.size).toBe(0);
-    expect(state.embedCalls).toHaveLength(0);
+    expect(embedCalls).toHaveLength(0);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -644,9 +609,13 @@ describe("computeOwnActivation", () => {
       ["lexical", 0.05],
       ["semantic", 0.95],
     ]);
+    for (const slug of rerankState.scores.keys()) {
+      seedConceptPage(slug, slug);
+    }
 
     const config = AssistantConfigSchema.parse({
       memory: {
+        ...embeddingConfig,
         v2: {
           d: 0.0,
           c_user: 0.5,
@@ -714,9 +683,13 @@ describe("computeOwnActivation", () => {
       ["b", 0.5],
       ["c", 0.5],
     ]);
+    for (const slug of rerankState.scores.keys()) {
+      seedConceptPage(slug, slug);
+    }
 
     const config = AssistantConfigSchema.parse({
       memory: {
+        ...embeddingConfig,
         v2: {
           d: 0.0,
           c_user: 0.5,
@@ -770,9 +743,13 @@ describe("computeOwnActivation", () => {
       ["winner", 0.5],
       ["loser", 0.5],
     ]);
+    for (const slug of rerankState.scores.keys()) {
+      seedConceptPage(slug, slug);
+    }
 
     const config = AssistantConfigSchema.parse({
       memory: {
+        ...embeddingConfig,
         v2: {
           d: 0.0,
           c_user: 0.5,
@@ -840,9 +817,13 @@ describe("computeOwnActivation", () => {
     stageHybridResponse([{ slug: "a", denseScore: 0.4 }]); // assistant — fused 0.4
     stageHybridResponse([]); // now
     rerankState.scores = new Map([["a", 0.8]]);
+    for (const slug of rerankState.scores.keys()) {
+      seedConceptPage(slug, slug);
+    }
 
     const config = AssistantConfigSchema.parse({
       memory: {
+        ...embeddingConfig,
         v2: {
           d: 0.0,
           c_user: 0.5,

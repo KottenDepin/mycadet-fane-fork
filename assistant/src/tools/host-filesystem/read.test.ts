@@ -1,42 +1,37 @@
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 
 import {
-  setBroadcastOverrideForTesting,
-  setHubClientsForTesting,
-} from "../../runtime/assistant-event-hub.js";
+  minimalValidJpeg,
+  minimalValidPng,
+} from "../../__tests__/fixtures/image-structure-fixtures.js";
+import { useHostFileClient } from "../../__tests__/helpers/host-file-client.js";
+import { type HostFileInput } from "../../daemon/host-file-proxy.js";
+import { READ_CHAR_BUDGET } from "../shared/filesystem/file-ops-service.js";
 import type { ToolContext } from "../types.js";
+import { hostFileReadTool } from "./read.js";
 
-// ---------------------------------------------------------------------------
-// Singleton mocks — must precede the tool import so bun's module mock applies.
-// ---------------------------------------------------------------------------
-
-let mockProxyAvailable = false;
-
-mock.module("../../daemon/host-file-proxy.js", () => ({
-  HostFileProxy: {
-    get instance() {
-      return {
-        isAvailable: () => mockProxyAvailable,
-        request: () => Promise.resolve({ content: "ok", isError: false }),
-      };
-    },
-  },
-}));
-
-setBroadcastOverrideForTesting(() => {});
-setHubClientsForTesting({
-  listClientsByCapability: () => [],
-});
-
-const { hostFileReadTool } = await import("./read.js");
+const connectHostFileClient = useHostFileClient();
 
 const testDirs: string[] = [];
 
+function makeContext(): ToolContext {
+  return {
+    workingDir: "/tmp",
+    conversationId: "test-conversation",
+    trustClass: "guardian",
+  };
+}
+
 afterEach(() => {
-  mockProxyAvailable = false;
   for (const dir of testDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -48,7 +43,7 @@ function makeTempDir(): string {
   return dir;
 }
 
-function makeContext(
+function makeTransportContext(
   workingDir: string,
   transportInterface: ToolContext["transportInterface"],
 ): ToolContext {
@@ -65,7 +60,7 @@ describe("host_file_read cross-client guards", () => {
     const workingDir = makeTempDir();
     const result = await hostFileReadTool.execute(
       { path: "/some/host/path.txt" },
-      makeContext(workingDir, "web"),
+      makeTransportContext(workingDir, "web"),
     );
     expect(result.isError).toBe(true);
     expect(result.content).toContain(
@@ -78,7 +73,7 @@ describe("host_file_read cross-client guards", () => {
     const workingDir = makeTempDir();
     const result = await hostFileReadTool.execute(
       { path: "/some/host/path.txt", target_client_id: "abc-123" },
-      makeContext(workingDir, "web"),
+      makeTransportContext(workingDir, "web"),
     );
     expect(result.isError).toBe(true);
     expect(result.content).toContain(
@@ -90,7 +85,7 @@ describe("host_file_read cross-client guards", () => {
     const workingDir = makeTempDir();
     const result = await hostFileReadTool.execute(
       { path: "/nonexistent/x.txt" },
-      makeContext(workingDir, "macos"),
+      makeTransportContext(workingDir, "macos"),
     );
     // Proves the guard did NOT fire on macOS — instead we got the
     // local FileSystemOps NOT_FOUND error.
@@ -102,7 +97,7 @@ describe("host_file_read cross-client guards", () => {
     const workingDir = makeTempDir();
     const result = await hostFileReadTool.execute(
       { path: "/nonexistent/x.txt", target_client_id: "stale-mac" },
-      makeContext(workingDir, "macos"),
+      makeTransportContext(workingDir, "macos"),
     );
     // The disconnected-target guard is scoped to non-host-proxy transports
     // (!supportsHostProxy). On macos, a stale target_client_id auto-filled
@@ -119,7 +114,7 @@ describe("host_file_read cross-client guards", () => {
     const result = await hostFileReadTool.execute(
       { path: "/some/host/path.txt", target_client_id: "abc-123" },
       // transportInterface intentionally undefined (legacy callers).
-      makeContext(workingDir, undefined),
+      makeTransportContext(workingDir, undefined),
     );
     // When transport metadata is missing we cannot rule out a non-host-proxy
     // turn, so falling through to local fs would silently target the daemon
@@ -129,5 +124,258 @@ describe("host_file_read cross-client guards", () => {
     expect(result.content).toContain(
       'target client "abc-123" is no longer connected',
     );
+  });
+});
+
+describe("host_file_read tool", () => {
+  test("rejects relative paths", async () => {
+    const result = await hostFileReadTool.execute(
+      { path: "relative.txt" },
+      makeContext(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("must be absolute");
+  });
+
+  test("reads a character window", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const filePath = join(dir, "sample.txt");
+    writeFileSync(filePath, "first\nsecond\nthird\n");
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath, start_index: 6, max_chars: 6 },
+      makeContext(),
+    );
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("second");
+    expect(result.content).not.toContain("first");
+  });
+
+  test("returns error when file does not exist", async () => {
+    const filePath = join(tmpdir(), `host-file-read-missing-${Date.now()}.txt`);
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("File not found");
+  });
+
+  test("returns error when path is a directory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const nestedDir = join(dir, "nested");
+    mkdirSync(nestedDir, { recursive: true });
+
+    const result = await hostFileReadTool.execute(
+      { path: nestedDir },
+      makeContext(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("is not a regular file");
+  });
+
+  test("rejects missing path parameter", async () => {
+    const result = await hostFileReadTool.execute({}, makeContext());
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('Invalid input for tool "host_file_read"');
+  });
+
+  test("rejects non-string path", async () => {
+    const result = await hostFileReadTool.execute({ path: 42 }, makeContext());
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('Invalid input for tool "host_file_read"');
+  });
+
+  test("reads the whole file when no window is specified", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const filePath = join(dir, "full.txt");
+    writeFileSync(filePath, "line1\nline2\nline3\n");
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+    expect(result.isError).toBe(false);
+    expect(result.content).toBe("line1\nline2\nline3\n");
+  });
+
+  test("handles empty file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const filePath = join(dir, "empty.txt");
+    writeFileSync(filePath, "");
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+    expect(result.isError).toBe(false);
+  });
+
+  test("start_index is 0-indexed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const filePath = join(dir, "lines.txt");
+    writeFileSync(filePath, "a\nb\nc\nd\ne\n");
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath, start_index: 4, max_chars: 1 },
+      makeContext(),
+    );
+    expect(result.isError).toBe(false);
+    const [body] = result.content.split("\n\n[Truncated:");
+    expect(body).toBe("c");
+  });
+
+  test("reads a file with symlinks resolved", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-file-read-test-"));
+    testDirs.push(dir);
+    const realFile = join(dir, "real.txt");
+    const linkFile = join(dir, "link.txt");
+    writeFileSync(realFile, "symlink-content\n");
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(realFile, linkFile);
+
+    const result = await hostFileReadTool.execute(
+      { path: linkFile },
+      makeContext(),
+    );
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("symlink-content");
+  });
+});
+
+describe("host_file_read image support", () => {
+  test("uses host proxy for image reads when available", async () => {
+    const requests: Array<{
+      input: HostFileInput;
+      conversationId: string;
+      signal?: AbortSignal;
+    }> = [];
+    const request = connectHostFileClient();
+    request.mockImplementation(async (input, conversationId, signal) => {
+      requests.push({ input, conversationId, signal });
+      return {
+        content: "Image loaded: /host/screenshot.png",
+        isError: false,
+        contentBlocks: [
+          {
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: "image/png",
+              data: minimalValidPng().toString("base64"),
+            },
+          },
+        ],
+      };
+    });
+    const proxyContext: ToolContext = {
+      ...makeContext(),
+    };
+
+    const result = await hostFileReadTool.execute(
+      { path: "/host/screenshot.png" },
+      proxyContext,
+    );
+
+    expect(result.isError).toBe(false);
+    expect(result.contentBlocks).toHaveLength(1);
+    // The proxied request carries the resolved default window, so a host read
+    // is bounded by the same budget as a local one rather than streaming a
+    // whole file across the bridge.
+    expect(requests).toEqual([
+      {
+        input: {
+          operation: "read",
+          path: "/host/screenshot.png",
+          startIndex: undefined,
+          maxChars: READ_CHAR_BUDGET,
+        },
+        conversationId: "test-conversation",
+        signal: undefined,
+      },
+    ]);
+  });
+
+  test("returns image content block for .png file", async () => {
+    const dir = makeTempDir();
+    const filePath = join(dir, "screenshot.png");
+    writeFileSync(filePath, minimalValidPng());
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("Image loaded");
+    expect(result.content).toContain("image/png");
+    expect(result.contentBlocks?.[0]).toMatchObject({
+      type: "image",
+      source: { media_type: "image/png" },
+    });
+  });
+
+  test("returns correct media type for .jpg file", async () => {
+    const dir = makeTempDir();
+    const filePath = join(dir, "photo.jpg");
+    writeFileSync(filePath, minimalValidJpeg());
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("Image loaded");
+    expect(result.content).toContain("image/jpeg");
+    expect(result.contentBlocks?.[0]).toMatchObject({
+      type: "image",
+      source: { media_type: "image/jpeg" },
+    });
+  });
+
+  test("returns error for non-existent image path", async () => {
+    const filePath = join(tmpdir(), `host-file-read-missing-${Date.now()}.png`);
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("file not found");
+  });
+
+  test("text file still works as before (regression)", async () => {
+    const dir = makeTempDir();
+    const filePath = join(dir, "notes.txt");
+    writeFileSync(filePath, "hello world\nsecond line\n");
+
+    const result = await hostFileReadTool.execute(
+      { path: filePath },
+      makeContext(),
+    );
+
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain("hello world");
+    expect(result.content).toContain("second line");
+    expect(result.contentBlocks).toBeUndefined();
+  });
+
+  test("passes target_client_id to HostFileProxy.instance.request", async () => {
+    const request = connectHostFileClient();
+    request.mockResolvedValue({ content: "proxied", isError: false });
+
+    await hostFileReadTool.execute(
+      { path: "/host/notes.txt", target_client_id: "client-x" },
+      makeContext(),
+    );
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0].targetClientId).toBe("client-x");
   });
 });

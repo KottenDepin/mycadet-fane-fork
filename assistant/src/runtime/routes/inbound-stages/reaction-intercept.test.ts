@@ -8,10 +8,14 @@
  * conversation whatever their trust class, and unknown / missing / failed /
  * contradictory verdicts drop fail-closed before any write.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type { TrustVerdict } from "@mycadet/gateway-client";
 import { z } from "zod";
+
+import { seedHistory } from "../../../__tests__/helpers/conversation-history.js";
+import { useWorkspaceDatabase } from "../../../__tests__/helpers/workspace-database.js";
+import { useGatewayRequests } from "../../../__tests__/requests-mock.js";
 
 const GUARDIAN_USER_ID = "U_GUARDIAN_VERDICT";
 const MEMBER_USER_ID = "U_MEMBER_VERDICT";
@@ -22,171 +26,97 @@ const SLACK_CHANNEL_ID = "C0VERDICT";
 // guardian-delivery reads, or member-verdict cache writes.
 // ---------------------------------------------------------------------------
 
-let ipcCalls: string[] = [];
-mock.module("../../../ipc/gateway-client.js", () => ({
-  ipcCall: async (route: string) => {
-    ipcCalls.push(route);
-    return {};
-  },
-}));
+import { getDb } from "../../../persistence/db-connection.js";
+import { recordOutboundPost } from "../../../persistence/delivery-crud.js";
+import {
+  channelInboundEvents,
+  channelOutboundPosts,
+  conversations,
+  messages,
+} from "../../../persistence/schema/conversations.js";
+useWorkspaceDatabase();
+const gateway = useGatewayRequests();
 
-let guardianDeliveryReads = 0;
-mock.module("../../../contacts/guardian-delivery-reader.js", () => ({
-  getGuardianDelivery: async () => {
-    guardianDeliveryReads++;
-    return [];
-  },
-  getGuardianDeliveryFresh: async () => {
-    guardianDeliveryReads++;
-    return [];
-  },
-  peekCachedGuardianDelivery: () => {
-    guardianDeliveryReads++;
-    return undefined;
-  },
-  guardianForChannel: () => undefined,
-  anyGuardian: () => undefined,
-}));
-
-let setMemberVerdictCalls = 0;
-mock.module("../../member-verdict-cache.js", () => ({
-  setMemberVerdict: () => {
-    setMemberVerdictCalls++;
-  },
-  getCachedMemberAcl: () => undefined,
-  __resetMemberVerdictCacheForTest: () => {},
-}));
-
-// Local contact store must not be consulted — verdict-only classification.
-let contactLookups = 0;
-mock.module("../../../contacts/contact-store.js", () => ({
-  findContactByAddress: () => {
-    contactLookups++;
-    return null;
-  },
-}));
+import {
+  __resetMemberVerdictCacheForTest,
+  getCachedMemberAcl,
+} from "../../member-verdict-cache.js";
 
 // ---------------------------------------------------------------------------
 // Downstream side-effect stubs
 // ---------------------------------------------------------------------------
 
-let recordInboundCalls: Array<{ conversationId?: string }> = [];
-// Keyed the way the real `channel_inbound_events` row is keyed, so a test can
-// replay a sequence of events and see which of them the daemon treats as new.
-const inboundStore = new Map<
-  string,
-  { eventId: string; conversationId: string }
->();
-const inboundKey = (channel: string, chat: string, id: string) =>
-  `${channel}\u0000${chat}\u0000${id}`;
-/** Seed a row so the next delivery of `externalMessageId` reads as a redelivery. */
-function seedRecordedEvent(externalMessageId: string, eventId: string): void {
-  inboundStore.set(inboundKey("slack", SLACK_CHANNEL_ID, externalMessageId), {
-    eventId,
-    conversationId: "conv-target",
-  });
+function events() {
+  return getDb()
+    .select()
+    .from(channelInboundEvents)
+    .all()
+    .filter((row) => row.id !== "target");
+}
+function readPayload() {
+  return z
+    .record(z.string(), z.unknown())
+    .parse(JSON.parse(events()[0].rawPayload ?? "null"));
+}
+function reactionCount() {
+  return getDb()
+    .select()
+    .from(messages)
+    .all()
+    .filter((row) => row.id !== "msg-target" && row.id !== "outbound-row-1")
+    .length;
+}
+let seeded = false;
+function seedTarget(channel: string) {
+  if (seeded) {
+    return;
+  }
+  seeded = true;
+  const id = outboundTargetConversationId ?? storedTarget?.conversationId;
+  if (!id || !targetRow) {
+    return;
+  }
+  const messageId = storedTarget?.messageId ?? "outbound-row-1";
+  seedHistory(id, [{ id: messageId, ...targetRow }]);
+  const post = {
+    sourceChannel: channel,
+    externalChatId: SLACK_CHANNEL_ID,
+    messageId,
+    conversationId: id,
+  };
+  if (outboundTargetConversationId) {
+    recordOutboundPost({ ...post, providerMessageId: "1700000000.1" });
+  } else {
+    getDb()
+      .insert(channelInboundEvents)
+      .values({
+        ...post,
+        id: "target",
+        sourceMessageId: "1700000000.1",
+        externalMessageId: "original",
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      .run();
+  }
 }
 let outboundTargetConversationId: string | null = null;
-let outboundLookupChannels: string[] = [];
-let storedTarget: { messageId: string; conversationId: string } | null = null;
-mock.module("../../../persistence/delivery-crud.js", () => ({
-  recordInbound: (
-    channel: string,
-    chat: string,
-    externalMessageId: string,
-    options?: { conversationId?: string },
-  ) => {
-    recordInboundCalls.push({ conversationId: options?.conversationId });
-    const key = inboundKey(channel, chat, externalMessageId);
-    const existing = inboundStore.get(key);
-    if (existing) {
-      return { ...existing, accepted: true, duplicate: true };
-    }
-    const row = {
-      eventId: `evt-${inboundStore.size + 1}`,
-      conversationId: options?.conversationId ?? "conv-minted",
-    };
-    inboundStore.set(key, row);
-    return { ...row, accepted: true, duplicate: false };
-  },
-  findMessageBySourceId: () => storedTarget,
-  findMessageByProviderMessageId: (sourceChannel: string) => {
-    outboundLookupChannels.push(sourceChannel);
-    return outboundTargetConversationId
-      ? {
-          messageId: "outbound-row-1",
-          conversationId: outboundTargetConversationId,
-        }
-      : null;
-  },
-  findInboundEvent: (
-    channel: string,
-    chat: string,
-    externalMessageId: string,
-  ) => inboundStore.get(inboundKey(channel, chat, externalMessageId)) ?? null,
-  clearPayload: () => {},
-  storePayload: (eventId: string, payload: Record<string, unknown>) => {
-    storedPayloads.push({ eventId, payload });
-  },
-  linkMessage: () => {},
-}));
-const storedPayloads: Array<{
-  eventId: string;
-  payload: Record<string, unknown>;
-}> = [];
 
-let addMessageCalls = 0;
+let storedTarget: { messageId: string; conversationId: string } | null = null;
+
 let targetRow: {
   role: string;
   content: unknown;
   metadata?: string | null;
 } | null = null;
-mock.module("../../../persistence/conversation-crud.js", () => ({
-  addMessage: async () => {
-    addMessageCalls++;
-    return { id: "msg-1" };
-  },
-  getMessageById: () => targetRow,
-}));
-
-let markProcessedCalls = 0;
-mock.module("../../../persistence/delivery-status.js", () => ({
-  markProcessed: () => {
-    markProcessedCalls++;
-  },
-}));
 
 let dispatchedTurns: Array<Record<string, unknown>> = [];
 let dispatchThrows = false;
-mock.module("./background-dispatch.js", () => ({
-  processChannelMessageInBackground: (params: Record<string, unknown>) => {
-    if (dispatchThrows) {
-      throw new Error("dispatch setup exploded");
-    }
-    dispatchedTurns.push(params);
-  },
-}));
 
-// The intercept imports `processMessage` only to hand it to the dispatch;
-// stub it so the test never drags the daemon turn machinery in at import
-// time.
-mock.module("../../../daemon/process-message.js", () => ({
-  processMessage: async () => ({ messageId: "turn-user-row" }),
-}));
-mock.module("../../../daemon/approval-generators.js", () => ({
-  createApprovalCopyGenerator: () => ({}),
-}));
-mock.module("../../../persistence/external-conversation-store.js", () => ({
-  upsertBinding: () => {},
-}));
-mock.module("../../../daemon/disk-pressure-guard.js", () => ({
-  getDiskPressureStatus: () => ({ level: "ok" }),
-}));
-mock.module("../../../daemon/disk-pressure-policy.js", () => ({
-  classifyDiskPressureTurnPolicy: () => ({ action: "allow" }),
-}));
-
-import { handleReactionIntercept } from "./reaction-intercept.js";
+import {
+  handleReactionIntercept as intercept,
+  type ReactionInterceptParams,
+} from "./reaction-intercept.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -231,6 +161,7 @@ function buildParams(overrides: {
   externalMessageId?: string;
   sourceChannel?: "slack" | "discord";
 }) {
+  seedTarget(overrides.sourceChannel ?? "slack");
   msgCounter++;
   const sourceChannel = overrides.sourceChannel ?? ("slack" as const);
   return {
@@ -268,20 +199,17 @@ function buildParams(overrides: {
 function expectDropped(result: Record<string, unknown>): void {
   expect(result.reaction).toBe("dropped_unknown_actor");
   // Dropped before any write: no dedup record and no transcript row.
-  expect(recordInboundCalls.length).toBe(0);
-  expect(addMessageCalls).toBe(0);
+  expect(events().length).toBe(0);
+  expect(reactionCount()).toBe(0);
 }
 
 function resetHarness(): void {
-  ipcCalls = [];
-  guardianDeliveryReads = 0;
-  setMemberVerdictCalls = 0;
-  contactLookups = 0;
-  recordInboundCalls = [];
-  inboundStore.clear();
+  __resetMemberVerdictCacheForTest();
+
+  seeded = false;
+  getDb().delete(channelOutboundPosts).run();
+  getDb().delete(conversations).run();
   outboundTargetConversationId = null;
-  outboundLookupChannels = [];
-  addMessageCalls = 0;
   storedTarget = { messageId: "msg-target", conversationId: "conv-target" };
   // Default target: a user-authored row, so reactions stay passive unless
   // a test makes the target the assistant's own post.
@@ -291,8 +219,6 @@ function resetHarness(): void {
   };
   dispatchedTurns = [];
   dispatchThrows = false;
-  storedPayloads.length = 0;
-  markProcessedCalls = 0;
 }
 
 describe("reaction intercept consumes the stamped verdict directly", () => {
@@ -310,8 +236,10 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     // the room. Approvals are answered by the card's buttons.
     expect(result.accepted).toBe(true);
     expect(result.reaction).toBeUndefined();
-    expect(addMessageCalls).toBe(1);
-    expect(recordInboundCalls).toEqual([{ conversationId: "conv-target" }]);
+    expect(reactionCount()).toBe(1);
+    expect(events().map(({ conversationId }) => ({ conversationId }))).toEqual([
+      { conversationId: "conv-target" },
+    ]);
   });
 
   test("a contact's reaction is recorded in the reacted message's conversation", async () => {
@@ -324,9 +252,11 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
 
     expect(result.accepted).toBe(true);
     expect(result.reaction).toBeUndefined();
-    expect(addMessageCalls).toBe(1);
+    expect(reactionCount()).toBe(1);
     // Recorded into the reacted message's conversation, never a fresh one.
-    expect(recordInboundCalls).toEqual([{ conversationId: "conv-target" }]);
+    expect(events().map(({ conversationId }) => ({ conversationId }))).toEqual([
+      { conversationId: "conv-target" },
+    ]);
   });
 
   test("a reaction added to the assistant's own post wakes a discretion turn", async () => {
@@ -345,12 +275,12 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
       }),
     );
 
-    expect(recordInboundCalls).toEqual([
+    expect(events().map(({ conversationId }) => ({ conversationId }))).toEqual([
       { conversationId: "conv-assistant-post" },
     ]);
     // The outbound-row lookup is scoped to the reaction's own channel: a
     // Slack reaction never scans another channel's conversations.
-    expect(outboundLookupChannels).toEqual(["slack"]);
+    expect(events().map((row) => row.sourceChannel)).toEqual(["slack"]);
     expect(result).toMatchObject({
       accepted: true,
       duplicate: false,
@@ -358,12 +288,14 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     });
     // The turn's own persisted row is the reaction row: no passive write,
     // and the event is settled up front (wake turns opt out of sweep replay).
-    expect(addMessageCalls).toBe(0);
-    expect(markProcessedCalls).toBe(1);
+    expect(reactionCount()).toBe(0);
+    expect(
+      events().filter((row) => row.processingStatus === "processed").length,
+    ).toBe(1);
     expect(dispatchedTurns).toHaveLength(1);
     const turn = dispatchedTurns[0];
     expect(turn.conversationId).toBe("conv-assistant-post");
-    expect(turn.clientMessageId).toBe("reaction:evt-1");
+    expect(turn.clientMessageId).toBe("reaction:" + events()[0].id);
     expect(turn.skipUserMessageIndexing).toBe(true);
     // The model's turn content is the same line the reload renderer
     // produces, with the quoted target resolved.
@@ -383,17 +315,14 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
       content: [{ type: "text", text: "Deploy finished cleanly." }],
     };
 
-    const params = {
-      ...buildParams({
-        rawSenderId: MEMBER_USER_ID,
-        trustVerdict: MEMBER_VERDICT,
-      }),
-      sourceChannel: "discord" as const,
-      sourceInterface: "discord" as const,
-    };
+    const params = buildParams({
+      sourceChannel: "discord",
+      rawSenderId: MEMBER_USER_ID,
+      trustVerdict: MEMBER_VERDICT,
+    });
     const result = await handleReactionIntercept(params);
 
-    expect(outboundLookupChannels).toEqual(["discord"]);
+    expect(events().map((row) => row.sourceChannel)).toEqual(["discord"]);
     expect(result).toMatchObject({
       accepted: true,
       duplicate: false,
@@ -445,7 +374,7 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     // The stored delivery payload names the same corrected destination.
     expect(
       new URL(
-        z.string().parse(storedPayloads[0].payload.replyCallbackUrl),
+        z.string().parse(readPayload().replyCallbackUrl),
       ).searchParams.get("threadTs"),
     ).toBe("1699999999.9");
   });
@@ -495,8 +424,8 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
       }),
     );
 
-    expect(storedPayloads).toHaveLength(1);
-    const payload = storedPayloads[0].payload;
+    expect(events()).toHaveLength(1);
+    const payload = readPayload();
     // Enough for the delivery lane to re-post a generated reply...
     expect(typeof payload.replyCallbackUrl).toBe("string");
     expect(payload.externalChatId).toBe(SLACK_CHANNEL_ID);
@@ -523,7 +452,7 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
 
     // The dedup record already exists, so a gateway retry would short-circuit;
     // the reaction must not vanish because the turn could not start.
-    expect(addMessageCalls).toBe(1);
+    expect(reactionCount()).toBe(1);
     expect(result.reaction).toBeUndefined();
     expect(result).toMatchObject({ accepted: true });
   });
@@ -545,7 +474,7 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     );
 
     expect(dispatchedTurns).toHaveLength(0);
-    expect(addMessageCalls).toBe(1);
+    expect(reactionCount()).toBe(1);
     expect(result.reaction).toBeUndefined();
   });
 
@@ -563,14 +492,14 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
         trustVerdict: MEMBER_VERDICT,
       }),
     );
-    expect(addMessageCalls).toBe(0);
+    expect(reactionCount()).toBe(0);
     const fallback = dispatchedTurns[0].onTurnLostToBusy;
     if (typeof fallback !== "function") {
       throw new Error("Expected a busy-turn fallback");
     }
     await fallback();
     // Exactly the row the passive path would have written.
-    expect(addMessageCalls).toBe(1);
+    expect(reactionCount()).toBe(1);
   });
 
   test("a reaction on a message that is not stored is dropped without minting", async () => {
@@ -584,8 +513,8 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     );
 
     expect(result.reaction).toBe("dropped_unknown_target");
-    expect(recordInboundCalls.length).toBe(0);
-    expect(addMessageCalls).toBe(0);
+    expect(events().length).toBe(0);
+    expect(reactionCount()).toBe(0);
   });
 
   test("a reaction on a guardian card neither records nor wakes", async () => {
@@ -613,13 +542,25 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
 
     expect(result.reaction).toBe("dropped_guardian_card");
     expect(dispatchedTurns.length).toBe(0);
-    expect(recordInboundCalls.length).toBe(0);
-    expect(addMessageCalls).toBe(0);
+    expect(events().length).toBe(0);
+    expect(reactionCount()).toBe(0);
   });
 
   test("a redelivered reaction is answered once, before any lookup", async () => {
     const externalMessageId = `${SLACK_CHANNEL_ID}:1700000000.1:redelivered`;
-    seedRecordedEvent(externalMessageId, "evt-1");
+    seedTarget("slack");
+    getDb()
+      .insert(channelInboundEvents)
+      .values({
+        id: "evt-1",
+        sourceChannel: "slack",
+        externalChatId: SLACK_CHANNEL_ID,
+        externalMessageId,
+        conversationId: "conv-target",
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      .run();
 
     const result = await handleReactionIntercept(
       buildParams({
@@ -634,8 +575,8 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
       duplicate: true,
       eventId: "evt-1",
     });
-    expect(addMessageCalls).toBe(0);
-    expect(recordInboundCalls.length).toBe(0);
+    expect(reactionCount()).toBe(0);
+    expect(events().length).toBe(1);
   });
 
   test("unknown verdict is dropped before any write", async () => {
@@ -676,7 +617,7 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
     expectDropped(result);
   });
 
-  test("classification is verdict-only: no IPC, cache, or local-store reads", async () => {
+  test("classification is verdict-only: no IPC or member cache writes", async () => {
     await handleReactionIntercept(
       buildParams({
         rawSenderId: GUARDIAN_USER_ID,
@@ -690,10 +631,11 @@ describe("reaction intercept consumes the stamped verdict directly", () => {
       }),
     );
 
-    expect(ipcCalls).toEqual([]);
-    expect(guardianDeliveryReads).toBe(0);
-    expect(setMemberVerdictCalls).toBe(0);
-    expect(contactLookups).toBe(0);
+    expect(gateway.calls()).toEqual([]);
+    expect(gateway.callCount("resolve_guardian_delivery")).toBe(0);
+    for (const actor of [GUARDIAN_USER_ID, MEMBER_USER_ID]) {
+      expect(getCachedMemberAcl("slack", actor)).toBeUndefined();
+    }
   });
 });
 
@@ -750,8 +692,8 @@ describe("a re-added reaction records again", () => {
       false,
       false,
     ]);
-    expect(inboundStore.size).toBe(3);
-    expect(addMessageCalls).toBe(3);
+    expect(events().length).toBe(3);
+    expect(reactionCount()).toBe(3);
   });
 
   test("Discord: three events, three transcript rows, none deduped away", async () => {
@@ -766,8 +708,8 @@ describe("a re-added reaction records again", () => {
       false,
       false,
     ]);
-    expect(inboundStore.size).toBe(3);
-    expect(addMessageCalls).toBe(3);
+    expect(events().length).toBe(3);
+    expect(reactionCount()).toBe(3);
   });
 
   test("a genuine redelivery of one event still collapses to one", async () => {
@@ -781,7 +723,16 @@ describe("a re-added reaction records again", () => {
     expect(first!.duplicate).toBe(false);
     expect(second!.duplicate).toBe(true);
     expect(second!.eventId).toBe(first!.eventId);
-    expect(inboundStore.size).toBe(1);
-    expect(addMessageCalls).toBe(1);
+    expect(events().length).toBe(1);
+    expect(reactionCount()).toBe(1);
   });
 });
+
+function handleReactionIntercept(params: ReactionInterceptParams) {
+  return intercept(params, (turn) => {
+    if (dispatchThrows) {
+      throw new Error("dispatch setup exploded");
+    }
+    dispatchedTurns.push({ ...turn });
+  });
+}

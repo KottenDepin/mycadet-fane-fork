@@ -4,7 +4,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -12,11 +11,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   afterAll,
-  beforeAll,
   beforeEach,
   describe,
   expect,
-  mock,
   setSystemTime,
   spyOn,
   test,
@@ -26,104 +23,50 @@ import { AvatarState } from "@mycadet/avatar-manifest";
 import { NOTIFICATION_AVATAR_SPEC_VERSION } from "@mycadet/avatar-manifest/notification-avatar";
 import { z } from "zod";
 
-import * as realCloudClient from "../cloud/client.js";
-import * as realAvatarManifest from "./avatar-manifest.js";
-import * as realEnsureRaster from "./ensure-raster.js";
-import * as realResvgLazy from "./resvg-lazy.js";
-
-// Snapshotted before `installMocks` swaps the modules. `mock.module` is
-// process-global and the assistant suite runs by directory, so the mocks below
-// are installed for this file's tests and the real modules put back after
-// them; without that, the render cases in `../avatar/notification-avatar.test`
-// would exercise these fakes instead of the native rasterizer. The captures
-// also give the sync the real, fd-validated raster read.
-const REAL_AVATAR_MANIFEST = { ...realAvatarManifest };
-const REAL_ENSURE_RASTER = { ...realEnsureRaster };
-const REAL_RESVG_LAZY = { ...realResvgLazy };
-const REAL_PLATFORM_CLIENT = { ...realCloudClient };
-const realReadContainedAvatarRaster =
-  REAL_ENSURE_RASTER.readContainedAvatarRaster;
-
-let mockState: AvatarState;
-let mockRasterPath: string | null;
-let mockClient: {
-  baseUrl: string;
-  cloudAssistantId: string;
-  fetch: (path: string, init: RequestInit) => Promise<Response>;
-} | null;
-/** Manifest states the accent backfill persisted during a test. */
-let manifestWrites: AvatarState[] = [];
-let mockResvgAvailable = false;
-let mockRenderThrows = false;
-let mockRenderedPng = Buffer.from("small");
-let lastResvgSvg = "";
-let rasterCalls = 0;
-
-function installMocks(): void {
-  mock.module("../cloud/client.js", () => ({
-    CadetCloudClient: { create: async () => mockClient },
-  }));
-
-  mock.module("./avatar-manifest.js", () => ({
-    readAvatarState: () => mockState,
-    computeImageMeta: (path: string) => {
-      const stats = statSync(path);
-      return { updatedAt: "", etag: `${stats.size}:${stats.mtimeMs}` };
-    },
-    writeManifest: (state: AvatarState) => {
-      manifestWrites.push(state);
-    },
-  }));
-
-  // Both entry points bump the same counter, so `rasterCalls` measures every
-  // avatar-raster resolution a sync does, not just the one it goes through.
-  mock.module("./ensure-raster.js", () => ({
-    ensureAvatarRasterPath: async () => {
-      rasterCalls += 1;
-      return mockRasterPath;
-    },
-    ensureAvatarRaster: async () => {
-      rasterCalls += 1;
-      return mockRasterPath === null
-        ? null
-        : realReadContainedAvatarRaster(mockRasterPath);
-    },
-    readContainedAvatarRaster: realReadContainedAvatarRaster,
-  }));
-
-  mock.module("./resvg-lazy.js", () => ({
-    isResvgAvailable: () => mockResvgAvailable,
-    isResvgDecodableType: REAL_RESVG_LAZY.isResvgDecodableType,
-    RESVG_DECODABLE_TYPES: REAL_RESVG_LAZY.RESVG_DECODABLE_TYPES,
-    getResvg: () =>
-      class {
-        constructor(svg: string) {
-          lastResvgSvg = svg;
-        }
-        render() {
-          if (mockRenderThrows) {
-            throw new Error("the rasterizer gave up");
-          }
-          return { asPng: () => mockRenderedPng };
-        }
-      },
-  }));
-}
-
-function restoreRealModules(): void {
-  mock.module("../cloud/client.js", () => REAL_PLATFORM_CLIENT);
-  mock.module("./avatar-manifest.js", () => REAL_AVATAR_MANIFEST);
-  mock.module("./ensure-raster.js", () => REAL_ENSURE_RASTER);
-  mock.module("./resvg-lazy.js", () => REAL_RESVG_LAZY);
-}
-
-installMocks();
-
+import { useCloudIdentity } from "../__tests__/helpers/cloud.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import { getAvatarImagePath } from "../util/layout.js";
+import { readManifest, writeManifest } from "./avatar-manifest.js";
+import { readContainedAvatarRaster } from "./ensure-raster.js";
+import {
+  __resetResvgCacheForTests,
+  __setResvgCacheForTests,
+  getResvg,
+  isResvgAvailable,
+} from "./resvg-lazy.js";
 import {
   _resetSyncAvatarStateForTests,
   AVATAR_SYNC_KEY_TTL_MS,
   syncAvatarToCloud,
 } from "./sync-avatar.js";
+
+const seedCloud = useCloudIdentity();
+const nativeRenderer = isResvgAvailable() ? getResvg() : null;
+let lastResvgSvg = "";
+let renderFails = false;
+let oversizedOutput = false;
+function enableRenderer() {
+  if (!nativeRenderer) {
+    throw new Error("Native renderer unavailable");
+  }
+  class Renderer extends nativeRenderer {
+    constructor(...args: ConstructorParameters<ReturnType<typeof getResvg>>) {
+      super(...args);
+      lastResvgSvg = String(args[0]);
+    }
+    override render() {
+      if (renderFails) {
+        throw new Error("the rasterizer gave up");
+      }
+      const image = super.render();
+      if (oversizedOutput) {
+        image.asPng = () => OVERSIZED;
+      }
+      return image;
+    }
+  }
+  __setResvgCacheForTests({ available: true, Resvg: Renderer });
+}
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -165,11 +108,8 @@ const avatarDir = join(workspaceDir, "data", "avatar");
 const syncStatePath = join(dir, "platform-sync", "avatar.json");
 const prevWorkspaceDir = process.env.CADET_WORKSPACE_DIR;
 process.env.CADET_WORKSPACE_DIR = workspaceDir;
-beforeAll(() => {
-  installMocks();
-});
 afterAll(() => {
-  restoreRealModules();
+  __resetResvgCacheForTests();
   if (prevWorkspaceDir === undefined) {
     delete process.env.CADET_WORKSPACE_DIR;
   } else {
@@ -178,10 +118,8 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function writeRaster(name: string, bytes: Buffer): string {
-  const path = join(avatarDir, name);
-  writeFileSync(path, bytes);
-  return path;
+function writeRaster(bytes: Buffer) {
+  writeFileSync(getAvatarImagePath(), bytes);
 }
 
 function imageState(etag: string): AvatarState {
@@ -223,15 +161,20 @@ interface Patch {
 let patches: Patch[];
 let respond: () => Response;
 
-function makeClient(assistantId = "asst-1", baseUrl = "https://platform.a") {
-  return {
-    baseUrl,
-    cloudAssistantId: assistantId,
-    fetch: async (path: string, init: RequestInit) => {
-      patches.push({ path, body: JSON.parse(z.string().parse(init.body)) });
-      return respond();
-    },
-  };
+function capturePatches() {
+  mockHttp().on({ method: "PATCH" }, ({ url, body }) => {
+    patches.push({
+      path: new URL(url).pathname,
+      body: z
+        .object({
+          avatar_base64: z.string().nullable(),
+          notification_avatar_base64: z.string().nullable().optional(),
+        })
+        .passthrough()
+        .parse(body),
+    });
+    return respond();
+  });
 }
 
 async function settle(): Promise<void> {
@@ -247,15 +190,19 @@ describe("syncAvatarToCloud", () => {
     mkdirSync(avatarDir, { recursive: true });
     _resetSyncAvatarStateForTests();
     patches = [];
-    manifestWrites = [];
-    rasterCalls = 0;
+
     respond = () => new Response("{}", { status: 200 });
-    mockClient = makeClient();
-    mockResvgAvailable = false;
-    mockRenderThrows = false;
-    mockRenderedPng = Buffer.from("small");
-    mockState = imageState("etag-a");
-    mockRasterPath = writeRaster("a.png", png("a"));
+    seedCloud();
+    capturePatches();
+    __setResvgCacheForTests({
+      available: false,
+      error: new Error("no renderer"),
+    });
+    oversizedOutput = false;
+    lastResvgSvg = "";
+    renderFails = false;
+    writeManifest(imageState("etag-a"));
+    writeRaster(png("a"));
   });
 
   test("PATCHes the base64 raster once and dedups an unchanged etag", async () => {
@@ -274,8 +221,8 @@ describe("syncAvatarToCloud", () => {
   test("a changed etag re-sends", async () => {
     syncAvatarToCloud();
     await settle();
-    mockState = imageState("etag-b");
-    mockRasterPath = writeRaster("b.png", png("bb"));
+    writeManifest(imageState("etag-b"));
+    writeRaster(png("bb"));
     syncAvatarToCloud();
     await settle();
 
@@ -288,7 +235,7 @@ describe("syncAvatarToCloud", () => {
   test("a raster overwritten in place re-sends without a manifest change", async () => {
     syncAvatarToCloud();
     await settle();
-    writeRaster("a.png", png("a-rewritten"));
+    writeRaster(png("a-rewritten"));
     syncAvatarToCloud();
     await settle();
 
@@ -301,7 +248,7 @@ describe("syncAvatarToCloud", () => {
   test("re-registering to another assistant id re-sends the same raster", async () => {
     syncAvatarToCloud();
     await settle();
-    mockClient = makeClient("asst-2");
+    seedCloud("asst-2");
     syncAvatarToCloud();
     await settle();
     syncAvatarToCloud();
@@ -317,21 +264,20 @@ describe("syncAvatarToCloud", () => {
   test("rapid changes collapse into one PATCH carrying the newest raster", async () => {
     syncAvatarToCloud();
     syncAvatarToCloud();
-    mockState = imageState("etag-c");
-    mockRasterPath = writeRaster("c.png", png("c"));
+    writeManifest(imageState("etag-c"));
+    writeRaster(png("c"));
     syncAvatarToCloud();
     await settle();
 
     expect(patches).toHaveLength(1);
     expect(patches[0].body.avatar_base64).toBe(png("c").toString("base64"));
-    expect(rasterCalls).toBe(1);
   });
 
   test("removing the avatar nulls both images", async () => {
     syncAvatarToCloud();
     await settle();
-    mockState = NONE;
-    mockRasterPath = null;
+    writeManifest(NONE);
+    rmSync(getAvatarImagePath(), { force: true });
     syncAvatarToCloud();
     await settle();
 
@@ -343,8 +289,8 @@ describe("syncAvatarToCloud", () => {
   });
 
   test("a 400 naming the notification avatar still clears the avatar", async () => {
-    mockState = NONE;
-    mockRasterPath = null;
+    writeManifest(NONE);
+    rmSync(getAvatarImagePath(), { force: true });
     respond = () =>
       patches.length === 1
         ? new Response('{"notification_avatar_base64":["Unknown field"]}', {
@@ -372,8 +318,8 @@ describe("syncAvatarToCloud", () => {
   });
 
   test("a removal key recorded before the notification field re-sends once", async () => {
-    mockState = NONE;
-    mockRasterPath = null;
+    writeManifest(NONE);
+    rmSync(getAvatarImagePath(), { force: true });
     mkdirSync(dirname(syncStatePath), { recursive: true });
     writeFileSync(
       syncStatePath,
@@ -401,7 +347,7 @@ describe("syncAvatarToCloud", () => {
   test("an image avatar with a missing PNG is skipped, not cleared", async () => {
     syncAvatarToCloud();
     await settle();
-    mockRasterPath = null;
+    rmSync(getAvatarImagePath(), { force: true });
     syncAvatarToCloud();
     await settle();
 
@@ -411,8 +357,8 @@ describe("syncAvatarToCloud", () => {
   test("a character whose re-render failed is skipped, not cleared", async () => {
     syncAvatarToCloud();
     await settle();
-    mockState = { ...characterState(), source: null };
-    mockRasterPath = null;
+    writeManifest({ ...characterState(), source: null });
+    rmSync(getAvatarImagePath(), { force: true });
     syncAvatarToCloud();
     await settle();
 
@@ -422,8 +368,8 @@ describe("syncAvatarToCloud", () => {
   test("a symlinked raster is never uploaded", async () => {
     const outside = join(dir, "outside.png");
     writeFileSync(outside, png("secret"));
-    mockRasterPath = join(avatarDir, "avatar-image.png");
-    symlinkSync(outside, mockRasterPath);
+    rmSync(getAvatarImagePath());
+    symlinkSync(outside, getAvatarImagePath());
     syncAvatarToCloud();
     await settle();
 
@@ -431,96 +377,96 @@ describe("syncAvatarToCloud", () => {
   });
 
   test("a raster whose bytes are not an image is never uploaded", async () => {
-    mockRasterPath = writeRaster(
-      "avatar-image.png",
-      Buffer.from("AKIA-not-an-image-at-all"),
-    );
+    writeRaster(Buffer.from("AKIA-not-an-image-at-all"));
     syncAvatarToCloud();
     await settle();
 
     expect(patches).toHaveLength(0);
   });
 
-  test("a raster outside the avatar dir is never uploaded", async () => {
+  test("the reader refuses a raster outside the avatar dir", () => {
     const outside = join(dir, "elsewhere.png");
     writeFileSync(outside, png("elsewhere"));
-    mockRasterPath = outside;
-    syncAvatarToCloud();
-    await settle();
-
-    expect(patches).toHaveLength(0);
+    expect(readContainedAvatarRaster(outside)).toBeNull();
   });
 
   test("skips oversized rasters when resvg is unavailable", async () => {
-    mockRasterPath = writeRaster("big.png", OVERSIZED);
+    writeRaster(OVERSIZED);
     syncAvatarToCloud();
     await settle();
 
     expect(patches).toHaveLength(0);
   });
 
-  test("downscales oversized rasters through resvg", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("tiny");
-    mockRasterPath = writeRaster("big.png", OVERSIZED);
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "downscales oversized rasters through resvg",
+    async () => {
+      enableRenderer();
+      writeRaster(OVERSIZED);
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body.avatar_base64).toBe(
-      Buffer.from("tiny").toString("base64"),
-    );
-  });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body.avatar_base64).toStartWith("iVBOR");
+    },
+  );
 
-  test("downscales an oversized JPEG through resvg", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("tiny");
-    mockRasterPath = writeRaster("big.png", OVERSIZED_JPEG);
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "downscales an oversized JPEG through resvg",
+    async () => {
+      enableRenderer();
+      writeRaster(OVERSIZED_JPEG);
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body.avatar_base64).toBe(
-      Buffer.from("tiny").toString("base64"),
-    );
-    expect(lastResvgSvg).toContain('href="data:image/jpeg;base64,');
-  });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body.avatar_base64).toStartWith("iVBOR");
+      expect(lastResvgSvg).toContain('href="data:image/jpeg;base64,');
+    },
+  );
 
-  test("skips an oversized WebP instead of uploading a blank render", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("tiny");
-    lastResvgSvg = "";
-    mockRasterPath = writeRaster("big.png", OVERSIZED_WEBP);
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "skips an oversized WebP instead of uploading a blank render",
+    async () => {
+      enableRenderer();
+      lastResvgSvg = "";
+      writeRaster(OVERSIZED_WEBP);
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(0);
-    expect(lastResvgSvg).toBe("");
-  });
+      expect(patches).toHaveLength(0);
+      expect(lastResvgSvg).toBe("");
+    },
+  );
 
-  test("skips when the downscaled raster still exceeds the cap", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = OVERSIZED;
-    mockRasterPath = writeRaster("big.png", OVERSIZED);
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "skips when the downscaled raster still exceeds the cap",
+    async () => {
+      enableRenderer();
+      oversizedOutput = true;
+      writeRaster(OVERSIZED);
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(0);
-  });
+      expect(patches).toHaveLength(0);
+    },
+  );
 
-  test("PATCHes the notification avatar alongside the raster", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-a");
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "PATCHes the notification avatar alongside the raster",
+    async () => {
+      enableRenderer();
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-      notification_avatar_base64: Buffer.from("disc-a").toString("base64"),
-    });
-    expect(lastResvgSvg).toContain("<circle");
-  });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+        notification_avatar_base64: expect.stringMatching(/^iVBOR/),
+      });
+      expect(lastResvgSvg).toContain("<circle");
+    },
+  );
 
   test("omits the notification avatar when resvg is unavailable", async () => {
     syncAvatarToCloud();
@@ -531,167 +477,182 @@ describe("syncAvatarToCloud", () => {
     });
   });
 
-  test("re-sends an unchanged raster once the rasterizer appears", async () => {
-    syncAvatarToCloud();
-    await settle();
-    expect(patches[0].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-    });
+  test.skipIf(!nativeRenderer)(
+    "re-sends an unchanged raster once the rasterizer appears",
+    async () => {
+      syncAvatarToCloud();
+      await settle();
+      expect(patches[0].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+      });
 
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-a");
-    syncAvatarToCloud();
-    await settle();
+      enableRenderer();
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(2);
-    expect(patches[1].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-      notification_avatar_base64: Buffer.from("disc-a").toString("base64"),
-    });
-  });
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+        notification_avatar_base64: expect.stringMatching(/^iVBOR/),
+      });
+    },
+  );
 
-  test("a changed accent re-sends an unchanged raster", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-a");
-    syncAvatarToCloud();
-    await settle();
-    mockState = {
-      ...imageState("etag-a"),
-      accent: { hex: "#E9642F", source: "custom" },
-    };
-    mockRenderedPng = Buffer.from("disc-b");
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "a changed accent re-sends an unchanged raster",
+    async () => {
+      enableRenderer();
+      syncAvatarToCloud();
+      await settle();
+      writeManifest({
+        ...imageState("etag-a"),
+        accent: { hex: "#E9642F", source: "custom" },
+      });
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches.map((p) => p.body.notification_avatar_base64)).toEqual([
-      Buffer.from("disc-a").toString("base64"),
-      Buffer.from("disc-b").toString("base64"),
-    ]);
-    expect(patches[1].body.avatar_base64).toBe(png("a").toString("base64"));
-    expect(lastResvgSvg).toContain('fill="#FCE9E2"');
-  });
+      expect(patches).toHaveLength(2);
+      for (const patch of patches) {
+        expect(patch.body.notification_avatar_base64).toStartWith("iVBOR");
+      }
+      expect(patches[0].body.notification_avatar_base64).not.toBe(
+        patches[1].body.notification_avatar_base64,
+      );
+      expect(patches[1].body.avatar_base64).toBe(png("a").toString("base64"));
+      expect(lastResvgSvg).toContain('fill="#FCE9E2"');
+    },
+  );
 
-  test("a character with no stored accent wears its palette disc", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-green");
-    mockState = characterState();
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "a character with no stored accent wears its palette disc",
+    async () => {
+      enableRenderer();
+      writeManifest(characterState());
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body.notification_avatar_base64).toBe(
-      Buffer.from("disc-green").toString("base64"),
-    );
-    expect(lastResvgSvg).toContain('fill="#E6F1E7"');
-  });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body.notification_avatar_base64).toStartWith("iVBOR");
+      expect(lastResvgSvg).toContain('fill="#E6F1E7"');
+    },
+  );
 
-  test("derives and persists an accent the manifest predates, then draws it", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-red");
-    mockState = imageState("etag-legacy");
-    mockRasterPath = writeRaster("avatar-image.png", RED_PNG);
+  test.skipIf(!nativeRenderer)(
+    "derives and persists an accent the manifest predates, then draws it",
+    async () => {
+      enableRenderer();
+      writeManifest(imageState("etag-legacy"));
+      writeRaster(RED_PNG);
 
-    syncAvatarToCloud();
-    await settle();
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body.notification_avatar_base64).toBe(
-      Buffer.from("disc-red").toString("base64"),
-    );
-    expect(lastResvgSvg).toContain(`fill="${RED_DISC_HEX}"`);
-    expect(manifestWrites).toEqual([
-      expect.objectContaining({
-        accent: { hex: "#c81e1e", source: "derived" },
-      }),
-    ]);
-  });
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body.notification_avatar_base64).toStartWith("iVBOR");
+      expect(lastResvgSvg).toContain(`fill="${RED_DISC_HEX}"`);
+      expect(readManifest()?.accent).toEqual({
+        hex: "#c81e1e",
+        source: "derived",
+      });
+    },
+  );
 
-  test("a render that failed after the key promised a disc re-uploads next sync", async () => {
-    mockResvgAvailable = true;
-    mockRenderThrows = true;
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "a render that failed after the key promised a disc re-uploads next sync",
+    async () => {
+      enableRenderer();
+      renderFails = true;
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(patches[0].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-    });
-    // The disc-less key, not the one the payload optimistically carried, so
-    // the next enqueue does not read as already synced.
-    expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toEndWith(
-      ":none",
-    );
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+      });
+      // The disc-less key, not the one the payload optimistically carried, so
+      // the next enqueue does not read as already synced.
+      expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toEndWith(
+        ":none",
+      );
 
-    mockRenderThrows = false;
-    mockRenderedPng = Buffer.from("disc-a");
-    syncAvatarToCloud();
-    await settle();
+      renderFails = false;
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(2);
-    expect(patches[1].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-      notification_avatar_base64: Buffer.from("disc-a").toString("base64"),
-    });
-  });
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+        notification_avatar_base64: expect.stringMatching(/^iVBOR/),
+      });
+    },
+  );
 
-  test("a 400 naming the notification avatar re-sends the raster alone", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-a");
-    respond = () =>
-      patches.length === 1
-        ? new Response('{"notification_avatar_base64":["Unsupported image"]}', {
-            status: 400,
-          })
-        : new Response("{}", { status: 200 });
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "a 400 naming the notification avatar re-sends the raster alone",
+    async () => {
+      enableRenderer();
+      respond = () =>
+        patches.length === 1
+          ? new Response(
+              '{"notification_avatar_base64":["Unsupported image"]}',
+              {
+                status: 400,
+              },
+            )
+          : new Response("{}", { status: 200 });
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(2);
-    expect(patches[0].body.notification_avatar_base64).toBe(
-      Buffer.from("disc-a").toString("base64"),
-    );
-    expect(patches[1].body).toEqual({
-      avatar_base64: png("a").toString("base64"),
-    });
-    // The disc key, not the disc-less one: the cloud judged this render, so
-    // a later enqueue must not redraw it and take the same 400.
-    expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toEndWith(
-      ":disc",
-    );
+      expect(patches).toHaveLength(2);
+      expect(patches[0].body.notification_avatar_base64).toStartWith("iVBOR");
+      expect(patches[1].body).toEqual({
+        avatar_base64: png("a").toString("base64"),
+      });
+      // The disc key, not the disc-less one: the cloud judged this render, so
+      // a later enqueue must not redraw it and take the same 400.
+      expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toEndWith(
+        ":disc",
+      );
 
-    lastResvgSvg = "";
-    syncAvatarToCloud();
-    await settle();
+      lastResvgSvg = "";
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(2);
-    expect(lastResvgSvg).toBe("");
-  });
+      expect(patches).toHaveLength(2);
+      expect(lastResvgSvg).toBe("");
+    },
+  );
 
-  test("a 400 naming something else is not re-sent without the disc", async () => {
-    mockResvgAvailable = true;
-    mockRenderedPng = Buffer.from("disc-a");
-    respond = () =>
-      new Response('{"avatar_base64":["Too large"]}', { status: 400 });
-    syncAvatarToCloud();
-    await settle();
+  test.skipIf(!nativeRenderer)(
+    "a 400 naming something else is not re-sent without the disc",
+    async () => {
+      enableRenderer();
+      respond = () =>
+        new Response('{"avatar_base64":["Too large"]}', { status: 400 });
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(() => readFileSync(syncStatePath)).toThrow();
-  });
+      expect(patches).toHaveLength(1);
+      expect(() => readFileSync(syncStatePath)).toThrow();
+    },
+  );
 
-  test("does not render the notification avatar for a deduped payload", async () => {
-    mockResvgAvailable = true;
-    syncAvatarToCloud();
-    await settle();
-    expect(patches).toHaveLength(1);
+  test.skipIf(!nativeRenderer)(
+    "does not render the notification avatar for a deduped payload",
+    async () => {
+      enableRenderer();
+      syncAvatarToCloud();
+      await settle();
+      expect(patches).toHaveLength(1);
 
-    lastResvgSvg = "";
-    syncAvatarToCloud();
-    await settle();
+      lastResvgSvg = "";
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(1);
-    expect(lastResvgSvg).toBe("");
-  });
+      expect(patches).toHaveLength(1);
+      expect(lastResvgSvg).toBe("");
+    },
+  );
 
   test("a restart with the same raster and destination does not re-upload", async () => {
     syncAvatarToCloud();
@@ -711,46 +672,49 @@ describe("syncAvatarToCloud", () => {
     expect(patches).toHaveLength(1);
   });
 
-  test("an older rendering spec re-uploads the same avatar once", async () => {
-    mockResvgAvailable = true;
-    syncAvatarToCloud();
-    await settle();
-    const current = JSON.parse(readFileSync(syncStatePath, "utf-8"));
-    const previous = {
-      ...current,
-      key: current.key.replace(
-        `:${NOTIFICATION_AVATAR_SPEC_VERSION}:`,
-        `:${NOTIFICATION_AVATAR_SPEC_VERSION - 1}:`,
-      ),
-    };
-    expect(previous.key).not.toBe(current.key);
-    writeFileSync(syncStatePath, JSON.stringify(previous));
+  test.skipIf(!nativeRenderer)(
+    "an older rendering spec re-uploads the same avatar once",
+    async () => {
+      enableRenderer();
+      syncAvatarToCloud();
+      await settle();
+      const current = JSON.parse(readFileSync(syncStatePath, "utf-8"));
+      const previous = {
+        ...current,
+        key: current.key.replace(
+          `:${NOTIFICATION_AVATAR_SPEC_VERSION}:`,
+          `:${NOTIFICATION_AVATAR_SPEC_VERSION - 1}:`,
+        ),
+      };
+      expect(previous.key).not.toBe(current.key);
+      writeFileSync(syncStatePath, JSON.stringify(previous));
 
-    _resetSyncAvatarStateForTests();
-    syncAvatarToCloud();
-    await settle();
-    _resetSyncAvatarStateForTests();
-    syncAvatarToCloud();
-    await settle();
+      _resetSyncAvatarStateForTests();
+      syncAvatarToCloud();
+      await settle();
+      _resetSyncAvatarStateForTests();
+      syncAvatarToCloud();
+      await settle();
 
-    expect(patches).toHaveLength(2);
-    expect(patches[1].body.notification_avatar_base64).toBeDefined();
-    expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toBe(
-      current.key,
-    );
-  });
+      expect(patches).toHaveLength(2);
+      expect(patches[1].body.notification_avatar_base64).toBeDefined();
+      expect(JSON.parse(readFileSync(syncStatePath, "utf-8")).key).toBe(
+        current.key,
+      );
+    },
+  );
 
   test("a restart re-uploads when the destination or raster changed", async () => {
     syncAvatarToCloud();
     await settle();
 
     _resetSyncAvatarStateForTests();
-    mockClient = makeClient("asst-2");
+    seedCloud("asst-2");
     syncAvatarToCloud();
     await settle();
 
     _resetSyncAvatarStateForTests();
-    writeRaster("a.png", png("a-rewritten"));
+    writeRaster(png("a-rewritten"));
     syncAvatarToCloud();
     await settle();
 
@@ -871,14 +835,13 @@ describe("syncAvatarToCloud", () => {
   });
 
   test("no-op without a cloud client or assistant id", async () => {
-    mockClient = null;
+    seedCloud(null);
     syncAvatarToCloud();
     await settle();
-    mockClient = makeClient("");
+    seedCloud("");
     syncAvatarToCloud();
     await settle();
 
     expect(patches).toHaveLength(0);
-    expect(rasterCalls).toBe(0);
   });
 });

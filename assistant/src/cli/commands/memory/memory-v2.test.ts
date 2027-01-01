@@ -1,3 +1,10 @@
+import { useEmbeddingRequests } from "../../../__tests__/helpers/embedding-requests.js";
+import { useMemoryCollection } from "../../../__tests__/helpers/qdrant-requests.js";
+useEmbeddingRequests();
+useMemoryCollection({
+  scroll: () => ({ points: [], next_page_offset: null }),
+  upsert: () => ({ status: "completed" }),
+});
 /**
  * Tests for the `assistant memory v2` CLI subgroup.
  *
@@ -10,30 +17,27 @@
  *   - `reembed-skills` calls `memory_v2_reembed_skills` synchronously.
  *   - IPC error paths return a non-zero exit code without throwing.
  */
-
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { afterEach } from "bun:test";
 
 import { Command } from "commander";
 import { z } from "zod";
 
+import { serveSkills } from "../../../__tests__/helpers/skill-catalog.js";
+import { useCliRequests } from "../../../__tests__/requests-mock.js";
 import { invalidateConfigCache } from "../../../config/loader.js";
 import { getWorkspaceDir } from "../../../util/layout.js";
 import { applyCommandHelp } from "../../lib/cli-command-help.js";
+import { runCliCommand } from "../__tests__/cli-test-harness.js";
 import { memoryHelp } from "./index.help.js";
+
+const ipc = useCliRequests();
 
 // ---------------------------------------------------------------------------
 // Mock state
 // ---------------------------------------------------------------------------
-
-/** The last `cliIpcCall` invocation captured for assertions. */
-let lastIpcCall: {
-  method: string;
-
-  params?: any;
-} | null = null;
 
 /** The result that cliIpcCall will return. */
 let mockIpcResult: {
@@ -41,38 +45,6 @@ let mockIpcResult: {
   result?: unknown;
   error?: string;
 } = { ok: true, result: { jobId: "job-123" } };
-
-/** Captured log output for assertion. */
-let logOutput: string[] = [];
-
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-
-mock.module("../../../ipc/cli-client.js", () => ({
-  cliIpcCall: async (method: string, params?: any) => {
-    lastIpcCall = { method, params };
-    return mockIpcResult;
-  },
-}));
-
-const capture = (...args: unknown[]) => {
-  logOutput.push(args.map(String).join(" "));
-};
-const fakeLogger = {
-  info: capture,
-  warn: capture,
-  error: capture,
-  debug: () => {},
-};
-mock.module("../../../util/logger.js", () => ({
-  getLogger: () => fakeLogger,
-  getCliLogger: () => fakeLogger,
-}));
-
-// ---------------------------------------------------------------------------
-// Import modules under test (after mocks)
-// ---------------------------------------------------------------------------
 
 const { registerMemoryV2Command } = await import("./memory-v2.js");
 const { registerMemoryValidateCommand } = await import("./memory-validate.js");
@@ -85,52 +57,19 @@ const { registerMemoryValidateCommand } = await import("./memory-validate.js");
  * Build a fresh program with a `memory` parent and register the v2 subgroup
  * under it — mirroring how `registerMemoryCommand` wires the namespace.
  */
-function buildProgram(): Command {
-  const program = new Command();
-  program.exitOverride();
-  program.configureOutput({
-    writeErr: () => {},
-    writeOut: () => {},
-  });
+function register(program: Command) {
   const memory = program.command("memory");
   applyCommandHelp(memory, memoryHelp);
   registerMemoryV2Command(memory);
   registerMemoryValidateCommand(memory);
+}
+function buildProgram() {
+  const program = new Command();
+  register(program);
   return program;
 }
-
-async function runCommand(
-  args: string[],
-): Promise<{ stdout: string; exitCode: number }> {
-  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-  const originalStderrWrite = process.stderr.write.bind(process.stderr);
-  const stdoutChunks: string[] = [];
-
-  process.stdout.write = (chunk: unknown) => {
-    stdoutChunks.push(typeof chunk === "string" ? chunk : String(chunk));
-    return true;
-  };
-
-  process.stderr.write = () => true;
-
-  process.exitCode = 0;
-
-  try {
-    const program = buildProgram();
-    await program.parseAsync(["node", "assistant", ...args]);
-  } catch {
-    if (process.exitCode === 0) {
-      process.exitCode = 1;
-    }
-  } finally {
-    process.stdout.write = originalStdoutWrite;
-    process.stderr.write = originalStderrWrite;
-  }
-
-  const exitCode = process.exitCode ?? 0;
-  process.exitCode = 0;
-
-  return { exitCode, stdout: stdoutChunks.join("") };
+function runCommand(args: string[]) {
+  return runCliCommand(register, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -138,9 +77,8 @@ async function runCommand(
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
-  lastIpcCall = null;
+  ipc.on(/^memory_v2_(backfill|reembed_skills|validate)$/, () => mockIpcResult);
   mockIpcResult = { ok: true, result: { jobId: "job-123" } };
-  logOutput = [];
   process.exitCode = 0;
 });
 
@@ -197,16 +135,16 @@ describe("memory v2 reembed", () => {
     const { exitCode } = await runCommand(["memory", "v2", "reembed"]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall!.method).toBe("memory_v2_backfill");
-    expect(lastIpcCall!.params.body).toEqual({ op: "reembed" });
+    expect(ipc.lastCall()?.method).toBe("memory_v2_backfill");
+    expect(ipc.lastCall()?.params?.body).toEqual({ op: "reembed" });
   });
 
   test("logs the returned jobId", async () => {
     mockIpcResult = { ok: true, result: { jobId: "reembed-abc" } };
 
-    await runCommand(["memory", "v2", "reembed"]);
+    const { stdout } = await runCommand(["memory", "v2", "reembed"]);
 
-    expect(logOutput.some((line) => line.includes("reembed-abc"))).toBe(true);
+    expect(stdout).toContain("reembed-abc");
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -229,16 +167,16 @@ describe("memory v2 reembed-skills", () => {
     const { exitCode } = await runCommand(["memory", "v2", "reembed-skills"]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall!.method).toBe("memory_v2_reembed_skills");
-    expect(lastIpcCall!.params.body).toEqual({});
+    expect(ipc.lastCall()?.method).toBe("memory_v2_reembed_skills");
+    expect(ipc.lastCall()?.params?.body).toEqual({});
   });
 
   test("logs completion message on success", async () => {
     mockIpcResult = { ok: true, result: { reembedded: 7 } };
 
-    await runCommand(["memory", "v2", "reembed-skills"]);
+    const { stdout } = await runCommand(["memory", "v2", "reembed-skills"]);
 
-    expect(logOutput.some((line) => line.includes("complete"))).toBe(true);
+    expect(stdout).toContain("complete");
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -261,18 +199,18 @@ describe("memory v2 activation", () => {
     const { exitCode } = await runCommand(["memory", "v2", "activation"]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall!.method).toBe("memory_v2_backfill");
-    expect(lastIpcCall!.params.body).toEqual({ op: "activation-recompute" });
+    expect(ipc.lastCall()?.method).toBe("memory_v2_backfill");
+    expect(ipc.lastCall()?.params?.body).toEqual({
+      op: "activation-recompute",
+    });
   });
 
   test("logs the returned jobId", async () => {
     mockIpcResult = { ok: true, result: { jobId: "activation-abc" } };
 
-    await runCommand(["memory", "v2", "activation"]);
+    const { stdout } = await runCommand(["memory", "v2", "activation"]);
 
-    expect(logOutput.some((line) => line.includes("activation-abc"))).toBe(
-      true,
-    );
+    expect(stdout).toContain("activation-abc");
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -304,8 +242,8 @@ describe("memory v2 validate", () => {
     const { exitCode } = await runCommand(["memory", "v2", "validate"]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall!.method).toBe("memory_v2_validate");
-    expect(lastIpcCall!.params.body).toEqual({});
+    expect(ipc.lastCall()?.method).toBe("memory_v2_validate");
+    expect(ipc.lastCall()?.params?.body).toEqual({});
   });
 
   test("prints zero-violation report cleanly", async () => {
@@ -320,20 +258,14 @@ describe("memory v2 validate", () => {
       },
     };
 
-    const { exitCode } = await runCommand(["memory", "v2", "validate"]);
+    const { exitCode, stdout } = await runCommand(["memory", "v2", "validate"]);
 
     expect(exitCode).toBe(0);
-    expect(logOutput.some((line) => line.includes("Pages: 49"))).toBe(true);
-    expect(logOutput.some((line) => line.includes("Edges: 166"))).toBe(true);
-    expect(
-      logOutput.some((line) => line.includes("Dangling links: none")),
-    ).toBe(true);
-    expect(
-      logOutput.some((line) => line.includes("Oversized pages: none")),
-    ).toBe(true);
-    expect(
-      logOutput.some((line) => line.includes("Parse failures: none")),
-    ).toBe(true);
+    expect(stdout).toContain("Pages: 49");
+    expect(stdout).toContain("Edges: 166");
+    expect(stdout).toContain("Dangling links: none");
+    expect(stdout).toContain("Oversized pages: none");
+    expect(stdout).toContain("Parse failures: none");
   });
 
   test("exits non-zero and prints violation lists when present", async () => {
@@ -352,16 +284,12 @@ describe("memory v2 validate", () => {
       },
     };
 
-    const { exitCode } = await runCommand(["memory", "v2", "validate"]);
+    const { exitCode, stdout } = await runCommand(["memory", "v2", "validate"]);
 
     expect(exitCode).toBe(1);
-    expect(
-      logOutput.some((line) =>
-        line.includes("people/alice → people/missing (links)"),
-      ),
-    ).toBe(true);
-    expect(logOutput.some((line) => line.includes("arcs/big-day"))).toBe(true);
-    expect(logOutput.some((line) => line.includes("people/broken"))).toBe(true);
+    expect(stdout).toContain("people/alice → people/missing (links)");
+    expect(stdout).toContain("arcs/big-day");
+    expect(stdout).toContain("people/broken");
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -386,14 +314,12 @@ describe("memory validate (top-level, same report)", () => {
       },
     };
 
-    const { exitCode } = await runCommand(["memory", "validate"]);
+    const { exitCode, stdout } = await runCommand(["memory", "validate"]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall!.method).toBe("memory_v2_validate");
-    expect(logOutput.some((line) => line.includes("Pages: 49"))).toBe(true);
-    expect(
-      logOutput.some((line) => line.includes("Dangling links: none")),
-    ).toBe(true);
+    expect(ipc.lastCall()?.method).toBe("memory_v2_validate");
+    expect(stdout).toContain("Pages: 49");
+    expect(stdout).toContain("Dangling links: none");
   });
 
   test("exits non-zero on violations, like the v2 spelling", async () => {
@@ -408,12 +334,10 @@ describe("memory validate (top-level, same report)", () => {
       },
     };
 
-    const { exitCode } = await runCommand(["memory", "validate"]);
+    const { exitCode, stdout } = await runCommand(["memory", "validate"]);
 
     expect(exitCode).toBe(1);
-    expect(
-      logOutput.some((line) => line.includes("a → missing (wikilink)")),
-    ).toBe(true);
+    expect(stdout).toContain("a → missing (wikilink)");
   });
 });
 
@@ -424,23 +348,14 @@ describe("memory validate (top-level, same report)", () => {
  * The CLI half mocks `cliIpcCall` and asserts the subcommand dispatches
  * to `memory_v2_reembed_skills` with an empty body. The route half uses
  * the real `getConfig` — `memory.v2.enabled` is toggled via a per-test
- * `config.json` fixture in the temp workspace. We mock only
- * `seedV2SkillEntries` so we can assert it was invoked without actually
- * embedding skills.
+ * config fixture. Check the skill cache populated by a real seed.
  */
-
-// ---------------------------------------------------------------------------
-// Module-level mocks — kept minimal. `getConfig` and `getLogger` use their
-// real implementations because we have first-class test hooks (a per-test
-// workspace `config.json` for config) that exercise the same code paths
-// the route handler runs in production.
-// ---------------------------------------------------------------------------
-
-let seedCallCount = 0;
-
-// ---------------------------------------------------------------------------
-// Imports under test (after mocks)
-// ---------------------------------------------------------------------------
+import { useMemorySecureKeyMap } from "../../../__tests__/helpers/secure-keys.js";
+import {
+  _resetSkillStoreForTests,
+  getSkillCapability,
+} from "../../../plugins/defaults/memory/substrate/skill-store.js";
+useMemorySecureKeyMap();
 
 const { ROUTES: memoryV2Routes, MEMORY_V2_DISABLED_CODE } =
   await import("../../../plugins/defaults/memory/src/memory-v2-routes.js");
@@ -508,9 +423,8 @@ const reembedSkillsRoute = memoryV2Routes.find(
 );
 
 beforeEach(() => {
-  lastIpcCall = null;
   mockIpcResult = { ok: true, result: { success: true } };
-  seedCallCount = 0;
+  _resetSkillStoreForTests();
   process.exitCode = 0;
 
   // Default: v2 enabled so happy-path tests pass.
@@ -537,9 +451,9 @@ describe("memory v2 reembed-skills CLI", () => {
     ]);
 
     expect(exitCode).toBe(0);
-    expect(lastIpcCall).not.toBeNull();
-    expect(lastIpcCall!.method).toBe("memory_v2_reembed_skills");
-    expect(lastIpcCall!.params).toEqual({ body: {} });
+    expect(ipc.lastCall()).toBeDefined();
+    expect(ipc.lastCall()?.method).toBe("memory_v2_reembed_skills");
+    expect(ipc.lastCall()?.params).toEqual({ body: {} });
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -565,10 +479,11 @@ describe("memory_v2_reembed_skills route", () => {
     expect(reembedSkillsRoute!.operationId).toBe("memory_v2_reembed_skills");
   });
 
-  test("calls seedV2SkillEntries once and returns success", async () => {
+  test("seeds the skill catalog and returns success", async () => {
+    serveSkills([{ id: "test-memory", content: "Store memories" }], true);
     const result = await reembedSkillsRoute!.handler({ body: {} });
 
-    expect(seedCallCount).toBe(1);
+    expect(getSkillCapability("test-memory")).not.toBeNull();
     expect(result).toEqual({ success: true });
   });
 
@@ -576,7 +491,7 @@ describe("memory_v2_reembed_skills route", () => {
     await expect(
       reembedSkillsRoute!.handler({ body: { extra: 1 } }),
     ).rejects.toThrow();
-    expect(seedCallCount).toBe(0);
+    expect(getSkillCapability("test-memory")).toBeNull();
   });
 
   test("throws RouteError when config.memory.v2.enabled is off", async () => {
@@ -585,7 +500,7 @@ describe("memory_v2_reembed_skills route", () => {
     await expect(
       reembedSkillsRoute!.handler({ body: {} }),
     ).rejects.toBeInstanceOf(RouteError);
-    expect(seedCallCount).toBe(0);
+    expect(getSkillCapability("test-memory")).toBeNull();
   });
 });
 
@@ -663,15 +578,3 @@ describe("all memory v2 routes — MEMORY_V2_DISABLED gate", () => {
     expect(result.parseFailures).toEqual([]);
   });
 });
-
-mock.module(
-  "../../../plugins/defaults/memory/substrate/skill-store.js",
-  () => ({
-    seedV2SkillEntries: async () => {
-      seedCallCount += 1;
-    },
-    // The validate route builds the page index, which reads the seeded
-    // skill catalog; an empty catalog keeps that walk inert here.
-    listSkillEntries: () => [],
-  }),
-);

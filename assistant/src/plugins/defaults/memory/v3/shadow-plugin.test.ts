@@ -19,26 +19,28 @@
  *     the section index via `renderCapabilityBody`, so the needle lane ranks
  *     them like any other page (they are no longer always-added to the pool).
  *
- * All heavy dependencies (config, flag resolver, conversation reads, v2 page
- * index + page store, the lane builders, orchestrate) are mocked BEFORE
- * importing the plugin so the module observes them at load time. A real
- * in-memory SQLite DB backs the write assertions via the
- * `memory_v3_selections` migration.
+ * Seed real page files and Qdrant responses. The orchestrator supplies scripted selections for the SQLite assertions.
  */
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
 import { VOICE_ESCALATION_CONTINUATION_MESSAGE_KIND } from "@mycadet/plugin-api";
-import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
 
+import {
+  createJobTable,
+  queuedJobs,
+} from "../../../../__tests__/helpers/memory-job-queue.js";
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
 import { setConfig } from "../../../../__tests__/helpers/set-config.js";
+import { serveSkills } from "../../../../__tests__/helpers/skill-catalog.js";
+import { useTestDatabases } from "../../../../__tests__/helpers/test-database.js";
 import { ESCALATION_CONTINUATION_CONTENT } from "../../../../calls/voice-triage-escalate.js";
 import { MemoryV3GateSchema } from "../../../../config/schemas/memory-v3.js";
+import { setDbUnavailableForTesting } from "../../../../persistence/db-singleton.js";
 import { ensureMemoryV3SelectionsSchema } from "../../../../persistence/migrations/338-move-memory-v3-selections-to-memory-db.js";
-import { schema } from "../../../../persistence/schema/index.js";
 import { stripOrphanedSurrogates } from "../../../../util/unicode.js";
-import type { HotSetEntry, HotSetOptions } from "./hot-set.js";
+import { invalidatePageIndex } from "../substrate/page-index.js";
 import type { orchestrate, OrchestrateResult } from "./orchestrate.js";
 import {
   ensureMemoryV3InjectedSectionsSchema,
@@ -49,76 +51,68 @@ import { MEMORY_V3_FULL_PROFILE_MIN_PAGES } from "./tuning-profile.js";
 import {
   MEMORY_V3_COMMIT_META_KEY,
   type Section,
-  type SectionIndex,
   type SelectionSource,
 } from "./types.js";
 
-// `mock.module` is process-global and, in Bun, neither `mock.restore()` nor a
-// re-mock in `afterAll` reverts it for files that load LATER in the same
-// `bun test src/plugins/defaults/memory/v3/` run. Sibling files import
-// these same modules for real, so an unconditional stub here would leak in and
-// break them. Instead each stub below DELEGATES to the real implementation
-// unless this test is actively running (`shadowMockActive`, toggled in
-// beforeEach/afterAll).
-//
-// Snapshot the real exports into plain objects NOW: a module namespace object
-// is a live view, so reading the real export *after* the stub is installed
-// would resolve back to the stub (infinite recursion).
-const realSections = { ...(await import("./sections.js")) };
-const realSectionNeedle = { ...(await import("./section-needle.js")) };
-const realEdge = { ...(await import("./edge.js")) };
 const realSectionDenseStore = {
   ...(await import("./section-dense-store.js")),
 };
-const realLearnedEdges = { ...(await import("./learned-edges.js")) };
-const realPageStore = {
-  ...(await import("../substrate/page-store.js")),
-};
-const realConversationCrud = {
-  ...(await import("../../../../persistence/conversation-crud.js")),
-};
-const realSkillStore = {
-  ...(await import("../substrate/skill-store.js")),
-};
-const realCliCommandStore = {
-  ...(await import("../substrate/cli-command-store.js")),
-};
-const realCoreSet = { ...(await import("./core-set.js")) };
-const realHotSet = { ...(await import("./hot-set.js")) };
-const realLanesVersionStore = {
-  ...(await import("./lanes-version-store.js")),
-};
-const realJobsStore = {
-  ...(await import("../../../../persistence/jobs-store.js")),
-};
+import { seedConceptPage } from "../../../../__tests__/helpers/concept-pages.js";
+import { seedHistory } from "../../../../__tests__/helpers/conversation-history.js";
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
+import { getSqlite } from "../../../../persistence/db-connection.js";
+useWorkspaceDatabase();
+import { useMemorySecureKeyMap } from "../../../../__tests__/helpers/secure-keys.js";
+import { seedV2SkillEntries } from "../substrate/skill-store.js";
+useMemorySecureKeyMap();
 
-let shadowMockActive = false;
+import { mkdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { getWorkspaceDir } from "../../../../util/layout.js";
+import { bumpLanesVersion, readLanesVersion } from "./lanes-version-store.js";
+const coreFile = join(getWorkspaceDir(), "memory", "core-pages.md");
+const versionFile = join(
+  getWorkspaceDir(),
+  "plugins-data",
+  "default-memory",
+  "lanes-version",
+);
 
 // ─── mutable test state, read by the mocks below ────────────────────────────
-
-// In-memory stand-in for the plugin-owned lanes-version token file, so tests
-// drive the cross-process signal without touching disk. `null` mirrors an
-// absent token; a fresh string mirrors another process's bump. Each mocked
-// bump writes a distinct value (via `bumpCounter`) like the real store's UUID.
-// `lanesVersionReadThrows` mirrors the store's "read failed → undefined" branch.
-let mockLanesVersion: string | null = null;
-let lanesVersionReadThrows = false;
-let bumpCounter = 0;
 
 let liveEnabled = false;
 let memoryEnabled = true;
 let learnedEdgesCap = 0;
-// Synthetic real concept pages (modifiedAt > 0) appended to the mocked page
-// index so a test can cross the v3 full-profile page threshold; 0 → sparse
-// corpus, lean profile.
-let extraRealConceptPages = 0;
-// Mutable mocked config knob (orchestrate-only) for asserting per-turn tuning
+function seedFullCorpus() {
+  for (let i = 0; i < MEMORY_V3_FULL_PROFILE_MIN_PAGES; i++) {
+    seedConceptPage("seed-" + i, "seed " + i);
+  }
+  invalidatePageIndex();
+}
+useQdrantRequests({
+  collectionExists: () => {
+    ensureCollectionCalls++;
+    if (ensureCollectionThrows) {
+      throw new Error("qdrant unavailable");
+    }
+    return { exists: false };
+  },
+  createCollection: () => true,
+  createPayloadIndex: () => true,
+  updateCollection: () => true,
+  scroll: () => ({
+    points: holdDenseReadsSlot ? [{ id: "1", payload: {} }] : [],
+    next_page_offset: null,
+  }),
+});
+// Mutable test config knob (orchestrate-only) for asserting per-turn tuning
 // re-resolution from a live config edit.
 let selectorEnabledCfg = false;
 // Mutable `memory.v3.gate.enabled` config kill-switch carried by the mocked
 // config (default on, mirroring the schema default).
 let gateEnabledCfg = true;
-// Mutable `memory.v3.rareTerm.enabled` switch carried by the mocked config
+// Mutable `memory.v3.rareTerm.enabled` switch carried by the test config
 // (default on, mirroring the schema default).
 let rareTermEnabledCfg = true;
 // Mutable `memory.v3.poolLog.captureInput` opt-in carried by the mocked
@@ -130,7 +124,7 @@ let messages: Array<{
   metadata?: string | null;
 }> = [];
 
-// Schema defaults for `memory.v3.gate` (the tuning the mocked config carries
+// Schema defaults for `memory.v3.gate` (the tuning the test config carries
 // and the gate-config threading test asserts against). Includes the default-on
 // `enabled` kill-switch that `observeTurn` threads through to orchestrate.
 const GATE_DEFAULTS = MemoryV3GateSchema.parse({});
@@ -177,6 +171,9 @@ const DEFAULT_FINDER = [
   { slug: "page-4", descriptor: "", lane: "reply" as const },
   { slug: "page-5", descriptor: "", lane: "learned" as const },
 ];
+function laneInstanceCount(lane: "sectionIndex" | "needle" | "edgeGraph") {
+  return new Set(orchestrateSpy.mock.calls.map(([, deps]) => deps[lane])).size;
+}
 const orchestrateSpy = mock(
   async (
     ..._args: Parameters<typeof orchestrate>
@@ -209,67 +206,30 @@ const orchestrateSpy = mock(
   }),
 );
 
-let sectionBuilds = 0;
-let needleBuilds = 0;
-let edgeBuilds = 0;
-let learnedGraphBuilds = 0;
 let ensureCollectionCalls = 0;
 let ensureCollectionThrows = false;
 // What the section store's chunker rebuild hold reports at lane init: true
 // mirrors a hold this init started, which the lane answers by enqueuing the
-// rebuild. `enqueuedJobs` records the job types the mocked store enqueued.
+// rebuild.
 let holdDenseReadsSlot = false;
-let enqueueThrows = false;
-const enqueuedJobs: string[] = [];
-
-// Stable-prefix lane inputs, driven per test: what the curated core file
-// yields and what the frecency hot set computes. `hotSetOpts` captures the
-// options `initLanes` passed so the test can assert the core exclusion and the
-// config plumbing.
-let coreSetSlugs: string[] = [];
-let hotSetResult: HotSetEntry[] = [];
-let hotSetOpts: HotSetOptions | null = null;
-
-// The `pageBody` resolver `initLanes` passes to `buildSectionIndex` (its second
-// arg), captured by the stub below so a test can drive it directly: a capability
-// slug must resolve to its rendered capability content, an on-disk slug to its
-// page body.
-let capturedPageBody: ((slug: string) => Promise<string>) | null = null;
 
 // Shared in-memory DBs so writes are observable from the test. The selection
 // and injected-section rows live on the dedicated memory connection (`memorySqlite`,
-// resolved through the stubbed `getMemorySqlite`).
-let testSqlite: Database;
+// resolved through `getMemorySqlite`).
+
 let memorySqlite: Database;
-// When false, the stubbed `getMemorySqlite` resolves to null — the contract
-// the plugin sees when the dedicated memory database cannot be opened.
-let memoryDbAvailable = true;
-let testDb = makeDb();
+
+const openTestDatabase = useTestDatabases();
 function makeDb() {
-  testSqlite = new Database(":memory:");
-  testSqlite.exec("PRAGMA journal_mode=WAL");
-  const db = drizzle(testSqlite, { schema });
-  memorySqlite = new Database(":memory:");
+  memorySqlite = openTestDatabase("memory");
+  createJobTable(memorySqlite);
   ensureMemoryV3SelectionsSchema(memorySqlite);
   // The live injector's net-new dedup reads/writes the everInjected store.
   ensureMemoryV3InjectedSectionsSchema(memorySqlite);
   // `observeTurn` records each turn's candidate pool next to its selections.
   ensureMemoryV3PoolsSchema(memorySqlite);
   ensureMemoryV3PoolInputsSchema(memorySqlite);
-  return db;
 }
-
-// The fake index lists the LIVE pages — `initLanes` filters the core and hot
-// lanes against `byArticle`, so membership here is what "the page exists"
-// means to the stable-prefix lanes.
-const FAKE_SECTION_INDEX: SectionIndex = {
-  sections: [],
-  byArticle: new Map([
-    ["page-1", []],
-    ["page-2", []],
-    [CAPABILITY_SLUG, []],
-  ]),
-};
 
 // `observeTurn` and the injector resolve their tuning through the real
 // `getConfig()`; `seedMemoryConfig()` (called by the observe/produce wrappers
@@ -313,264 +273,8 @@ function seedMemoryConfig(): void {
   });
 }
 
-// ─── module mocks (installed before the plugin import) ──────────────────────
-
-// Stable-prefix lanes: the curated core loader and the frecency hot set are
-// stubbed to controllable values; `initLanes` owns the existence filtering and
-// the core exclusion these tests assert.
-mock.module("./core-set.js", () => ({
-  ...realCoreSet,
-  loadCoreSet: (...args: Parameters<typeof realCoreSet.loadCoreSet>) =>
-    shadowMockActive ? coreSetSlugs : realCoreSet.loadCoreSet(...args),
-}));
-
-mock.module("./hot-set.js", () => ({
-  ...realHotSet,
-  computeHotSet: (
-    ...args: Parameters<typeof realHotSet.computeHotSet>
-  ): HotSetEntry[] => {
-    if (!shadowMockActive) {
-      return realHotSet.computeHotSet(...args);
-    }
-    hotSetOpts = args[0];
-    return hotSetResult;
-  },
-}));
-
-// Spread the real module so every export the live path transitively imports
-// stays present; only `getMessages` is overridden.
-mock.module("../../../../persistence/conversation-crud.js", () => ({
-  ...realConversationCrud,
-  getMessages: () => messages.map((m, i) => ({ ...m, id: `m${i}` })),
-}));
-
-mock.module("../../../../persistence/db-connection.js", () => ({
-  getDb: () => testDb,
-  getSqliteFrom: () => testSqlite,
-  getMemorySqlite: () => (memoryDbAvailable ? memorySqlite : null),
-  getMemoryDb: () =>
-    memoryDbAvailable ? drizzle(memorySqlite, { schema }) : null,
-}));
-
-mock.module("../substrate/page-index.js", () => ({
-  getPageIndex: async () => ({
-    entries: [
-      {
-        slug: "page-1",
-        id: 1,
-        summary: "",
-        edges: [],
-        leaves: [],
-        modifiedAt: 0,
-        freshAt: null,
-      },
-      {
-        slug: "page-2",
-        id: 2,
-        summary: "",
-        edges: [],
-        leaves: [],
-        modifiedAt: 0,
-        freshAt: null,
-      },
-      // A synthetic capability row — same shape the v2 page index appends for
-      // skills/CLI commands. `initLanes` must route it through the capability
-      // resolver, not an on-disk read.
-      {
-        slug: CAPABILITY_SLUG,
-        id: 3,
-        summary: "",
-        edges: [],
-        leaves: [],
-        modifiedAt: 0,
-        freshAt: null,
-      },
-      // Extra real concept rows (modifiedAt > 0) a test can request to cross the
-      // v3 full-profile page threshold; default 0 keeps the corpus sparse (lean).
-      ...Array.from({ length: extraRealConceptPages }, (_, i) => ({
-        slug: `concepts/seed-${i}`,
-        id: 100 + i,
-        summary: "",
-        edges: [],
-        leaves: [],
-        modifiedAt: 1,
-        freshAt: 1,
-      })),
-    ],
-    bySlug: new Map(),
-  }),
-}));
-
 // `pageContent` (live mode) reads the full page via `readPage`/`renderPageContent`.
-mock.module("../substrate/page-store.js", () => ({
-  ...realPageStore,
-  readPage: async (workspaceDir: string, slug: string) =>
-    shadowMockActive
-      ? { slug, frontmatter: {}, body: `body for ${slug}` }
-      : realPageStore.readPage(workspaceDir, slug),
-  renderPageContent: (
-    page: Parameters<typeof realPageStore.renderPageContent>[0],
-  ) => (shadowMockActive ? page.body : realPageStore.renderPageContent(page)),
-}));
 
-// Capability stores: `renderCapabilityBody` (reached from `initLanes`' pageBody)
-// and `renderCapabilityContent` (the live injector's short form) resolve
-// synthetic slugs through these. Spread the real module so its other exports
-// stay intact; override only the content lookup so the capability slug
-// resolves.
-mock.module("../substrate/skill-store.js", () => ({
-  ...realSkillStore,
-  getSkillCapability: (idOrSlug: string) =>
-    shadowMockActive
-      ? idOrSlug === CAPABILITY_SLUG
-        ? { id: "example", content: CAPABILITY_CONTENT }
-        : null
-      : realSkillStore.getSkillCapability(idOrSlug),
-}));
-
-mock.module("../substrate/cli-command-store.js", () => ({
-  ...realCliCommandStore,
-  getCliCommandCapability: (idOrSlug: string) =>
-    shadowMockActive
-      ? null
-      : realCliCommandStore.getCliCommandCapability(idOrSlug),
-}));
-
-mock.module("./sections.js", () => ({
-  ...realSections,
-  buildSectionIndex: async (
-    ...args: Parameters<typeof realSections.buildSectionIndex>
-  ) => {
-    if (!shadowMockActive) {
-      return realSections.buildSectionIndex(...args);
-    }
-    sectionBuilds++;
-    // Capture the `pageBody` resolver so a test can exercise the capability
-    // branch directly. Returning the FAKE index keeps the other tests cheap.
-    capturedPageBody = args[1];
-    return FAKE_SECTION_INDEX;
-  },
-}));
-
-mock.module("./section-needle.js", () => ({
-  ...realSectionNeedle,
-  buildSectionNeedle: (
-    ...args: Parameters<typeof realSectionNeedle.buildSectionNeedle>
-  ) => {
-    if (!shadowMockActive) {
-      return realSectionNeedle.buildSectionNeedle(...args);
-    }
-    needleBuilds++;
-    return { query: () => [], bestSection: () => -1 };
-  },
-}));
-
-mock.module("./edge.js", () => ({
-  ...realEdge,
-  buildEdgeGraph: async (
-    ...args: Parameters<typeof realEdge.buildEdgeGraph>
-  ) => {
-    if (!shadowMockActive) {
-      return realEdge.buildEdgeGraph(...args);
-    }
-    edgeBuilds++;
-    return { adjacency: new Map(), hubs: new Set(), slugs: new Set() };
-  },
-}));
-
-mock.module("./learned-edges.js", () => ({
-  ...realLearnedEdges,
-  computeLearnedEdgeGraph: (
-    ...args: Parameters<typeof realLearnedEdges.computeLearnedEdgeGraph>
-  ) => {
-    if (!shadowMockActive) {
-      return realLearnedEdges.computeLearnedEdgeGraph(...args);
-    }
-    learnedGraphBuilds++;
-    return { adjacency: new Map(), hubs: new Set(), slugs: new Set() };
-  },
-}));
-
-mock.module("./section-dense-store.js", () => ({
-  ...realSectionDenseStore,
-  ensureSectionCollection: async (
-    ...args: Parameters<typeof realSectionDenseStore.ensureSectionCollection>
-  ) => {
-    if (!shadowMockActive) {
-      return realSectionDenseStore.ensureSectionCollection(...args);
-    }
-    ensureCollectionCalls++;
-    if (ensureCollectionThrows) {
-      throw new Error("qdrant unavailable");
-    }
-  },
-  holdSectionDenseReadsUntilRebuilt: async (onRebuildPending?: () => void) => {
-    if (!shadowMockActive) {
-      return realSectionDenseStore.holdSectionDenseReadsUntilRebuilt(
-        onRebuildPending,
-      );
-    }
-    // The store kicks the rebuild through the callback lane init registers.
-    if (holdDenseReadsSlot) {
-      onRebuildPending?.();
-    }
-    return holdDenseReadsSlot;
-  },
-}));
-
-mock.module("../../../../persistence/jobs-store.js", () => ({
-  ...realJobsStore,
-  enqueueMemoryJob: (
-    ...args: Parameters<typeof realJobsStore.enqueueMemoryJob>
-  ) => {
-    if (!shadowMockActive) {
-      return realJobsStore.enqueueMemoryJob(...args);
-    }
-    if (enqueueThrows) {
-      throw new Error("memory_jobs unavailable");
-    }
-    enqueuedJobs.push(args[0]);
-    return `job-${enqueuedJobs.length}`;
-  },
-}));
-
-// Captured after the substrate mocks above: orchestrate reaches
-// `capabilities.ts`, whose default resolvers bind the skill and CLI stores
-// at evaluation, so an earlier import would bind the real stores.
-const realOrchestrate = { ...(await import("./orchestrate.js")) };
-
-mock.module("./orchestrate.js", () => ({
-  ...realOrchestrate,
-  orchestrate: (...args: Parameters<typeof realOrchestrate.orchestrate>) =>
-    shadowMockActive
-      ? orchestrateSpy(...args)
-      : realOrchestrate.orchestrate(...args),
-}));
-
-mock.module("./lanes-version-store.js", () => ({
-  ...realLanesVersionStore,
-  readLanesVersion: (workspaceDir: string) => {
-    if (!shadowMockActive) {
-      return realLanesVersionStore.readLanesVersion(workspaceDir);
-    }
-    // The store swallows read errors and returns `undefined`; mirror that so
-    // `getLanes` exercises its "cannot judge staleness → serve memo" branch.
-    if (lanesVersionReadThrows) {
-      return undefined;
-    }
-    return mockLanesVersion;
-  },
-  bumpLanesVersion: (workspaceDir: string) => {
-    if (!shadowMockActive) {
-      return realLanesVersionStore.bumpLanesVersion(workspaceDir);
-    }
-    const token = `bump-${++bumpCounter}`;
-    mockLanesVersion = token;
-    return token;
-  },
-}));
-
-// Import AFTER mocks so the plugin binds to them.
 const {
   observeTurn: observeTurnImpl,
   resetShadowLanesForTests,
@@ -579,8 +283,9 @@ const {
   writeTurnLog,
   backfillMemoryV3SelectionMessageId,
 } = await import("./shadow-plugin.js");
+import { createMemoryV3Injectors } from "./injector.js";
 const { memoryV3Injector, resetMemoryV3InjectorStateForTests } =
-  await import("./injector.js");
+  createMemoryV3Injectors(observeTurn);
 const { MemoryV3RetrievalUnavailableError, renderFinderLine } =
   await import("./pool-select.js");
 const { buildPoolRecord, readPoolForMessageIds, readPoolText } =
@@ -589,14 +294,22 @@ const { buildPoolRecord, readPoolForMessageIds, readPoolText } =
 /** Seed the real config from the current mutable knobs, then run the real
  *  `observeTurn` — mirrors how each test sets its knobs immediately before
  *  observing. */
-async function observeTurn(conversationId: string, turnIndex: number) {
+function seedTurn(conversationId: string) {
   seedMemoryConfig();
-  return observeTurnImpl(conversationId, turnIndex);
+  getSqlite().run("DELETE FROM messages WHERE conversation_id = ?", [
+    conversationId,
+  ]);
+  seedHistory(
+    conversationId,
+    messages.map((m, i) => ({ ...m, id: conversationId + "-m" + i })),
+  );
+}
+async function observeTurn(conversationId: string, turnIndex: number) {
+  seedTurn(conversationId);
+  return observeTurnImpl(conversationId, turnIndex, orchestrateSpy);
 }
 
-afterAll(() => {
-  shadowMockActive = false;
-});
+afterAll(() => {});
 
 function readRows() {
   return memorySqlite
@@ -681,12 +394,30 @@ function poolOf(kept: string[]): OrchestrateResult {
 }
 
 beforeEach(() => {
-  shadowMockActive = true;
   liveEnabled = false;
   memoryEnabled = true;
-  memoryDbAvailable = true;
+
   learnedEdgesCap = 0;
-  extraRealConceptPages = 0;
+  for (let i = 0; i < MEMORY_V3_FULL_PROFILE_MIN_PAGES; i++) {
+    rmSync(join(getWorkspaceDir(), "memory", "concepts", "seed-" + i + ".md"), {
+      force: true,
+    });
+  }
+  invalidatePageIndex();
+  realSectionDenseStore._resetSectionDenseStoreForTests();
+  getSqlite().exec("DELETE FROM memory_checkpoints");
+  for (const slug of [
+    "page-1",
+    "page-2",
+    "page-3",
+    "page-4",
+    "page-5",
+    "page-core",
+    "page-hot",
+    "page-fresh",
+  ]) {
+    seedConceptPage(slug, "body for " + slug);
+  }
   selectorEnabledCfg = false;
   gateEnabledCfg = true;
   rareTermEnabledCfg = true;
@@ -698,23 +429,17 @@ beforeEach(() => {
     },
   ];
   orchestrateSpy.mockClear();
-  sectionBuilds = 0;
-  needleBuilds = 0;
-  edgeBuilds = 0;
-  learnedGraphBuilds = 0;
   ensureCollectionCalls = 0;
   ensureCollectionThrows = false;
   holdDenseReadsSlot = false;
-  enqueueThrows = false;
-  enqueuedJobs.length = 0;
-  capturedPageBody = null;
-  coreSetSlugs = [];
-  hotSetResult = [];
-  hotSetOpts = null;
-  testDb = makeDb();
-  mockLanesVersion = null;
-  lanesVersionReadThrows = false;
-  bumpCounter = 0;
+
+  makeDb();
+  rmSync(coreFile, { force: true });
+  if (statSync(versionFile, { throwIfNoEntry: false })?.isDirectory()) {
+    rmdirSync(versionFile);
+  } else {
+    rmSync(versionFile, { force: true });
+  }
   resetShadowLanesForTests();
   // The injector memoizes one orchestration per (conversation, turn); clear it
   // so tests reusing the same ids observe fresh orchestrations.
@@ -726,7 +451,7 @@ beforeEach(() => {
  *  assembly's user-tail commit point, where the everInjected-store write now
  *  happens. */
 async function produce(conversationId: string, turnIndex: number) {
-  seedMemoryConfig();
+  seedTurn(conversationId);
   const block = await memoryV3Injector.produce({
     requestId: "r1",
     conversationId,
@@ -749,12 +474,12 @@ describe("memory-v3 engine", () => {
     await observeTurn("conv-1", 0);
 
     expect(orchestrateSpy).not.toHaveBeenCalled();
-    expect(sectionBuilds).toBe(0);
+    expect(laneInstanceCount("sectionIndex")).toBe(0);
     expect(readRows()).toHaveLength(0);
   });
 
   test("the turn-log write and the message-id backfill no-op when the memory database is unavailable", () => {
-    memoryDbAvailable = false;
+    setDbUnavailableForTesting("memory");
     const result = poolOf(["page-1"]);
     expect(() =>
       writeTurnLog(
@@ -769,7 +494,7 @@ describe("memory-v3 engine", () => {
     ).not.toThrow();
 
     // Nothing landed while the connection was down.
-    memoryDbAvailable = true;
+
     expect(readRows()).toHaveLength(0);
     expect(readPools()).toHaveLength(0);
   });
@@ -1463,7 +1188,6 @@ describe("memory-v3 engine", () => {
     await observeTurn("conv-1", 0);
 
     const deps = orchestrateSpy.mock.calls[0]![1];
-    expect(learnedGraphBuilds).toBe(0);
     expect(deps.learnedGraph).toBeUndefined();
     expect(deps.learnedCap).toBe(0);
   });
@@ -1472,19 +1196,18 @@ describe("memory-v3 engine", () => {
     learnedEdgesCap = 6;
     // The learned lane lives in the full profile, which a sparse corpus never
     // reaches — seed enough real concept pages to cross the page threshold.
-    extraRealConceptPages = MEMORY_V3_FULL_PROFILE_MIN_PAGES;
+    seedFullCorpus();
 
     await observeTurn("conv-1", 0);
 
     const deps = orchestrateSpy.mock.calls[0]![1];
-    expect(learnedGraphBuilds).toBe(1);
     expect(deps.learnedGraph).toBeDefined();
     expect(deps.learnedCap).toBe(6);
   });
 
   test("re-resolves per-turn tuning from current config without a lane rebuild", async () => {
     // Established corpus so the configured knobs (not the lean profile) apply.
-    extraRealConceptPages = MEMORY_V3_FULL_PROFILE_MIN_PAGES;
+    seedFullCorpus();
     selectorEnabledCfg = false;
     await observeTurn("conv-1", 0);
     const firstDeps = orchestrateSpy.mock.calls[0]![1];
@@ -1517,7 +1240,7 @@ describe("memory-v3 engine", () => {
   });
 
   test("rareTerm enabled (default) with the selector on → threads the lane tuning into orchestrate", async () => {
-    extraRealConceptPages = MEMORY_V3_FULL_PROFILE_MIN_PAGES;
+    seedFullCorpus();
     selectorEnabledCfg = true;
     await observeTurn("conv-1", 0);
 
@@ -1532,7 +1255,7 @@ describe("memory-v3 engine", () => {
   });
 
   test("rareTerm.enabled:false → the lane threads nothing even with the selector on", async () => {
-    extraRealConceptPages = MEMORY_V3_FULL_PROFILE_MIN_PAGES;
+    seedFullCorpus();
     selectorEnabledCfg = true;
     rareTermEnabledCfg = false;
     await observeTurn("conv-1", 0);
@@ -1553,7 +1276,7 @@ describe("memory-v3 engine", () => {
   });
 
   test("rareTerm follows the configured selector per turn on an established corpus", async () => {
-    extraRealConceptPages = MEMORY_V3_FULL_PROFILE_MIN_PAGES;
+    seedFullCorpus();
     selectorEnabledCfg = false;
     await observeTurn("conv-1", 0);
     const offDeps = orchestrateSpy.mock.calls[0]![1];
@@ -1570,22 +1293,19 @@ describe("memory-v3 engine", () => {
   test("initLanes filters core to existing pages and excludes core from the hot set", async () => {
     // The core file lists a live page and a dangling slug; the hot set returns
     // a live page and a deleted one (selection rows can outlive their pages).
-    coreSetSlugs = ["page-1", "missing-page"];
-    hotSetResult = [
-      { slug: "page-2", score: 2 },
-      { slug: "gone-page", score: 1 },
-    ];
+    writeFileSync(coreFile, "- page-1\n- missing-page\n");
+    for (const slug of ["page-1", "page-2", "gone-page"]) {
+      memorySqlite.run(
+        "INSERT INTO memory_v3_selections(conversation_id,turn,slug,source,created_at) VALUES ('prior',0,?,'needle',?)",
+        [slug, Date.now()],
+      );
+    }
     await observeTurn("conv-1", 0);
 
     const deps = orchestrateSpy.mock.calls[0]![1];
     // Dangling core entries and deleted hot pages never reach the pool.
     expect(deps.coreSlugs).toEqual(["page-1"]);
     expect(deps.hotSlugs).toEqual(["page-2"]);
-    // The hot set was computed with the (filtered) core excluded and the
-    // configured k / half-life (14 days, in ms).
-    expect(hotSetOpts?.excludeSlugs).toEqual(new Set(["page-1"]));
-    expect(hotSetOpts?.k).toBe(8);
-    expect(hotSetOpts?.halfLifeMs).toBe(14 * 24 * 60 * 60 * 1000);
   });
 
   test("live off → produce returns null, no orchestrate, no writes", async () => {
@@ -1646,9 +1366,9 @@ describe("memory-v3 engine", () => {
     await observeTurn("conv-1", 0);
     await observeTurn("conv-1", 1);
     await observeTurn("conv-1", 2);
-    expect(sectionBuilds).toBe(1);
-    expect(needleBuilds).toBe(1);
-    expect(edgeBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
+    expect(laneInstanceCount("needle")).toBe(1);
+    expect(laneInstanceCount("edgeGraph")).toBe(1);
     expect(ensureCollectionCalls).toBe(1);
     expect(orchestrateSpy).toHaveBeenCalledTimes(3);
   });
@@ -1659,8 +1379,8 @@ describe("memory-v3 engine", () => {
     // Qdrant outage degrades only the dense lane, it does not take down all of v3
     // (and does not poison the memoized lanes by rejecting init).
     await observeTurn("conv-1", 0);
-    expect(needleBuilds).toBe(1);
-    expect(edgeBuilds).toBe(1);
+    expect(laneInstanceCount("needle")).toBe(1);
+    expect(laneInstanceCount("edgeGraph")).toBe(1);
     expect(ensureCollectionCalls).toBe(1);
     expect(orchestrateSpy).toHaveBeenCalledTimes(1);
   });
@@ -1668,49 +1388,49 @@ describe("memory-v3 engine", () => {
   test("invalidateLanes forces a one-time rebuild on the next turn", async () => {
     await observeTurn("conv-1", 0);
     await observeTurn("conv-1", 1);
-    expect(sectionBuilds).toBe(1);
-    expect(needleBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
+    expect(laneInstanceCount("needle")).toBe(1);
 
     invalidateLanes();
 
     await observeTurn("conv-1", 2);
-    expect(sectionBuilds).toBe(2);
-    expect(needleBuilds).toBe(2);
-    expect(edgeBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
+    expect(laneInstanceCount("needle")).toBe(2);
+    expect(laneInstanceCount("edgeGraph")).toBe(2);
 
     // ...and the rebuild is memoized again — no further builds until the next
     // invalidation.
     await observeTurn("conv-1", 3);
-    expect(sectionBuilds).toBe(2);
-    expect(needleBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
+    expect(laneInstanceCount("needle")).toBe(2);
   });
 
   test("resetShadowLanesForTests invalidates like invalidateLanes", async () => {
     await observeTurn("conv-1", 0);
-    expect(sectionBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
 
     resetShadowLanesForTests();
 
     await observeTurn("conv-1", 1);
-    expect(sectionBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
   });
 
   test("concurrent first turns after invalidation share a single build", async () => {
     await observeTurn("conv-1", 0);
-    expect(sectionBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
 
     invalidateLanes();
 
     await Promise.all([observeTurn("conv-1", 1), observeTurn("conv-1", 2)]);
-    expect(sectionBuilds).toBe(2);
-    expect(needleBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
+    expect(laneInstanceCount("needle")).toBe(2);
   });
 
   test("invalidateLanes writes a new, distinct lanes-version token each call", () => {
     invalidateLanes();
-    const first = mockLanesVersion;
+    const first = readLanesVersion(getWorkspaceDir());
     invalidateLanes();
-    const second = mockLanesVersion;
+    const second = readLanesVersion(getWorkspaceDir());
     expect(first).not.toBeNull();
     expect(second).not.toBeNull();
     expect(second).not.toBe(first);
@@ -1719,30 +1439,31 @@ describe("memory-v3 engine", () => {
   test("a lanes-version bump from another process forces a rebuild on the next turn", async () => {
     await observeTurn("conv-1", 0);
     await observeTurn("conv-1", 1);
-    expect(sectionBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
 
     // Simulate the memory worker's invalidateLanes(): its in-process memo
     // clear is invisible to this process — only the persisted token write
     // crosses the boundary.
-    mockLanesVersion = "worker-bump-1";
+    bumpLanesVersion(getWorkspaceDir());
 
     await observeTurn("conv-1", 2);
-    expect(sectionBuilds).toBe(2);
-    expect(needleBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
+    expect(laneInstanceCount("needle")).toBe(2);
 
     // The rebuild captured the new token — the observer path never re-bumps,
     // so later turns reuse the rebuilt memo instead of churning.
     await observeTurn("conv-1", 3);
-    expect(sectionBuilds).toBe(2);
+    expect(laneInstanceCount("sectionIndex")).toBe(2);
   });
 
   test("a lanes-version read failure serves the memoized lanes", async () => {
     await observeTurn("conv-1", 0);
-    expect(sectionBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
 
-    lanesVersionReadThrows = true;
+    rmSync(versionFile, { force: true });
+    mkdirSync(versionFile, { recursive: true });
     await observeTurn("conv-1", 1);
-    expect(sectionBuilds).toBe(1);
+    expect(laneInstanceCount("sectionIndex")).toBe(1);
   });
 
   test("no user message → no orchestrate, no writes", async () => {
@@ -1757,42 +1478,26 @@ describe("memory-v3 engine", () => {
     expect(readRows()).toHaveLength(0);
   });
 
-  describe("initLanes feeds synthetic capability pages into the section index", () => {
-    test("the pageBody resolver returns capability content for a synthetic slug and disk body otherwise", async () => {
-      await observeTurn("conv-1", 0);
-
-      // `initLanes` ran the real pageBody-building closure and handed it to
-      // `buildSectionIndex`; the stub captured it.
-      expect(capturedPageBody).not.toBeNull();
-      const pageBody = capturedPageBody!;
-
-      // A capability slug resolves to its rendered capability content (NOT an
-      // on-disk read, which would miss), so the needle can rank it.
-      const capBody = await pageBody(CAPABILITY_SLUG);
-      expect(capBody).toContain("kumquat");
-      // On-disk slugs still resolve to their page body.
-      expect(await pageBody("page-1")).toBe("body for page-1");
-    });
-
-    test("a synthetic slug's capability content yields a section the needle ranks", async () => {
-      await observeTurn("conv-1", 0);
-      const pageBody = capturedPageBody!;
-
-      // Feed the captured resolver through the REAL section builder + needle:
-      // the capability slug yields ≥1 section and is ranked on a term from its
-      // capability content — the path that makes synthetic pages lane-rankable.
-      const index = await realSections.buildSectionIndex(
-        [CAPABILITY_SLUG],
-        pageBody,
-      );
-      expect(index.byArticle.get(CAPABILITY_SLUG)?.length ?? 0).toBeGreaterThan(
-        0,
-      );
-
-      const needle = realSectionNeedle.buildSectionNeedle(index);
-      const hits = needle.query("kumquat", 5);
-      expect(hits.map((h) => h.article)).toContain(CAPABILITY_SLUG);
-    });
+  test("indexes capability content alongside disk pages and ranks the skill by its distinctive term", async () => {
+    serveSkills([{ id: "example", content: CAPABILITY_CONTENT }]);
+    await seedV2SkillEntries();
+    await observeTurn("conv-1", 0);
+    const { sectionIndex, needle } = orchestrateSpy.mock.calls[0]![1];
+    expect(sectionIndex.sections).toContainEqual(
+      expect.objectContaining({
+        article: "page-1",
+        text: expect.stringContaining("body for page-1"),
+      }),
+    );
+    expect(sectionIndex.sections).toContainEqual(
+      expect.objectContaining({
+        article: CAPABILITY_SLUG,
+        text: expect.stringContaining("kumquat"),
+      }),
+    );
+    expect(needle.query("kumquat", 5).map((h) => h.article)).toContain(
+      CAPABILITY_SLUG,
+    );
   });
 });
 
@@ -1835,24 +1540,26 @@ describe("memory-v3 dense read hold at lane init", () => {
 
     await observeTurn("conv-1", 0);
 
-    expect(enqueuedJobs).toEqual(["memory_v3_maintain"]);
+    expect(queuedJobs().map((j) => j.type)).toEqual(["memory_v3_maintain"]);
     expect(orchestrateSpy).toHaveBeenCalledTimes(1);
   });
 
   test("a lane init with nothing to rebuild enqueues nothing", async () => {
     await observeTurn("conv-1", 0);
 
-    expect(enqueuedJobs).toEqual([]);
+    expect(queuedJobs().map((j) => j.type)).toEqual([]);
   });
 
   test("a failed enqueue leaves the lanes up; the maintenance backstop runs the rebuild", async () => {
     holdDenseReadsSlot = true;
-    enqueueThrows = true;
+    memorySqlite.exec(
+      "CREATE TRIGGER reject_job BEFORE INSERT ON memory_jobs BEGIN SELECT RAISE(ABORT,'memory_jobs unavailable'); END",
+    );
 
     await observeTurn("conv-1", 0);
 
-    expect(enqueuedJobs).toEqual([]);
-    expect(needleBuilds).toBe(1);
+    expect(queuedJobs().map((j) => j.type)).toEqual([]);
+    expect(laneInstanceCount("needle")).toBe(1);
     expect(orchestrateSpy).toHaveBeenCalledTimes(1);
   });
 });

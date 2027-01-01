@@ -16,6 +16,7 @@ import { watch, writeFileSync } from "node:fs";
 import { ensureCloudIdentityIds } from "../config/cloud-identity.js";
 import { getConfig } from "../config/loader.js";
 import { startConversationEvictor } from "../daemon/conversation-evictor.js";
+import { finishMigrations } from "../daemon/daemon-readiness.js";
 import { stopMcpServerManager } from "../mcp/manager.js";
 import { MCP_RELOAD_SIGNAL_FILE } from "../mcp/reload-signal.js";
 import { resetDb } from "../persistence/db-connection.js";
@@ -99,6 +100,9 @@ function watchForMcpReload(): void {
 }
 
 async function main(): Promise<void> {
+  // The daemon spawns us after migrations succeed. Readiness is process-local,
+  // so scheduled turns need that result here too.
+  finishMigrations();
   // Only the daemon stamps SSE seqs and writes the shared reservation file.
   disableStreamSeqStamping();
   // Load config up front so a broken config fails the spawn (before the PID
@@ -134,8 +138,7 @@ async function main(): Promise<void> {
   }
 
   // Converge plugin-declared schedules into cron_jobs rows before the first
-  // tick claims them. The reconciler contains its own failures and checks DB
-  // migration readiness itself; the catch is startup insurance.
+  // tick claims them. The reconciler contains its own failures.
   try {
     await reconcilePluginSchedules();
   } catch (err) {

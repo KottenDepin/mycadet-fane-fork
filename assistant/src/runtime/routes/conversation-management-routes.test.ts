@@ -7,8 +7,20 @@
  *  - GET  /v1/conversations/inference-profile-sessions (inference_profile_list)
  *  - POST /v1/conversations/inference-profile-session/close (inference_profile_close)
  */
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 
-import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
+import { actorIdentityHeaders } from "../__tests__/runtime-ws-test-utils.js";
+import * as syncEvents from "../sync/resource-sync-events.js";
 
 // Stub the event hub to avoid spinning up real SSE infrastructure.
 setBroadcastOverrideForTesting(() => {});
@@ -21,9 +33,6 @@ import { useMemorySecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
 
 const secureKeys = useMemorySecureKeyMap();
 
-import { mock } from "bun:test";
-import { afterAll } from "bun:test";
-
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
@@ -31,7 +40,6 @@ import { resetDbForTesting } from "../../__tests__/db-test-helpers.js";
 import { setConfig } from "../../__tests__/helpers/set-config.js";
 import {
   addMessage,
-  clearAll,
   createConversation,
   getConversation,
 } from "../../persistence/conversation-crud.js";
@@ -52,13 +60,13 @@ import {
   getSchedule,
   upsertDeclaredSchedule,
 } from "../../schedule/schedule-store.js";
+import { requestRuntime } from "../__tests__/runtime-request.js";
 import {
   setBroadcastOverrideForTesting,
   setHubPublishOverrideForTesting,
 } from "../assistant-event-hub.js";
 import { enforcePolicy } from "../auth/route-policy.js";
 import type { AuthContext, Scope } from "../auth/types.js";
-import { RuntimeHttpServer } from "../http-server.js";
 import { buildConversationDetailResponse } from "../services/conversation-serializer.js";
 import {
   createConversationResponseSchema,
@@ -74,20 +82,6 @@ import {
 } from "./inference-profile-session-routes.js";
 import { inferenceProfileSessionResponseSchema } from "./inference-profile-session-schema.js";
 import type { RouteDefinition } from "./types.js";
-
-const priorDisableHttpAuth = process.env.DISABLE_HTTP_AUTH;
-
-beforeAll(() => {
-  process.env.DISABLE_HTTP_AUTH = "true";
-});
-
-afterAll(() => {
-  if (priorDisableHttpAuth === undefined) {
-    delete process.env.DISABLE_HTTP_AUTH;
-  } else {
-    process.env.DISABLE_HTTP_AUTH = priorDisableHttpAuth;
-  }
-});
 
 // ---------------------------------------------------------------------------
 // DB bootstrap
@@ -187,6 +181,8 @@ function seedConversation(id: string, scheduleJobId?: string): void {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+useCompletedMigrations();
 
 describe("POST /v1/conversations (createConversation)", () => {
   beforeEach(() => {
@@ -567,9 +563,6 @@ describe("DELETE /v1/conversations/:id (deleteConversation)", () => {
  * - Correct header clears data
  */
 
-// Auth is NOT disabled — we need enforcePolicy to actually check scopes.
-let authDisabled = false;
-
 /** Look up a route's policy by endpoint+method on the route module's ROUTES. */
 function routePolicy(endpoint: string, method?: string) {
   const route = ROUTES.find(
@@ -609,14 +602,12 @@ function buildAuthContext(overrides?: {
 
 describe("DELETE /v1/conversations — route policy", () => {
   test("DELETE /conversations requires settings.write scope", () => {
-    authDisabled = false;
     const policy = routePolicy("conversations", "DELETE");
     expect(policy).not.toBeNull();
     expect(policy!.requiredScopes).toContain("settings.write");
   });
 
   test("chat.write-only token is rejected with 403 for clear-all", () => {
-    authDisabled = false;
     const policy = routePolicy("conversations", "DELETE");
     const ctx = buildAuthContext({
       scopes: ["chat.read", "chat.write"],
@@ -627,7 +618,6 @@ describe("DELETE /v1/conversations — route policy", () => {
   });
 
   test("settings.write token is allowed through clear-all policy", () => {
-    authDisabled = false;
     const policy = routePolicy("conversations", "DELETE");
     const ctx = buildAuthContext({
       scopes: ["settings.write"],
@@ -637,7 +627,6 @@ describe("DELETE /v1/conversations — route policy", () => {
   });
 
   test("single-conversation DELETE only requires chat.write", () => {
-    authDisabled = false;
     const policy = routePolicy("conversations/:id", "DELETE");
     expect(policy).not.toBeNull();
     expect(policy!.requiredScopes).toContain("chat.write");
@@ -699,20 +688,6 @@ describe("DELETE /v1/conversations — route handler", () => {
     expect(getConversation(conv.id)).toBeNull();
   });
 });
-
-mock.module("../../config/env.js", () => ({
-  isHttpAuthDisabled: () => authDisabled,
-  hasUngatedHttpAuthDisabled: () => false,
-}));
-mock.module("../../daemon/handlers/conversations.js", () => ({
-  cancelGeneration: () => true,
-  clearAllConversations: async () => {
-    await clearAll();
-    return 0;
-  },
-  switchConversation: async () => null,
-  undoLastMessage: async () => null,
-}));
 
 /**
  * Tests that deleting a conversation with an associated schedule job also
@@ -1044,33 +1019,21 @@ describe("PUT /v1/conversations/:id/enabledplugins", () => {
  * when the DB has a pinned profile.
  */
 
-process.env.DISABLE_HTTP_AUTH = "true";
-
 await initializeDb();
 
 describe("conversation HTTP responses include inferenceProfile", () => {
-  let server: RuntimeHttpServer | null = null;
+  beforeEach(clearTables);
 
-  beforeEach(async () => {
-    await server?.stop();
-    server = null;
-    clearTables();
-    authDisabled = true;
-  });
-
-  afterAll(async () => {
-    await server?.stop();
-    resetDbForTesting();
-  });
+  afterAll(resetDbForTesting);
 
   test("GET /v1/conversations includes inferenceProfile for pinned conversations and omits it when unset", async () => {
     const pinned = createConversation("Pinned-profile conversation");
     const unset = createConversation("Default-profile conversation");
     await setConversationInferenceProfile(pinned.id, "quality-optimized");
 
-    await startServer();
-
-    const response = await fetch(url("/conversations"));
+    const response = await requestRuntime("/v1/conversations", {
+      headers: actorIdentityHeaders,
+    });
     expect(response.status).toBe(200);
 
     const body = z
@@ -1096,9 +1059,9 @@ describe("conversation HTTP responses include inferenceProfile", () => {
     const conv = createConversation("Detail-profile conversation");
     await setConversationInferenceProfile(conv.id, "balanced");
 
-    await startServer();
-
-    const response = await fetch(url(`/conversations/${conv.id}`));
+    const response = await requestRuntime(`/v1/conversations/${conv.id}`, {
+      headers: actorIdentityHeaders,
+    });
     expect(response.status).toBe(200);
 
     const body = z
@@ -1122,18 +1085,314 @@ describe("conversation HTTP responses include inferenceProfile", () => {
     db.run("DELETE FROM messages");
     db.run("DELETE FROM conversations");
   }
+});
 
-  async function startServer(): Promise<void> {
-    server = new RuntimeHttpServer({
-      port: 0,
+const surfaceHandler = findHandler(
+  CONVERSATION_MANAGEMENT_ROUTES,
+  "surfaceConversation",
+);
+describe("POST /v1/conversations/:id/surface", () => {
+  const publishedListAndMetadata: Array<{
+    reason: string;
+    conversationIds: string | string[];
+  }> = [];
+  afterEach(() => mock.restore());
+  beforeEach(() => {
+    spyOn(
+      syncEvents,
+      "publishConversationListAndMetadataChanged",
+    ).mockImplementation((reason, conversationIds) => {
+      publishedListAndMetadata.push({ reason, conversationIds });
     });
-    await server.start();
-  }
+    clearConversations();
+    publishedListAndMetadata.length = 0;
+  });
 
-  function url(pathname: string): string {
-    if (!server) {
-      throw new Error("server not started");
-    }
-    return `http://127.0.0.1:${server.actualPort}/v1${pathname}`;
-  }
+  test("surfaces a background conversation and returns the timestamp", () => {
+    const id = createConversation({
+      title: "Background run",
+      conversationType: "background",
+      source: "test",
+    }).id;
+    const before = Date.now();
+    const response = z
+      .looseObject({
+        ok: z.boolean(),
+        conversationId: z.string(),
+        surfacedAt: z.union([z.null(), z.number()]),
+      })
+      .parse(
+        surfaceHandler({
+          pathParams: { id },
+          body: { surfaced: true },
+        }),
+      );
+    expect(response.ok).toBe(true);
+    expect(response.conversationId).toBe(id);
+    expect(response.surfacedAt).toBeGreaterThanOrEqual(before);
+  });
+
+  test("publishes a shape-changing list invalidation after the write", () => {
+    const id = createConversation({
+      title: "Background run",
+      conversationType: "background",
+      source: "test",
+    }).id;
+    surfaceHandler({ pathParams: { id }, body: { surfaced: true } });
+    expect(publishedListAndMetadata).toEqual([
+      { reason: "reordered", conversationIds: id },
+    ]);
+  });
+
+  test("clearing returns surfacedAt null", () => {
+    const id = createConversation({
+      title: "Background run",
+      conversationType: "background",
+      source: "test",
+    }).id;
+    surfaceHandler({ pathParams: { id }, body: { surfaced: true } });
+    const response = z
+      .looseObject({
+        ok: z.boolean(),
+        conversationId: z.string(),
+        surfacedAt: z.union([z.null(), z.number()]),
+      })
+      .parse(
+        surfaceHandler({
+          pathParams: { id },
+          body: { surfaced: false },
+        }),
+      );
+    expect(response.surfacedAt).toBeNull();
+  });
+
+  test("404s for an unknown conversation id", () => {
+    expect(() =>
+      surfaceHandler({
+        pathParams: { id: crypto.randomUUID() },
+        body: { surfaced: true },
+      }),
+    ).toThrow(NotFoundError);
+  });
+
+  test("400s when surfaced is missing or not a boolean", () => {
+    const id = createConversation({
+      title: "Background run",
+      conversationType: "background",
+      source: "test",
+    }).id;
+    expect(() => surfaceHandler({ pathParams: { id }, body: {} })).toThrow(
+      BadRequestError,
+    );
+    expect(() =>
+      surfaceHandler({ pathParams: { id }, body: { surfaced: "yes" } }),
+    ).toThrow(BadRequestError);
+  });
+});
+
+describe("POST /v1/conversations/fork", () => {
+  beforeEach(clearTables);
+
+  afterAll(resetDbForTesting);
+
+  test("returns the same conversation summary shape as GET /v1/conversations/:id", async () => {
+    const source = createConversation("Roadmap draft");
+    await addMessage(source.id, "user", "Message 1", {
+      skipIndexing: true,
+    });
+    const branchPoint = await addMessage(source.id, "assistant", "Message 2", {
+      skipIndexing: true,
+    });
+    await addMessage(source.id, "user", "Message 3", {
+      skipIndexing: true,
+    });
+
+    const forkResponse = await requestRuntime("/v1/conversations/fork", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...actorIdentityHeaders },
+      body: JSON.stringify({
+        conversationId: source.id,
+        throughMessageId: branchPoint.id,
+      }),
+    });
+
+    expect(forkResponse.status).toBe(200);
+    const forkBody = z
+      .looseObject({
+        conversation: z.looseObject({
+          id: z.string(),
+          title: z.string(),
+          createdAt: z.number(),
+          updatedAt: z.number(),
+          conversationType: z.string(),
+          source: z.string(),
+          forkParent: z
+            .looseObject({
+              conversationId: z.string(),
+              messageId: z.string(),
+              title: z.string(),
+            })
+            .optional(),
+        }),
+      })
+      .parse(await forkResponse.json());
+
+    expect(forkBody.conversation).toMatchObject({
+      title: "Roadmap draft (Fork)",
+      conversationType: "standard",
+      source: "user",
+      forkParent: {
+        conversationId: source.id,
+        messageId: branchPoint.id,
+        title: "Roadmap draft",
+      },
+    });
+
+    const detailResponse = await requestRuntime(
+      `/v1/conversations/${forkBody.conversation.id}`,
+      { headers: actorIdentityHeaders },
+    );
+    expect(detailResponse.status).toBe(200);
+    const detailBody = z
+      .looseObject({
+        conversation: z.looseObject({
+          id: z.string(),
+          title: z.string(),
+          createdAt: z.number(),
+          updatedAt: z.number(),
+          conversationType: z.string(),
+          source: z.string(),
+          forkParent: z
+            .looseObject({
+              conversationId: z.string(),
+              messageId: z.string(),
+              title: z.string(),
+            })
+            .optional(),
+        }),
+      })
+      .parse(await detailResponse.json());
+
+    expect(forkBody).toEqual(detailBody);
+  });
+
+  test("rejects empty source conversations", async () => {
+    const source = createConversation("Empty source");
+
+    const response = await requestRuntime("/v1/conversations/fork", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...actorIdentityHeaders },
+      body: JSON.stringify({ conversationId: source.id }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "NOT_FOUND",
+        message: `Conversation ${source.id} has no persisted messages to fork`,
+      },
+    });
+  });
+
+  test("returns NOT_FOUND when the source conversation does not exist", async () => {
+    const response = await requestRuntime("/v1/conversations/fork", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...actorIdentityHeaders },
+      body: JSON.stringify({ conversationId: "missing-conversation" }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "NOT_FOUND",
+        message: "Conversation missing-conversation not found",
+      },
+    });
+  });
+
+  test("rejects nonexistent and cross-conversation branch point message IDs", async () => {
+    const source = createConversation("Source");
+    await addMessage(source.id, "user", "Source message", {
+      skipIndexing: true,
+    });
+    const otherConversation = createConversation("Other");
+    const otherMessage = await addMessage(
+      otherConversation.id,
+      "assistant",
+      "Other message",
+      { skipIndexing: true },
+    );
+
+    const missingMessageResponse = await requestRuntime(
+      "/v1/conversations/fork",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...actorIdentityHeaders,
+        },
+        body: JSON.stringify({
+          conversationId: source.id,
+          throughMessageId: "missing-message-id",
+        }),
+      },
+    );
+
+    expect(missingMessageResponse.status).toBe(404);
+    expect(await missingMessageResponse.json()).toEqual({
+      error: {
+        code: "NOT_FOUND",
+        message: `Message missing-message-id does not belong to conversation ${source.id}`,
+      },
+    });
+
+    const crossConversationResponse = await requestRuntime(
+      "/v1/conversations/fork",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...actorIdentityHeaders,
+        },
+        body: JSON.stringify({
+          conversationId: source.id,
+          throughMessageId: otherMessage.id,
+        }),
+      },
+    );
+
+    expect(crossConversationResponse.status).toBe(404);
+    expect(await crossConversationResponse.json()).toEqual({
+      error: {
+        code: "NOT_FOUND",
+        message: `Message ${otherMessage.id} does not belong to conversation ${source.id}`,
+      },
+    });
+  });
+
+  test("requires chat.write scope", async () => {
+    const source = createConversation("Auth gated");
+
+    const response = await requestRuntime("/v1/conversations/fork", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...actorIdentityHeaders,
+        "x-cadet-scope-profile": "ui_page_v1",
+      },
+      body: JSON.stringify({ conversationId: source.id }),
+    });
+
+    expect(routePolicy("conversations/fork")).toEqual({
+      requiredScopes: ["chat.write"],
+      allowedPrincipalTypes: ["actor", "svc_gateway", "svc_daemon", "local"],
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "FORBIDDEN",
+        message: "Missing required scope: chat.write",
+      },
+    });
+  });
 });

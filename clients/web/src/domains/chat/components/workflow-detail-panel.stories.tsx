@@ -75,6 +75,13 @@ export const Running: Story = {
   },
 };
 
+export const Interrupted: Story = {
+  args: {
+    entry: { ...runningEntry, status: "interrupted" },
+    onClose: () => {},
+  },
+};
+
 export const Empty: Story = {
   args: {
     entry: emptyEntry,

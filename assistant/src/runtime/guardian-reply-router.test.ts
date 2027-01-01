@@ -1,0 +1,267 @@
+/**
+ * Tests for the guardian reply router's answer-mode handling
+ * (`guardian-reply-router.ts`):
+ *
+ *  - an `apr:<requestId>:answer_<idx>` / `:answer_skip` callback on an
+ *    answer-mode request applies a decision carrying the token as userText
+ *    (the pending_question resolver maps it to the option);
+ *  - an answer token aimed at an approval-mode request is never applied;
+ *  - a bare text reply while exactly ONE answer-mode request is pending IS
+ *    the answer — including replies that look like decision words ("no"),
+ *    and it must be consumed (never fall through to an agent turn, which
+ *    would deadlock behind the parked question's processing lock);
+ *  - bare non-decision text with a sole approval-mode request stays
+ *    not-consumed (existing behavior).
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import { GuardianRequestWire } from "@mycadet/gateway-client";
+
+import { useGuardianRequests } from "../__tests__/guardian-gateway-sim.js";
+import { initializeDb } from "../persistence/db-init.js";
+import * as pendingInteractions from "./pending-interactions.js";
+
+await initializeDb();
+
+const sim = useGuardianRequests();
+
+const { routeGuardianReply } = await import("./guardian-reply-router.js");
+
+function makeRequest(
+  overrides: Partial<GuardianRequestWire> = {},
+): GuardianRequestWire {
+  return {
+    id: "req-q1",
+    kind: "pending_question",
+    sourceType: "channel",
+    sourceChannel: "telegram",
+    sourceConversationId: "conv-1",
+    requesterExternalUserId: "tg-guardian",
+    requesterChatId: "chat-1",
+    guardianExternalUserId: "tg-guardian",
+    guardianPrincipalId: "prin-guardian",
+    callSessionId: null,
+    pendingQuestionId: null,
+    questionText: "Which fruit?",
+    requestCode: "ABC123",
+    toolName: null,
+    inputDigest: null,
+    commandPreview: null,
+    riskLevel: null,
+    activityText: null,
+    executionTarget: null,
+    requesterSignals: null,
+    requestTrigger: null,
+    status: "pending",
+    answerText: null,
+    decidedByExternalUserId: null,
+    decidedByPrincipalId: null,
+    followupState: null,
+    expiresAt: null,
+    createdAt: Date.now(),
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
+function makeContext(overrides: Record<string, unknown> = {}) {
+  return {
+    messageText: "",
+    actor: {
+      actorPrincipalId: "prin-guardian",
+      actorExternalUserId: "tg-guardian",
+      channel: "telegram",
+      guardianPrincipalId: "prin-guardian",
+    },
+    // Matches the fixture request's sourceConversationId: the guardian answers
+    // in the chat the question was asked in.
+    conversationId: "conv-1",
+    ...overrides,
+  };
+}
+
+/** Register the parked interaction backing an ask_question request row. */
+function registerLiveQuestion(requestId: string): void {
+  pendingInteractions.register(requestId, {
+    conversationId: "conv-1",
+    kind: "question",
+    rpcResolve: () => {},
+    metadata: { orderedIds: ["q1"], optionsById: { q1: ["apple", "banana"] } },
+  });
+}
+
+beforeEach(() => {
+  pendingInteractions.clear();
+});
+
+afterEach(() => {
+  pendingInteractions.clear();
+});
+
+describe("answer-option callback taps", () => {
+  test("applies an option token on an answer-mode request as userText", async () => {
+    const request = makeRequest();
+    sim.seedRequest(request);
+    registerLiveQuestion(request.id);
+
+    const result = await routeGuardianReply(
+      makeContext({ callbackData: "apr:req-q1:answer_1" }),
+    );
+
+    expect(result.consumed).toBe(true);
+    expect(result.decisionApplied).toBe(true);
+
+    expect(sim.getRequest("req-q1")).toMatchObject({
+      status: "approved",
+      answerText: "answer_1",
+    });
+  });
+
+  test("applies the skip token as a reject decision carrying the token", async () => {
+    const request = makeRequest();
+    sim.seedRequest(request);
+    registerLiveQuestion(request.id);
+
+    await routeGuardianReply(
+      makeContext({ callbackData: "apr:req-q1:answer_skip" }),
+    );
+
+    expect(sim.getRequest("req-q1")).toMatchObject({
+      status: "denied",
+      answerText: "answer_skip",
+    });
+  });
+
+  test("never applies an answer token aimed at an approval-mode request", async () => {
+    const request = makeRequest({
+      id: "req-t1",
+      kind: "tool_approval",
+      toolName: "bash",
+    });
+    sim.seedRequest(request);
+
+    const result = await routeGuardianReply(
+      makeContext({ callbackData: "apr:req-t1:answer_0" }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+
+  test("a tap on a stale card (interaction gone) is not applied", async () => {
+    // Answered on another surface or timed out: the row may briefly outlive
+    // the interaction. The tap must fall through to stale handling, never
+    // commit a decision that can no longer resolve anything.
+    const request = makeRequest();
+    sim.seedRequest(request);
+
+    const result = await routeGuardianReply(
+      makeContext({ callbackData: "apr:req-q1:answer_1" }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+});
+
+describe("bare-text answers to a sole pending question", () => {
+  test("treats an unprefixed reply as the answer and consumes it", async () => {
+    sim.seedRequest(makeRequest());
+    registerLiveQuestion("req-q1");
+
+    const result = await routeGuardianReply(
+      makeContext({ messageText: "3pm works" }),
+    );
+
+    // Consumption matters as much as the decision: an unconsumed reply would
+    // fall through to a normal agent turn and defer behind the parked
+    // question's processing lock until the prompt timeout.
+    expect(result.consumed).toBe(true);
+    expect(sim.getRequest("req-q1")).toMatchObject({
+      status: "approved",
+      answerText: "3pm works",
+    });
+  });
+
+  test('a decision-looking word ("no") is the ANSWER, not a rejection', async () => {
+    sim.seedRequest(makeRequest());
+    registerLiveQuestion("req-q1");
+
+    await routeGuardianReply(makeContext({ messageText: "no" }));
+
+    expect(sim.getRequest("req-q1")).toMatchObject({
+      status: "approved",
+      answerText: "no",
+    });
+  });
+
+  test("non-decision text with a sole approval-mode request stays not consumed", async () => {
+    sim.seedRequest(
+      makeRequest({ id: "req-t1", kind: "tool_approval", toolName: "bash" }),
+    );
+
+    const result = await routeGuardianReply(
+      makeContext({ messageText: "3pm works" }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+
+  test("prose in a DIFFERENT chat never answers a question pending elsewhere", async () => {
+    // Under the identity-fallback scope a guardian's pending requests are
+    // visible cross-chat; an unprefixed reply must only count as the answer
+    // in the conversation the question was asked in. Codes and taps stay
+    // cross-chat.
+    sim.seedRequest(makeRequest());
+    registerLiveQuestion("req-q1");
+
+    const result = await routeGuardianReply(
+      makeContext({
+        messageText: "3pm works",
+        conversationId: "conv-other-chat",
+      }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+
+  test("prose is not swallowed when the interaction is gone (stale row)", async () => {
+    // App-card answer or timeout can leave the row briefly pending with no
+    // interaction behind it. The reply must flow to a normal agent turn, not
+    // into a decision that then fails to resolve anything.
+    sim.seedRequest(makeRequest());
+
+    const result = await routeGuardianReply(
+      makeContext({ messageText: "unrelated new request" }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+
+  test("a voice question (callSessionId) keeps its existing code/NL paths", async () => {
+    sim.seedRequest(makeRequest({ id: "req-v1", callSessionId: "call-1" }));
+
+    const result = await routeGuardianReply(
+      makeContext({ messageText: "3pm works", conversationId: "conv-1" }),
+    );
+
+    expect(result.consumed).toBe(false);
+    expect([...sim.requests.values()].map((row) => row.status)).toEqual([
+      "pending",
+    ]);
+  });
+});

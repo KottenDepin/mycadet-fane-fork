@@ -21,18 +21,10 @@ import {
   cancelPendingVoiceStart,
   startVoiceFromSurface,
 } from "@/domains/chat/voice/live-voice/start-voice-request";
-import {
-  clearWatchRetro,
-  useWatchRetroStore,
-} from "@/domains/chat/watch/watch-retro";
 import { useCadetCommands } from "@/runtime/cadet-commands";
-import { handleToggleWatchCommand } from "@/runtime/watch-command";
 
 import { autoSendPromptState } from "@/utils/auto-send-prompt";
-import {
-  closeAppRoute,
-  navigateToConversation,
-} from "@/utils/conversation-navigation";
+import { closeAppRoute } from "@/utils/conversation-navigation";
 import { routes } from "@/utils/routes";
 import { shouldDeferRootTopInset } from "@/utils/root-top-inset";
 import { useAssistantIdentityInit } from "@/hooks/use-assistant-identity-init";
@@ -40,7 +32,6 @@ import { useAssistantResourceSync } from "@/hooks/use-assistant-resource-sync";
 import { useDocumentEditorSync } from "@/hooks/use-document-editor-sync";
 import { useBookmarksSync } from "@/hooks/use-bookmarks-sync";
 import { useNotificationIntentSync } from "@/hooks/use-notification-intent-sync";
-import { useWatchRetroSync } from "@/hooks/use-watch-retro-sync";
 import { useNotificationTapNavigation } from "@/hooks/use-notification-tap-navigation";
 import { usePushRegistration } from "@/hooks/use-push-registration";
 import { useWebPresenceReport } from "@/hooks/use-web-presence-report";
@@ -49,7 +40,7 @@ import { useOnboardingWindowSize } from "@/hooks/use-onboarding-window-size";
 import { useConversationSync } from "@/hooks/use-conversation-sync";
 import { useLegacyPinMigration } from "@/hooks/use-legacy-pin-migration";
 import { useWorkspaceTheme } from "@/hooks/use-workspace-theme";
-import { getActiveAssistantId } from "@/stores/resolved-assistant-store";
+
 import { useConversationStore } from "@/stores/conversation-store";
 import { createDraftConversationId } from "@/domains/chat/utils/conversation-selection";
 import { useViewerStore } from "@/stores/viewer-store";
@@ -88,29 +79,6 @@ import {
 } from "@/runtime/notification-avatar";
 import { useActiveAssistantId } from "@/assistant/use-active-assistant-id";
 
-/**
- * App-level layout route. Owns four cross-route concerns:
- *
- * 1. Safe-area insets and iOS visual-viewport keyboard tracking.
- * 2. The resolved-assistant store's boot stamp (the shell's job).
- *    once: it fetches `/assistant/`, projects the result into the
- *    resolved-assistants store and the self-hosted connection slots,
- *    and re-projects on selection change. Every layout / route reads
- *    the shared query cache — there is no runtime state machine to
- *    manage.
- * 3. The event-bus owner (`useEventBusInit`). Bus producers (SSE
- *    connection, visibility / online / offline listeners, Capacitor
- *    app-state) need to be alive on every authenticated route — not
- *    just chat — so cross-tab sync invalidations keep firing while the
- *    user is on settings, logs, etc.
- * 4. Android system Back routing. The active UI layer gets first refusal,
- *    followed by WebView history and app minimization at the root.
- *
- * References:
- * - React Router layout routes: https://reactrouter.com/start/data/routing
- * - env() safe-area-inset: https://developer.mozilla.org/en-US/docs/Web/CSS/env
- * - Visual Viewport API: https://developer.mozilla.org/en-US/docs/Web/API/Visual_Viewport_API
- */
 export function RootLayout() {
   useAppTheme();
   const keyboardOpen = useKeyboardOpen();
@@ -118,10 +86,6 @@ export function RootLayout() {
 
   const location = useLocation();
   const navigate = useNavigate();
-  // Channel-setup close auto-notify watcher. Mounted at this always-mounted
-  // layer (not the chat layout) so a wizard-visibility transition triggered
-  // from any route — including setMainView("chat") calls made while the chat
-  // layout is unmounted — still sends the close signal.
   useChannelSetupCloseNotify();
 
   // Option+S and Option+D while a call is running, from whatever application
@@ -132,14 +96,7 @@ export function RootLayout() {
   useCallChords();
 
   const assistantId = useActiveAssistantId();
-  // The scope is keyed on the resolved assistant — a resolved assistant is
-  // the whole fact; there is no separate session question to ask first.
   const notificationScopeId = resolveNotificationIdentityScope();
-  // Hydrate the assistant identity store (name + version) at the app root so
-  // the name is ready on every authenticated route — chat, settings, logs —
-  // and the Electron window title / tray / About panel (published below by
-  // useElectronIdentitySync) track it everywhere, not only on chat routes.
-  // No-ops until an assistant id resolves in a fetchable lifecycle state.
   const { notificationName } = useAssistantIdentityInit({
     assistantId,
     ownerScopeId: notificationScopeId,
@@ -158,12 +115,6 @@ export function RootLayout() {
   useSoundEffects(assistantId);
   useDocumentEditorSync();
   useBookmarksSync();
-  // The end of a watch session's summary, which arrives on the assistant's
-  // event stream because the session's own socket is gone by the time the
-  // retrospective runs. Mounted here rather than in the chat layout: the
-  // announcement names a background conversation, and the user is by definition
-  // working somewhere else when a session ends.
-  useWatchRetroSync();
 
   // The companion's one-time introduction, which runs on a floating window of
   // its own and is reported from this one: main decides what happened, and this
@@ -182,9 +133,6 @@ export function RootLayout() {
   // (and any future accent-tinted UI) can read it from plain CSS.
   useAvatarAccentVar(avatar.accentHex);
   const retainedNotificationIdentityOwners = useMemo(() => {
-    // Keyed on the served assistant — the bundle exists only for a resolved
-    // assistant, so the id is the whole fact and there is no resolution
-    // state to wait on.
     const scopeId = resolveNotificationIdentityScope();
     return scopeId ? [{ scopeId, assistantId }] : [];
   }, [assistantId]);
@@ -263,9 +211,6 @@ export function RootLayout() {
   // `useDeepLinkConsumer` because it owns `setInput`; the two
   // hand off via `pending-deep-link-store`.
   useGlobalDeepLinkConsumer();
-  // Conversationless `open_url` directives (CLI OAuth hand-offs). Mounted
-  // here so the browser opens even when no chat stream consumer exists —
-  // Settings/Logs routes, or a draft conversation that isn't persisted yet.
   useOpenUrlDirectives();
   // The assistant's name and the tail of the open conversation, mirrored onto
   // the macOS companion surface so a message sent from its composer can be
@@ -321,37 +266,6 @@ export function RootLayout() {
       }
       startVoiceFromSurface(navigate, { entry: "voice_key" });
     },
-    answerWatchRetro: (command) => {
-      if (command.kind !== "answerWatchRetro") {
-        return;
-      }
-      // Read before the state is cleared, since clearing is what takes the
-      // conversation with it.
-      const retro = useWatchRetroStore.getState().retro;
-      clearWatchRetro();
-      // **A yes is only honoured on a summary that is actually ready.** The
-      // surface draws the two answers only in that state, but a press can
-      // outlive it: the give-up timer and a fresh session both clear the
-      // question, and navigating to a conversation the runtime never reported a
-      // report in would open an empty thread.
-      if (!command.open || retro?.phase !== "ready") {
-        return;
-      }
-      // **And only on the assistant that wrote it.** Switching away clears the
-      // question (`watch/watch-retro.ts` binds it to its owner), so this should
-      // never be false; it is checked anyway because the failure it prevents is
-      // silent. Every request this app makes is scoped to the active assistant,
-      // so opening another assistant's conversation id lands on a thread that
-      // does not exist rather than on the report.
-      if (retro.assistantId !== getActiveAssistantId()) {
-        return;
-      }
-      // The full navigation rather than a bare route push. The report is a
-      // conversation like any other, and arriving at it with the previous
-      // thread's subagent and workflow state still standing is what
-      // `navigateToConversation` exists to prevent.
-      navigateToConversation(navigate, retro.conversationId);
-    },
     answerDictationOffer: (command) => {
       if (command.kind !== "answerDictationOffer") {
         return;
@@ -378,16 +292,6 @@ export function RootLayout() {
         return;
       }
       reportCoachmarkPressed(command.label);
-    },
-    // The flag gate and the toggle both live in `watch-command.ts`. This is the
-    // one command registered here that can start reading the user's screen, so
-    // its refusal is worth being able to test, and a module is what makes that
-    // possible. The command carries the picker's target on a start, and the
-    // handler is handed exactly that and nothing else of the command.
-    toggleWatch: (command) => {
-      handleToggleWatchCommand(
-        command.kind === "toggleWatch" ? command.target : undefined,
-      );
     },
     // The share the companion's control asks for, or its stop. Straight to
     // the session's store: the frames are taken by a hook mounted beside the

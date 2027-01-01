@@ -1,3 +1,30 @@
+import {
+  rejectRequest,
+  textRequest,
+  useAnthropicRequests,
+} from "../../../../__tests__/helpers/anthropic-requests.js";
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
+import { invalidatePageIndex } from "../substrate/page-index.js";
+useWorkspaceDatabase();
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { jsonObjectSchema } from "../../../../__tests__/helpers/json-object-schema.js";
+import { setConfig } from "../../../../__tests__/helpers/set-config.js";
+import { serveSkills } from "../../../../__tests__/helpers/skill-catalog.js";
+import { migrateMemoryV2ActivationLogs } from "../../../../persistence/migrations/234-memory-v2-activation-logs.js";
+import {
+  _resetCliCommandStoreForTests,
+  seedV2CliCommandEntries,
+} from "../substrate/cli-command-store.js";
+import {
+  _resetSkillStoreForTests,
+  seedV2SkillEntries,
+} from "../substrate/skill-store.js";
+import { parseActivationConcepts } from "./activation-log-store.js";
+useEmbeddingRequests();
+const serveRouter = useAnthropicRequests("memoryRouter");
 import assert from "node:assert/strict";
 /**
  * Tests for `assistant/src/memory/v2/injection.ts`.
@@ -15,10 +42,8 @@ import assert from "node:assert/strict";
  *     empty → null block, skills participate in `everInjected` so they
  *     deduplicate across turns just like concepts.
  *
- * Hermetic by design: the embedding backend, qdrant client, and `getConfig`
- * are mocked at the module level so the suite never reaches a real backend.
- * The skill-store cache (`getSkillCapability`) is mocked so each test can
- * stage skill content without touching the real catalog.
+ * Embedding and Qdrant requests use HTTP fixtures.
+ * Seed the skill and command caches from catalog responses and CLI help.
  * The activation-store uses an in-memory SQLite database so writes are
  * real but contained.
  *
@@ -26,7 +51,13 @@ import assert from "node:assert/strict";
  * page content uses generic placeholders (Alice, Bob, etc.) per the cross-
  * cutting safety rules.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -37,13 +68,12 @@ import {
   beforeEach,
   describe,
   expect,
-  mock,
   test,
 } from "bun:test";
 
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { z } from "zod";
 
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
 import {
   type AssistantConfig,
   AssistantConfigSchema,
@@ -53,46 +83,34 @@ import {
 // Module-level mocks
 // ---------------------------------------------------------------------------
 
-const realQdrantClient =
-  await import("../../../../persistence/embeddings/qdrant-client.js");
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  ...realQdrantClient,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
 // Programmable embedding + Qdrant state — drives `selectCandidates`,
 // `simBatch`, and friends without a live backend.
 type QueryResponse = {
   points: Array<{ score?: number; payload: Record<string, unknown> }>;
 };
 const state: {
-  embedReturn: number[][];
-  sparseReturn: { indices: number[]; values: number[] };
   queryResponses: { dense: QueryResponse[]; sparse: QueryResponse[] };
 } = {
-  embedReturn: [[0.1, 0.2, 0.3]],
-  sparseReturn: { indices: [1, 2, 3], values: [0.5, 0.5, 0.5] },
   queryResponses: {
     dense: [],
     sparse: [],
   },
 };
 
-const realEmbeddingBackend =
-  await import("../../../../persistence/embeddings/embedding-backend.js");
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  ...realEmbeddingBackend,
-  isEmbeddingDimensionAvailable: async () => true,
-  embedWithBackend: async () => ({
-    provider: "local",
-    model: "test-model",
-    vectors: state.embedReturn,
-  }),
-  generateSparseEmbedding: () => state.sparseReturn,
-}));
+class QdrantResponses {
+  scroll() {
+    return { points: [], next_page_offset: null };
+  }
+  upsert() {
+    return { status: "completed" };
+  }
+  delete() {
+    return { status: "completed" };
+  }
+  updateCollection() {
+    return true;
+  }
 
-class MockQdrantClient {
-  constructor(_opts: unknown) {}
   async collectionExists(_name: string) {
     return { exists: true };
   }
@@ -114,202 +132,25 @@ class MockQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: MockQdrantClient,
-}));
+useQdrantRequests(new QdrantResponses());
 
 // ---------------------------------------------------------------------------
-// Skill-store mock
-// ---------------------------------------------------------------------------
-//
-// Skills now flow through the unified pipeline under the `skills/<id>` slug
-// prefix — they are scored by `simBatch` against the same Qdrant collection
-// as concept pages, ranked by `selectInjections`, and rendered alongside
-// concept sections. The render path branches on `isSkillSlug(slug)` to fetch
-// content from the in-process cache via `getSkillCapability` instead of
-// reading a page from disk. Tests stage that cache and rely on the regular
-// `stageTurn` plumbing to land skill slugs in the candidate set.
-
-const skillState = {
-  /** id → SkillEntry consulted by `getSkillCapability`. */
-  entries: new Map<string, SkillEntry>(),
-};
-
-mock.module("../substrate/skill-store.js", () => ({
-  getSkillCapability: (idOrSlug: string) => {
-    const id = idOrSlug.startsWith("skills/")
-      ? idOrSlug.slice("skills/".length)
-      : idOrSlug;
-    return skillState.entries.get(id) ?? null;
-  },
-  // PR 4 added `listSkillEntries`; `page-index.ts` (transitively imported
-  // via `page-store.ts` and `skill-store.ts`) consumes it at module-init
-  // time. Tests stage skill content via `skillState.entries`; expose them
-  // here so the page-index loader sees a consistent view.
-  listSkillEntries: () => Array.from(skillState.entries.values()),
-}));
-
-// ---------------------------------------------------------------------------
-// CLI-command-store mock
-// ---------------------------------------------------------------------------
-//
-// Mirrors the skill-store mock. CLI subcommand synthetic entries flow through
-// the unified pipeline under the `cli-commands/<name>` slug prefix and render
-// under `### CLI Commands You Can Use`. Tests stage `cliCommandState.entries`
-// and rely on `stageTurn` plumbing to land slugs in the candidate set.
-
-interface CliCommandEntryStub {
-  id: string;
-  description: string;
-  content: string;
-}
-
-const cliCommandState = {
-  entries: new Map<string, CliCommandEntryStub>(),
-};
-
-mock.module("../substrate/cli-command-store.js", () => ({
-  getCliCommandCapability: (idOrSlug: string) => {
-    const id = idOrSlug.startsWith("cli-commands/")
-      ? idOrSlug.slice("cli-commands/".length)
-      : idOrSlug;
-    return cliCommandState.entries.get(id) ?? null;
-  },
-  listCliCommandEntries: () => Array.from(cliCommandState.entries.values()),
-}));
-
-// ---------------------------------------------------------------------------
-// Activation-log store mock
-// ---------------------------------------------------------------------------
-//
-// The real `recordMemoryV2ActivationLog` writes to the memory-DB singleton
-// connection — but this test uses an isolated in-memory database, so we mock
-// the writer to capture calls in-process. `recordCalls` is the captured log
-// array; `recordShouldThrow` makes the next call throw to verify the caller
-// swallows the failure.
-
-type ActivationLogParams = Parameters<
-  typeof import("./activation-log-store.js").recordMemoryV2ActivationLog
->[0];
-
-const telemetryState: {
-  recordCalls: ActivationLogParams[];
-  recordShouldThrow: boolean;
-} = {
-  recordCalls: [],
-  recordShouldThrow: false,
-};
-
-mock.module("./activation-log-store.js", () => ({
-  recordMemoryV2ActivationLog: (params: ActivationLogParams) => {
-    if (telemetryState.recordShouldThrow) {
-      throw new Error("simulated telemetry write failure");
-    }
-    telemetryState.recordCalls.push(params);
-  },
-}));
-
-// ---------------------------------------------------------------------------
-// Page-store mock — pass-through with optional per-slug failure injection
-// ---------------------------------------------------------------------------
-//
-// Most tests want the real `readPage` (it walks the temp workspace seeded in
-// `beforeAll`). The error-isolation tests stage a slug whose `readPage` call
-// must throw — typically a Zod validation error mimicking the real-world
-// "unrecognized frontmatter key" failure that motivated this work. Tests
-// stage entries via `pageStoreState.failingSlugs` and reset in `resetState`.
-//
-// Bun's `mock.module` mutates the module's exports object in place, so
-// `realPageStore.readPage` AFTER the mock applies would resolve to the mock
-// itself — calling it would recurse. We capture the original function value
-// (not a property lookup) before installing the mock so the pass-through
-// path has a real reference to the underlying implementation.
-
-const realPageStoreModule = await import("../substrate/page-store.js");
-const realReadPage = realPageStoreModule.readPage;
-const pageStoreState = {
-  failingSlugs: new Map<string, Error>(),
-};
-mock.module("../substrate/page-store.js", () => ({
-  ...realPageStoreModule,
-  readPage: async (workspaceDir: string, slug: string) => {
-    const err = pageStoreState.failingSlugs.get(slug);
-    if (err) {
-      throw err;
-    }
-    return realReadPage(workspaceDir, slug);
-  },
-}));
-
-// ---------------------------------------------------------------------------
-// Router mock — programmable per-call result
-// ---------------------------------------------------------------------------
-//
-// PR 10 wires `runRouter` into `injectMemoryV2Block` behind the
-// `memory.v2.router.enabled` flag. The activation-mode tests above never
-// flip the flag, so the default mock returns a no-op result and the router
-// branch is never exercised. Router-mode tests set `routerState.nextResult`
-// to stage a deterministic outcome before each call.
-
-interface RouterResultStub {
+// Responses for the memory router HTTP requests.
+interface RouterReply {
   selectedSlugs: string[];
   failureReason: string | null;
-  /** Tier provenance per slug. Defaults to `tier3:0` for any selected slug. */
-  sourceBySlug?: Map<string, string>;
 }
 
-const routerState: { nextResult: RouterResultStub | null; callCount: number } =
-  {
-    nextResult: null,
-    callCount: 0,
-  };
-
-mock.module("./router.js", () => ({
-  runRouter: async () => {
-    routerState.callCount++;
-    const result = routerState.nextResult ?? {
-      selectedSlugs: [],
-      failureReason: null,
-    };
-    // Synthesize a default sourceBySlug for stubs that don't set one — pre-
-    // tier-provenance tests stage `selectedSlugs` only and expect every pick
-    // to flow through as a router selection. Treating them as `tier3:0` is
-    // the closest equivalent under the new model.
-    if (!result.sourceBySlug) {
-      const map = new Map<string, string>();
-      for (const slug of result.selectedSlugs) {
-        map.set(slug, "tier3:0");
-      }
-      result.sourceBySlug = map;
-    }
-    return result;
-  },
-}));
-
-// ---------------------------------------------------------------------------
-// Activation-store mock — pass-through with optional `save` failure injection
-// ---------------------------------------------------------------------------
-//
-// One regression test forces `save` to throw to exercise the
-// `injectMemoryV2Block` outer try/finally — telemetry must still be flushed
-// (with `mode: "errored"`) and the error must propagate. Default behavior
-// delegates to the real activation-store so the rest of the suite stays
-// untouched. Same pre-mock function-capture trick as `readPage` above.
-
-const realActivationStoreModule = await import("./activation-store.js");
-const realSave = realActivationStoreModule.save;
-const activationStoreState = {
-  saveShouldThrow: false,
+const routerState: { nextResult: RouterReply | null; callCount: number } = {
+  nextResult: null,
+  callCount: 0,
 };
-mock.module("./activation-store.js", () => ({
-  ...realActivationStoreModule,
-  save: async (...args: Parameters<typeof realSave>) => {
-    if (activationStoreState.saveShouldThrow) {
-      throw new Error("simulated activation-store save failure");
-    }
-    return realSave(...args);
-  },
-}));
+
+function rejectActivationWrites() {
+  getSqliteFrom(db).exec(
+    "CREATE TEMP TRIGGER reject_save BEFORE INSERT ON activation_state BEGIN SELECT RAISE(ABORT, 'simulated activation-store save failure'); END",
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Workspace + DB setup
@@ -393,7 +234,6 @@ afterAll(() => {
 // Static `import type` is fine — types erase, so they don't run module-init
 // code that would race the mocks above.
 import type { DrizzleDb } from "../../../../persistence/db-connection.js";
-import type { SkillEntry } from "../substrate/types.js";
 
 const { getSqliteFrom } =
   await import("../../../../persistence/db-connection.js");
@@ -423,6 +263,7 @@ function createTestDb(): DrizzleDb {
       updated_at INTEGER NOT NULL
     )
   `);
+  migrateMemoryV2ActivationLogs(db);
   migrateActivationState(db);
   migrateMemoryV2InjectionEvents(db);
   return db;
@@ -446,6 +287,7 @@ function makeConfig(
   const { router, ...rest } = overrides;
   return AssistantConfigSchema.parse({
     memory: {
+      ...embeddingConfig,
       v2: {
         d: 0.3,
         c_user: 0.3,
@@ -527,43 +369,98 @@ function stageTurn(
 }
 
 function resetState(): void {
-  state.embedReturn = [[0.1, 0.2, 0.3]];
-  state.sparseReturn = { indices: [1, 2, 3], values: [0.5, 0.5, 0.5] };
   state.queryResponses.dense.length = 0;
   state.queryResponses.sparse.length = 0;
-  skillState.entries.clear();
-  cliCommandState.entries.clear();
-  telemetryState.recordCalls.length = 0;
-  telemetryState.recordShouldThrow = false;
-  pageStoreState.failingSlugs.clear();
-  activationStoreState.saveShouldThrow = false;
+  _resetSkillStoreForTests();
+  _resetCliCommandStoreForTests();
+  getSqliteFrom(db).exec("DELETE FROM memory_v2_activation_logs");
+
   routerState.nextResult = null;
   routerState.callCount = 0;
-  // The qdrant module caches its client; the cached client may be a
-  // MockQdrantClient instance from a sibling test file. Reset to force a
-  // fresh `new QdrantClient()` against this file's mock.
   _resetMemoryV2QdrantForTests();
 }
 
-/** Stage skill-store cache entries for the upcoming render. */
-function stageSkills(entries: SkillEntry[]): void {
-  for (const entry of entries) {
-    skillState.entries.set(entry.id, entry);
-  }
+async function seedSkills() {
+  serveSkills(
+    [
+      {
+        id: "retrieved-skill",
+        name: "Retrieved Skill",
+        content: "Helps with retrieved skills",
+      },
+      {
+        id: "example-skill-a",
+        name: "Example Skill A",
+        content: "Helps with examples",
+      },
+    ],
+    true,
+  );
+  await seedV2SkillEntries();
 }
-
-/** Stage cli-command-store cache entries for the upcoming render. */
-function stageCliCommands(entries: CliCommandEntryStub[]): void {
-  for (const entry of entries) {
-    cliCommandState.entries.set(entry.id, entry);
-  }
+function activationLogs() {
+  return getSqliteFrom(db)
+    .query<
+      {
+        conversationId: string;
+        turn: number;
+        mode: string;
+        conceptsJson: string;
+        configJson: string;
+      },
+      []
+    >(
+      "select conversation_id as conversationId,turn,mode,concepts_json as conceptsJson, config_json as configJson from memory_v2_activation_logs order by rowid",
+    )
+    .all()
+    .map((row) => ({
+      ...row,
+      concepts: parseActivationConcepts(row.conceptsJson),
+      config: jsonObjectSchema.parse(JSON.parse(row.configJson)),
+    }));
 }
-
 let db: DrizzleDb;
 beforeEach(() => {
   // The activation and injection-events stores resolve the dedicated memory
   // connection through the `memory` singleton slot. Point it at this test's
   // fresh handle, which carries both relocated schemas.
+  setConfig("memory", embeddingConfig);
+  serveRouter(({ body }) => {
+    routerState.callCount++;
+    const result = routerState.nextResult;
+    if (result?.failureReason) {
+      return rejectRequest();
+    }
+    const index =
+      textRequest
+        .parse(body)
+        .system?.map((block) => block.text)
+        .join("\n") ?? "";
+    const bySlug = new Map(
+      [...index.matchAll(/^\[(\d+)\] (\S+) —/gm)].map((m) => [
+        m[2],
+        Number(m[1]),
+      ]),
+    );
+    const page_ids = (result?.selectedSlugs ?? []).flatMap(
+      (slug) => bySlug.get(slug) ?? [],
+    );
+    if (result?.selectedSlugs.includes("phantom-router-slug")) {
+      rmSync(
+        join(tmpWorkspace, "memory", "concepts", "phantom-router-slug.md"),
+        { force: true },
+      );
+      invalidatePageIndex();
+    }
+    return [
+      {
+        type: "tool_use",
+        id: "select",
+        name: "select_pages_to_inject",
+        input: { page_ids },
+      },
+    ];
+  });
   db = createTestDb();
   setStoredDb("memory", db, () => {});
   resetState();
@@ -933,8 +830,8 @@ describe("injectMemoryV2Block", () => {
     // Activation log marks the slug `page_missing` (not `injected`) so a
     // stale Qdrant / edge-index entry pointing at a vanished page is
     // visible in telemetry instead of masquerading as a successful inject.
-    expect(telemetryState.recordCalls.length).toBe(1);
-    const row = telemetryState.recordCalls[0];
+    expect(activationLogs().length).toBe(1);
+    const row = activationLogs()[0];
     const phantom = row.concepts.find((c) => c.slug === "phantom-slug");
     expect(phantom).toBeDefined();
     expect(phantom!.status).toBe("page_missing");
@@ -947,16 +844,10 @@ describe("injectMemoryV2Block", () => {
   test("renders a retrieved skills/<id> slug under Skills You Can Use", async () => {
     // No concept-page candidates this turn — the only ANN hit is a skill
     // slug. The render path branches on `skills/` prefix: it pulls the
-    // entry from the skill-store cache (mocked) and emits the bullet under
+    // entry from the skill-store cache and emits the bullet under
     // the `### Skills You Can Use` subsection.
     stageTurn([{ slug: "skills/retrieved-skill", denseScore: 0.9 }]);
-    stageSkills([
-      {
-        id: "retrieved-skill",
-        content:
-          'The "Retrieved Skill" skill (retrieved-skill) is available. Helps with retrieved skills.',
-      },
-    ]);
+    await seedSkills();
 
     const result = await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -994,13 +885,7 @@ describe("injectMemoryV2Block", () => {
       { slug: "alice-vscode", denseScore: 0.9 },
       { slug: "skills/example-skill-a", denseScore: 0.7 },
     ]);
-    stageSkills([
-      {
-        id: "example-skill-a",
-        content:
-          'The "Example Skill A" skill (example-skill-a) is available. Helps with examples.',
-      },
-    ]);
+    await seedSkills();
 
     const result = await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -1034,13 +919,9 @@ describe("injectMemoryV2Block", () => {
 
   test("skills participate in everInjected — an attached skill is not re-attached on the next turn", async () => {
     // Turn 1: skill ranks high, gets attached.
-    const skillEntry = {
-      id: "example-skill-a",
-      content:
-        'The "Example Skill A" skill (example-skill-a) is available. Helps with examples.',
-    };
+
     stageTurn([{ slug: "skills/example-skill-a", denseScore: 0.9 }]);
-    stageSkills([skillEntry]);
+    await seedSkills();
     const result1 = await injectMemoryV2Block({
       conversationId: "conv-1",
       currentTurn: 1,
@@ -1056,7 +937,7 @@ describe("injectMemoryV2Block", () => {
     // `toInject` is empty and the block is null — the attachment from turn 1
     // remains visible to the agent via the cached prior user message.
     stageTurn([{ slug: "skills/example-skill-a", denseScore: 0.9 }]);
-    stageSkills([skillEntry]);
+    await seedSkills();
     const result2 = await injectMemoryV2Block({
       conversationId: "conv-1",
       currentTurn: 2,
@@ -1084,7 +965,7 @@ describe("injectMemoryV2Block", () => {
     // that status is reserved for on-disk concept pages, not catalog-derived
     // skill entries.
     stageTurn([{ slug: "skills/missing-skill", denseScore: 0.9 }]);
-    // No `stageSkills` call — cache stays empty.
+    // No `seedSkills` call — cache stays empty.
 
     const result = await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -1129,13 +1010,7 @@ describe("injectMemoryV2Block", () => {
 
   test("renders a retrieved cli-commands/<name> slug under CLI Commands You Can Use", async () => {
     stageTurn([{ slug: "cli-commands/attachment", denseScore: 0.9 }]);
-    stageCliCommands([
-      {
-        id: "attachment",
-        description: "Manage file attachments for conversations",
-        content: 'The "assistant attachment" CLI command is available...',
-      },
-    ]);
+    await seedV2CliCommandEntries();
 
     const result = await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -1164,20 +1039,8 @@ describe("injectMemoryV2Block", () => {
       { slug: "skills/example-skill-a", denseScore: 0.85 },
       { slug: "cli-commands/config", denseScore: 0.75 },
     ]);
-    stageSkills([
-      {
-        id: "example-skill-a",
-        content:
-          'The "Example Skill A" skill (example-skill-a) is available. Helps with examples.',
-      },
-    ]);
-    stageCliCommands([
-      {
-        id: "config",
-        description: "Manage configuration",
-        content: 'The "assistant config" CLI command is available...',
-      },
-    ]);
+    await seedSkills();
+    await seedV2CliCommandEntries();
 
     const result = await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -1225,13 +1088,8 @@ describe("injectMemoryV2Block", () => {
   });
 
   test("cli-commands participate in everInjected so they dedupe across turns", async () => {
-    const entry = {
-      id: "config",
-      description: "Manage configuration",
-      content: 'The "assistant config" CLI command is available...',
-    };
     stageTurn([{ slug: "cli-commands/config", denseScore: 0.9 }]);
-    stageCliCommands([entry]);
+    await seedV2CliCommandEntries();
     const result1 = await injectMemoryV2Block({
       conversationId: "conv-1",
       currentTurn: 1,
@@ -1244,7 +1102,7 @@ describe("injectMemoryV2Block", () => {
     expect(result1.block).toContain("### CLI Commands You Can Use");
 
     stageTurn([{ slug: "cli-commands/config", denseScore: 0.9 }]);
-    stageCliCommands([entry]);
+    await seedV2CliCommandEntries();
     const result2 = await injectMemoryV2Block({
       conversationId: "conv-1",
       currentTurn: 2,
@@ -1366,7 +1224,7 @@ describe("injectMemoryV2Block", () => {
       messageId: "msg-1",
       config: makeConfig(),
     });
-    expect(telemetryState.recordCalls.length).toBe(1);
+    expect(activationLogs().length).toBe(1);
 
     // Turn 2: alice carries forward (now `in_context`); carol is freshly
     // surfaced (`injected`); bob would be a candidate only if it carried
@@ -1384,8 +1242,8 @@ describe("injectMemoryV2Block", () => {
       config: makeConfig(),
     });
 
-    expect(telemetryState.recordCalls.length).toBe(2);
-    const row = telemetryState.recordCalls[1];
+    expect(activationLogs().length).toBe(2);
+    const row = activationLogs()[1];
     expect(row.conversationId).toBe("conv-1");
     expect(row.turn).toBe(2);
     expect(row.mode).toBe("per-turn");
@@ -1418,12 +1276,7 @@ describe("injectMemoryV2Block", () => {
       { slug: "alice-vscode", denseScore: 0.9 },
       { slug: "skills/example-skill-a", denseScore: 0.7 },
     ]);
-    stageSkills([
-      {
-        id: "example-skill-a",
-        content: "skill content",
-      },
-    ]);
+    await seedSkills();
 
     await injectMemoryV2Block({
       conversationId: "conv-1",
@@ -1436,8 +1289,8 @@ describe("injectMemoryV2Block", () => {
       config: makeConfig(),
     });
 
-    expect(telemetryState.recordCalls.length).toBe(1);
-    const row = telemetryState.recordCalls[0];
+    expect(activationLogs().length).toBe(1);
+    const row = activationLogs()[0];
     const slugs = row.concepts.map((c) => c.slug);
     expect(new Set(slugs)).toEqual(
       new Set(["alice-vscode", "skills/example-skill-a"]),
@@ -1459,7 +1312,7 @@ describe("injectMemoryV2Block", () => {
       messageId: "msg-1",
       config: makeConfig(),
     });
-    expect(telemetryState.recordCalls.length).toBe(1);
+    expect(activationLogs().length).toBe(1);
 
     // Turn 2 in context-load mode (post-compaction or fresh load). Alice
     // carries forward AND ranks high again; carol is a brand-new candidate.
@@ -1484,8 +1337,8 @@ describe("injectMemoryV2Block", () => {
       config: makeConfig(),
     });
 
-    expect(telemetryState.recordCalls.length).toBe(2);
-    const row = telemetryState.recordCalls[1];
+    expect(activationLogs().length).toBe(2);
+    const row = activationLogs()[1];
     expect(row.mode).toBe("context-load");
 
     const byslug = new Map(row.concepts.map((c) => [c.slug, c]));
@@ -1542,8 +1395,8 @@ describe("injectMemoryV2Block", () => {
       config: makeConfig({ top_k: 1 }),
     });
 
-    expect(telemetryState.recordCalls.length).toBe(2);
-    const row = telemetryState.recordCalls[1];
+    expect(activationLogs().length).toBe(2);
+    const row = activationLogs()[1];
     expect(row.mode).toBe("context-load");
 
     const byslug = new Map(row.concepts.map((c) => [c.slug, c]));
@@ -1554,7 +1407,9 @@ describe("injectMemoryV2Block", () => {
   });
 
   test("telemetry write failure is non-fatal — injection still returns a normal result", async () => {
-    telemetryState.recordShouldThrow = true;
+    getSqliteFrom(db).exec(
+      "CREATE TRIGGER fail_log BEFORE INSERT ON memory_v2_activation_logs BEGIN SELECT RAISE(ABORT,'write failed');END",
+    );
 
     stageTurn([{ slug: "alice-vscode", denseScore: 0.9 }]);
     const result = await injectMemoryV2Block({
@@ -1570,7 +1425,7 @@ describe("injectMemoryV2Block", () => {
 
     // No row captured (the throw aborted the push), but the caller still
     // produced a regular block + toInject result and persisted state.
-    expect(telemetryState.recordCalls.length).toBe(0);
+    expect(activationLogs().length).toBe(0);
     expect(result.toInject).toEqual(["alice-vscode"]);
     expect(result.block).not.toBeNull();
     expect(result.block).toContain("# memory/concepts/alice-vscode.md");
@@ -1586,59 +1441,59 @@ describe("injectMemoryV2Block", () => {
   // ---------------------------------------------------------------------------
 
   test("one slug's page-read failing isolates the error — other slugs still render and the corrupt slug records `status: corrupt`", async () => {
-    // Two slugs rank into top-K together. Carol's page reads cleanly; alice's
-    // `readPage` throws a ZodError mimicking the real "unrecognized
-    // frontmatter key" failure that motivated this work. Before the fix, the
-    // bare `Promise.all` rejected and the entire turn lost its block AND its
-    // activation log row. With per-page isolation, carol still renders and
-    // the activation log row marks alice as `corrupt` (telemetry remains
-    // observable for triage).
-    const zodErr = z.object({ x: z.string() }).safeParse({ x: 1 }).error!;
-    pageStoreState.failingSlugs.set("alice-vscode", zodErr);
-    stageTurn([
-      { slug: "alice-vscode", denseScore: 0.95 },
-      { slug: "carol-jazz", denseScore: 0.9 },
-    ]);
+    // Make one file unreadable even as root. Other pages should still render.
+    const file = join(tmpWorkspace, "memory", "concepts", "alice-vscode.md");
+    renameSync(file, file + ".bak");
+    try {
+      mkdirSync(file);
+      stageTurn([
+        { slug: "alice-vscode", denseScore: 0.95 },
+        { slug: "carol-jazz", denseScore: 0.9 },
+      ]);
 
-    const result = await injectMemoryV2Block({
-      conversationId: "conv-1",
-      currentTurn: 1,
-      recentTurnPairs: [
-        { assistantMessage: "", userMessage: "music and editors" },
-      ],
-      nowText: "Now",
-      messageId: "msg-1",
-      config: makeConfig(),
-    });
+      const result = await injectMemoryV2Block({
+        conversationId: "conv-1",
+        currentTurn: 1,
+        recentTurnPairs: [
+          { assistantMessage: "", userMessage: "music and editors" },
+        ],
+        nowText: "Now",
+        messageId: "msg-1",
+        config: makeConfig(),
+      });
 
-    // (a) Block is non-null and contains content from the OTHER slug; alice
-    // is dropped from the rendered block but does not poison the batch.
-    expect(result.block).not.toBeNull();
-    expect(result.block).toContain("# memory/concepts/carol-jazz.md");
-    expect(result.block).not.toContain("# memory/concepts/alice-vscode.md");
+      // (a) Block is non-null and contains content from the OTHER slug; alice
+      // is dropped from the rendered block but does not poison the batch.
+      expect(result.block).not.toBeNull();
+      expect(result.block).toContain("# memory/concepts/carol-jazz.md");
+      expect(result.block).not.toContain("# memory/concepts/alice-vscode.md");
 
-    // (b) Activation log row exists with carol `injected` and alice
-    // `corrupt`. Status `corrupt` is reserved for read-time throws and is
-    // distinct from `page_missing` (which is null-return / file vanished).
-    expect(telemetryState.recordCalls.length).toBe(1);
-    const row = telemetryState.recordCalls[0];
-    expect(row.mode).toBe("per-turn");
-    const byslug = new Map(row.concepts.map((c) => [c.slug, c]));
-    expect(byslug.get("alice-vscode")!.status).toBe("corrupt");
-    expect(byslug.get("carol-jazz")!.status).toBe("injected");
+      // (b) Activation log row exists with carol `injected` and alice
+      // `corrupt`. Status `corrupt` is reserved for read-time throws and is
+      // distinct from `page_missing` (which is null-return / file vanished).
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
+      expect(row.mode).toBe("per-turn");
+      const byslug = new Map(row.concepts.map((c) => [c.slug, c]));
+      expect(byslug.get("alice-vscode")!.status).toBe("corrupt");
+      expect(byslug.get("carol-jazz")!.status).toBe("injected");
 
-    // (c) Both slugs land in `toInject` and `everInjected` — same handling
-    // as `page_missing` (see the phantom-slug test): the slug was attempted
-    // this turn, telemetry records the outcome, and we don't keep re-trying
-    // a stale Qdrant / edge-index entry on every subsequent turn.
-    expect(new Set(result.toInject)).toEqual(
-      new Set(["alice-vscode", "carol-jazz"]),
-    );
-    const persisted = await hydrate("conv-1");
-    const everInjectedSlugs = persisted!.everInjected.map((e) => e.slug);
-    expect(new Set(everInjectedSlugs)).toEqual(
-      new Set(["alice-vscode", "carol-jazz"]),
-    );
+      // (c) Both slugs land in `toInject` and `everInjected` — same handling
+      // as `page_missing` (see the phantom-slug test): the slug was attempted
+      // this turn, telemetry records the outcome, and we don't keep re-trying
+      // a stale Qdrant / edge-index entry on every subsequent turn.
+      expect(new Set(result.toInject)).toEqual(
+        new Set(["alice-vscode", "carol-jazz"]),
+      );
+      const persisted = await hydrate("conv-1");
+      const everInjectedSlugs = persisted!.everInjected.map((e) => e.slug);
+      expect(new Set(everInjectedSlugs)).toEqual(
+        new Set(["alice-vscode", "carol-jazz"]),
+      );
+    } finally {
+      rmSync(file, { recursive: true, force: true });
+      renameSync(file + ".bak", file);
+    }
   });
 
   test("a throw before renderInjectionBlock still flushes telemetry as `mode: errored` and re-throws", async () => {
@@ -1648,7 +1503,7 @@ describe("injectMemoryV2Block", () => {
     // log row tagged `mode: "errored"` so silent failures stay observable
     // in the database, and (b) re-throw so callers (e.g. `prepareMemory`'s
     // outer catch) see the original error and can degrade gracefully.
-    activationStoreState.saveShouldThrow = true;
+    rejectActivationWrites();
     stageTurn([{ slug: "alice-vscode", denseScore: 0.9 }]);
 
     let threw: unknown = undefined;
@@ -1675,8 +1530,8 @@ describe("injectMemoryV2Block", () => {
     // A telemetry row was still written, tagged `errored`. `concepts` is
     // empty because the throw fired before the row-builder ran — that's
     // expected and documented as part of the contract.
-    expect(telemetryState.recordCalls.length).toBe(1);
-    const row = telemetryState.recordCalls[0];
+    expect(activationLogs().length).toBe(1);
+    const row = activationLogs()[0];
     expect(row.mode).toBe("errored");
     expect(row.conversationId).toBe("conv-1");
     expect(row.turn).toBe(1);
@@ -1708,8 +1563,8 @@ describe("injectMemoryV2Block", () => {
     expect(result.block).toContain("alice-vscode");
     expect(result.toInject).toEqual(["alice-vscode"]);
 
-    expect(telemetryState.recordCalls.length).toBe(1);
-    const row = telemetryState.recordCalls[0];
+    expect(activationLogs().length).toBe(1);
+    const row = activationLogs()[0];
     expect(row.conversationId).toBe("conv-finalize");
     expect(row.turn).toBe(7);
     expect(row.mode).toBe("per-turn");
@@ -1773,13 +1628,12 @@ describe("injectMemoryV2Block", () => {
 
       // Telemetry: success rows get `mode: "router"` and `source: "router"`,
       // with all activation fields zeroed.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("router");
       const aliceRow = row.concepts.find((c) => c.slug === "alice-vscode");
       expect(aliceRow).toBeDefined();
-      // Default-stub provenance is `tier3:0` (single-batch path); see the
-      // runRouter mock for the synthesis rule.
+
       expect(aliceRow!.source).toBe("tier3:0");
       expect(aliceRow!.status).toBe("injected");
       expect(aliceRow!.finalActivation).toBe(0);
@@ -1840,7 +1694,7 @@ describe("injectMemoryV2Block", () => {
       expect(persisted!.everInjected.length).toBe(index.entries.length);
 
       // Telemetry row stays in router mode with every slug carried over.
-      const row = telemetryState.recordCalls.at(-1)!;
+      const row = activationLogs().at(-1)!;
       expect(row.mode).toBe("router");
       expect(row.concepts.length).toBe(index.entries.length);
       for (const concept of row.concepts) {
@@ -1878,8 +1732,8 @@ describe("injectMemoryV2Block", () => {
       expect(persisted!.everInjected).toEqual([]);
 
       // Single telemetry row with `mode: "errored"` (not `"router"`).
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("errored");
       expect(row.conversationId).toBe("conv-router-fail");
       expect(row.turn).toBe(3);
@@ -1901,7 +1755,7 @@ describe("injectMemoryV2Block", () => {
         selectedSlugs: [],
         failureReason: "api_error",
       };
-      activationStoreState.saveShouldThrow = true;
+      rejectActivationWrites();
 
       let threw: unknown = undefined;
       let result: Awaited<ReturnType<typeof injectMemoryV2Block>> | undefined;
@@ -1927,8 +1781,8 @@ describe("injectMemoryV2Block", () => {
 
       // Telemetry still flushes with `mode: "errored"` so the failure stays
       // observable — the same row the inline pre-refactor path emitted.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("errored");
       expect(row.concepts).toEqual([]);
     });
@@ -1958,8 +1812,8 @@ describe("injectMemoryV2Block", () => {
       expect(persisted!.currentTurn).toBe(1);
 
       // Telemetry: `mode: "router"` row with zero injected pages.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("router");
       const injectedCount = row.concepts.filter(
         (c) => c.status === "injected",
@@ -1967,7 +1821,12 @@ describe("injectMemoryV2Block", () => {
       expect(injectedCount).toBe(0);
     });
 
-    test("flag-on: router-selected slug whose page is missing on disk records `page_missing` and is NOT added to everInjected", async () => {
+    test("flag-on: router-selected slug whose page is missing on disk records `page_missing` and is added to everInjected", async () => {
+      writeFileSync(
+        join(tmpWorkspace, "memory", "concepts", "phantom-router-slug.md"),
+        "Transient page",
+      );
+      invalidatePageIndex();
       routerState.nextResult = {
         selectedSlugs: ["phantom-router-slug"],
         failureReason: null,
@@ -1999,8 +1858,8 @@ describe("injectMemoryV2Block", () => {
       ]);
 
       // Telemetry: `status: "page_missing"` for the phantom slug.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("router");
       const phantom = row.concepts.find(
         (c) => c.slug === "phantom-router-slug",
@@ -2032,7 +1891,7 @@ describe("injectMemoryV2Block", () => {
       // adds bob. The block must NOT contain alice's body — her cached
       // attachment from turn 1 is still on the prior user message — but
       // must contain bob's.
-      telemetryState.recordCalls.length = 0;
+      getSqliteFrom(db).exec("DELETE FROM memory_v2_activation_logs");
       routerState.nextResult = {
         selectedSlugs: ["alice-vscode", "bob-coffee"],
         failureReason: null,
@@ -2078,7 +1937,7 @@ describe("injectMemoryV2Block", () => {
         messageId: "msg-1",
         config: makeConfig({ router: { enabled: true } }),
       });
-      telemetryState.recordCalls.length = 0;
+      getSqliteFrom(db).exec("DELETE FROM memory_v2_activation_logs");
 
       // Turn 2: router picks bob only. alice is still in everInjected but
       // not re-picked — her telemetry row must read `source: carry_over`,
@@ -2096,8 +1955,8 @@ describe("injectMemoryV2Block", () => {
         config: makeConfig({ router: { enabled: true } }),
       });
 
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("router");
       const aliceRow = row.concepts.find((c) => c.slug === "alice-vscode");
       const bobRow = row.concepts.find((c) => c.slug === "bob-coffee");
@@ -2137,8 +1996,8 @@ describe("injectMemoryV2Block", () => {
       expect(result.block).toContain("# memory/concepts/alice-vscode.md");
 
       // Telemetry row carries the activation mode, not router.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("per-turn");
     });
 
@@ -2175,8 +2034,8 @@ describe("injectMemoryV2Block", () => {
       expect(result.block).toContain("# memory/concepts/alice-vscode.md");
 
       // Telemetry row reflects the router mode, not the activation mode.
-      expect(telemetryState.recordCalls.length).toBe(1);
-      const row = telemetryState.recordCalls[0];
+      expect(activationLogs().length).toBe(1);
+      const row = activationLogs()[0];
       expect(row.mode).toBe("router");
     });
   });

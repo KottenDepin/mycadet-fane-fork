@@ -4,44 +4,23 @@
  * authority) to record the honest snapshot anchor and republish the
  * messages-changed invalidation to real subscribers.
  *
- * `recordConversationPersistedSeq` and `publishConversationMessagesChanged`
- * are stubbed to capture calls (their own behavior is covered in their own
- * suites); the seq authority (`assistant-stream-state`) and the in-flight-turn
- * registry are exercised for real so the anchor the handler records is a
+ * The test captures the database write and the resulting sync events. The
+ * seq authority and in-flight registry ensure the anchor is a
  * genuine `getCurrentSeq()` — capped at a streaming turn's flushed-content
  * watermark when one is in flight for the conversation.
  */
+import { beforeEach, describe, expect, test } from "bun:test";
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-const recordCalls: Array<[string, number]> = [];
-const publishCalls: string[] = [];
-const listPublishCalls: Array<[string, string | string[]]> = [];
-
-mock.module("../../persistence/conversation-crud.js", () => ({
-  recordConversationPersistedSeq: (id: string, seq: number) => {
-    recordCalls.push([id, seq]);
-  },
-}));
-
-mock.module("../../runtime/sync/resource-sync-events.js", () => ({
-  publishConversationMessagesChanged: (id: string) => {
-    publishCalls.push(id);
-  },
-  publishConversationListAndMetadataChanged: (
-    reason: string,
-    ids: string | string[],
-  ) => {
-    listPublishCalls.push([reason, ids]);
-  },
-}));
-
+import { captureSyncEvents } from "../../__tests__/helpers/capture-broadcasts.js";
 import { createEventHandlerState } from "../../daemon/conversation-agent-loop-handlers.js";
 import { DB_MIGRATION_READINESS_EXEMPT_OPERATIONS } from "../../daemon/daemon-readiness.js";
 import {
   registerInflightTurn,
   unregisterInflightTurn,
 } from "../../daemon/inflight-turn-registry.js";
+import { getConversationPersistedSeq } from "../../persistence/conversation-crud.js";
+import { getSqlite } from "../../persistence/db-connection.js";
+import { initializeDb } from "../../persistence/db-init.js";
 import { buildAssistantEvent } from "../../runtime/assistant-event.js";
 import {
   _resetStreamStateForTesting,
@@ -57,6 +36,17 @@ import {
   handleNotifyConversationPersisted,
 } from "./conversation-sync-ipc-routes.js";
 
+await initializeDb();
+const messageTags: string[] = [];
+const listInvalidations: string[][] = [];
+
+captureSyncEvents((tags) => {
+  messageTags.push(...tags.filter((tag) => tag.endsWith(":messages")));
+  if (tags.includes("conversations:list")) {
+    listInvalidations.push(tags);
+  }
+});
+
 function stampEvent(): void {
   stampAndBuffer(
     buildAssistantEvent({ type: "assistant_text_delta", text: "x" }, "conv-x"),
@@ -65,8 +55,10 @@ function stampEvent(): void {
 
 describe("conversation-sync IPC route", () => {
   beforeEach(() => {
-    recordCalls.length = 0;
-    publishCalls.length = 0;
+    getSqlite().run(
+      "INSERT OR REPLACE INTO conversations (id,created_at,updated_at,seq) VALUES ('conv-1',1,1,0)",
+    );
+    messageTags.length = 0;
     _resetStreamStateForTesting();
   });
 
@@ -82,8 +74,8 @@ describe("conversation-sync IPC route", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(recordCalls).toEqual([["conv-1", 3]]);
-    expect(publishCalls).toEqual(["conv-1"]);
+    expect(getConversationPersistedSeq("conv-1")).toBe(3);
+    expect(messageTags).toEqual(["conversation:conv-1:messages"]);
   });
 
   test("caps the anchor at the streaming turn's flushed-content seq, below the live counter", () => {
@@ -106,8 +98,8 @@ describe("conversation-sync IPC route", () => {
       expect(result).toEqual({ ok: true });
       // Anchored at the flushed watermark (2), NOT the live counter (3), so the
       // snapshot never claims the in-flight delta at seq 3.
-      expect(recordCalls).toEqual([["conv-1", 2]]);
-      expect(publishCalls).toEqual(["conv-1"]);
+      expect(getConversationPersistedSeq("conv-1")).toBe(2);
+      expect(messageTags).toEqual(["conversation:conv-1:messages"]);
     } finally {
       unregisterInflightTurn("conv-1", state);
     }
@@ -135,8 +127,8 @@ describe("conversation-sync IPC route", () => {
       handleNotifyConversationPersisted({ body: { conversationId: "conv-1" } });
 
       // Anchored at the durable watermark (2), NOT the un-flushed live seq (4).
-      expect(recordCalls).toEqual([["conv-1", 2]]);
-      expect(publishCalls).toEqual(["conv-1"]);
+      expect(getConversationPersistedSeq("conv-1")).toBe(2);
+      expect(messageTags).toEqual(["conversation:conv-1:messages"]);
     } finally {
       unregisterInflightTurn("conv-1", state);
     }
@@ -157,8 +149,8 @@ describe("conversation-sync IPC route", () => {
 
       // The handler passes 0; `recordConversationPersistedSeq` ignores it and
       // leaves the existing anchor intact (the live seq 1 is never advertised).
-      expect(recordCalls).toEqual([["conv-1", 0]]);
-      expect(publishCalls).toEqual(["conv-1"]);
+      expect(getConversationPersistedSeq("conv-1")).toBe(0);
+      expect(messageTags).toEqual(["conversation:conv-1:messages"]);
     } finally {
       unregisterInflightTurn("conv-1", state);
     }
@@ -166,8 +158,8 @@ describe("conversation-sync IPC route", () => {
 
   test("rejects a payload without a conversationId", () => {
     expect(() => handleNotifyConversationPersisted({ body: {} })).toThrow();
-    expect(recordCalls).toEqual([]);
-    expect(publishCalls).toEqual([]);
+    expect(getConversationPersistedSeq("conv-1")).toBe(0);
+    expect(messageTags).toEqual([]);
   });
 
   test("is reachable on the IPC surface under the shared method name", () => {
@@ -192,7 +184,7 @@ describe("conversation-sync IPC route", () => {
 
 describe("conversation-list-changed IPC route", () => {
   beforeEach(() => {
-    listPublishCalls.length = 0;
+    listInvalidations.length = 0;
   });
 
   test("republishes the worker's list invalidation on the daemon's hub", () => {
@@ -201,7 +193,9 @@ describe("conversation-list-changed IPC route", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(listPublishCalls).toEqual([["reordered", ["conv-1"]]]);
+    expect(listInvalidations).toEqual([
+      ["conversations:list", "conversation:conv-1:metadata"],
+    ]);
   });
 
   test("rejects an unknown reason and an empty id list", () => {
@@ -215,7 +209,7 @@ describe("conversation-list-changed IPC route", () => {
         body: { reason: "reordered", conversationIds: [] },
       }),
     ).toThrow();
-    expect(listPublishCalls).toEqual([]);
+    expect(listInvalidations).toEqual([]);
   });
 
   test("is reachable on the IPC surface under the shared method name", () => {

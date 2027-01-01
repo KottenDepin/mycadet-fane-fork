@@ -17,8 +17,8 @@ import {
   servedAssistantFromLockfile,
   servedConfigFromLockfile,
   readLockfile,
-} from "@mycadet/local-mode";
-import { getGatewayUrl } from "@mycadet/local-mode/contract";
+} from "@mycadet/operator";
+import { getGatewayUrl } from "@mycadet/operator/contract";
 
 import {
   appOrigins,
@@ -428,6 +428,12 @@ function upgradeToGateway(
   const entry = servedAssistantFromLockfile(readLockfile());
   if (!entry) {
     return new Response(null, { status: 502 });
+  }
+  if (
+    /^\/v1\/assistants\/[^/]+\/live-voice$/.test(url.pathname) &&
+    url.pathname !== `/v1/assistants/${encodeURIComponent(entry.assistantId)}/live-voice`
+  ) {
+    return new Response(null, { status: 404 });
   }
   const target = new URL(`${url.pathname}${url.search}`, getGatewayUrl(entry));
   target.protocol = target.protocol === "https:" ? "wss:" : "ws:";

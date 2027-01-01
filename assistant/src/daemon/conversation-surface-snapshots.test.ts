@@ -1,48 +1,18 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+import { deleteConversation } from "../daemon/conversation-registry.js";
 import { isObjectRecord } from "../util/object.js";
 import type { ConversationSurfaceSnapshot } from "./conversation-surface-snapshots.js";
 import type { TrustContext } from "./trust-context-types.js";
 
-let getMessagesImpl: (conversationId: string) => Array<{
-  id: string;
-  conversationId: string;
-  role: string;
-  content: unknown;
-  createdAt: number;
-  metadata: string | null;
-}> = () => [];
+useWorkspaceDatabase();
 
-let conversationImpl:
-  | {
-      surfaceState: Map<
-        string,
-        { surfaceType: string; data: Record<string, unknown> }
-      >;
-      currentTurnSurfaces: Array<{
-        surfaceId: string;
-        surfaceType: string;
-        data: Record<string, unknown>;
-        completed?: boolean;
-        completionSummary?: string;
-      }>;
-      getTurnOrRestingTrust: () => TrustContext | undefined;
-    }
-  | undefined;
-
-const realCrud = await import("../persistence/conversation-crud.js");
-mock.module("../persistence/conversation-crud.js", () => ({
-  ...realCrud,
-  getMessages: (conversationId: string) => getMessagesImpl(conversationId),
-}));
-
-const realRegistry = await import("./conversation-registry.js");
-mock.module("./conversation-registry.js", () => ({
-  ...realRegistry,
-  findConversationOrSubagent: () => conversationImpl,
-}));
+const registry = useConversationRegistry();
 
 const { listConversationSurfaceSnapshots } =
   await import("./conversation-surface-snapshots.js");
@@ -72,21 +42,22 @@ function makeConversation(opts?: {
     completed?: boolean;
     completionSummary?: string;
   }>;
-}): NonNullable<typeof conversationImpl> {
-  return {
+}) {
+  return registry.register(CONVERSATION_ID, {
     surfaceState: opts?.surfaceState ?? new Map(),
     currentTurnSurfaces: opts?.currentTurnSurfaces ?? [],
     getTurnOrRestingTrust: () =>
       Object.prototype.hasOwnProperty.call(opts ?? {}, "trust")
         ? opts?.trust
         : GUARDIAN_TRUST,
-  };
+  });
 }
 
 function seedRows(
   rows: Array<{ id: string; content: unknown[]; metadata?: string }>,
 ): void {
-  getMessagesImpl = () =>
+  seedHistory(
+    CONVERSATION_ID,
     rows.map((row) => ({
       id: row.id,
       conversationId: CONVERSATION_ID,
@@ -94,7 +65,8 @@ function seedRows(
       content: row.content,
       createdAt: 0,
       metadata: row.metadata ?? null,
-    }));
+    })),
+  );
 }
 
 function taskProgressData(
@@ -109,12 +81,12 @@ function taskProgressData(
 
 describe("listConversationSurfaceSnapshots", () => {
   beforeEach(() => {
-    getMessagesImpl = () => [];
-    conversationImpl = makeConversation();
+    seedRows([]);
+    makeConversation();
   });
 
   test("fails closed when no conversation is loaded", () => {
-    conversationImpl = undefined;
+    deleteConversation(CONVERSATION_ID);
     seedRows([
       {
         id: "msg-1",
@@ -135,7 +107,7 @@ describe("listConversationSurfaceSnapshots", () => {
   });
 
   test("fails closed when turn-or-resting trust is missing", () => {
-    conversationImpl = makeConversation({ trust: undefined });
+    makeConversation({ trust: undefined });
     seedRows([
       {
         id: "msg-1",
@@ -174,7 +146,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map([
         ["surf_abc", { surfaceType: "card", data: liveData }],
       ]),
@@ -195,7 +167,7 @@ describe("listConversationSurfaceSnapshots", () => {
       { label: "Pull error logs", status: "in_progress" },
     ]);
     seedRows([]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map([["surf_abc", { surfaceType: "card", data }]]),
       currentTurnSurfaces: [
         { surfaceId: "surf_abc", surfaceType: "card", data },
@@ -233,7 +205,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map([
         ["surf_abc", { surfaceType: "card", data: live }],
       ]),
@@ -261,7 +233,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map(),
     });
 
@@ -305,7 +277,7 @@ describe("listConversationSurfaceSnapshots", () => {
       { label: "Propose a fix", status: "completed" },
     ]);
     seedRows([]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map([["surf_abc", { surfaceType: "card", data }]]),
       currentTurnSurfaces: [
         {
@@ -334,7 +306,7 @@ describe("listConversationSurfaceSnapshots", () => {
         content: [{ type: "text", text: "the card was dismissed" }],
       },
     ]);
-    conversationImpl = makeConversation({
+    makeConversation({
       surfaceState: new Map(),
       currentTurnSurfaces: [],
     });
@@ -434,7 +406,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({ trust: CONTACT_TRUST });
+    makeConversation({ trust: CONTACT_TRUST });
 
     expect(
       listConversationSurfaceSnapshots(CONVERSATION_ID).map(
@@ -445,7 +417,7 @@ describe("listConversationSurfaceSnapshots", () => {
 
   test("does not leak a guardian-only live card to an untrusted view", () => {
     seedRows([]);
-    conversationImpl = makeConversation({
+    makeConversation({
       trust: CONTACT_TRUST,
       surfaceState: new Map([
         [
@@ -481,7 +453,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({ trust: CONTACT_TRUST });
+    makeConversation({ trust: CONTACT_TRUST });
 
     expect(listConversationSurfaceSnapshots(CONVERSATION_ID)[0]?.data).toEqual(
       data,
@@ -510,7 +482,7 @@ describe("listConversationSurfaceSnapshots", () => {
     const surfaceState = new Map([
       ["surf_abc", { surfaceType: "card", data: liveData }],
     ]);
-    conversationImpl = makeConversation({ surfaceState });
+    makeConversation({ surfaceState });
 
     const [snapshot] = listConversationSurfaceSnapshots(CONVERSATION_ID);
     expect(snapshot).toBeDefined();
@@ -544,7 +516,7 @@ describe("listConversationSurfaceSnapshots", () => {
         ],
       },
     ]);
-    conversationImpl = makeConversation({ surfaceState });
+    makeConversation({ surfaceState });
 
     expect(listConversationSurfaceSnapshots(CONVERSATION_ID)).toHaveLength(1);
     expect(surfaceState.size).toBe(0);

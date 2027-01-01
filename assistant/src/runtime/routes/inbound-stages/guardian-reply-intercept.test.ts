@@ -1,49 +1,20 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
-import { z } from "zod";
+import { useGuardianRequests } from "../../../__tests__/guardian-gateway-sim.js";
+import { useWorkspaceDatabase } from "../../../__tests__/helpers/workspace-database.js";
+import { mockHttp } from "../../../__tests__/requests-mock.js";
 
-import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
-
-// ---------------------------------------------------------------------------
-// Mocks — must be set up before importing the module under test
-// ---------------------------------------------------------------------------
-
-let mockDeliveryScopedRequests: { id: string }[] = [];
-let mockIdentityRequests: { id: string }[] = [];
-let routeGuardianReplyCalls: unknown[] = [];
-let deliverChannelReplyCalls: unknown[][] = [];
-
-// Spread the actual module so transitive importers of names this
-// factory does not stub keep resolving (a partial factory breaks at
-// import time when the graph gains a new named import).
-const actualGatewayGuardianRequests =
-  await import("../../../channels/gateway-guardian-requests.js");
-mock.module("../../../channels/gateway-guardian-requests.js", () => ({
-  ...actualGatewayGuardianRequests,
-  listPendingRequestsByDestinationOrEmpty: async () =>
-    mockDeliveryScopedRequests,
-  listGuardianRequestsOrEmpty: async () => mockIdentityRequests,
-}));
-
-mock.module("../../gateway-client.js", () => ({
-  deliverChannelReply: (url: unknown, payload: unknown, token: unknown) => {
-    deliverChannelReplyCalls.push([url, payload, token]);
-    return Promise.resolve({ ok: true });
-  },
-}));
-
-mock.module("../../guardian-reply-router.js", () => ({
-  routeGuardianReply: (ctx: unknown) => {
-    routeGuardianReplyCalls.push(ctx);
-    return Promise.resolve({
-      consumed: false,
-      decisionApplied: false,
-      type: "not_consumed",
-    });
-  },
-}));
-
-// Import after mocks are installed
+useWorkspaceDatabase();
+const sim = useGuardianRequests();
+function seedPendingRequest(id: string) {
+  sim.seedRequest({
+    kind: "tool_approval",
+    id,
+    guardianExternalUserId: "user-42",
+    guardianPrincipalId: "principal-1",
+    sourceConversationId: "conv-abc",
+  });
+}
 const { handleGuardianReplyIntercept } =
   await import("./guardian-reply-intercept.js");
 
@@ -56,7 +27,7 @@ function makeParams(
 ) {
   return {
     isDuplicate: false,
-    trimmedContent: "hello",
+    trimmedContent: "approve",
     hasCallbackData: false,
     callbackData: undefined,
     rawSenderId: "user-42",
@@ -79,57 +50,47 @@ function makeParams(
 
 describe("handleGuardianReplyIntercept", () => {
   beforeEach(() => {
-    mockDeliveryScopedRequests = [];
-    mockIdentityRequests = [];
-    routeGuardianReplyCalls = [];
-    deliverChannelReplyCalls = [];
+    mockHttp().on("POST", "https://gateway/reply", { ok: true });
   });
 
   test("passes a blocked scope when Slack guardian sends message in non-delivery chat", async () => {
     // No delivery-scoped requests for this chat
-    mockDeliveryScopedRequests = [];
     // Identity-based lookup would find a pending request in a different chat
-    mockIdentityRequests = [{ id: "identity-req" }];
+    seedPendingRequest("identity-req");
 
     await handleGuardianReplyIntercept(makeParams({ sourceChannel: "slack" }));
 
-    expect(routeGuardianReplyCalls).toHaveLength(1);
-    const ctx = jsonObjectSchema.parse(routeGuardianReplyCalls[0]);
-    // Must be a blocked scope, NOT undefined — blocks identity fallback
-    expect(ctx.pendingScope).toEqual({ mode: "blocked" });
+    expect(sim.getRequest("identity-req")?.status).toBe("pending");
   });
 
   test("preserves identity fallback for non-Slack channels when no deliveries exist", async () => {
     // No delivery-scoped requests for this chat
-    mockDeliveryScopedRequests = [];
-    mockIdentityRequests = [{ id: "identity-req" }];
+    seedPendingRequest("identity-req");
 
     await handleGuardianReplyIntercept(
       makeParams({ sourceChannel: "telegram" }),
     );
 
-    expect(routeGuardianReplyCalls).toHaveLength(1);
-    const ctx = jsonObjectSchema.parse(routeGuardianReplyCalls[0]);
-    // Must be unset — identity-based fallback stays active
-    expect(ctx.pendingScope).toBeUndefined();
+    expect(sim.getRequest("identity-req")?.status).toBe("approved");
   });
 
   test("passes an identity-unioned scoped set when Slack guardian is in delivery chat", async () => {
-    mockDeliveryScopedRequests = [{ id: "delivered-req" }];
-    mockIdentityRequests = [
-      { id: "delivered-req" },
-      { id: "identity-only-req" },
-    ];
-
+    seedPendingRequest("delivered-req");
+    seedPendingRequest("identity-only-req");
+    sim.seedDelivery({
+      requestId: "delivered-req",
+      destinationChannel: "slack",
+      destinationChatId: "chat-123",
+    });
     await handleGuardianReplyIntercept(makeParams({ sourceChannel: "slack" }));
 
-    expect(routeGuardianReplyCalls).toHaveLength(1);
-    const ctx = jsonObjectSchema.parse(routeGuardianReplyCalls[0]);
-    const ids = z
-      .looseObject({ requestIds: z.array(z.string()) })
-      .parse(ctx.pendingScope).requestIds;
-    expect(ids).toContain("delivered-req");
-    expect(ids).toContain("identity-only-req");
+    expect(sim.getRequest("delivered-req")?.status).toBe("pending");
+    expect(sim.getRequest("identity-only-req")?.status).toBe("pending");
+    expect(
+      mockHttp()
+        .calls()
+        .filter((c) => c.url === "https://gateway/reply"),
+    ).toHaveLength(1);
   });
 
   test("skips intercept for non-guardian trust class", async () => {
@@ -137,7 +98,7 @@ describe("handleGuardianReplyIntercept", () => {
       makeParams({ trustClass: "unknown" }),
     );
 
-    expect(routeGuardianReplyCalls).toHaveLength(0);
+    expect(mockHttp().calls()).toHaveLength(0);
     expect(result).toEqual({
       response: null,
       skipApprovalInterception: false,
@@ -149,7 +110,7 @@ describe("handleGuardianReplyIntercept", () => {
       makeParams({ replyCallbackUrl: undefined }),
     );
 
-    expect(routeGuardianReplyCalls).toHaveLength(0);
+    expect(mockHttp().calls()).toHaveLength(0);
     expect(result).toEqual({
       response: null,
       skipApprovalInterception: false,

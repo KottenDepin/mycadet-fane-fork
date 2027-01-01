@@ -6,20 +6,11 @@
  * from the daemon's internal ID), fails to find the conversation, and
  * silently ignores the cancel — leaving the stream running.
  */
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { mockAuthContext } from "../__tests__/helpers/mock-actor-context.js";
-
-let cancelledId: string | undefined;
-mock.module("../daemon/handlers/conversations.js", () => ({
-  cancelGeneration: (id: string) => {
-    cancelledId = id;
-    return true;
-  },
-  switchConversation: async () => null,
-  clearAllConversations: async () => 0,
-  undoLastMessage: async () => null,
-}));
+import { useCompletedMigrations } from "../__tests__/helpers/completed-migrations.js";
+import { useConversationRegistry } from "../__tests__/helpers/conversation-registry.js";
+const registry = useConversationRegistry();
 
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readdirSync, readFileSync } from "node:fs";
@@ -31,6 +22,9 @@ import { eq } from "drizzle-orm";
 import { assertNotLiveDb } from "../__tests__/assert-not-live-db.js";
 import type { AssistantEventEnvelope } from "../api/index.js";
 import { recoverRestingTrustContext } from "../daemon/conversation-resting-trust.js";
+import { requestRuntime } from "../runtime/__tests__/runtime-request.js";
+import { buildAssistantEvent } from "../runtime/assistant-event.js";
+import { assistantEventHub } from "../runtime/assistant-event-hub.js";
 import {
   _resetStreamStateForTesting,
   _simulateRestartForTesting,
@@ -38,7 +32,6 @@ import {
   stampAndBuffer,
 } from "../runtime/assistant-stream-state.js";
 import { ROUTES } from "../runtime/routes/conversation-management-routes.js";
-import { routeDefinitionsToHTTPRoutes } from "../runtime/routes/http-adapter.js";
 import { setConversationOriginChannelIfUnset } from "./conversation-crud.js";
 import { getOrCreateConversation } from "./conversation-key-store.js";
 import { _resetFirstConversationSeenForTesting } from "./conversation-key-store.js";
@@ -46,32 +39,24 @@ import { getDb } from "./db-connection.js";
 import { initializeDb } from "./db-init.js";
 import { conversationKeys, conversations } from "./schema/conversations.js";
 
-const priorDisableHttpAuth = process.env.DISABLE_HTTP_AUTH;
-
-beforeAll(() => {
-  process.env.DISABLE_HTTP_AUTH = "true";
-});
-
-afterAll(() => {
-  if (priorDisableHttpAuth === undefined) {
-    delete process.env.DISABLE_HTTP_AUTH;
-  } else {
-    process.env.DISABLE_HTTP_AUTH = priorDisableHttpAuth;
-  }
-});
-
 await initializeDb();
 
 describe("POST /v1/conversations/:id/cancel", () => {
+  useCompletedMigrations();
   const cancelRoute = ROUTES.find(
     (r) => r.operationId === "cancelConversationGeneration",
   )!;
 
   test("resolves conversation key to internal ID before cancelling", () => {
-    cancelledId = undefined;
     const conversationKey = "client-local-uuid-abc123";
     const mapping = getOrCreateConversation(conversationKey);
     const internalId = mapping.conversationId;
+    let cancelled = false;
+    registry.register(internalId, {
+      abort: () => {
+        cancelled = true;
+      },
+    });
 
     expect(internalId).not.toBe(conversationKey);
 
@@ -81,7 +66,7 @@ describe("POST /v1/conversations/:id/cancel", () => {
       headers: {},
     });
 
-    expect(cancelledId!).toBe(internalId);
+    expect(cancelled).toBe(true);
     expect(result).toEqual({
       ok: true,
       cancelled: true,
@@ -90,8 +75,13 @@ describe("POST /v1/conversations/:id/cancel", () => {
   });
 
   test("falls back to raw ID when key is not in the mapping", () => {
-    cancelledId = undefined;
     const directId = "direct-conversation-id";
+    let cancelled = false;
+    registry.register(directId, {
+      abort: () => {
+        cancelled = true;
+      },
+    });
 
     const result = cancelRoute.handler({
       pathParams: { id: directId },
@@ -99,7 +89,7 @@ describe("POST /v1/conversations/:id/cancel", () => {
       headers: {},
     });
 
-    expect(cancelledId!).toBe(directId);
+    expect(cancelled).toBe(true);
     expect(result).toEqual({
       ok: true,
       cancelled: true,
@@ -107,22 +97,21 @@ describe("POST /v1/conversations/:id/cancel", () => {
     });
   });
 
-  test("HTTP adapter returns a serializable 202 response", async () => {
-    cancelledId = undefined;
+  test("HTTP request returns a serializable 202 response", async () => {
     const directId = "direct-http-conversation-id";
-    const [httpRoute] = routeDefinitionsToHTTPRoutes([cancelRoute]);
-    const url = new URL(`http://localhost/v1/conversations/${directId}/cancel`);
-
-    const response = await httpRoute.handler({
-      req: new Request(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      }),
-      url,
-      params: { id: directId },
-      authContext: mockAuthContext(),
+    let cancelled = false;
+    registry.register(directId, {
+      abort: () => {
+        cancelled = true;
+      },
     });
+    const response = await requestRuntime(
+      `/v1/conversations/${directId}/cancel`,
+      {
+        method: "POST",
+        headers: AUTH_HEADERS,
+      },
+    );
 
     expect(response.status).toBe(202);
     expect(await response.json()).toEqual({
@@ -130,7 +119,7 @@ describe("POST /v1/conversations/:id/cancel", () => {
       cancelled: true,
       conversationId: directId,
     });
-    expect(cancelledId!).toBe(directId);
+    expect(cancelled).toBe(true);
   });
 
   test("route definition advertises the cancellation response body", () => {
@@ -466,5 +455,161 @@ describe("what the attribution protects", () => {
     });
 
     expect(recoverRestingTrustContext(conversationId)).not.toBeNull();
+  });
+});
+
+/**
+ * HTTP-layer integration tests for GET /v1/events (SSE assistant-events endpoint).
+ *
+ * Tests:
+ *   - 401 unauthorized (missing bearer token)
+ *   - 200 when conversationKey is omitted (unfiltered subscription)
+ *   - Happy path: stream receives a published AssistantEventEnvelope
+ *   - Unfiltered: streams events from multiple conversations
+ */
+
+await initializeDb();
+
+const AUTH_HEADERS = {
+  "x-cadet-subject": "actor:self:test",
+  "x-cadet-principal-type": "actor",
+  "x-cadet-scope-profile": "actor_client_v1",
+};
+
+describe("SSE assistant-events endpoint", async () => {
+  useCompletedMigrations();
+
+  beforeEach(() => {
+    const db = getDb();
+    db.run("DELETE FROM conversation_keys");
+    db.run("DELETE FROM conversations");
+  });
+
+  function eventsUrl(params = ""): string {
+    return `/v1/events${params ? `?${params}` : ""}`;
+  }
+
+  // ── Auth ──────────────────────────────────────────────────────────────────
+
+  test("401 when bearer token is missing", async () => {
+    const res = await requestRuntime(eventsUrl("conversationKey=test-noauth"));
+    expect(res.status).toBe(401);
+    // Consume body to prevent resource leak
+    await res.body?.cancel();
+  });
+
+  test("401 when bearer token is wrong", async () => {
+    const res = await requestRuntime(
+      eventsUrl("conversationKey=test-badauth"),
+      {
+        headers: { Authorization: "Bearer wrong-token" },
+      },
+    );
+    expect(res.status).toBe(401);
+    await res.body?.cancel();
+  });
+
+  // ── Validation ────────────────────────────────────────────────────────────
+
+  test("200 when conversationKey is omitted (unfiltered subscription)", async () => {
+    const res = await requestRuntime(eventsUrl(), { headers: AUTH_HEADERS });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    await res.body?.cancel();
+  });
+
+  // ── Happy path ────────────────────────────────────────────────────────────
+
+  test("stream receives a published assistant event", async () => {
+    // Test the handler directly (bypassing HTTP) to avoid chunked-transfer
+    // buffering in Bun's loopback SSE implementation. The HTTP auth and
+    // routing are already covered by other test files; here we focus on the
+    // SSE subscription logic and frame delivery.
+    const { conversationId } = getOrCreateConversation("sse-happy-path");
+
+    const ac = new AbortController();
+
+    const { handleSubscribeAssistantEvents } =
+      await import("../runtime/routes/events-routes.js");
+    const stream = await handleSubscribeAssistantEvents({
+      queryParams: { conversationKey: "sse-happy-path" },
+      abortSignal: ac.signal,
+    });
+
+    // start() is called synchronously during ReadableStream construction, so the
+    // hub subscription is already registered before we publish.
+    const event = buildAssistantEvent(
+      { type: "message_complete" },
+      conversationId,
+    );
+    await assistantEventHub.publish(event);
+
+    // Read the first frame directly from the stream.
+    const reader = stream.getReader();
+
+    // The first chunk is the immediate heartbeat comment enqueued in start().
+    const initial = await reader.read();
+    expect(initial.done).toBe(false);
+    expect(new TextDecoder().decode(initial.value)).toBe(": heartbeat\n\n");
+
+    // The second chunk is the actual assistant event.
+    const { value, done } = await reader.read();
+    ac.abort();
+
+    expect(done).toBe(false);
+    const frame = new TextDecoder().decode(value);
+    expect(frame).toContain("event: assistant_event");
+    expect(frame).toContain(`"conversationId":"${conversationId}"`);
+    expect(frame).toContain('"type":"message_complete"');
+  });
+
+  // ── Unfiltered subscription ──────────────────────────────────────────────
+
+  test("streams all events when conversationKey is omitted", async () => {
+    // Subscribe without a conversationKey — should receive events from any conversation.
+    const ac = new AbortController();
+
+    const { AssistantEventHub } =
+      await import("../runtime/assistant-event-hub.js");
+    const testHub = new AssistantEventHub();
+
+    const { handleSubscribeAssistantEvents } =
+      await import("../runtime/routes/events-routes.js");
+    const stream = await handleSubscribeAssistantEvents(
+      { abortSignal: ac.signal },
+      { hub: testHub },
+    );
+
+    const reader = stream.getReader();
+
+    // Consume the initial heartbeat.
+    const heartbeat = await reader.read();
+    expect(heartbeat.done).toBe(false);
+    expect(new TextDecoder().decode(heartbeat.value)).toBe(": heartbeat\n\n");
+
+    // Publish events with two different conversationIds.
+    const eventA = buildAssistantEvent(
+      { type: "message_complete" },
+      "conversation-aaa",
+    );
+    const eventB = buildAssistantEvent(
+      { type: "message_complete" },
+      "conversation-bbb",
+    );
+    await testHub.publish(eventA);
+    await testHub.publish(eventB);
+
+    // Read both frames from the stream.
+    const frameA = await reader.read();
+    expect(frameA.done).toBe(false);
+    const textA = new TextDecoder().decode(frameA.value);
+    expect(textA).toContain("conversation-aaa");
+
+    const frameB = await reader.read();
+    expect(frameB.done).toBe(false);
+    const textB = new TextDecoder().decode(frameB.value);
+    expect(textB).toContain("conversation-bbb");
+
+    ac.abort();
   });
 });

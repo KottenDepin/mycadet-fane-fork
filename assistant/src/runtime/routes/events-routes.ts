@@ -48,16 +48,11 @@ import { getReplayWindow } from "../assistant-stream-state.js";
 import { ACTOR_PRINCIPALS, GATEWAY_PRINCIPALS } from "../auth/route-policy.js";
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from "../client-health.js";
 import {
-  resolveActorPrincipalIdForLocalGuardian,
-  resolveActorPrincipalIdForLocalGuardianSync,
-} from "../local-actor-identity.js";
-import {
   BadRequestError,
   NotFoundError,
   ServiceUnavailableError,
 } from "./errors.js";
 import { parseBody } from "./parse-body.js";
-import { startActorPrincipalHeal } from "./sse-actor-principal-heal.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 const log = getLogger("events-routes");
@@ -259,14 +254,14 @@ const defaultSseShedReporter: SseShedReporter = (reason, inst) => {
  *   shedReporter      -- override the callback invoked when a subscriber is shed
  *                        under backpressure (defaults to a log line).
  */
-export function handleSubscribeAssistantEvents(
+export async function handleSubscribeAssistantEvents(
   args: RouteHandlerArgs,
   options?: {
     hub?: AssistantEventHub;
     heartbeatIntervalMs?: number;
     shedReporter?: SseShedReporter;
   },
-): ReadableStream<Uint8Array> {
+): Promise<ReadableStream<Uint8Array>> {
   const { queryParams, headers, abortSignal } = args;
 
   const rawConversationId = queryParams?.conversationId;
@@ -299,7 +294,6 @@ export function handleSubscribeAssistantEvents(
 
   // ── Client identity from headers ──────────────────────────────────────
   const rawMachineName = headers?.["x-cadet-machine-name"];
-  const rawActorPrincipalId = headers?.["x-cadet-actor-principal-id"];
   const { clientId, interfaceId, actorPrincipalId } =
     readClientIdentity(headers);
   const clientVersion = sanitizeClientMetadataValue(
@@ -449,30 +443,6 @@ export function handleSubscribeAssistantEvents(
     throw err;
   }
 
-  // Self-heal for dev-bypass connections: the sync resolution above reads only
-  // the guardian-delivery cache, which can be cold at connect time, and a
-  // subscription that carries no principal for its lifetime 403s every
-  // host-proxy result it submits. The heal retries on a bounded backoff
-  // (`sse-actor-principal-heal.ts`), fire-and-forget so the stream is not
-  // delayed, keyed by connectionId so a reconnect race cannot patch the
-  // subscription that replaced this one. The lookup forces a fresh gateway read
-  // because a cached empty result outlives the retry schedule.
-  if (
-    clientId &&
-    interfaceId &&
-    actorPrincipalId == null &&
-    rawActorPrincipalId?.trim() === "dev-bypass"
-  ) {
-    startActorPrincipalHeal({
-      hub,
-      connectionId: sub.connectionId,
-      resolve: () =>
-        resolveActorPrincipalIdForLocalGuardian("dev-bypass", {
-          forceRefresh: true,
-        }),
-    });
-  }
-
   return new ReadableStream<Uint8Array>(
     {
       start(controller) {
@@ -558,10 +528,7 @@ export function handleSubscribeAssistantEvents(
 
 /**
  * The caller's client identity, read the same way by the SSE subscribe route
- * and the tail route. The principal is verified by RuntimeHttpServer and
- * forwarded by the http-adapter from the bearer token's AuthContext; it is
- * absent for legacy and service-token connections, and a dev-bypass header
- * resolves to the local guardian (see `resolveActorPrincipalIdForLocalGuardianSync`).
+ * and the tail route. The gateway supplies the verified actor principal.
  */
 function readClientIdentity(headers: Record<string, string> | undefined): {
   clientId: string | null;
@@ -572,9 +539,8 @@ function readClientIdentity(headers: Record<string, string> | undefined): {
   const interfaceId = clientId
     ? parseInterfaceId(headers?.["x-cadet-interface-id"]?.trim())
     : null;
-  const actorPrincipalId = resolveActorPrincipalIdForLocalGuardianSync(
-    headers?.["x-cadet-actor-principal-id"]?.trim() || undefined,
-  );
+  const actorPrincipalId =
+    headers?.["x-cadet-actor-principal-id"]?.trim() || undefined;
   return { clientId, interfaceId, actorPrincipalId };
 }
 
@@ -637,7 +603,7 @@ function replaySubscriberFor(
  * headers, mirroring the SSE replay path, so targeted events do not leak
  * outside their delivery set.
  */
-function handleEventsTail({ queryParams, headers }: RouteHandlerArgs) {
+async function handleEventsTail({ queryParams, headers }: RouteHandlerArgs) {
   const conversationId = queryParams?.conversationId?.trim();
   if (!conversationId) {
     throw new BadRequestError("conversationId query parameter is required");

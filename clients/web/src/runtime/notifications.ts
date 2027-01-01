@@ -1,28 +1,3 @@
-/**
- * Local notification bridge for `notification_intent` events from the
- * daemon. Mirrors the macOS client's
- * `AppDelegate+Notifications.postNotificationIntent()` so users get a
- * native banner on Capacitor mobile, an `electron.Notification` on the
- * Electron desktop shell, or a system Notification on desktop browsers
- * without any server-side push infrastructure.
- *
- * Three host paths:
- *
- *   1. **Electron** — routes through `window.cadet.notifications.show()`
- *      which IPC-invokes `electron.Notification` in the main process.
- *      Supports macOS action buttons (View, Approve/Reject, Open) that
- *      the Web Notification API cannot provide.
- *   2. **Capacitor mobile** - schedules through
- *      `@capacitor/local-notifications`.
- *   3. **Desktop browser** — falls back to the Web Notification API.
- *
- * Key tradeoff vs. APNs remote push: local notifications only fire while
- * the app's JS runtime is alive (foreground or recently backgrounded on
- * iOS, tab open on desktop). A user whose Capacitor iOS app has been
- * suspended for hours will not receive new notifications. For true
- * background delivery we need APNs or FCM, tracked in LUM-1159.
- */
-
 import {
   LocalNotifications,
   type LocalNotificationSchema,
@@ -32,6 +7,7 @@ import type {
   NotificationDeliveryResult,
   NotificationIdentity,
   ShowNotificationPayload,
+  SystemPermissionStatus,
 } from "@mycadet/ipc-contract";
 
 import { notificationintentresultPost } from "@/generated/daemon/sdk.gen";
@@ -49,6 +25,7 @@ import {
   browserNotificationConversationKey,
   browserNotificationDelivery,
 } from "@/runtime/browser-notification-delivery";
+import { getElectronHost } from "@/runtime/electron-host";
 import { isElectron } from "@/runtime/is-electron";
 import { isNativePlatform } from "@/runtime/native-platform";
 import { getNotificationIdentitySnapshot } from "@/runtime/notification-avatar";
@@ -177,8 +154,9 @@ export function shouldSuppressFocusedNotificationDelivery(
  * Notification API).
  */
 export function isNotificationsSupported(): boolean {
-  if (isElectron()) {
-    return !!window.cadet?.notifications;
+  const desktop = getElectronHost();
+  if (desktop || isElectron()) {
+    return !!desktop?.notifications;
   }
   if (isNativePlatform()) {
     return true;
@@ -248,6 +226,15 @@ async function requestBrowserPermission(): Promise<PermissionState> {
  * Resolve the current permission state without prompting the user.
  */
 export async function getNotificationPermission(): Promise<PermissionState> {
+  const desktop = getElectronHost();
+  if (desktop) {
+    try {
+      const state = await desktop.permissions?.getState();
+      return desktopPermission(state?.notifications.status);
+    } catch {
+      return "unsupported";
+    }
+  }
   if (cachedPermission) {
     return cachedPermission;
   }
@@ -263,20 +250,6 @@ export async function refreshNotificationPermission(): Promise<PermissionState> 
   return getNotificationPermission();
 }
 
-/**
- * Trigger the OS-level permission prompt the first time we receive a
- * notification-worthy event. Subsequent denials are cached — we never
- * re-prompt (both iOS and browsers ignore repeat prompts anyway, but the
- * cache avoids wasted round-trips).
- *
- * The prompt is memoized as an in-flight promise rather than latched behind
- * a boolean, because the user can take arbitrarily long to answer it — they
- * are, by construction, in another app when the first intent lands. Every
- * intent that arrives during that window awaits the same prompt and posts
- * once it resolves; a boolean latch would instead resolve them all to
- * `"prompt"`, drop their banners, and ack the daemon with an authorization
- * denial that never happened.
- */
 export async function ensureNotificationPermission(): Promise<PermissionState> {
   const current = await getNotificationPermission();
   if (current !== "prompt") {
@@ -309,7 +282,7 @@ async function requestPermissionOnce(): Promise<PermissionState> {
 
 /** Browser settings action. An unanswered prompt can be retried by a gesture. */
 export function requestBrowserNotificationPermission(): Promise<PermissionState> {
-  if (isNativePlatform() || isElectron()) {
+  if (isNativePlatform() || isElectron() || getElectronHost()) {
     return getNotificationPermission();
   }
   if (browserPermissionRequest) {
@@ -327,9 +300,36 @@ export function requestBrowserNotificationPermission(): Promise<PermissionState>
   return browserPermissionRequest;
 }
 
+function desktopPermission(status?: SystemPermissionStatus): PermissionState {
+  switch (status) {
+    case "granted":
+      return "granted";
+    case "denied":
+    case "restricted":
+      return "denied";
+    case "unknown":
+    case "not-determined":
+      return "prompt";
+    default:
+      return "unsupported";
+  }
+}
+
+export async function requestDesktopNotificationPermission(): Promise<PermissionState> {
+  try {
+    const state =
+      await getElectronHost()?.permissions?.request(
+        "notifications",
+      );
+    return desktopPermission(state?.status);
+  } catch {
+    return "unsupported";
+  }
+}
+
 /** Browser settings remain reachable when this browser lacks the API. */
 export function isBrowserNotificationHost(): boolean {
-  return !isElectron() && !isNativePlatform();
+  return !isElectron() && !getElectronHost() && !isNativePlatform();
 }
 
 /**
@@ -383,9 +383,10 @@ async function registerTapListeners(): Promise<void> {
   // Converts the richer `NotificationActionEvent` into the common
   // `NotificationTapPayload` so the same `tapHandler` is invoked
   // regardless of platform. The listener is permanent (app lifetime).
-  if (isElectron() && window.cadet?.notifications) {
+  const desktopNotifications = getElectronHost()?.notifications;
+  if (desktopNotifications) {
     try {
-      await window.cadet.notifications.onAction((event) => {
+      await desktopNotifications.onAction((event) => {
         dispatchNotificationTap({
           conversationId: event.conversationId,
           sourceEventName: `electron:${event.category}:${event.kind}`,
@@ -416,19 +417,10 @@ async function registerTapListeners(): Promise<void> {
       },
     );
   } catch {
-    // Listener registration is best-effort — a failure here means taps
-    // won't deep-link, but banners will still fire.
     tapListenersRegistered = false;
   }
 }
 
-/**
- * Set (or replace) the handler invoked when the user taps a notification
- * or presses an action button. Safe to call on every render — the
- * underlying platform listener (Capacitor, Electron, or browser) is
- * registered only once and the handler reference is swapped in place so
- * closures always see the latest callback.
- */
 export function setNotificationTapHandler(
   handler: NotificationTapHandler,
 ): void {
@@ -672,9 +664,7 @@ export async function sendNotificationIntentAck(
       body,
       throwOnError: false,
     });
-  } catch {
-    // Ack is best-effort — never surface ack failures to the caller.
-  }
+  } catch {}
 }
 
 type SenderPayload = Pick<
@@ -737,16 +727,11 @@ function browserNotificationIcon(
     : undefined;
 }
 
-/**
- * Display a native notification. On Capacitor iOS this schedules via
- * `UNUserNotificationCenter`; on desktop browsers it calls the Web
- * Notification API. No-ops silently when notifications are unsupported or
- * permission has been denied — callers should not need to branch.
- */
 export async function postLocalNotification(
   args: PostLocalNotificationArgs,
 ): Promise<NotificationSoundDisposition> {
-  const electronHost = isElectron();
+  const desktop = getElectronHost();
+  const electronHost = !!desktop || isElectron();
   const senderResolution = resolveSenderAtIntent(args);
   const presentationPayload = senderPayload(senderResolution);
   const { sender: _sender, ...tapPresentationPayload } = presentationPayload;
@@ -775,15 +760,11 @@ export async function postLocalNotification(
     );
   }
 
-  // Electron path: route through the main-process bridge which uses
-  // `electron.Notification` (supports macOS action buttons). Permission
-  // is handled by the main process — we skip the renderer permission
-  // dance entirely.
-  if (electronHost && window.cadet?.notifications) {
+  if (desktop?.notifications) {
     let success = true;
     let errorMessage: string | undefined;
     try {
-      const result = await window.cadet.notifications.show({
+      const result = await desktop.notifications.show({
         category: "notificationIntent",
         title: args.title,
         body: args.body,

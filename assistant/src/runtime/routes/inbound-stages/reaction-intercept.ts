@@ -36,6 +36,7 @@ import { createApprovalCopyGenerator } from "../../../daemon/approval-generators
 import { findConversation } from "../../../daemon/conversation-registry.js";
 import { getDiskPressureStatus } from "../../../daemon/disk-pressure-guard.js";
 import { classifyDiskPressureTurnPolicy } from "../../../daemon/disk-pressure-policy.js";
+import { taggedReaction } from "../../../daemon/history-text.js";
 import { actorAuthorProvenance } from "../../../daemon/message-provenance.js";
 import { processMessage } from "../../../daemon/process-message.js";
 import { renderReactionHistoryText } from "../../../daemon/reaction-history-render.js";
@@ -112,6 +113,7 @@ export interface ReactionInterceptParams {
  */
 export async function handleReactionIntercept(
   params: ReactionInterceptParams,
+  dispatch = processChannelMessageInBackground,
 ): Promise<Record<string, unknown>> {
   const {
     reaction,
@@ -287,7 +289,7 @@ export async function handleReactionIntercept(
   // `buildReactionWakeTurn`.
   const wakeTurn =
     reaction.op === "added" && replyCallbackUrl && sourceInterface
-      ? buildReactionWakeTurn({
+      ? buildReactionWakeTurn(dispatch, {
           target,
           targetRow,
           result,
@@ -365,22 +367,25 @@ export async function handleReactionIntercept(
  * the lock after admission, degrades through `persistPassively` to exactly
  * the row the passive path would have written.
  */
-function buildReactionWakeTurn(params: {
-  target: { messageId: string; conversationId: string };
-  targetRow: ReturnType<typeof getMessageById>;
-  result: { eventId: string; conversationId: string };
-  reaction: InboundReactionPayload;
-  sourceChannel: ChannelId;
-  sourceInterface: InterfaceId;
-  conversationExternalId: string;
-  replyCallbackUrl: string;
-  actorDisplayName: string | undefined;
-  actorExternalId: string | undefined;
-  reactedMessageTs: string;
-  trustCtx: TrustContext;
-  chatType: string | undefined;
-  persistPassively: () => Promise<void>;
-}): (() => void) | null {
+function buildReactionWakeTurn(
+  dispatch: typeof processChannelMessageInBackground,
+  params: {
+    target: { messageId: string; conversationId: string };
+    targetRow: ReturnType<typeof getMessageById>;
+    result: { eventId: string; conversationId: string };
+    reaction: InboundReactionPayload;
+    sourceChannel: ChannelId;
+    sourceInterface: InterfaceId;
+    conversationExternalId: string;
+    replyCallbackUrl: string;
+    actorDisplayName: string | undefined;
+    actorExternalId: string | undefined;
+    reactedMessageTs: string;
+    trustCtx: TrustContext;
+    chatType: string | undefined;
+    persistPassively: () => Promise<void>;
+  },
+): (() => void) | null {
   const targetRow = params.targetRow;
   if (!targetRow || targetRow.role !== "assistant") {
     return null;
@@ -434,11 +439,11 @@ function buildReactionWakeTurn(params: {
       assistantId: DAEMON_INTERNAL_ASSISTANT_ID,
     });
     markProcessed(params.result.eventId);
-    processChannelMessageInBackground({
+    dispatch({
       processMessage,
       conversationId: params.result.conversationId,
       eventId: params.result.eventId,
-      content,
+      content: taggedReaction(content),
       sourceChannel: params.sourceChannel,
       sourceInterface: params.sourceInterface,
       externalChatId: params.conversationExternalId,

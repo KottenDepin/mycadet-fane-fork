@@ -1,9 +1,11 @@
 /**
- * In-memory tracker that maps requestId to conversation info for pending
+ * Workspace registry. SQLite holds the shared listing and durable plugin requests.
+ * Only the originating process owns live callbacks and timers for
  * confirmation, secret, host_bash, host_file, host_cu, host_browser, and
  * host_transfer interactions.
  *
- * All request types self-register with their full RPC lifecycle state
+ * Plugin requests survive process exit and subsequent turns.
+ * Other request types self-register with their full RPC lifecycle state
  * (resolve/reject callbacks, timer, abort detach):
  *
  * - Host proxies (host_bash, host_file, host_cu, host_browser,
@@ -18,11 +20,29 @@
  * resolve the interaction.
  */
 
-import type { InteractionResolutionState } from "../api/events/interaction-resolved.js";
+import {
+  type InteractionResolutionState,
+  USER_PROMPT_INTERACTION_KINDS,
+} from "../api/events/interaction-resolved.js";
 import type { QuestionEntry } from "../api/events/question-request.js";
+import { pendingInteractionsSyncTag } from "../api/events/sync-changed.js";
 import type { UserDecision } from "../permissions/types.js";
 import { getLogger } from "../util/logger.js";
 import { assistantEventHub, broadcastMessage } from "./assistant-event-hub.js";
+import {
+  claimPlugin,
+  clearOwnedPending,
+  finishPlugin,
+  forgetPending,
+  insertPending,
+  pluginRequests,
+  recordPluginDelivery,
+} from "./pending-store.js";
+import {
+  dispatchInteractionResponse,
+  type StoredInteraction,
+} from "./plugin-interaction.js";
+import { ConflictError } from "./routes/errors.js";
 
 const log = getLogger("pending-interactions");
 
@@ -79,29 +99,37 @@ export interface SecretDetails {
   allowOneTimeSend?: boolean;
 }
 
-export interface PendingInteraction {
+export type HostInteractionKind =
+  | "host_bash"
+  | "host_file"
+  | "host_cu"
+  | "host_browser"
+  | "host_transfer"
+  | "host_ui_snapshot";
+
+// Legacy prompts and detached RPCs can lack display details. A plugin
+// request always has a conversation and a complete, replayable payload.
+export type PendingInteraction = InteractionLifecycle &
+  (
+    | {
+        kind: "plugin";
+        conversationId: string;
+        pluginDetails: StoredInteraction;
+      }
+    | { kind: "confirmation"; confirmationDetails?: ConfirmationDetails }
+    | { kind: "acp_confirmation"; confirmationDetails?: ConfirmationDetails }
+    | { kind: "secret"; secretDetails?: SecretDetails }
+    | { kind: "question"; questionDetails?: QuestionDetails }
+    | { kind: HostInteractionKind }
+  );
+
+interface InteractionLifecycle {
   /**
    * Owning conversation, when the interaction was raised inside one. Absent
    * for interactions raised outside any conversation (e.g. the CLI
    * `credentials prompt` command), which resolve via {@link rpcResolve}.
    */
   conversationId?: string;
-  kind:
-    | "confirmation"
-    | "secret"
-    | "question"
-    | "host_bash"
-    | "host_file"
-    | "host_cu"
-    | "host_browser"
-    | "host_transfer"
-    | "host_ui_snapshot"
-    | "acp_confirmation";
-  confirmationDetails?: ConfirmationDetails;
-  /** For a pending `question`: the full batched entries, so a history-load render can rehydrate the question card. */
-  questionDetails?: QuestionDetails;
-  /** For a pending `secret`: the public prompt metadata, so a cold load can rehydrate the secret prompt. */
-  secretDetails?: SecretDetails;
   /** For ACP permissions: resolves directly without a Conversation object. */
   directResolve?: (decision: UserDecision) => void;
   /** When set, the host_bash request should be routed to this specific client. */
@@ -142,6 +170,23 @@ export function register(
   requestId: string,
   interaction: PendingInteraction,
 ): void {
+  if (interaction.kind === "plugin") {
+    insertPending(requestId, interaction);
+  } else {
+    registerLive(requestId, interaction);
+  }
+  if (
+    interaction.conversationId &&
+    USER_PROMPT_INTERACTION_KINDS.has(interaction.kind)
+  ) {
+    broadcastMessage({
+      type: "sync_changed",
+      tags: [pendingInteractionsSyncTag(interaction.conversationId)],
+    });
+  }
+}
+
+function registerLive(requestId: string, interaction: PendingInteraction) {
   const targetConnectionId =
     interaction.targetConnectionId ??
     (interaction.targetClientId
@@ -152,6 +197,11 @@ export function register(
     ...interaction,
     ...(targetConnectionId != null ? { targetConnectionId } : {}),
   });
+  try {
+    insertPending(requestId, interaction);
+  } catch (err) {
+    log.warn({ err }, "Unable to list pending interaction");
+  }
 }
 
 /**
@@ -174,12 +224,60 @@ export function resolvePendingInteraction(
     return undefined;
   }
   pending.delete(requestId);
+  try {
+    forgetPending(requestId);
+  } catch (err) {
+    log.warn({ err }, "Unable to remove pending interaction from listing");
+  }
   if (interaction.timer != null) {
     clearTimeout(interaction.timer);
   }
   interaction.detachAbort?.();
   emitResolved(requestId, interaction, state);
   return interaction;
+}
+
+export async function resolvePluginInteraction(
+  requestId: string,
+  conversationId: string,
+  text: string | null,
+) {
+  const request = pluginRequests(conversationId, requestId)[0];
+  if (!request) {
+    return false;
+  }
+  const claim = claimPlugin(requestId, conversationId);
+  if (!claim) {
+    throw new ConflictError("Interaction is already being resolved");
+  }
+  const accepted =
+    claim.delivered === null ? text !== null : claim.delivered === "accepted";
+  try {
+    const { persistResponse, requireConversation } =
+      await import("./interaction-history.js");
+    requireConversation(conversationId);
+    if (claim.delivered === null) {
+      await dispatchInteractionResponse(
+        requestId,
+        conversationId,
+        request.pluginDetails,
+        text,
+      );
+      recordPluginDelivery(requestId, accepted);
+    }
+    await persistResponse(
+      conversationId,
+      requestId,
+      request.pluginDetails,
+      accepted,
+    );
+  } catch (error) {
+    finishPlugin(requestId, false);
+    throw error;
+  }
+  finishPlugin(requestId, true);
+  emitResolved(requestId, request, accepted ? "approved" : "rejected");
+  return true;
 }
 
 function emitResolved(
@@ -216,7 +314,7 @@ function emitResolved(
  * Used by trust-rule endpoint which doesn't resolve the confirmation itself.
  */
 export function get(requestId: string): PendingInteraction | undefined {
-  return pending.get(requestId);
+  return pending.get(requestId) ?? pluginRequests(undefined, requestId)[0];
 }
 
 /**
@@ -225,6 +323,7 @@ export function get(requestId: string): PendingInteraction | undefined {
  */
 export function getByConversation(
   conversationId: string,
+  options?: { liveOnly?: boolean },
 ): Array<{ requestId: string } & PendingInteraction> {
   const results: Array<{ requestId: string } & PendingInteraction> = [];
   for (const [requestId, interaction] of pending) {
@@ -232,7 +331,9 @@ export function getByConversation(
       results.push({ requestId, ...interaction });
     }
   }
-  return results;
+  return options?.liveOnly
+    ? results
+    : [...results, ...pluginRequests(conversationId)];
 }
 
 /**
@@ -260,6 +361,7 @@ export function removeByConversation(
   conversationId: string,
   state: InteractionResolutionState = "superseded",
 ): void {
+  // Durable drafts belong to the conversation, not a single turn.
   // Snapshot keys to avoid mutation-during-iteration.
   for (const [requestId, interaction] of [...pending]) {
     if (
@@ -345,7 +447,7 @@ export function getByKind(
       results.push({ requestId, ...interaction });
     }
   }
-  return results;
+  return kind === "plugin" ? pluginRequests() : results;
 }
 
 /**
@@ -356,10 +458,11 @@ export function getAll(): Array<{ requestId: string } & PendingInteraction> {
   for (const [requestId, interaction] of pending) {
     results.push({ requestId, ...interaction });
   }
-  return results;
+  return [...results, ...pluginRequests()];
 }
 
 /** Clear all pending interactions. Useful for testing. */
 export function clear(): void {
   pending.clear();
+  clearOwnedPending();
 }

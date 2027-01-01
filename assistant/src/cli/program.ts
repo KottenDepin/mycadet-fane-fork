@@ -12,7 +12,6 @@ import { registerAttachmentCommand } from "./commands/attachment.js";
 import { registerAuditCommand } from "./commands/audit.js";
 import { registerAuthCommand } from "./commands/auth.js";
 import { registerAvatarCommand } from "./commands/avatar.js";
-import { registerBashCommand } from "./commands/bash.js";
 import { registerBrowserCommand } from "./commands/browser.js";
 import { registerCacheCommand } from "./commands/cache.js";
 import { registerChangelogCommand } from "./commands/changelog.js";
@@ -26,7 +25,6 @@ import { registerContactsCommand } from "./commands/contacts.js";
 import { registerConversationsCommand } from "./commands/conversations.js";
 import { registerCredentialsCommand } from "./commands/credentials.js";
 import { registerDbCommand } from "./commands/db/index.js";
-import { registerDefaultAction } from "./commands/default-action.js";
 import { registerDomainCommand } from "./commands/domain.js";
 import { registerEmailCommand } from "./commands/email.js";
 import { registerGatewayCommand } from "./commands/gateway.js";
@@ -87,15 +85,12 @@ Examples:
   $ assistant keys list          List stored API keys`,
   );
 
-  registerDefaultAction(program);
-
   registerAppsCommand(program);
   registerAttachmentCommand(program);
   registerAuditCommand(program);
   registerAuthCommand(program);
   registerAvatarCommand(program);
   registerAcpCommand(program);
-  registerBashCommand(program);
   registerBrowserCommand(program);
   registerCacheCommand(program);
   registerChangelogCommand(program);

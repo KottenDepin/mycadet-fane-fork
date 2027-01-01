@@ -1,60 +1,39 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import {
   getWorkspacePluginsDir,
   getWorkspaceRoutesDir,
 } from "../util/layout.js";
+import type { RouteInvokeResponse } from "./route-host-client.js";
 import type { RouteInvokeParams } from "./route-host-protocol.js";
-
-// The dispatcher constructs the route host client inline and reads the enabled
-// flag from config, so both are mocked here (there is no injection seam).
-interface RouteInvokeResponse {
-  status: number;
-  headers: [string, string][];
-  body: Uint8Array | null;
-}
 interface InvokeCall {
   params: RouteInvokeParams;
   body: Uint8Array | null;
 }
 
-let hostEnabled = false;
+import { setConfig } from "../__tests__/helpers/set-config.js";
 let invokeImpl: (call: InvokeCall) => Promise<RouteInvokeResponse>;
 const invokeCalls: InvokeCall[] = [];
 const ctorOptions: ({ invokeTimeoutMs?: number } | undefined)[] = [];
 
-class FakeTimeoutError extends Error {
-  constructor(public readonly timeoutMs: number) {
-    super(`route handler timed out after ${timeoutMs}ms`);
-  }
-}
-class FakeUnavailableError extends Error {}
-
-mock.module("./control.js", () => ({
-  isRouteHostEnabled: () => hostEnabled,
-}));
-mock.module("./route-host-client.js", () => ({
-  RouteHostClient: class {
-    constructor(options?: { invokeTimeoutMs?: number }) {
-      ctorOptions.push(options);
-    }
-    async invoke(params: RouteInvokeParams, body: Uint8Array | null) {
-      const call = { params, body };
-      invokeCalls.push(call);
-      return invokeImpl(call);
-    }
-  },
-  RouteHostTimeoutError: FakeTimeoutError,
-  RouteHostUnavailableError: FakeUnavailableError,
-}));
-
-const { UserRouteDispatcher } =
-  await import("../runtime/routes/user-route-dispatcher.js");
-
-function makeDispatcher() {
-  return new UserRouteDispatcher();
+import { UserRouteDispatcher } from "../runtime/routes/user-route-dispatcher.js";
+import {
+  RouteHostTimeoutError,
+  RouteHostUnavailableError,
+} from "./route-host-client.js";
+function makeDispatcher(options?: { handlerTimeoutMs?: number }) {
+  return new UserRouteDispatcher(options, (opts) => {
+    ctorOptions.push(opts);
+    return {
+      async invoke(params, body) {
+        const call = { params, body };
+        invokeCalls.push(call);
+        return invokeImpl(call);
+      },
+    };
+  });
 }
 
 function writeHandler(name: string, content: string): void {
@@ -81,7 +60,7 @@ function jsonResponse(status: number, value: unknown): RouteInvokeResponse {
 }
 
 beforeEach(() => {
-  hostEnabled = false;
+  setConfig("userRoutes", { host: { enabled: false } });
   invokeImpl = async () => jsonResponse(200, { via: "host" });
   invokeCalls.length = 0;
   ctorOptions.length = 0;
@@ -100,7 +79,7 @@ describe("UserRouteDispatcher — route host delegation", () => {
       "foo.ts",
       `export function GET() { return Response.json({ via: "in-band" }); }`,
     );
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     const dispatcher = makeDispatcher();
 
     const res = await dispatcher.dispatch(
@@ -124,7 +103,7 @@ describe("UserRouteDispatcher — route host delegation", () => {
       "status.ts",
       `export function GET() { return new Response(); }`,
     );
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     const dispatcher = makeDispatcher();
 
     await dispatcher.dispatch(
@@ -142,7 +121,7 @@ describe("UserRouteDispatcher — route host delegation", () => {
       "plain.ts",
       `export function GET() { return new Response(); }`,
     );
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     const dispatcher = makeDispatcher();
 
     await dispatcher.dispatch(
@@ -158,7 +137,7 @@ describe("UserRouteDispatcher — route host delegation", () => {
       "bar.ts",
       `export function GET() { return Response.json({ via: "in-band" }); }`,
     );
-    hostEnabled = false;
+    setConfig("userRoutes", { host: { enabled: false } });
     const dispatcher = makeDispatcher();
 
     const res = await dispatcher.dispatch(
@@ -176,7 +155,7 @@ describe("UserRouteDispatcher — route host delegation", () => {
       "echo.ts",
       `export function POST() { return new Response(); }`,
     );
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     invokeImpl = async (call) =>
       jsonResponse(201, {
         received: new TextDecoder().decode(call.body ?? new Uint8Array()),
@@ -200,9 +179,9 @@ describe("UserRouteDispatcher — route host delegation", () => {
 
   test("maps a host timeout to 504", async () => {
     writeHandler("slow.ts", `export function GET() { return new Response(); }`);
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     invokeImpl = async () => {
-      throw new FakeTimeoutError(1000);
+      throw new RouteHostTimeoutError(1000);
     };
     const dispatcher = makeDispatcher();
 
@@ -215,9 +194,9 @@ describe("UserRouteDispatcher — route host delegation", () => {
 
   test("maps host unavailable (incl. failed startup) to 503", async () => {
     writeHandler("down.ts", `export function GET() { return new Response(); }`);
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     invokeImpl = async () => {
-      throw new FakeUnavailableError("route host failed to start");
+      throw new RouteHostUnavailableError("route host failed to start");
     };
     const dispatcher = makeDispatcher();
 
@@ -232,15 +211,15 @@ describe("UserRouteDispatcher — route host delegation", () => {
     // The in-process and route-host paths must share one per-request deadline,
     // so the host client's hard-kill timeout is the dispatcher's, not the
     // client's own default.
-    new UserRouteDispatcher();
+    makeDispatcher();
     expect(ctorOptions.at(-1)?.invokeTimeoutMs).toBe(120_000);
 
-    new UserRouteDispatcher({ handlerTimeoutMs: 5_000 });
+    makeDispatcher({ handlerTimeoutMs: 5_000 });
     expect(ctorOptions.at(-1)?.invokeTimeoutMs).toBe(5_000);
   });
 
   test("unknown route 404s without touching the host", async () => {
-    hostEnabled = true;
+    setConfig("userRoutes", { host: { enabled: true } });
     const dispatcher = makeDispatcher();
 
     const res = await dispatcher.dispatch(

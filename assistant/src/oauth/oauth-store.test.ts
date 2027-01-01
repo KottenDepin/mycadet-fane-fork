@@ -1,12 +1,4 @@
-import {
-  afterAll,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { useMemorySecureKeyMap } from "../__tests__/helpers/secure-keys.js";
 import * as secureKeysModule from "../security/secure-keys.js";
@@ -18,22 +10,6 @@ const realSetSecureKeyAsync = secureKeysModule.setSecureKeyAsync;
 const realDeleteSecureKeyAsync = secureKeysModule.deleteSecureKeyAsync;
 const setSecureKeyAsync = spyOn(secureKeysModule, "setSecureKeyAsync");
 const deleteSecureKeyAsync = spyOn(secureKeysModule, "deleteSecureKeyAsync");
-
-mock.module("./credential-token-resolver.js", () => ({
-  getConnectionAccessTokenResult: async (opts: {
-    provider: string;
-    connectionId: string;
-  }) => {
-    const key = `oauth_connection/${opts.connectionId}/access_token`;
-    return {
-      value: secureKeyValues.get(key),
-      unreachable: false,
-      key,
-    };
-  },
-}));
-
-import { eq } from "drizzle-orm";
 
 import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
 import {
@@ -51,6 +27,7 @@ import {
   createConnection,
   deleteApp,
   deleteConnection,
+  deleteProvider,
   disconnectOAuthProvider,
   getActiveConnection,
   getActiveConnections,
@@ -62,32 +39,17 @@ import {
   isProviderConnected,
   listActiveConnectionsByProvider,
   listConnections,
-  migrateProviderBaseUrl,
+  listProviders,
   registerProvider,
-  seedProviders,
   updateConnection,
   updateProvider,
   upsertApp,
 } from "./oauth-store.js";
-import { seedOAuthProviders } from "./seed-providers.js";
-
+import { BUILTIN_PROVIDERS } from "./provider-catalog.js";
 await initializeDb();
-
-/** Seed a minimal provider row for FK satisfaction. */
-function seedTestProvider(provider = "github"): void {
-  seedProviders([
-    {
-      provider,
-      authorizeUrl: `https://${provider}.example.com/authorize`,
-      tokenExchangeUrl: `https://${provider}.example.com/token`,
-      defaultScopes: ["read"],
-    },
-  ]);
-}
 
 /** Create an app linked to the given provider. Returns the app row. */
 async function createTestApp(provider = "github", clientId = "client-1") {
-  seedTestProvider(provider);
   return await upsertApp(provider, clientId);
 }
 
@@ -112,441 +74,54 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("provider operations", () => {
-  describe("seedProviders", () => {
-    test("creates rows for new providers", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/login/oauth/authorize",
-          tokenExchangeUrl: "https://github.com/login/oauth/access_token",
-          defaultScopes: ["repo", "user"],
-        },
-        {
-          provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          defaultScopes: ["openid", "email"],
-
-          authorizeParams: { access_type: "offline" },
-        },
-      ]);
-
-      const gh = getProvider("github");
-      expect(gh).toBeDefined();
-      expect(gh!.provider).toBe("github");
-      expect(gh!.authorizeUrl).toBe("https://github.com/login/oauth/authorize");
-      expect(gh!.tokenExchangeUrl).toBe(
-        "https://github.com/login/oauth/access_token",
+  describe("built-in providers", () => {
+    test("lookups, lists and app registration work without provider rows", async () => {
+      expect(listProviders().map((p) => p.provider)).toEqual(
+        Object.keys(BUILTIN_PROVIDERS),
       );
-      expect(JSON.parse(gh!.defaultScopes)).toEqual(["repo", "user"]);
-
-      const goog = getProvider("google");
-      expect(goog).toBeDefined();
-      expect(goog!.provider).toBe("google");
-      expect(JSON.parse(goog!.authorizeParams!)).toEqual({
-        access_type: "offline",
-      });
+      for (const provider of listProviders()) {
+        expect(getProvider(provider.provider)).toEqual(provider);
+      }
+      await upsertApp("google", "client");
+      expect(getDb().select().from(oauthProviders).all()).toEqual([]);
     });
 
-    test("updates implementation fields while preserving user-customizable fields on re-seed", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/login/oauth/authorize",
-          tokenExchangeUrl: "https://github.com/login/oauth/access_token",
-          defaultScopes: ["repo"],
-
-          baseUrl: "https://api.github.com",
-        },
-      ]);
-
-      const original = getProvider("github");
-      expect(original).toBeDefined();
-      expect(original!.baseUrl).toBe("https://api.github.com");
-      const originalCreatedAt = original!.createdAt;
-
-      // Re-seed with corrected values (simulates a code fix deployed on upgrade)
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/login/oauth/authorize-v2",
-          tokenExchangeUrl: "https://github.com/login/oauth/access_token-v2",
-          defaultScopes: ["repo", "user"],
-          baseUrl: "https://api.github.com/v2",
-        },
-      ]);
-
-      const row = getProvider("github");
-      expect(row).toBeDefined();
-      // Implementation fields should be overwritten by the re-seed
-      expect(row!.authorizeUrl).toBe(
-        "https://github.com/login/oauth/authorize-v2",
-      );
-      expect(row!.tokenExchangeUrl).toBe(
-        "https://github.com/login/oauth/access_token-v2",
-      );
-      // User-customizable fields (baseUrl) are preserved from
-      // the original insert — not overwritten on re-seed.
-      expect(row!.baseUrl).toBe("https://api.github.com");
-      // defaultScopes ARE overwritten on re-seed so upstream scope additions
-      // propagate to existing installations.
-      expect(JSON.parse(row!.defaultScopes)).toEqual(["repo", "user"]);
-      // createdAt should be preserved from the original insert
-      expect(row!.createdAt).toBe(originalCreatedAt);
-    });
-
-    test("persists pingUrl when provided", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-
-          pingUrl: "https://api.github.com/user",
-        },
-      ]);
-      const row = getProvider("github");
-      expect(row!.pingUrl).toBe("https://api.github.com/user");
-    });
-
-    test("pingUrl defaults to null when omitted", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
-      const row = getProvider("github");
-      expect(row!.pingUrl).toBeNull();
-    });
-
-    test("preserves user-customizable fields while overwriting implementation fields on re-seed", () => {
-      // Initial seed with all fields
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          tokenEndpointAuthMethod: "client_secret_post",
-          defaultScopes: ["repo"],
-          availableScopes:
-            "https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps",
-          userinfoUrl: "https://api.github.com/user",
-          baseUrl: "https://api.github.com",
-          authorizeParams: { prompt: "consent" },
-
-          pingUrl: "https://api.github.com/user",
-        },
-      ]);
-
-      // Manually update user-customizable fields to simulate user edits
-      const db = getDb();
-      db.update(oauthProviders)
-        .set({
-          defaultScopes: JSON.stringify(["repo", "user", "gist"]),
-          baseUrl: "https://custom.github.com/api",
+    test("custom rows coexist with built-ins and stale catalog fields are ignored", async () => {
+      const google = getProvider("google")!;
+      const baseUrl = "https://proxy.internal.example/google";
+      getDb()
+        .insert(oauthProviders)
+        .values({
+          ...google,
+          baseUrl,
+          authorizeUrl: "stale",
+          defaultScopes: "[]",
         })
-        .where(eq(oauthProviders.provider, "github"))
         .run();
-
-      // Verify the manual updates took effect
-      const beforeReseed = getProvider("github");
-      expect(JSON.parse(beforeReseed!.defaultScopes)).toEqual([
-        "repo",
-        "user",
-        "gist",
-      ]);
-      expect(beforeReseed!.baseUrl).toBe("https://custom.github.com/api");
-
-      // Re-seed with updated implementation fields
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize-v2",
-          tokenExchangeUrl: "https://github.com/token-v2",
-          tokenEndpointAuthMethod: "client_secret_basic",
-          defaultScopes: ["repo-only"],
-          availableScopes:
-            "https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps-v2",
-
-          userinfoUrl: "https://api.github.com/user-v2",
-          baseUrl: "https://api.github.com/v2",
-          authorizeParams: { prompt: "login" },
-
-          pingUrl: "https://api.github.com/user-v2",
-        },
-      ]);
-
-      const row = getProvider("github");
-      expect(row).toBeDefined();
-
-      // defaultScopes are overwritten by the seed data
-      expect(JSON.parse(row!.defaultScopes)).toEqual(["repo-only"]);
-      // availableScopes is overwritten on re-seed
-      expect(JSON.parse(row!.availableScopes!)).toBe(
-        "https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps-v2",
-      );
-      expect(row!.baseUrl).toBe("https://custom.github.com/api");
-
-      // Implementation fields should be overwritten from the seed data
-      expect(row!.authorizeUrl).toBe("https://github.com/authorize-v2");
-      expect(row!.tokenExchangeUrl).toBe("https://github.com/token-v2");
-      expect(row!.tokenEndpointAuthMethod).toBe("client_secret_basic");
-      expect(row!.userinfoUrl).toBe("https://api.github.com/user-v2");
-      expect(JSON.parse(row!.authorizeParams!)).toEqual({ prompt: "login" });
-      expect(row!.pingUrl).toBe("https://api.github.com/user-v2");
-    });
-
-    test("persists custom scopeSeparator when provided", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: ["read", "write"],
-
-          scopeSeparator: ",",
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row).toBeDefined();
-      expect(row!.scopeSeparator).toBe(",");
-    });
-
-    test("scopeSeparator defaults to ' ' when omitted", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
-
-      const row = getProvider("github");
-      expect(row).toBeDefined();
-      expect(row!.scopeSeparator).toBe(" ");
-    });
-
-    test("re-seeding with a changed scopeSeparator overwrites the stored value", () => {
-      seedProviders([
-        {
-          provider: "linear",
-          authorizeUrl: "https://linear.app/oauth/authorize",
-          tokenExchangeUrl: "https://api.linear.app/oauth/token",
-          defaultScopes: ["read"],
-
-          scopeSeparator: " ",
-        },
-      ]);
-
-      const first = getProvider("linear");
-      expect(first!.scopeSeparator).toBe(" ");
-
-      // Re-seed with a different separator — it should be overwritten,
-      // proving scopeSeparator is in the onConflictDoUpdate set clause.
-      seedProviders([
-        {
-          provider: "linear",
-          authorizeUrl: "https://linear.app/oauth/authorize",
-          tokenExchangeUrl: "https://api.linear.app/oauth/token",
-          defaultScopes: ["read"],
-
-          scopeSeparator: ",",
-        },
-      ]);
-
-      const row = getProvider("linear");
-      expect(row!.scopeSeparator).toBe(",");
-    });
-
-    test("persists refreshUrl when provided", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          refreshUrl: "https://refresh.example.com/token",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row).toBeDefined();
-      expect(row!.refreshUrl).toBe("https://refresh.example.com/token");
-    });
-
-    test("refreshUrl defaults to null when omitted", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row).toBeDefined();
-      expect(row!.refreshUrl).toBeNull();
-    });
-
-    test("re-seeding with a changed refreshUrl overwrites the stored value", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          refreshUrl: "https://refresh.example.com/token",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const first = getProvider("test-provider");
-      expect(first!.refreshUrl).toBe("https://refresh.example.com/token");
-
-      // Re-seed with a different refreshUrl — it should be overwritten,
-      // proving refreshUrl is in the onConflictDoUpdate set clause (not
-      // preserved like baseUrl).
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          refreshUrl: "https://refresh-v2.example.com/token",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row!.refreshUrl).toBe("https://refresh-v2.example.com/token");
-    });
-
-    test("persists revokeUrl and revokeBodyTemplate when provided", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          revokeUrl: "https://revoke.example.com",
-          revokeBodyTemplate: { token: "{access_token}" },
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row).toBeDefined();
-      expect(row!.revokeUrl).toBe("https://revoke.example.com");
-      expect(JSON.parse(row!.revokeBodyTemplate!)).toEqual({
-        token: "{access_token}",
+      const custom = registerProvider({
+        provider: "custom",
+        authorizeUrl: "auth",
+        tokenExchangeUrl: "token",
+        defaultScopes: [],
       });
-    });
-
-    test("revokeUrl and revokeBodyTemplate default to null when omitted", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: ["read"],
-        },
+      expect(getProvider("google")).toEqual({ ...google, baseUrl });
+      expect(listProviders().filter((p) => p.provider === "google")).toEqual([
+        { ...google, baseUrl },
       ]);
-
-      const row = getProvider("test-provider");
-      expect(row).toBeDefined();
-      expect(row!.revokeUrl).toBeNull();
-      expect(row!.revokeBodyTemplate).toBeNull();
-    });
-
-    test("writes logoUrl on insert", () => {
-      seedProviders([
-        {
+      expect(listProviders()).toContainEqual(custom);
+      expect(() =>
+        registerProvider({
           provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          defaultScopes: ["openid"],
-
-          logoUrl: "https://cdn.simpleicons.org/google",
-        },
-      ]);
-
-      const row = getProvider("google");
-      expect(row).toBeDefined();
-      expect(row!.logoUrl).toBe("https://cdn.simpleicons.org/google");
+          authorizeUrl: "auth",
+          tokenExchangeUrl: "token",
+          defaultScopes: [],
+        }),
+      ).toThrow(/already exists/);
+      await upsertApp("custom", "client");
+      expect(() => deleteProvider("custom")).toThrow(/still has apps/);
     });
 
-    test("overwrites logoUrl on conflict", () => {
-      seedProviders([
-        {
-          provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          defaultScopes: ["openid"],
-
-          logoUrl: "https://cdn.simpleicons.org/google",
-        },
-      ]);
-
-      expect(getProvider("google")!.logoUrl).toBe(
-        "https://cdn.simpleicons.org/google",
-      );
-
-      // Re-seed with a different logoUrl — it should be overwritten,
-      // proving logoUrl is in the onConflictDoUpdate set clause alongside
-      // the other display-metadata fields.
-      seedProviders([
-        {
-          provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          defaultScopes: ["openid"],
-
-          logoUrl: "https://cdn.simpleicons.org/google-v2",
-        },
-      ]);
-
-      const row = getProvider("google");
-      expect(row!.logoUrl).toBe("https://cdn.simpleicons.org/google-v2");
-    });
-
-    test("re-seeding with a changed revokeUrl overwrites the stored value", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          revokeUrl: "https://revoke.example.com",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const first = getProvider("test-provider");
-      expect(first!.revokeUrl).toBe("https://revoke.example.com");
-
-      // Re-seed with a different revokeUrl — it should be overwritten,
-      // proving revokeUrl is in the onConflictDoUpdate set clause (not
-      // preserved like baseUrl).
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          revokeUrl: "https://revoke-v2.example.com",
-          defaultScopes: ["read"],
-        },
-      ]);
-
-      const row = getProvider("test-provider");
-      expect(row!.revokeUrl).toBe("https://revoke-v2.example.com");
-    });
-
-    test("seedOAuthProviders seeds Google, Twitter, and Linear with revoke config and leaves other providers null", () => {
-      seedOAuthProviders();
-
+    test("catalog supplies Google, Twitter, and Linear with revoke config and leaves other providers null", () => {
       const google = getProvider("google");
       expect(google).toBeDefined();
       expect(google!.revokeUrl).toBe("https://oauth2.googleapis.com/revoke");
@@ -584,130 +159,9 @@ describe("provider operations", () => {
       expect(outlook!.revokeUrl).toBeNull();
     });
 
-    test("seedOAuthProviders seeds google with a host-only base URL", () => {
-      seedOAuthProviders();
+    test("catalog supplies google with a host-only base URL", () => {
       const google = getProvider("google");
       expect(google!.baseUrl).toBe("https://www.googleapis.com");
-    });
-
-    test("seedOAuthProviders advances a stale gmail-scoped google base URL to the host-only default", () => {
-      // Simulate a pre-existing install seeded with the old mailbox-scoped base
-      // URL, then preserved by seedProviders' COALESCE on subsequent startups.
-      seedProviders([
-        {
-          provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          baseUrl: "https://gmail.googleapis.com/gmail/v1/users/me",
-          defaultScopes: [],
-        },
-      ]);
-      expect(getProvider("google")!.baseUrl).toBe(
-        "https://gmail.googleapis.com/gmail/v1/users/me",
-      );
-
-      seedOAuthProviders();
-
-      expect(getProvider("google")!.baseUrl).toBe("https://www.googleapis.com");
-    });
-
-    test("seedOAuthProviders leaves a user-customized google base URL untouched", () => {
-      seedProviders([
-        {
-          provider: "google",
-          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-          tokenExchangeUrl: "https://oauth2.googleapis.com/token",
-          baseUrl: "https://proxy.internal.example/google",
-          defaultScopes: [],
-        },
-      ]);
-
-      seedOAuthProviders();
-
-      expect(getProvider("google")!.baseUrl).toBe(
-        "https://proxy.internal.example/google",
-      );
-    });
-
-    test("migrateProviderBaseUrl only rewrites rows holding the stale value", () => {
-      seedProviders([
-        {
-          provider: "test-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          baseUrl: "https://old.example.com",
-          defaultScopes: [],
-        },
-      ]);
-
-      const changed = migrateProviderBaseUrl({
-        provider: "test-provider",
-        staleBaseUrl: "https://old.example.com",
-        nextBaseUrl: "https://new.example.com",
-      });
-      expect(changed).toBe(1);
-      expect(getProvider("test-provider")!.baseUrl).toBe(
-        "https://new.example.com",
-      );
-
-      // Idempotent: a second run matches nothing.
-      const changedAgain = migrateProviderBaseUrl({
-        provider: "test-provider",
-        staleBaseUrl: "https://old.example.com",
-        nextBaseUrl: "https://new.example.com",
-      });
-      expect(changedAgain).toBe(0);
-      expect(getProvider("test-provider")!.baseUrl).toBe(
-        "https://new.example.com",
-      );
-    });
-
-    test("applies client_secret_post default when tokenEndpointAuthMethod is omitted from seed", () => {
-      seedProviders([
-        {
-          provider: "no-auth-method-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: [],
-
-          // Note: tokenEndpointAuthMethod intentionally omitted
-        },
-      ]);
-      const row = getProvider("no-auth-method-provider");
-      expect(row).toBeDefined();
-      expect(row!.tokenEndpointAuthMethod).toBe("client_secret_post");
-    });
-
-    test("defaults tokenExchangeBodyFormat to 'form' when omitted from seed", () => {
-      seedProviders([
-        {
-          provider: "no-body-format-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: [],
-
-          // Note: tokenExchangeBodyFormat intentionally omitted
-        },
-      ]);
-      const row = getProvider("no-body-format-provider");
-      expect(row).toBeDefined();
-      expect(row!.tokenExchangeBodyFormat).toBe("form");
-    });
-
-    test("persists explicit tokenExchangeBodyFormat value on seed", () => {
-      seedProviders([
-        {
-          provider: "json-body-format-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          defaultScopes: [],
-
-          tokenExchangeBodyFormat: "json",
-        },
-      ]);
-      const row = getProvider("json-body-format-provider");
-      expect(row).toBeDefined();
-      expect(row!.tokenExchangeBodyFormat).toBe("json");
     });
 
     test("migration 216 backfills NULL token_endpoint_auth_method to client_secret_post", () => {
@@ -749,15 +203,13 @@ describe("provider operations", () => {
     });
 
     test("migration 216 is idempotent — running twice on backfilled rows is a no-op", () => {
-      seedProviders([
-        {
-          provider: "already-set-provider",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          tokenEndpointAuthMethod: "client_secret_basic",
-          defaultScopes: [],
-        },
-      ]);
+      registerProvider({
+        provider: "already-set-provider",
+        authorizeUrl: "https://example.com/authorize",
+        tokenExchangeUrl: "https://example.com/token",
+        tokenEndpointAuthMethod: "client_secret_basic",
+        defaultScopes: [],
+      });
 
       const db = getDb();
       migrateOAuthProvidersTokenAuthMethodDefault(db);
@@ -770,18 +222,16 @@ describe("provider operations", () => {
 
   describe("getProvider", () => {
     test("returns the correct row", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
+      });
 
-      const row = getProvider("github");
+      const row = getProvider("custom-github");
       expect(row).toBeDefined();
-      expect(row!.provider).toBe("github");
+      expect(row!.provider).toBe("custom-github");
     });
 
     test("returns undefined for unknown keys", () => {
@@ -792,23 +242,23 @@ describe("provider operations", () => {
   describe("registerProvider", () => {
     test("creates a new row", () => {
       const row = registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
       });
 
-      expect(row.provider).toBe("linear");
+      expect(row.provider).toBe("custom-linear");
       expect(row.authorizeUrl).toBe("https://linear.app/oauth/authorize");
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
-      expect(fetched!.provider).toBe("linear");
+      expect(fetched!.provider).toBe("custom-linear");
     });
 
     test("throws for duplicate provider_key", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
@@ -816,7 +266,7 @@ describe("provider operations", () => {
 
       expect(() =>
         registerProvider({
-          provider: "linear",
+          provider: "custom-linear",
           authorizeUrl: "https://linear.app/oauth/authorize",
           tokenExchangeUrl: "https://api.linear.app/oauth/token",
           defaultScopes: ["read"],
@@ -826,7 +276,7 @@ describe("provider operations", () => {
 
     test("persists scopeSeparator and round-trips via getProvider", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
@@ -834,54 +284,54 @@ describe("provider operations", () => {
         scopeSeparator: ";",
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.scopeSeparator).toBe(";");
     });
 
     test("scopeSeparator defaults to ' ' when omitted", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.scopeSeparator).toBe(" ");
     });
 
     test("persists refreshUrl and round-trips via getProvider", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         refreshUrl: "https://api.linear.app/oauth/refresh",
         defaultScopes: ["read"],
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.refreshUrl).toBe("https://api.linear.app/oauth/refresh");
     });
 
     test("refreshUrl defaults to null when omitted", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.refreshUrl).toBeNull();
     });
 
     test("persists revokeUrl and revokeBodyTemplate and round-trips via getProvider", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         revokeUrl: "https://api.linear.app/oauth/revoke",
@@ -889,7 +339,7 @@ describe("provider operations", () => {
         defaultScopes: ["read"],
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.revokeUrl).toBe("https://api.linear.app/oauth/revoke");
       expect(JSON.parse(fetched!.revokeBodyTemplate!)).toEqual({
@@ -953,7 +403,7 @@ describe("provider operations", () => {
 
     test("stores logoUrl when provided", () => {
       registerProvider({
-        provider: "notion",
+        provider: "custom-notion",
         authorizeUrl: "https://api.notion.com/v1/oauth/authorize",
         tokenExchangeUrl: "https://api.notion.com/v1/oauth/token",
         defaultScopes: ["read"],
@@ -961,20 +411,20 @@ describe("provider operations", () => {
         logoUrl: "https://cdn.simpleicons.org/notion",
       });
 
-      const fetched = getProvider("notion");
+      const fetched = getProvider("custom-notion");
       expect(fetched).toBeDefined();
       expect(fetched!.logoUrl).toBe("https://cdn.simpleicons.org/notion");
     });
 
     test("defaults logoUrl to null when omitted", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
       });
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched).toBeDefined();
       expect(fetched!.logoUrl).toBeNull();
     });
@@ -982,23 +432,21 @@ describe("provider operations", () => {
 
   describe("updateProvider", () => {
     test("updates scopeSeparator on an existing row", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
+      });
 
-      const before = getProvider("github");
+      const before = getProvider("custom-github");
       expect(before!.scopeSeparator).toBe(" ");
 
-      const updated = updateProvider("github", { scopeSeparator: "," });
+      const updated = updateProvider("custom-github", { scopeSeparator: "," });
       expect(updated).toBeDefined();
       expect(updated!.scopeSeparator).toBe(",");
 
-      const fetched = getProvider("github");
+      const fetched = getProvider("custom-github");
       expect(fetched!.scopeSeparator).toBe(",");
     });
 
@@ -1006,39 +454,35 @@ describe("provider operations", () => {
       // An empty separator would join scopes into a single concatenated token
       // (e.g. ["read","write"].join("") === "readwrite") which is never a
       // valid OAuth authorize URL value. Coerce to the default.
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
 
-          scopeSeparator: ",",
-        },
-      ]);
+        scopeSeparator: ",",
+      });
 
-      expect(getProvider("github")!.scopeSeparator).toBe(",");
+      expect(getProvider("custom-github")!.scopeSeparator).toBe(",");
 
-      const updated = updateProvider("github", { scopeSeparator: "" });
+      const updated = updateProvider("custom-github", { scopeSeparator: "" });
       expect(updated).toBeDefined();
       expect(updated!.scopeSeparator).toBe(" ");
-      expect(getProvider("github")!.scopeSeparator).toBe(" ");
+      expect(getProvider("custom-github")!.scopeSeparator).toBe(" ");
     });
 
     test("sets refreshUrl on an existing row where it was previously null", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
+      });
 
-      const before = getProvider("github");
+      const before = getProvider("custom-github");
       expect(before!.refreshUrl).toBeNull();
 
-      const updated = updateProvider("github", {
+      const updated = updateProvider("custom-github", {
         refreshUrl: "https://github.com/login/oauth/refresh",
       });
       expect(updated).toBeDefined();
@@ -1046,29 +490,27 @@ describe("provider operations", () => {
         "https://github.com/login/oauth/refresh",
       );
 
-      const fetched = getProvider("github");
+      const fetched = getProvider("custom-github");
       expect(fetched!.refreshUrl).toBe(
         "https://github.com/login/oauth/refresh",
       );
     });
 
     test("leaves refreshUrl unchanged when not passed to updateProvider", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          refreshUrl: "https://github.com/login/oauth/refresh",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        refreshUrl: "https://github.com/login/oauth/refresh",
+        defaultScopes: ["repo"],
+      });
 
-      expect(getProvider("github")!.refreshUrl).toBe(
+      expect(getProvider("custom-github")!.refreshUrl).toBe(
         "https://github.com/login/oauth/refresh",
       );
 
       // Update a different field — refreshUrl should be left alone.
-      const updated = updateProvider("github", {
+      const updated = updateProvider("custom-github", {
         displayLabel: "GitHub (updated)",
       });
       expect(updated).toBeDefined();
@@ -1079,42 +521,38 @@ describe("provider operations", () => {
     });
 
     test("sets revokeUrl on an existing row where it was previously null", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
+      });
 
-      const before = getProvider("github");
+      const before = getProvider("custom-github");
       expect(before!.revokeUrl).toBeNull();
 
-      const updated = updateProvider("github", {
+      const updated = updateProvider("custom-github", {
         revokeUrl: "https://github.com/login/oauth/revoke",
       });
       expect(updated).toBeDefined();
       expect(updated!.revokeUrl).toBe("https://github.com/login/oauth/revoke");
 
-      const fetched = getProvider("github");
+      const fetched = getProvider("custom-github");
       expect(fetched!.revokeUrl).toBe("https://github.com/login/oauth/revoke");
     });
 
     test("sets revokeBodyTemplate on an existing row and JSON round-trips", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        defaultScopes: ["repo"],
+      });
 
-      const before = getProvider("github");
+      const before = getProvider("custom-github");
       expect(before!.revokeBodyTemplate).toBeNull();
 
-      const updated = updateProvider("github", {
+      const updated = updateProvider("custom-github", {
         revokeBodyTemplate: {
           token: "{access_token}",
           client_id: "{client_id}",
@@ -1126,7 +564,7 @@ describe("provider operations", () => {
         client_id: "{client_id}",
       });
 
-      const fetched = getProvider("github");
+      const fetched = getProvider("custom-github");
       expect(JSON.parse(fetched!.revokeBodyTemplate!)).toEqual({
         token: "{access_token}",
         client_id: "{client_id}",
@@ -1134,26 +572,26 @@ describe("provider operations", () => {
     });
 
     test("leaves revokeUrl and revokeBodyTemplate unchanged when not passed to updateProvider", () => {
-      seedProviders([
-        {
-          provider: "github",
-          authorizeUrl: "https://github.com/authorize",
-          tokenExchangeUrl: "https://github.com/token",
-          revokeUrl: "https://github.com/login/oauth/revoke",
-          revokeBodyTemplate: { token: "{access_token}" },
-          defaultScopes: ["repo"],
-        },
-      ]);
+      registerProvider({
+        provider: "custom-github",
+        authorizeUrl: "https://github.com/authorize",
+        tokenExchangeUrl: "https://github.com/token",
+        revokeUrl: "https://github.com/login/oauth/revoke",
+        revokeBodyTemplate: { token: "{access_token}" },
+        defaultScopes: ["repo"],
+      });
 
-      expect(getProvider("github")!.revokeUrl).toBe(
+      expect(getProvider("custom-github")!.revokeUrl).toBe(
         "https://github.com/login/oauth/revoke",
       );
-      expect(JSON.parse(getProvider("github")!.revokeBodyTemplate!)).toEqual({
+      expect(
+        JSON.parse(getProvider("custom-github")!.revokeBodyTemplate!),
+      ).toEqual({
         token: "{access_token}",
       });
 
       // Update a different field — revoke fields should be left alone.
-      const updated = updateProvider("github", {
+      const updated = updateProvider("custom-github", {
         displayLabel: "GitHub (updated)",
       });
       expect(updated).toBeDefined();
@@ -1165,15 +603,13 @@ describe("provider operations", () => {
     });
 
     test("coerces empty string tokenEndpointAuthMethod to client_secret_post", () => {
-      seedProviders([
-        {
-          provider: "update-empty-test",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          tokenEndpointAuthMethod: "client_secret_basic",
-          defaultScopes: [],
-        },
-      ]);
+      registerProvider({
+        provider: "update-empty-test",
+        authorizeUrl: "https://example.com/authorize",
+        tokenExchangeUrl: "https://example.com/token",
+        tokenEndpointAuthMethod: "client_secret_basic",
+        defaultScopes: [],
+      });
 
       expect(getProvider("update-empty-test")!.tokenEndpointAuthMethod).toBe(
         "client_secret_basic",
@@ -1190,15 +626,13 @@ describe("provider operations", () => {
     });
 
     test("coerces empty string tokenExchangeBodyFormat to 'form'", () => {
-      seedProviders([
-        {
-          provider: "update-empty-body-format-test",
-          authorizeUrl: "https://example.com/authorize",
-          tokenExchangeUrl: "https://example.com/token",
-          tokenExchangeBodyFormat: "json",
-          defaultScopes: [],
-        },
-      ]);
+      registerProvider({
+        provider: "update-empty-body-format-test",
+        authorizeUrl: "https://example.com/authorize",
+        tokenExchangeUrl: "https://example.com/token",
+        tokenExchangeBodyFormat: "json",
+        defaultScopes: [],
+      });
 
       expect(
         getProvider("update-empty-body-format-test")!.tokenExchangeBodyFormat,
@@ -1216,27 +650,27 @@ describe("provider operations", () => {
 
     test("sets logoUrl on an existing row where it was previously null", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
       });
 
-      expect(getProvider("linear")!.logoUrl).toBeNull();
+      expect(getProvider("custom-linear")!.logoUrl).toBeNull();
 
-      const updated = updateProvider("linear", {
+      const updated = updateProvider("custom-linear", {
         logoUrl: "https://cdn.simpleicons.org/linear",
       });
       expect(updated).toBeDefined();
       expect(updated!.logoUrl).toBe("https://cdn.simpleicons.org/linear");
 
-      const fetched = getProvider("linear");
+      const fetched = getProvider("custom-linear");
       expect(fetched!.logoUrl).toBe("https://cdn.simpleicons.org/linear");
     });
 
     test("clears logoUrl when passed null", () => {
       registerProvider({
-        provider: "notion",
+        provider: "custom-notion",
         authorizeUrl: "https://api.notion.com/v1/oauth/authorize",
         tokenExchangeUrl: "https://api.notion.com/v1/oauth/token",
         defaultScopes: ["read"],
@@ -1244,20 +678,20 @@ describe("provider operations", () => {
         logoUrl: "https://cdn.simpleicons.org/notion",
       });
 
-      expect(getProvider("notion")!.logoUrl).toBe(
+      expect(getProvider("custom-notion")!.logoUrl).toBe(
         "https://cdn.simpleicons.org/notion",
       );
 
-      const updated = updateProvider("notion", { logoUrl: null });
+      const updated = updateProvider("custom-notion", { logoUrl: null });
       expect(updated).toBeDefined();
       expect(updated!.logoUrl).toBeNull();
 
-      expect(getProvider("notion")!.logoUrl).toBeNull();
+      expect(getProvider("custom-notion")!.logoUrl).toBeNull();
     });
 
     test("leaves logoUrl unchanged when not passed to updateProvider", () => {
       registerProvider({
-        provider: "notion",
+        provider: "custom-notion",
         authorizeUrl: "https://api.notion.com/v1/oauth/authorize",
         tokenExchangeUrl: "https://api.notion.com/v1/oauth/token",
         defaultScopes: ["read"],
@@ -1265,12 +699,12 @@ describe("provider operations", () => {
         logoUrl: "https://cdn.simpleicons.org/notion",
       });
 
-      expect(getProvider("notion")!.logoUrl).toBe(
+      expect(getProvider("custom-notion")!.logoUrl).toBe(
         "https://cdn.simpleicons.org/notion",
       );
 
       // Update a different field — logoUrl should be left alone.
-      const updated = updateProvider("notion", {
+      const updated = updateProvider("custom-notion", {
         displayLabel: "Notion (updated)",
       });
       expect(updated).toBeDefined();
@@ -1280,25 +714,9 @@ describe("provider operations", () => {
   });
 
   describe("scopeSeparator empty-string coercion", () => {
-    test("seedProviders coerces empty-string scopeSeparator to ' '", () => {
-      seedProviders([
-        {
-          provider: "linear",
-          authorizeUrl: "https://linear.app/oauth/authorize",
-          tokenExchangeUrl: "https://api.linear.app/oauth/token",
-          defaultScopes: ["read"],
-
-          scopeSeparator: "",
-        },
-      ]);
-
-      const row = getProvider("linear");
-      expect(row!.scopeSeparator).toBe(" ");
-    });
-
     test("registerProvider coerces empty-string scopeSeparator to ' '", () => {
       registerProvider({
-        provider: "linear",
+        provider: "custom-linear",
         authorizeUrl: "https://linear.app/oauth/authorize",
         tokenExchangeUrl: "https://api.linear.app/oauth/token",
         defaultScopes: ["read"],
@@ -1306,7 +724,7 @@ describe("provider operations", () => {
         scopeSeparator: "",
       });
 
-      const row = getProvider("linear");
+      const row = getProvider("custom-linear");
       expect(row!.scopeSeparator).toBe(" ");
     });
   });
@@ -1319,7 +737,6 @@ describe("provider operations", () => {
 describe("app operations", () => {
   describe("upsertApp", () => {
     test("creates a new app and returns it with a UUID", async () => {
-      seedTestProvider("github");
       const app = await upsertApp("github", "client-abc");
 
       expect(app.id).toBeTruthy();
@@ -1334,7 +751,6 @@ describe("app operations", () => {
     });
 
     test("returns the existing app when called again with same (provider, clientId)", async () => {
-      seedTestProvider("github");
       const first = await upsertApp("github", "client-abc");
       const second = await upsertApp("github", "client-abc");
 
@@ -1343,7 +759,6 @@ describe("app operations", () => {
     });
 
     test("stores clientSecret in secure storage on new app creation", async () => {
-      seedTestProvider("github");
       const app = await upsertApp("github", "client-abc", {
         clientSecretValue: "my-secret",
       });
@@ -1359,7 +774,6 @@ describe("app operations", () => {
     });
 
     test("stores clientSecret in secure storage when upserting an existing app", async () => {
-      seedTestProvider("github");
       const first = await upsertApp("github", "client-abc");
       setSecureKeyAsync.mockClear();
 
@@ -1375,7 +789,6 @@ describe("app operations", () => {
     });
 
     test("throws when setSecureKeyAsync returns false", async () => {
-      seedTestProvider("github");
       setSecureKeyAsync.mockResolvedValueOnce(false);
 
       await expect(
@@ -1384,7 +797,6 @@ describe("app operations", () => {
     });
 
     test("accepts clientSecretCredentialPath and verifies existence", async () => {
-      seedTestProvider("github");
       secureKeyValues.set("custom/path", "stored-secret");
 
       const app = await upsertApp("github", "client-abc", {
@@ -1397,8 +809,6 @@ describe("app operations", () => {
     });
 
     test("throws when clientSecretCredentialPath points to nonexistent secret", async () => {
-      seedTestProvider("github");
-
       await expect(
         upsertApp("github", "client-abc", {
           clientSecretCredentialPath: "nonexistent/path",
@@ -1407,8 +817,6 @@ describe("app operations", () => {
     });
 
     test("throws when both clientSecretValue and clientSecretCredentialPath are provided", async () => {
-      seedTestProvider("github");
-
       await expect(
         upsertApp("github", "client-abc", {
           clientSecretValue: "my-secret",
@@ -1420,7 +828,6 @@ describe("app operations", () => {
     });
 
     test("records default clientSecretCredentialPath when neither value nor path is provided", async () => {
-      seedTestProvider("github");
       const app = await upsertApp("github", "client-abc");
 
       expect(app.clientSecretCredentialPath).toBe(
@@ -1429,7 +836,6 @@ describe("app operations", () => {
     });
 
     test("updates clientSecretCredentialPath on existing row when path is provided", async () => {
-      seedTestProvider("github");
       const first = await upsertApp("github", "client-abc");
       expect(first.clientSecretCredentialPath).toBe(
         `oauth_app/${first.id}/client_secret`,
@@ -1498,7 +904,6 @@ describe("app operations", () => {
     });
 
     test("uses custom clientSecretCredentialPath when deleting", async () => {
-      seedTestProvider("github");
       secureKeyValues.set("custom/secret/path", "the-secret");
       const app = await upsertApp("github", "client-1", {
         clientSecretCredentialPath: "custom/secret/path",
@@ -2054,7 +1459,6 @@ describe("connection operations", () => {
   describe("listConnections", () => {
     test("returns all connections when no filter is given", async () => {
       const ghApp = await createTestApp("github", "client-1");
-      seedTestProvider("google");
       const googApp = await upsertApp("google", "client-2");
 
       createConnection({
@@ -2076,7 +1480,6 @@ describe("connection operations", () => {
 
     test("filters by provider key", async () => {
       const ghApp = await createTestApp("github", "client-1");
-      seedTestProvider("google");
       const googApp = await upsertApp("google", "client-2");
 
       createConnection({
@@ -2140,17 +1543,15 @@ describe("disconnectOAuthProvider", () => {
     revokeUrl: string | null,
     revokeBodyTemplate?: Record<string, string>,
   ): void {
-    seedProviders([
-      {
-        provider,
-        authorizeUrl: `https://${provider}.example.com/authorize`,
-        tokenExchangeUrl: `https://${provider}.example.com/token`,
-        defaultScopes: ["read"],
+    registerProvider({
+      provider,
+      authorizeUrl: `https://${provider}.example.com/authorize`,
+      tokenExchangeUrl: `https://${provider}.example.com/token`,
+      defaultScopes: ["read"],
 
-        ...(revokeUrl ? { revokeUrl } : {}),
-        ...(revokeBodyTemplate ? { revokeBodyTemplate } : {}),
-      },
-    ]);
+      ...(revokeUrl ? { revokeUrl } : {}),
+      ...(revokeBodyTemplate ? { revokeBodyTemplate } : {}),
+    });
   }
 
   test("returns 'not-found' when no connection exists for the provider", async () => {
@@ -2187,14 +1588,18 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("calls upstream revoke when provider has revokeUrl and access token exists", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-      client_id: "{client_id}",
-    });
-    const app = await upsertApp("google", "client-1");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+        client_id: "{client_id}",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: true,
     });
@@ -2209,7 +1614,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 200, body: {} },
     );
 
-    const result = await disconnectOAuthProvider("google");
+    const result = await disconnectOAuthProvider("custom-google");
     expect(result).toBe("disconnected");
 
     const calls = getMockFetchCalls();
@@ -2223,7 +1628,7 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("skips upstream revoke when provider has no revokeUrl", async () => {
-    // GitHub seeded by createTestApp via seedTestProvider — no revokeUrl.
+    // GitHub has no revoke URL.
     const app = await createTestApp("github", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
@@ -2242,31 +1647,39 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("skips upstream revoke when no access token exists in secure storage", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-    });
-    const app = await upsertApp("google", "client-1");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-1");
     createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: false,
     });
     // No access token seeded into secureKeyValues.
 
-    const result = await disconnectOAuthProvider("google");
+    const result = await disconnectOAuthProvider("custom-google");
     expect(result).toBe("disconnected");
     expect(getMockFetchCalls().length).toBe(0);
   });
 
   test("continues local cleanup when upstream revoke returns non-2xx", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-    });
-    const app = await upsertApp("google", "client-1");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: true,
     });
@@ -2281,7 +1694,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 400, body: { error: "invalid_token" } },
     );
 
-    const result = await disconnectOAuthProvider("google");
+    const result = await disconnectOAuthProvider("custom-google");
     expect(result).toBe("disconnected");
     expect(getMockFetchCalls().length).toBe(1);
     // Local cleanup still happened
@@ -2292,13 +1705,17 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("continues local cleanup when upstream revoke throws (network error)", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-    });
-    const app = await upsertApp("google", "client-1");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: true,
     });
@@ -2314,21 +1731,25 @@ describe("disconnectOAuthProvider", () => {
       { status: 500, body: { error: "server_error" } },
     );
 
-    const result = await disconnectOAuthProvider("google");
+    const result = await disconnectOAuthProvider("custom-google");
     expect(result).toBe("disconnected");
     expect(getConnection(conn.id)).toBeUndefined();
   });
 
   test("substitutes {access_token} and {client_id} in body template values", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-      client_id: "{client_id}",
-      token_type_hint: "access_token",
-    });
-    const app = await upsertApp("google", "client-substitution");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+        client_id: "{client_id}",
+        token_type_hint: "access_token",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-substitution");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: false,
     });
@@ -2343,7 +1764,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 200, body: {} },
     );
 
-    await disconnectOAuthProvider("google");
+    await disconnectOAuthProvider("custom-google");
 
     const calls = getMockFetchCalls();
     expect(calls.length).toBe(1);
@@ -2364,13 +1785,13 @@ describe("disconnectOAuthProvider", () => {
     // the captured body contains the literal "tok$&abc" — which only holds
     // when we use a function-replacement callback that preserves literal
     // semantics and mirrors Python's str.replace() behavior.
-    seedProviderWithRevoke("google", "https://revoke.example.com/r", {
+    seedProviderWithRevoke("custom-google", "https://revoke.example.com/r", {
       token: "{access_token}",
     });
-    const app = await upsertApp("google", "client-1");
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: false,
     });
@@ -2382,7 +1803,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 200, body: {} },
     );
 
-    await disconnectOAuthProvider("google");
+    await disconnectOAuthProvider("custom-google");
 
     const calls = getMockFetchCalls();
     expect(calls.length).toBe(1);
@@ -2401,13 +1822,13 @@ describe("disconnectOAuthProvider", () => {
     // placeholders must have ALL of them substituted to preserve parity.
     // This test guards against a regression to .replace(), which would
     // leave the second {access_token} as a literal placeholder.
-    seedProviderWithRevoke("google", "https://revoke.example.com/r", {
+    seedProviderWithRevoke("custom-google", "https://revoke.example.com/r", {
       token: "token={access_token}&also={access_token}",
     });
-    const app = await upsertApp("google", "client-1");
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: false,
     });
@@ -2419,7 +1840,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 200, body: {} },
     );
 
-    await disconnectOAuthProvider("google");
+    await disconnectOAuthProvider("custom-google");
 
     const calls = getMockFetchCalls();
     expect(calls.length).toBe(1);
@@ -2432,26 +1853,23 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("coerces non-string body template values to strings", async () => {
-    // Use the seed path to exercise a stored template with a numeric value.
-    seedProviders([
-      {
-        provider: "google",
-        authorizeUrl: "https://google.example.com/authorize",
-        tokenExchangeUrl: "https://google.example.com/token",
-        defaultScopes: ["email"],
+    registerProvider({
+      provider: "custom-google",
+      authorizeUrl: "https://google.example.com/authorize",
+      tokenExchangeUrl: "https://google.example.com/token",
+      defaultScopes: ["email"],
 
-        revokeUrl: "https://oauth2.googleapis.com/revoke",
-        revokeBodyTemplate: {
-          token: "{access_token}",
-          // expires_in is a number — must be coerced via String(value).
-          expires_in: 3600,
-        },
+      revokeUrl: "https://oauth2.googleapis.com/revoke",
+      revokeBodyTemplate: {
+        token: "{access_token}",
+        // expires_in is a number — must be coerced via String(value).
+        expires_in: 3600,
       },
-    ]);
-    const app = await upsertApp("google", "client-1");
+    });
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: false,
     });
@@ -2466,7 +1884,7 @@ describe("disconnectOAuthProvider", () => {
       { status: 200, body: {} },
     );
 
-    await disconnectOAuthProvider("google");
+    await disconnectOAuthProvider("custom-google");
 
     const calls = getMockFetchCalls();
     expect(calls.length).toBe(1);
@@ -2477,13 +1895,17 @@ describe("disconnectOAuthProvider", () => {
   });
 
   test("revokes BEFORE deleting tokens from secure storage", async () => {
-    seedProviderWithRevoke("google", "https://oauth2.googleapis.com/revoke", {
-      token: "{access_token}",
-    });
-    const app = await upsertApp("google", "client-1");
+    seedProviderWithRevoke(
+      "custom-google",
+      "https://oauth2.googleapis.com/revoke",
+      {
+        token: "{access_token}",
+      },
+    );
+    const app = await upsertApp("custom-google", "client-1");
     const conn = createConnection({
       oauthAppId: app.id,
-      provider: "google",
+      provider: "custom-google",
       grantedScopes: ["email"],
       hasRefreshToken: true,
     });
@@ -2527,7 +1949,7 @@ describe("disconnectOAuthProvider", () => {
     );
 
     try {
-      const result = await disconnectOAuthProvider("google");
+      const result = await disconnectOAuthProvider("custom-google");
       expect(result).toBe("disconnected");
     } finally {
       // Restore the wrapper layer; resetMockFetch in beforeEach will reset
@@ -2554,7 +1976,6 @@ describe("FK constraints", () => {
   });
 
   test("creating a connection with a nonexistent oauth_app_id fails", () => {
-    seedTestProvider("github");
     expect(() =>
       createConnection({
         oauthAppId: "nonexistent-app-id",

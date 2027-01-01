@@ -1,14 +1,9 @@
 import { broadcastLifecycleStatus } from "./status.js";
 
-// Module-level readiness state for the daemon, readable synchronously from any
-// request handler with no `await`. Detailed health reports this state, and
-// `/readyz` uses it to fail only when DB migrations fail.
-//
-// CES is intentionally not latched here: it is read live
-// (`getCesClient()?.isReady()`) only when reported in a response body, and must
-// never gate readiness.
-
+// Startup completion determines whether shutdown can drain all tasks.
+// Migrations independently gate database access, even after a degraded boot.
 let startupComplete = false;
+let shuttingDown = false;
 
 export type FailedMigrationDetail = {
   name: string;
@@ -27,24 +22,11 @@ export type DbMigrationFailureDetails = {
 };
 
 export type DbMigrationReadiness =
-  | { ready: true; state: "ready" }
-  | {
-      ready: false;
-      state: "not_started" | "running" | "failed";
-      reason:
-        | "db_migrations_not_started"
-        | "db_migrations_running"
-        | "db_migrations_failed";
-      error?: string;
-      failedMigrations?: FailedMigrationDetail[];
-      deferredMigrations?: DeferredMigrationDetail[];
-      validationError?: string;
-    };
+  | { state: "ready" }
+  | { state: "not_started" | "running" }
+  | ({ state: "failed"; error?: string } & DbMigrationFailureDetails);
 
-let dbMigrationReadiness: DbMigrationReadiness = {
-  ready: true,
-  state: "ready",
-};
+let dbMigrationReadiness: DbMigrationReadiness = { state: "not_started" };
 
 /**
  * Operations that must stay answerable while DB migrations are not ready:
@@ -89,22 +71,17 @@ export function isDbMigrationGateBypassed(operation: string): boolean {
   return DB_MIGRATION_FAILED_STATE_EXEMPT_OPERATIONS.has(operation);
 }
 
-export function setDbReady(v: boolean): void {
-  dbMigrationReadiness = v
-    ? { ready: true, state: "ready" }
-    : {
-        ready: false,
-        state: "not_started",
-        reason: "db_migrations_not_started",
-      };
+// Workspace migrations also run after a database migration failure.
+// Finishing that work must preserve the failure and its repair diagnostics.
+// The schedule worker learns about completion at spawn without running migrations itself.
+export function finishMigrations(): void {
+  if (dbMigrationReadiness.state !== "failed") {
+    dbMigrationReadiness = { state: "ready" };
+  }
 }
 
 export function setDbMigrating(): void {
-  dbMigrationReadiness = {
-    ready: false,
-    state: "running",
-    reason: "db_migrations_running",
-  };
+  dbMigrationReadiness = { state: "running" };
 }
 
 export function setDbMigrationFailed(
@@ -112,9 +89,7 @@ export function setDbMigrationFailed(
   details?: DbMigrationFailureDetails,
 ): void {
   dbMigrationReadiness = {
-    ready: false,
     state: "failed",
-    reason: "db_migrations_failed",
     ...(error === undefined
       ? {}
       : { error: error instanceof Error ? error.message : String(error) }),
@@ -130,6 +105,19 @@ export function getDbMigrationReadiness(): DbMigrationReadiness {
   return dbMigrationReadiness;
 }
 
+// HTTP and IPC clients still consume ready and reason on unavailable responses.
+export function getDbMigrationReport() {
+  const migrations = getDbMigrationReadiness();
+  if (migrations.state === "ready") {
+    return { ...migrations, ready: true };
+  }
+  return {
+    ...migrations,
+    ready: false,
+    reason: `db_migrations_${migrations.state}`,
+  };
+}
+
 // One-way latch: once startup completes it stays complete for the process
 // lifetime.
 export function setStartupComplete(): void {
@@ -141,7 +129,17 @@ export function isStartupComplete(): boolean {
   return startupComplete;
 }
 
+// The transports can outlive services they dispatch to during the reverse drain.
+export function beginShutdown(): void {
+  shuttingDown = true;
+}
+
+export function isShuttingDown(): boolean {
+  return shuttingDown;
+}
+
 export function resetReadinessForTest(): void {
-  setDbReady(true);
+  shuttingDown = false;
+  dbMigrationReadiness = { state: "not_started" };
   startupComplete = false;
 }

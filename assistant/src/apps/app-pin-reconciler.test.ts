@@ -7,18 +7,19 @@
  */
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
+import { captureSyncEvents } from "../__tests__/helpers/capture-broadcasts.js";
+
 const publishCalls: unknown[] = [];
 
-mock.module("../runtime/sync/resource-sync-events.js", () => ({
-  publishAppsChanged: (originClientId?: string) => {
+captureSyncEvents((tags, originClientId) => {
+  if (tags.includes("apps:list")) {
     publishCalls.push({ originClientId });
-  },
-  getOriginClientId: () => undefined,
-}));
+  }
+});
 
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
@@ -30,7 +31,10 @@ import {
 import { BadRequestError } from "../runtime/routes/errors.js";
 import type { RouteDefinition } from "../runtime/routes/types.js";
 import { getWorkspacePluginsDir } from "../util/layout.js";
-import { reconcileAppPins } from "./app-pin-reconciler.js";
+import {
+  reconcileAppPins,
+  startAppPinReconcileSweep,
+} from "./app-pin-reconciler.js";
 import { listAppPins, updateAppPin } from "./app-pin-store.js";
 import { createApp, deleteApp, isPluginAppId } from "./app-store.js";
 
@@ -277,6 +281,15 @@ describe("apps_pin", () => {
 
     expect(publishCalls).toHaveLength(1);
   });
+});
+
+test("app pin startup leaves orphan pins alone until migrations finish", async () => {
+  const appId = installPluginApp("demo", "widget");
+  await pin(appId, { pinned: true });
+  uninstallPlugin("demo");
+
+  expect(startAppPinReconcileSweep()).toBeUndefined();
+  expect(listAppPins().map((entry) => entry.appId)).toEqual([appId]);
 });
 
 /*

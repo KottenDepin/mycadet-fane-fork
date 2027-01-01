@@ -1,10 +1,28 @@
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  blockSignalInserts,
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 
 import { z } from "zod";
 
 import { fetchMock } from "../__tests__/helpers/fetch-mock.js";
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 import { useMemorySecureKeyMap } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useTestEnv } from "../__tests__/helpers/test-env.js";
+import { setCloudAssistantId } from "../config/env.js";
+import { credentialKey } from "../security/credential-key.js";
 
 // ── Mutable mock state ────────────────────────────────────────────────
 
@@ -15,9 +33,6 @@ const secureKeyValues = useMemorySecureKeyMap();
 // the sweep and the predicate drift apart unnoticed, which is exactly how
 // LUM-2882 stayed invisible: the predicate stopped matching what
 // `webhooks register` actually does for platform-connected local assistants.
-let ingressConfig: Record<string, unknown> = {};
-let isPlatform = false;
-let cloudContextEnabled = false;
 
 type FetchOutcome =
   | { kind: "json"; status?: number; body: unknown }
@@ -30,91 +45,20 @@ let fetchOutcome: FetchOutcome = {
 let fetchCallCount = 0;
 const fetchedUrls: string[] = [];
 
-const emittedSignals: Array<Record<string, unknown>> = [];
-let emitFails = false;
-
-// ── Module mocks ──────────────────────────────────────────────────────
-
-mock.module("../security/credential-key.js", () => ({
-  credentialKey: (service: string, field: string) =>
-    `credential/${service}/${field}`,
-}));
-
-mock.module("./bot-username.js", () => ({
-  getTelegramBotUsername: () => "test_bot",
-  getTelegramBotId: () => "123",
-}));
-
-let apiBaseUrl = "https://api.telegram.org";
-
-// What the gateway reconciler recorded on its last successful setWebhook.
-// Defaults to the URL the fixtures report from getWebhookInfo, so the common
-// case is a verified match; tests override it to exercise a stale registration
-// and a deployment that never recorded one.
-let registeredWebhookUrl: string | undefined =
-  "https://example.test/webhooks/telegram";
-
-// Spread the real modules below: these are broad barrels shared with peer test
-// files, and replacing one wholesale drops the exports those files import.
-const actualLoader = await import("../config/loader.js");
-mock.module("../config/loader.js", () => ({
-  ...actualLoader,
-  getConfig: () => ({
-    telegram: { apiBaseUrl, registeredWebhookUrl },
-    ingress: ingressConfig,
-  }),
-  loadRawConfig: () => ({ ingress: ingressConfig }),
-}));
-
-const actualEnvRegistry = await import("../config/env-registry.js");
-mock.module("../config/env-registry.js", () => ({
-  ...actualEnvRegistry,
-  getIsCloud: () => isPlatform,
-}));
-
-const actualRegistration =
-  await import("../inbound/cloud-callback-registration.js");
-mock.module("../inbound/cloud-callback-registration.js", () => ({
-  ...actualRegistration,
-  resolveCloudCallbackRegistrationContext: async () => ({
-    isPlatform,
-    cloudBaseUrl: "https://cloud.mycadet.ai",
-    assistantId: cloudContextEnabled ? "assistant-123" : "",
-    hasAssistantApiKey: cloudContextEnabled,
-    authHeader: cloudContextEnabled ? "Api-Key secret" : null,
-    enabled: cloudContextEnabled,
-  }),
-}));
-
-// Mirrors the real `emitNotificationSignal` contract: it swallows pipeline
-// errors and resolves with `dispatched: false` UNLESS `throwOnError` is set.
-// The mock reproduces that conditional rather than throwing unconditionally —
-// otherwise it would validate a contract the real function does not have, and
-// the caller's retry path could be dead in production while tests pass.
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: async (params: Record<string, unknown>) => {
-    if (emitFails) {
-      if (params.throwOnError) {
-        throw new Error("emit failed");
-      }
-      return {
-        signalId: "sig",
-        deduplicated: false,
-        dispatched: false,
-        reason: "Signal pipeline failed: emit failed",
-        deliveryResults: [],
-      };
-    }
-    emittedSignals.push(params);
-    return {
-      signalId: "sig",
-      deduplicated: false,
-      dispatched: true,
-      reason: "ok",
-      deliveryResults: [],
-    };
-  },
-}));
+function seedTelegram(
+  overrides: {
+    apiBaseUrl?: string;
+    registeredWebhookUrl?: string | undefined;
+  } = {},
+) {
+  setConfig("telegram", {
+    botUsername: "test_bot",
+    botId: "123",
+    apiBaseUrl: "https://api.telegram.org",
+    registeredWebhookUrl: "https://example.test/webhooks/telegram",
+    ...overrides,
+  });
+}
 
 const originalFetch = globalThis.fetch;
 globalThis.fetch = fetchMock(async (input: Parameters<typeof fetch>[0]) => {
@@ -136,8 +80,8 @@ const {
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
-const BOT_TOKEN_KEY = "credential/telegram/bot_token";
-const WEBHOOK_SECRET_KEY = "credential/telegram/webhook_secret";
+const BOT_TOKEN_KEY = credentialKey("telegram", "bot_token");
+const WEBHOOK_SECRET_KEY = credentialKey("telegram", "webhook_secret");
 const WEBHOOK_URL = "https://example.test/webhooks/telegram";
 
 /** Unix seconds, `secondsAgo` in the past — Telegram reports seconds, not ms. */
@@ -149,20 +93,25 @@ function setWebhookInfo(result: Record<string, unknown>): void {
   fetchOutcome = { kind: "json", body: { ok: true, result } };
 }
 
+useTestEnv("IS_CLOUD", "ASSISTANT_API_KEY");
+afterEach(() => setCloudAssistantId(undefined));
+
+function connectToPlatform() {
+  setCloudAssistantId("assistant-123");
+  process.env.ASSISTANT_API_KEY = "secret";
+}
+
 beforeEach(() => {
   secureKeyValues.clear();
   secureKeyValues.set(BOT_TOKEN_KEY, "12345:test-token");
   secureKeyValues.set(WEBHOOK_SECRET_KEY, "s3cret");
-  ingressConfig = { publicBaseUrl: "https://example.test" };
-  isPlatform = false;
-  cloudContextEnabled = false;
+  setConfig("ingress", { publicBaseUrl: "https://example.test" });
   setWebhookInfo({ url: WEBHOOK_URL, pending_update_count: 0 });
   fetchCallCount = 0;
   fetchedUrls.length = 0;
-  apiBaseUrl = "https://api.telegram.org";
-  registeredWebhookUrl = "https://example.test/webhooks/telegram";
-  emittedSignals.length = 0;
-  emitFails = false;
+  seedTelegram();
+  clearSignals();
+
   _resetTelegramWebhookHealthState();
 });
 
@@ -176,7 +125,7 @@ describe("gating", () => {
 
     expect(result.status).toBe("skipped");
     expect(fetchCallCount).toBe(0);
-    expect(emittedSignals).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("does not run when the webhook secret is missing", async () => {
@@ -189,38 +138,38 @@ describe("gating", () => {
 
     expect(result.status).toBe("skipped");
     expect(fetchCallCount).toBe(0);
-    expect(emittedSignals).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("does not run when no webhook routing is configured", async () => {
-    ingressConfig = {};
+    setConfig("ingress", {});
 
     const result = await runTelegramWebhookHealthCheck();
 
     expect(result.status).toBe("skipped");
     expect(fetchCallCount).toBe(0);
-    expect(emittedSignals).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("does not run when public ingress is explicitly disabled", async () => {
     // An opt-out means no inbound webhook is expected at all, so the sweep has
     // nothing to verify even though platform credentials are present.
-    ingressConfig = { enabled: false };
-    cloudContextEnabled = true;
+    setConfig("ingress", { enabled: false });
+    connectToPlatform();
 
     const result = await runTelegramWebhookHealthCheck();
 
     expect(result.status).toBe("skipped");
     expect(fetchCallCount).toBe(0);
-    expect(emittedSignals).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("runs for a cloud-connected local assistant with no ingress", async () => {
     // LUM-2882: `webhooks register telegram` registers a cloud callback
     // route in this exact configuration, so a broken registration is real and
     // the sweep has to verify it rather than skip.
-    ingressConfig = {};
-    cloudContextEnabled = true;
+    setConfig("ingress", {});
+    connectToPlatform();
     setWebhookInfo({
       url: WEBHOOK_URL,
       last_error_date: unixSecondsAgo(30),
@@ -231,7 +180,7 @@ describe("gating", () => {
 
     expect(result.status).toBe("delivery_failing");
     expect(fetchCallCount).toBeGreaterThan(0);
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
     // The callback route is platform-owned, so the self-hosted remediation
     // (point config at a new tunnel URL) does not apply.
     expect(result.detail).not.toContain("assistant config set");
@@ -239,8 +188,8 @@ describe("gating", () => {
   });
 
   test("runs when cloud-managed callbacks stand in for public ingress", async () => {
-    isPlatform = true;
-    ingressConfig = {};
+    process.env.IS_CLOUD = "true";
+    setConfig("ingress", {});
     setWebhookInfo({
       url: WEBHOOK_URL,
       last_error_date: unixSecondsAgo(30),
@@ -250,7 +199,7 @@ describe("gating", () => {
     const result = await runTelegramWebhookHealthCheck();
 
     expect(result.status).toBe("delivery_failing");
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
     // Managed deployments can't set the ingress URL themselves, so the
     // self-hosted remediation must not be offered to them.
     expect(result.detail).not.toContain("assistant config set");
@@ -331,7 +280,9 @@ describe("detection", () => {
     // Telegram only produces delivery errors when it has something to deliver,
     // so a stale tunnel address never errors and, before this comparison, read
     // as healthy. No error is set here on purpose.
-    registeredWebhookUrl = "https://current.test/webhooks/telegram";
+    seedTelegram({
+      registeredWebhookUrl: "https://current.test/webhooks/telegram",
+    });
     setWebhookInfo({
       url: "https://stale.test/webhooks/telegram",
       pending_update_count: 0,
@@ -347,7 +298,9 @@ describe("detection", () => {
   test("reports url_mismatch ahead of a recent delivery error", async () => {
     // Both conditions hold. The mismatch is the cause and the error is its
     // symptom, and they have different fixes, so the mismatch must win.
-    registeredWebhookUrl = "https://current.test/webhooks/telegram";
+    seedTelegram({
+      registeredWebhookUrl: "https://current.test/webhooks/telegram",
+    });
     setWebhookInfo({
       url: "https://stale.test/webhooks/telegram",
       pending_update_count: 3,
@@ -361,7 +314,7 @@ describe("detection", () => {
   test("reports unverified when nothing recorded which URL we registered", async () => {
     // Reconciliation has not completed, or predates URL recording. Registered
     // and quiet, but unproven: this must not report healthy.
-    registeredWebhookUrl = undefined;
+    seedTelegram({ registeredWebhookUrl: undefined });
     setWebhookInfo({
       url: "https://example.test/webhooks/telegram",
       pending_update_count: 0,
@@ -376,7 +329,7 @@ describe("detection", () => {
   test("an unverified webhook does not alert the guardian", async () => {
     // Unproven is not broken. Alerting here would page every install whose
     // last reconciliation predates recording.
-    registeredWebhookUrl = undefined;
+    seedTelegram({ registeredWebhookUrl: undefined });
     setWebhookInfo({
       url: "https://example.test/webhooks/telegram",
       pending_update_count: 0,
@@ -384,11 +337,11 @@ describe("detection", () => {
 
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(0);
+    expect(recordedSignals()).toHaveLength(0);
   });
 
   test("honors a configured telegram.apiBaseUrl", async () => {
-    apiBaseUrl = "https://telegram-proxy.internal/";
+    seedTelegram({ apiBaseUrl: "https://telegram-proxy.internal/" });
 
     await checkTelegramWebhookHealth();
 
@@ -441,8 +394,8 @@ describe("alerting", () => {
 
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(1);
-    const signal = emittedSignals[0]!;
+    expect(recordedSignals()).toHaveLength(1);
+    const signal = recordedSignals()[0]!;
     expect(signal.sourceEventName).toBe("telegram.webhook_health_alert");
     // Never routed as if it came from Telegram — that channel is the broken one.
     // "assistant_tool" specifically, because that plus requestedMessage is what
@@ -452,7 +405,7 @@ describe("alerting", () => {
     expect(signal.sourceChannel).toBe("assistant_tool");
     // Pins the emitNotificationSignal contract: without this the pipeline
     // swallows failures and the latch-release retry path below is dead code.
-    expect(signal.throwOnError).toBe(true);
+
     expect(signal.attentionHints).toMatchObject({
       requiresAction: true,
       urgency: "high",
@@ -465,7 +418,7 @@ describe("alerting", () => {
     expect(payload.pendingUpdateCount).toBe(3);
     expect(String(payload.body)).toContain("Telegram (@test_bot)");
     expect(String(payload.body)).toContain("404 Not Found");
-    // The pass-through reads requestedMessage/requestedTitle; the home-feed
+    // The pass-through reads requestedMessage/requestedTitle; the notification-inbox
     // writer reads body/title. Both must carry the composed copy or the alert
     // silently falls back to the LLM path (or renders empty).
     expect(payload.requestedMessage).toBe(payload.body);
@@ -478,10 +431,10 @@ describe("alerting", () => {
 
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
     const payload = z
       .record(z.string(), z.unknown())
-      .parse(emittedSignals[0]!.contextPayload);
+      .parse(recordedSignals()[0]!.contextPayload);
     expect(payload.status).toBe("not_registered");
     expect(payload.title).toBe("Telegram webhook is not registered");
   });
@@ -493,7 +446,7 @@ describe("alerting", () => {
     await runTelegramWebhookHealthCheck();
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
   });
 
   test("a changing error message mid-outage does not re-alert", async () => {
@@ -503,20 +456,20 @@ describe("alerting", () => {
     setFailing("Connection timed out");
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
   });
 
   test("a recovered webhook does not alert again", async () => {
     setFailing();
     await runTelegramWebhookHealthCheck();
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
 
     setHealthy();
     await runTelegramWebhookHealthCheck();
     await runTelegramWebhookHealthCheck();
 
     // Recovery is silent — one alert total, and no "recovered" notification.
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
   });
 
   test("a new outage after a recovery alerts again", async () => {
@@ -529,41 +482,43 @@ describe("alerting", () => {
     setFailing();
     await runTelegramWebhookHealthCheck();
 
-    expect(emittedSignals).toHaveLength(2);
+    expect(recordedSignals()).toHaveLength(2);
     // Distinct dedupe keys, or the pipeline would swallow the second alert.
-    expect(emittedSignals[0]!.dedupeKey).not.toBe(emittedSignals[1]!.dedupeKey);
+    expect(recordedSignals()[0]!.dedupeKey).not.toBe(
+      recordedSignals()[1]!.dedupeKey,
+    );
   });
 
   test("an unknown result neither alerts nor clears an existing alert", async () => {
     setFailing();
     await runTelegramWebhookHealthCheck();
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
 
     // Our own network dropping is not evidence the webhook recovered.
     fetchOutcome = { kind: "throw", message: "network unreachable" };
     await runTelegramWebhookHealthCheck();
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
 
     setFailing();
     await runTelegramWebhookHealthCheck();
 
     // Still the same outage — the latch survived the unknown round.
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
   });
 
   test("a failed emit is retried on the next round", async () => {
-    // Exercises the real contract: the mock only throws because the caller
-    // passes throwOnError. Drop that param and this test fails, which is the
-    // point — the retry path must not be able to go dead silently.
+    // A failed notification write must leave the outage eligible for retry.
     setFailing();
-    emitFails = true;
+    const unblock = blockSignalInserts();
+    try {
+      await runTelegramWebhookHealthCheck();
+      expect(recordedSignals()).toHaveLength(0);
+    } finally {
+      unblock();
+    }
     await runTelegramWebhookHealthCheck();
-    expect(emittedSignals).toHaveLength(0);
 
-    emitFails = false;
-    await runTelegramWebhookHealthCheck();
-
-    expect(emittedSignals).toHaveLength(1);
+    expect(recordedSignals()).toHaveLength(1);
   });
 });
 

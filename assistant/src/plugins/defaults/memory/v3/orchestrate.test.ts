@@ -8,14 +8,15 @@
  * select over it. The result is this turn's selections only; cross-turn
  * persistence is the injector's job, not the orchestrator's.
  *
- * The select provider is stubbed (no network); a single stub answers the one
+ * An Anthropic request fixture answers the
  * `select_pages` call per turn by reading the numbered `<candidates>` block.
- * The dense lane is stubbed at the module boundary. The needle and edge graph
+ * Embedding and Qdrant requests exercise the real dense lane. The needle and edge graph
  * are real, built from tiny inline fixtures so the pool assembly is exercised
  * end-to-end.
  */
+import { Database } from "bun:sqlite";
 import {
-  afterAll,
+  afterEach,
   beforeEach,
   describe,
   expect,
@@ -24,45 +25,65 @@ import {
   test,
 } from "bun:test";
 
-import type { Message, Provider, ProviderResponse } from "@mycadet/plugin-api";
+import type { ProviderResponse } from "@mycadet/plugin-api";
+import { z } from "zod";
 
+import {
+  rejectRequest,
+  textRequest,
+  useAnthropicRequests,
+} from "../../../../__tests__/helpers/anthropic-requests.js";
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
+import { useWorkspaceDatabase } from "../../../../__tests__/helpers/workspace-database.js";
 import { AssistantConfigSchema } from "../../../../config/schema.js";
 import { runWithLatencySubSpans } from "../../../../daemon/turn-latency-sub-spans.js";
 import {
   MEMORY_CONTEXT_PHASE_KEY,
   TurnLatencyTracker,
 } from "../../../../daemon/turn-latency-tracker.js";
+import * as connection from "../../../../persistence/db-connection.js";
+import { ensureMemoryV3SelectionsSchema } from "../../../../persistence/migrations/338-move-memory-v3-selections-to-memory-db.js";
 import type { PageIndexEntry } from "../substrate/page-index.js";
 import { renderCard } from "./card.js";
+import { OVERSAMPLE } from "./dense.js";
 import type { EdgeGraph } from "./edge.js";
 import { buildEdgeGraph } from "./edge.js";
 import type { V3GateConfig } from "./gate.js";
+import type { OrchestrateResult } from "./orchestrate.js";
 import type { OrchestrateDeps } from "./orchestrate.js";
+import { ensureMemoryV3PoolsSchema } from "./plugin-schema.js";
 import { buildSectionNeedle } from "./section-needle.js";
 import { buildSectionIndex } from "./sections.js";
 import type { MemoryRoutingTurn, SectionIndex, Slug } from "./types.js";
+useWorkspaceDatabase();
+const queries: string[] = [];
+useEmbeddingRequests({
+  vectors: (inputs) => inputs.map((input) => [queries.push(input), 0, 1]),
+});
+useQdrantRequests({
+  scroll: () => ({ points: [], next_page_offset: null }),
+  query(_name, body) {
+    const {
+      query: [key],
+      limit,
+    } = z.object({ query: z.array(z.number()), limit: z.number() }).parse(body);
+    const query = queries[key - 1];
+    denseCalls.push({ query, k: limit / OVERSAMPLE });
+    return {
+      points: (denseHitsByQuery.get(query) ?? denseHits).map((h) => ({
+        score: h.score ?? 1,
+        payload: { article: h.article, ordinal: h.section },
+      })),
+    };
+  },
+});
+const serve = useAnthropicRequests("memoryV3SelectL2");
+type WireMessage = ReturnType<typeof textRequest.parse>["messages"][number];
 
-// ---------------------------------------------------------------------------
-// Module stubs installed BEFORE the orchestrator import so pool-select and the
-// dense lane observe them at load time.
-// ---------------------------------------------------------------------------
-
-let providerStub: Provider | null = null;
-
-const realPluginApi = await import("@mycadet/plugin-api");
-mock.module("@mycadet/plugin-api", () => ({
-  ...realPluginApi,
-  getConfiguredProvider: async () => providerStub,
-}));
-
-// The dense lane is stubbed: each test sets `denseHits` to control which
-// articles (+ matched ordinals) the dense lane returns. The stub DELEGATES to
-// the real `denseLane` unless this file's tests are running (`denseMockActive`),
-// so the process-global `mock.module` cannot leak fake behavior into
-// dense.test.ts (which exercises the real lane). Spread the real module so
-// every other export (`OVERSAMPLE`) stays present.
-const realDense = { ...(await import("./dense.js")) };
-let denseMockActive = false;
 let denseHits: Array<{ article: Slug; section: number; score?: number }> = [];
 // Per-query hit override for tests that need the full-message and span-chunk
 // dense calls to return DIFFERENT results; falls back to `denseHits`.
@@ -71,34 +92,6 @@ let denseHitsByQuery = new Map<
   Array<{ article: Slug; section: number; score?: number }>
 >();
 let denseCalls: Array<{ query: string; k: number }> = [];
-mock.module("./dense.js", () => ({
-  ...realDense,
-  denseLane: async (...args: Parameters<typeof realDense.denseLane>) => {
-    if (!denseMockActive) {
-      return realDense.denseLane(...args);
-    }
-    denseCalls.push({ query: args[1], k: args[2] });
-    return args[2] <= 0 ? [] : (denseHitsByQuery.get(args[1]) ?? denseHits);
-  },
-  // Orchestrate now calls the SCORED variant; the mock must intercept it too
-  // (else the `...realDense` spread resolves the real lane and hits Qdrant).
-  // Same active-flag guard and `denseHits` fixture, defaulting an unset score
-  // to 1 so existing `denseK: 100` tests keep working without a score field.
-  denseLaneScored: async (
-    ...args: Parameters<typeof realDense.denseLaneScored>
-  ) => {
-    if (!denseMockActive) {
-      return realDense.denseLaneScored(...args);
-    }
-    denseCalls.push({ query: args[1], k: args[2] });
-    return args[2] <= 0
-      ? []
-      : (denseHitsByQuery.get(args[1]) ?? denseHits).map((h) => ({
-          ...h,
-          score: h.score ?? 1,
-        }));
-  },
-}));
 
 const { orchestrate, DEFAULT_NEEDLE_K, DEFAULT_DENSE_K } =
   await import("./orchestrate.js");
@@ -172,7 +165,7 @@ async function customLanes(pages: Record<Slug, string>): Promise<Lanes> {
   return { sectionIndex, needle, edgeGraph };
 }
 
-const config = AssistantConfigSchema.parse({});
+const config = AssistantConfigSchema.parse({ memory: embeddingConfig });
 
 /**
  * Orchestrate deps with empty stable-prefix lanes unless overridden. Mirrors
@@ -236,7 +229,7 @@ function toolUseResponse(input: Record<string, unknown>): ProviderResponse {
  * (`<candidates>`, `[i] slug — descriptor`). Also captures the raw stable
  * prefix block for byte-identity assertions.
  */
-function parsePool(messages: Message[]): {
+function parsePool(messages: WireMessage[]): {
   slugs: Slug[];
   lines: string[];
   prefixBlock: string | null;
@@ -289,29 +282,26 @@ let lastPool: Slug[] = [];
 let lastPoolLines: string[] = [];
 let lastPrefixBlock: string | null = null;
 let selectCalls = 0;
-function selectProvider(keep: Slug[]): Provider {
-  return {
-    name: "stub",
-    sendMessage: async (messages) => {
-      selectCalls++;
-      const parsed = parsePool(messages);
-      lastPool = parsed.slugs;
-      lastPoolLines = parsed.lines;
-      lastPrefixBlock = parsed.prefixBlock;
-      const ids: number[] = [];
-      parsed.slugs.forEach((slug, i) => {
-        if (keep.includes(slug)) {
-          ids.push(i + 1);
-        }
-      });
-      return toolUseResponse({ ids });
-    },
-  };
+function selectProvider(keep: Slug[]) {
+  serve(({ body }) => {
+    const { messages } = textRequest.parse(body);
+    selectCalls++;
+    const parsed = parsePool(messages);
+    lastPool = parsed.slugs;
+    lastPoolLines = parsed.lines;
+    lastPrefixBlock = parsed.prefixBlock;
+    const ids: number[] = [];
+    parsed.slugs.forEach((slug, i) => {
+      if (keep.includes(slug)) {
+        ids.push(i + 1);
+      }
+    });
+    return toolUseResponse({ ids }).content.map((b) => ({ ...b }));
+  });
 }
 
 beforeEach(() => {
-  denseMockActive = true;
-  providerStub = null;
+  queries.length = 0;
   denseHits = [];
   denseHitsByQuery = new Map();
   denseCalls = [];
@@ -319,10 +309,6 @@ beforeEach(() => {
   lastPoolLines = [];
   lastPrefixBlock = null;
   selectCalls = 0;
-});
-
-afterAll(() => {
-  denseMockActive = false;
 });
 
 // ---------------------------------------------------------------------------
@@ -337,7 +323,7 @@ describe("orchestrate — candidate pool composition", () => {
     // "apple" hits topic-a (needle). Dense returns topic-b. topic-a links to
     // topic-d (edge).
     denseHits = [{ article: "topic-b", section: 0 }];
-    providerStub = selectProvider([]); // selection is irrelevant to pool union
+    selectProvider([]); // selection is irrelevant to pool union
 
     await orchestrate(makeTurn(1, "apple"), depsOf(lanes, { denseK: 100 }));
 
@@ -361,7 +347,7 @@ describe("orchestrate — candidate pool composition", () => {
     const needle = buildSectionNeedle(sectionIndex);
     const edgeGraph = await buildEdgeGraph(makeEntries(), async (s) => RAW[s]!);
 
-    providerStub = selectProvider([]); // selection irrelevant to pool union
+    selectProvider([]); // selection irrelevant to pool union
     await orchestrate(
       makeTurn(1, "kumquat"),
       depsOf({ sectionIndex, needle, edgeGraph }),
@@ -374,7 +360,7 @@ describe("orchestrate — candidate pool composition", () => {
 
   test("edge curated link description becomes the edge candidate's descriptor", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     await orchestrate(makeTurn(1, "apple"), depsOf(lanes));
 
@@ -399,7 +385,7 @@ describe("orchestrate — candidate pool composition", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider([]);
+    selectProvider([]);
     await orchestrate(makeTurn(1, "x"), depsOf(lanes, { needle }));
     expect(needleK).toBe(DEFAULT_NEEDLE_K);
     expect(DEFAULT_NEEDLE_K).toBe(12);
@@ -409,7 +395,7 @@ describe("orchestrate — candidate pool composition", () => {
 
   test("denseK override controls the embedding-backed candidate budget", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     await orchestrate(makeTurn(1, "apple"), depsOf(lanes, { denseK: 7 }));
 
@@ -418,7 +404,7 @@ describe("orchestrate — candidate pool composition", () => {
 
   test("denseK = 0 disables dense retrieval for both current and reply queries", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     await orchestrate(
       makeTurn(1, "apple", "previous reply mentioned cherry"),
@@ -472,8 +458,9 @@ describe("orchestrate — candidate pool composition", () => {
 
   test("a finder line carries its matched section and terms, and selecting it selects that section", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
     const result = await orchestrate(makeTurn(1, "apple"), depsOf(lanes));
     // topic-a matched "apple" in its `## Details` section.
     const line = result.lanes.finder.find((c) => c.slug === "topic-a");
@@ -500,7 +487,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
     // topic-a links to topic-d, but topic-d is HOT (stable prefix), so the
     // edge lane does not re-surface it.
     denseHits = [{ article: "topic-b", section: 0 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -523,8 +510,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("fresh follows hot in the pool and dedups against core/hot", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -543,8 +531,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test('reply-query hits join the finder tail tagged "reply", after primary lanes and before edge', async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     // Primary query matches topic-a; the previous reply matches topic-b. The
     // edge lane expands topic-a's curated link to topic-d.
@@ -566,8 +555,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("a section both queries surface is pooled once, under the primary lane", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple", "apple banana"),
@@ -581,8 +571,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("no previous assistant message → no reply-lane candidates", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -594,8 +585,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("replyQueryK = 0 disables the pass even with a previous reply", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple", "cherry date"),
@@ -607,8 +599,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test('learned-edge expansion surfaces association neighbours tagged "learned", after the static edge lane', async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     // Needle("apple") surfaces topic-a; static links expand a → d; the
     // learned graph associates a → c (no authored link exists).
@@ -636,8 +629,9 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("learnedCap = 0 disables the learned pass", async () => {
     const lanes = await buildLanes();
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const learnedGraph = {
       adjacency: new Map([["topic-a", new Map([["topic-c", undefined]])]]),
@@ -659,7 +653,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
       hotSlugs: ["topic-b"],
     });
 
-    providerStub = selectProvider([]);
+    selectProvider([]);
     await orchestrate(makeTurn(1, "apple"), deps);
     const prefix1 = lastPrefixBlock;
 
@@ -676,7 +670,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("stable-prefix candidates render their pre-rendered cards verbatim", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     await orchestrate(
       makeTurn(1, "zzzz"),
@@ -703,7 +697,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("a stable-prefix slug with no pre-rendered card throws (never silently degrades)", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     await expect(
       orchestrate(
@@ -723,7 +717,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
     const lanes = await buildLanes();
     // topic-a is CORE and the needle also hits it on "apple". The stub keeps
     // BOTH occurrences (card id + finder-line id).
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -751,7 +745,7 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
 
   test("a hot slug duplicated into core is defensively dropped from hot", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "zzzz"),
@@ -771,14 +765,14 @@ describe("orchestrate — cache-ordered pool (core + hot + finders)", () => {
     const deps = depsOf(lanes, { coreSlugs: ["topic-c"] });
 
     // Turn 1 selects topic-a.
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
     const t1 = await orchestrate(makeTurn(1, "apple"), deps);
     expect(t1.selections.map((s) => s.slug)).toEqual(["topic-a"]);
 
     // Turn 2 selects only topic-b; topic-a does NOT reappear (cross-turn
     // persistence is the injector's job now, not orchestration's).
     denseHits = [{ article: "topic-b", section: 0 }];
-    providerStub = selectProvider(["topic-b"]);
+    selectProvider(["topic-b"]);
     const t2 = await orchestrate(makeTurn(2, "cherry"), deps);
     expect(t2.selections.map((s) => s.slug)).toEqual(["topic-b"]);
   });
@@ -797,8 +791,9 @@ describe("orchestrate — edge-only injection", () => {
     const lanes = await buildLanes();
     // "apple" hits topic-a (needle); topic-a links to topic-d (edge-only — the
     // query never hits topic-d). Select topic-d so it is in the result.
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider(["topic-d"]);
+    selectProvider(["topic-d"]);
     const result = await orchestrate(makeTurn(1, "apple"), depsOf(lanes));
 
     // topic-d was selected with NO section, so the injector renders its lead.
@@ -837,7 +832,7 @@ describe("orchestrate — edge-only injection", () => {
     const needle = buildSectionNeedle(sectionIndex);
     const edgeGraph = await buildEdgeGraph(entries, async (s) => raw[s]!);
 
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     // "alpha" hits src-page (needle); src-page links to dst-page (edge-only, no
     // curated description).
@@ -870,7 +865,7 @@ describe("orchestrate — dense liveness filter", () => {
       { article: "topic-b", section: 0 },
       { article: "gone-page", section: 0 },
     ];
-    providerStub = selectProvider([]); // selection irrelevant to pool membership
+    selectProvider([]); // selection irrelevant to pool membership
     const result = await orchestrate(
       makeTurn(1, "apple"),
       depsOf(lanes, { denseK: 100 }),
@@ -887,7 +882,7 @@ describe("orchestrate — dense liveness filter", () => {
     // Ordinal 99 resolves to no section, so the candidate carries no match
     // text — its finder line falls back to the page's lead-section text.
     denseHits = [{ article: "topic-b", section: 99 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
     await orchestrate(makeTurn(1, "zzzz"), depsOf(lanes, { denseK: 100 }));
 
     const line = lastPoolLines.find((l) => / topic-b — /.test(l));
@@ -909,7 +904,7 @@ describe("orchestrate — finder lane provenance", () => {
     // "apple" hits topic-a (needle). Dense returns topic-b. topic-a links to
     // topic-d (edge). So each lane contributes exactly one distinct slug.
     denseHits = [{ article: "topic-b", section: 0 }];
-    providerStub = selectProvider([]); // selection irrelevant to pool provenance
+    selectProvider([]); // selection irrelevant to pool provenance
     const result = await orchestrate(
       makeTurn(1, "apple"),
       depsOf(lanes, { denseK: 100 }),
@@ -927,7 +922,7 @@ describe("orchestrate — finder lane provenance", () => {
     // dense ALSO returns that section. Needle runs first, so the one line
     // reads needle.
     denseHits = [{ article: "topic-a", section: 1 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
     const result = await orchestrate(
       makeTurn(1, "apple"),
       depsOf(lanes, { denseK: 100 }),
@@ -943,7 +938,7 @@ describe("orchestrate — finder lane provenance", () => {
     // needle: topic-a `## Details` (ordinal 1); dense: topic-a's lead
     // (ordinal 0). Two sections, two lines, needle first.
     denseHits = [{ article: "topic-a", section: 0 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
     const result = await orchestrate(
       makeTurn(1, "apple"),
       depsOf(lanes, { denseK: 100 }),
@@ -972,7 +967,7 @@ describe("orchestrate — finder lane provenance", () => {
 describe("orchestrate — degradation", () => {
   test("an empty pool yields no selections", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
     const result = await orchestrate(
       makeTurn(1, "zzzzz no-match"),
       depsOf(lanes, {
@@ -995,10 +990,7 @@ describe("orchestrate — degradation", () => {
   test("omitted ids keeps ALL pooled candidates (recall-safe)", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0 }];
-    providerStub = {
-      name: "stub",
-      sendMessage: async () => toolUseResponse({}), // omitted ids → keep all
-    };
+    serve(() => toolUseResponse({}).content.map((b) => ({ ...b })));
     const result = await orchestrate(
       makeTurn(1, "apple"),
       depsOf(lanes, { coreSlugs: ["topic-c"], denseK: 100 }),
@@ -1123,7 +1115,7 @@ describe("orchestrate — entity lane", () => {
 // edge expansion. A passing gate proceeds to selectPool as before; a closing
 // gate skips the selector entirely (empty selections) — or, with
 // `bypassForCore`, selects over the stable prefix only. Disabled/omitted is a
-// no-op. `selectCalls` (incremented by the provider stub) detects whether the
+// no-op. `selectCalls` (incremented by the HTTP fixture) detects whether the
 // selector ran.
 // ---------------------------------------------------------------------------
 
@@ -1149,7 +1141,7 @@ describe("orchestrate — injection gate", () => {
     const lanes = await buildLanes();
     // Dense top-1 (0.9) clears the default denseThreshold (0.52) → dense_pass.
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]); // "apple" needles topic-a
+    selectProvider(["topic-a"]); // "apple" needles topic-a
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -1166,7 +1158,7 @@ describe("orchestrate — injection gate", () => {
     // No needle-term overlap (zero sparse signal) and a dense top-1 (0.1) well
     // below every dense threshold → the gate closes.
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider([]); // would increment selectCalls if reached
+    selectProvider([]); // would increment selectCalls if reached
 
     const result = await orchestrate(
       makeTurn(1, "zzzz nomatch"),
@@ -1195,7 +1187,7 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -1224,7 +1216,7 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -1244,7 +1236,7 @@ describe("orchestrate — injection gate", () => {
     // then runs selectPool over the stable prefix (core+hot) with an empty
     // finder tail.
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "zzzz nomatch"),
@@ -1277,7 +1269,7 @@ describe("orchestrate — injection gate", () => {
     // stable prefix straight through via selectAllPoolCandidates rather than
     // forcing the selectPool LLM call.
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider([]); // must NOT be called
+    selectProvider([]); // must NOT be called
 
     const result = await orchestrate(
       makeTurn(1, "zzzz nomatch"),
@@ -1304,7 +1296,7 @@ describe("orchestrate — injection gate", () => {
 
   test("gate disabled (omitted) → unchanged behavior (selector runs, selections produced)", async () => {
     const lanes = await buildLanes();
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     const result = await orchestrate(makeTurn(1, "apple"), depsOf(lanes));
 
@@ -1317,7 +1309,7 @@ describe("orchestrate — injection gate", () => {
     // These fixtures would CLOSE the gate if it ran (weak needle, sub-threshold
     // dense). With enabled:false the gate never runs, so selection proceeds.
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -1345,7 +1337,7 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1358,6 +1350,7 @@ describe("orchestrate — injection gate", () => {
     // denseK > 0 but the lane came back empty — a degraded embedding backend or
     // a Qdrant error swallowed to [] by denseLaneScored. Dense SHOULD have
     // scored this turn and didn't, so this is the alertable reason.
+    queries.length = 0;
     denseHits = [];
     const needle = {
       query: () => [],
@@ -1368,7 +1361,7 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1379,7 +1372,7 @@ describe("orchestrate — injection gate", () => {
   test("records the corpus size on a scored run", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1404,7 +1397,7 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1420,7 +1413,7 @@ describe("orchestrate — injection gate", () => {
   test("omits the corpus size when the dep is not threaded", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1434,10 +1427,7 @@ describe("orchestrate — injection gate", () => {
     // explicit large selection by `selected_count` alone. This is the flag that
     // separates "gave up judging" from "judged everything relevant".
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = {
-      name: "stub",
-      sendMessage: async () => toolUseResponse({}), // omitted ids → keep all
-    };
+    serve(() => toolUseResponse({}).content.map((b) => ({ ...b })));
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1452,7 +1442,7 @@ describe("orchestrate — injection gate", () => {
   test("an explicit selection records selector_kept_all: false", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1465,7 +1455,7 @@ describe("orchestrate — injection gate", () => {
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
     // Selector picks topic-a and topic-b; topic-a is already resident, so only
     // topic-b is a net-new injection this turn.
-    providerStub = selectProvider(["topic-a", "topic-b"]);
+    selectProvider(["topic-a", "topic-b"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1480,7 +1470,7 @@ describe("orchestrate — injection gate", () => {
   test("net_new_count is omitted when isResident is not threaded", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1503,8 +1493,9 @@ describe("orchestrate — injection gate", () => {
       df: () => 0,
       scoreTerm: () => [],
     };
+    queries.length = 0;
     denseHits = [];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -1527,7 +1518,7 @@ describe("orchestrate — injection gate", () => {
     // Zero BY CONSTRUCTION — the selector was never asked. Must not be counted
     // as "the selector found nothing relevant".
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "zzzz nomatch"),
@@ -1549,7 +1540,7 @@ describe("orchestrate — injection gate", () => {
   test("gate_reason is null on a selection when the gate never ran", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.9 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(makeTurn(1, "apple"), depsOf(lanes, { denseK: 100 }));
   });
@@ -1557,7 +1548,7 @@ describe("orchestrate — injection gate", () => {
   test("no gate telemetry when the gate is disabled or omitted", async () => {
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider(["topic-a"]);
+    selectProvider(["topic-a"]);
 
     await orchestrate(
       makeTurn(1, "apple"),
@@ -1579,7 +1570,7 @@ describe("latency sub-spans", () => {
     try {
       const lanes = await buildLanes();
       denseHits = [{ article: "topic-b", section: 0 }];
-      providerStub = selectProvider(["topic-a"]);
+      selectProvider(["topic-a"]);
       const tracker = new TurnLatencyTracker();
 
       await runWithLatencySubSpans(tracker, MEMORY_CONTEXT_PHASE_KEY, () =>
@@ -1612,7 +1603,7 @@ describe("latency sub-spans", () => {
       const lanes = await buildLanes();
       // Low dense score against a high threshold closes the gate; no bypass.
       denseHits = [{ article: "topic-b", section: 0, score: 0.01 }];
-      providerStub = selectProvider(["topic-a"]);
+      selectProvider(["topic-a"]);
       const tracker = new TurnLatencyTracker();
 
       await runWithLatencySubSpans(tracker, MEMORY_CONTEXT_PHASE_KEY, () =>
@@ -1737,6 +1728,7 @@ describe("orchestrate — span-query pass", () => {
     // Both chunks surface topic-d on different sections; the EARLIER chunk's
     // hit is the weaker one. Chunk order must not decide the line order: the
     // strong match (ordinal 1, `## Notes`) is pooled before the lead.
+    queries.length = 0;
     denseHits = [];
     denseHitsByQuery.set(CHUNK_1, [
       { article: "topic-d", section: 0, score: 0.2 },
@@ -1846,9 +1838,10 @@ describe("orchestrate: multi-section finder lines", () => {
     const inventory = lanes.sectionIndex.sections[inventoryDoc!]!;
     // The needle scores the bulk theme (`## Parody`); the span pass over the
     // last clause reaches `## Inventory`.
+    queries.length = 0;
     denseHits = [];
     denseHitsByQuery.set(CLAUSE, [{ article: "autumn-notes", section: 2 }]);
-    providerStub = selectProvider(["autumn-notes"]);
+    selectProvider(["autumn-notes"]);
 
     const result = await orchestrate(
       makeTurn(1, `${BULK} ${CLAUSE}`),
@@ -1875,7 +1868,7 @@ describe("orchestrate: multi-section finder lines", () => {
 
   test("a needle line's snippet is a window around its top contributing term, not the section head", async () => {
     const lanes = await customLanes(BULK_AND_CLAUSE_PAGES);
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(makeTurn(1, "turnip"), depsOf(lanes));
 
@@ -1908,7 +1901,7 @@ describe("orchestrate: multi-section finder lines", () => {
     const second = "the second sentence is about something else.";
     denseHits = [{ article: "many-page", section: 2 }];
     denseHitsByQuery.set(second, [{ article: "many-page", section: 3 }]);
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const capped = await orchestrate(
       makeTurn(1, `${first} ${second}`),
@@ -1974,7 +1967,7 @@ describe("orchestrate: rare-term lane", () => {
     const parody = lanes.sectionIndex.sections[parodyDoc!]!;
     const inventory = lanes.sectionIndex.sections[inventoryDoc!]!;
     const harvest = lanes.sectionIndex.sections[harvestDoc!]!;
-    providerStub = selectProvider(["sample-notes"]);
+    selectProvider(["sample-notes"]);
 
     const result = await orchestrate(
       makeTurn(1, MESSAGE),
@@ -2020,7 +2013,7 @@ describe("orchestrate: rare-term lane", () => {
       lanes.sectionIndex.byArticle.get("sample-notes")!;
     const inventory = lanes.sectionIndex.sections[inventoryDoc!]!;
     const harvest = lanes.sectionIndex.sections[harvestDoc!]!;
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "turnip"),
@@ -2095,7 +2088,7 @@ describe("orchestrate: rare-term lane", () => {
     // message's words only "delta" occurs in the corpus, so the rare lane's
     // hit on the same section is a no-op behind the entity line.
     const tail = ["## Delta", "delta text"];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, `${CAPPED_MESSAGE} and delta`, REPLY),
@@ -2122,7 +2115,7 @@ describe("orchestrate: rare-term lane", () => {
       "## Echo",
       "echo text, and the turnip",
     ];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, CAPPED_MESSAGE, REPLY),
@@ -2160,7 +2153,7 @@ describe("orchestrate: rare-term lane", () => {
   test("a rare hit on a section a capped page already carries is still a no-op", async () => {
     // "turnip" is held by `## Alpha`, which the needle pooled, and by
     // `## Delta` (ordinal 4).
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, CAPPED_MESSAGE, REPLY),
@@ -2184,7 +2177,7 @@ describe("orchestrate: rare-term lane", () => {
 
   test("omitting the rare-term tuning disables the lane", async () => {
     const lanes = await customLanes(RARE_TERM_PAGES);
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const without = await orchestrate(makeTurn(1, "turnip"), depsOf(lanes));
     expect(without.lanes.finder.some((c) => c.lane === "rare")).toBe(false);
@@ -2201,7 +2194,7 @@ describe("orchestrate: rare-term lane", () => {
     // `## Details`. With the needle finding nothing for the message, the
     // rare lane alone surfaces topic-a, and the edge lane has no seed.
     const lanes = await buildLanes();
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -2223,7 +2216,7 @@ describe("orchestrate: rare-term lane", () => {
     // opens it nor survives the closed gate.
     const lanes = await buildLanes();
     denseHits = [{ article: "topic-b", section: 0, score: 0.1 }];
-    providerStub = selectProvider([]);
+    selectProvider([]);
 
     const result = await orchestrate(
       makeTurn(1, "apple"),
@@ -2248,19 +2241,16 @@ describe("orchestrate: rare-term lane", () => {
 describe("selector infrastructure failure", () => {
   /** A provider whose every send fails, so `selectPool` exhausts its
    *  re-prompt retries and throws `MemoryV3RetrievalUnavailableError`. */
-  function failingProvider(): Provider {
-    return {
-      name: "stub",
-      sendMessage: async () => {
-        selectCalls++;
-        throw new Error("upstream rejected the request");
-      },
-    };
+  function failingProvider() {
+    serve(() => {
+      selectCalls++;
+      return rejectRequest();
+    });
   }
 
   test("keeps the stable prefix unjudged, drops the finder tail, and records selector_ran: false", async () => {
     const lanes = await buildLanes();
-    providerStub = failingProvider();
+    failingProvider();
 
     const result = await orchestrate(
       makeTurn(1, "apple banana"),
@@ -2285,7 +2275,7 @@ describe("selector infrastructure failure", () => {
 
   test("with no stable prefix the turn keeps nothing, and the failure still rides the result", async () => {
     const lanes = await buildLanes();
-    providerStub = failingProvider();
+    failingProvider();
 
     const result = await orchestrate(
       makeTurn(1, "apple banana"),
@@ -2301,12 +2291,7 @@ describe("selector infrastructure failure", () => {
 
   test("a non-infrastructure throw from the selector still propagates", async () => {
     const lanes = await buildLanes();
-    providerStub = {
-      name: "stub",
-      sendMessage: async () => {
-        throw new Error("boom");
-      },
-    };
+    serve(() => rejectRequest());
     // `selectPool` wraps provider throws into its infrastructure error, so a
     // plain throw reaching the orchestrator means something outside the
     // selector broke; only a card map hole does that here.
@@ -2316,5 +2301,402 @@ describe("selector infrastructure failure", () => {
         depsOf(lanes, { coreSlugs: ["topic-c"], prefixCards: new Map() }),
       ),
     ).rejects.toThrow("no pre-rendered card");
+  });
+});
+
+const { summarizeSelections } = await import("./selection-log-store.js");
+const { attributeSelections, writeTurnLog } =
+  await import("./shadow-plugin.js");
+const { buildPoolRecord } = await import("./pool-log-store.js");
+
+// ---------------------------------------------------------------------------
+
+describe("shadow selection logging", () => {
+  let memorySqlite: Database;
+  // Fixtures: a tiny corpus. `page-a` carries a curated link to `topic-x` so the
+  // edge lane surfaces it; each page has a distinctive section term so a query
+  // selects exactly that page via the needle.
+  // ---------------------------------------------------------------------------
+
+  const PAGES: Record<Slug, string> = {
+    "page-a": "lead a\n## Body\napple content for page a",
+    "page-b": "lead b\n## Body\nbanana content for page b",
+    "topic-x": "lead x\n## Body\ncherry content for topic x",
+  };
+
+  const RAW: Record<Slug, string> = {
+    "page-a": `---\nlinks:\n  - "topic-x — the curated edge from a to x"\n---\n${PAGES["page-a"]}`,
+    "page-b": `---\nedges: []\n---\n${PAGES["page-b"]}`,
+    "topic-x": `---\nedges: []\n---\n${PAGES["topic-x"]}`,
+  };
+
+  const SLUGS = Object.keys(PAGES);
+
+  // A synthetic capability page (skill). Its content carries a distinctive term
+  // ("durian") so the real needle ranks it — synthetic pages are indexed and
+  // lane-ranked like any other page, not always-added to the pool.
+  const CAPABILITY_SLUG = "skills/example";
+  const CAPABILITY_CONTENT =
+    "# Skill: example\ndurian content for the example skill";
+  const INDEX_SLUGS = [...SLUGS, CAPABILITY_SLUG];
+
+  /** Page-body resolver mirroring `initLanes`: capability slug → its rendered
+   *  content, on-disk slug → its page body. */
+  function bodyOf(slug: Slug): string {
+    return slug === CAPABILITY_SLUG ? CAPABILITY_CONTENT : PAGES[slug]!;
+  }
+
+  function makeEntries(): PageIndexEntry[] {
+    return INDEX_SLUGS.map((slug, i) => ({
+      id: i + 1,
+      slug,
+      summary: `summary of ${slug}`,
+      edges: [],
+      leaves: [],
+      modifiedAt: 0,
+      freshAt: null,
+    }));
+  }
+
+  async function buildLanes(): Promise<{
+    sectionIndex: SectionIndex;
+    needle: ReturnType<typeof buildSectionNeedle>;
+    edgeGraph: EdgeGraph;
+  }> {
+    const sectionIndex = await buildSectionIndex(INDEX_SLUGS, async (s) =>
+      bodyOf(s),
+    );
+    const needle = buildSectionNeedle(sectionIndex);
+    // The capability slug has no `links:` frontmatter, so the edge graph reads
+    // through `RAW` for the on-disk pages and its raw content otherwise.
+    const edgeGraph = await buildEdgeGraph(makeEntries(), async (s) =>
+      s === CAPABILITY_SLUG ? CAPABILITY_CONTENT : RAW[s]!,
+    );
+    return { sectionIndex, needle, edgeGraph };
+  }
+
+  const config = AssistantConfigSchema.parse({ memory: embeddingConfig });
+  const CONV = "conv-xyz";
+
+  function makeTurn(
+    turnNumber: number,
+    currentMessage: string,
+  ): MemoryRoutingTurn {
+    return {
+      conversationId: CONV,
+      turnNumber,
+      currentMessage,
+      recentContext: "prior context",
+    };
+  }
+
+  function toolUseResponse(input: Record<string, unknown>): ProviderResponse {
+    return {
+      model: "stub-model",
+      stopReason: "tool_use",
+      usage: { inputTokens: 0, outputTokens: 0 },
+      content: [{ type: "tool_use", id: "tu-1", name: "select_pages", input }],
+    };
+  }
+
+  /**
+   * Parse the two-segment selector input back into the globally-numbered pool
+   * slug list: stable-prefix cards (`<candidate_cards>`, identified by their
+   * `[i] # memory/concepts/<slug>.md` header line) then finder lines
+   * (`<candidates>`, `[i] slug — descriptor`).
+   */
+  function candidateSlugs(messages: WireMessage[]): Slug[] {
+    const entries: Array<{ id: number; slug: string }> = [];
+    for (const msg of messages) {
+      for (const block of msg.content) {
+        if (block.type !== "text") {
+          continue;
+        }
+        const cards = /<candidate_cards>\n([\s\S]*?)\n<\/candidate_cards>/.exec(
+          block.text,
+        );
+        if (cards) {
+          for (const m of cards[1].matchAll(
+            /^\[(\d+)\] # memory\/concepts\/(.+)\.md$/gm,
+          )) {
+            entries.push({ id: Number(m[1]), slug: m[2]! });
+          }
+        }
+        const finder = /<candidates>\n([\s\S]*?)\n<\/candidates>/.exec(
+          block.text,
+        );
+        if (finder) {
+          for (const line of finder[1].split("\n")) {
+            const m = /^\[(\d+)\] (?:\([^)]*\) )?(\S+)(?: — |$)/.exec(line);
+            if (m) {
+              entries.push({ id: Number(m[1]), slug: m[2]! });
+            }
+          }
+        }
+      }
+    }
+    return entries.sort((a, b) => a.id - b.id).map((e) => e.slug);
+  }
+
+  /**
+   * Provider that selects the pooled candidates in `keep` (mapping each back to
+   * its 1-based id). Records the rendered pool and counts the select calls so
+   * the test can assert one select per turn over the union.
+   */
+  let lastPool: Slug[] = [];
+  let selectCalls = 0;
+  function selectProvider(keep: Slug[]) {
+    serve(({ body }) => {
+      const { messages } = textRequest.parse(body);
+      selectCalls++;
+      const pool = candidateSlugs(messages);
+      lastPool = pool;
+      const ids: number[] = [];
+      pool.forEach((slug, i) => {
+        if (keep.includes(slug)) {
+          ids.push(i + 1);
+        }
+      });
+      return toolUseResponse({ ids }).content.map((b) => ({ ...b }));
+    });
+  }
+
+  /** Read back every logged selection source for a turn, in row order. */
+  function loggedSources(turn: number): Array<{ slug: Slug; source: string }> {
+    return z
+      .array(z.looseObject({ slug: z.string(), source: z.string() }))
+      .parse(
+        memorySqlite
+          .query(
+            `SELECT slug, source FROM memory_v3_selections
+         WHERE conversation_id = ? AND turn = ? ORDER BY rowid`,
+          )
+          .all(CONV, turn),
+      );
+  }
+
+  /** Drive one turn end-to-end: orchestrate → attribute → write. */
+  async function runTurn(
+    turnNumber: number,
+    query: string,
+    keep: Slug[],
+    deps: {
+      lanes: Awaited<ReturnType<typeof buildLanes>>;
+      core?: Slug[];
+      hot?: Slug[];
+      /** Dense-lane budget. Omitted → orchestrate's lean `DEFAULT_DENSE_K` (dense
+       *  off by default); set positive to exercise the stubbed dense hits. */
+      denseK?: number;
+    },
+  ): Promise<OrchestrateResult> {
+    selectProvider(keep);
+    const stableSlugs = [...(deps.core ?? []), ...(deps.hot ?? [])];
+    const result = await orchestrate(makeTurn(turnNumber, query), {
+      sectionIndex: deps.lanes.sectionIndex,
+      needle: deps.lanes.needle,
+      denseConfig: config,
+      denseK: deps.denseK,
+      edgeGraph: deps.lanes.edgeGraph,
+      coreSlugs: deps.core ?? [],
+      hotSlugs: deps.hot ?? [],
+      freshSlugs: [],
+      finderSectionsPerPage: 3,
+      // Mirrors lane init: every stable-prefix slug gets a pre-rendered card.
+      prefixCards: new Map(
+        stableSlugs.map((slug) => [slug, renderCard(slug, RAW[slug] ?? "")]),
+      ),
+    });
+    writeTurnLog(
+      CONV,
+      turnNumber,
+      attributeSelections(result),
+      buildPoolRecord(result),
+    );
+    return result;
+  }
+
+  beforeEach(() => {
+    lastPool = [];
+    selectCalls = 0;
+    memorySqlite = new Database(":memory:");
+    ensureMemoryV3SelectionsSchema(memorySqlite);
+    ensureMemoryV3PoolsSchema(memorySqlite);
+    spyOn(connection, "getMemorySqlite").mockReturnValue(memorySqlite);
+  });
+
+  afterEach(() => {
+    mock.restore();
+    memorySqlite.close();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Pool composition: the candidate pool is the union of the lanes, and exactly
+  // one select runs per turn. Synthetic capability pages are indexed like any
+  // other page, so they enter through the needle lane when the query matches
+  // their content — not by always being appended.
+  // ---------------------------------------------------------------------------
+
+  describe("memory-v3 integration — candidate pool", () => {
+    test("pool unions needle ∪ dense ∪ edge; one select per turn", async () => {
+      const lanes = await buildLanes();
+      // "apple" hits page-a (needle). Dense returns page-b (denseK enables the
+      // lane — it is off by default). page-a links to topic-x (edge). "apple"
+      // does NOT match the capability page, so it is not pooled this turn —
+      // capability pages are lane-ranked, not always-added.
+      denseHits = [{ article: "page-b", section: 0 }];
+      await runTurn(1, "apple", [], { lanes, denseK: 100 });
+
+      expect(selectCalls).toBe(1);
+      expect(new Set(lastPool)).toEqual(
+        new Set(["page-a", "page-b", "topic-x"]),
+      );
+    });
+
+    test("a synthetic capability page enters the pool via the needle lane", async () => {
+      const lanes = await buildLanes();
+      // "durian" is the distinctive term in the capability page's content, so the
+      // real needle ranks it and folds it into the pool.
+      await runTurn(1, "durian", [], { lanes });
+
+      expect(selectCalls).toBe(1);
+      expect(lastPool).toContain(CAPABILITY_SLUG);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Stable-prefix lanes: core and hot head the pool in cache order on EVERY
+  // turn regardless of the query, and their selections log with the core / hot
+  // source tags. Selections are current-turn only — nothing carries.
+  // ---------------------------------------------------------------------------
+
+  describe("memory-v3 integration — core + hot stable prefix", () => {
+    test("core and hot head the pool every turn and log lane-correct sources", async () => {
+      const lanes = await buildLanes();
+      const prefix = { core: ["topic-x"], hot: ["page-b"] };
+
+      // Turn 1: "apple" hits page-a (needle). The prefix precedes it in pool
+      // order even though the query never matches topic-x / page-b.
+      const t1 = await runTurn(1, "apple", ["topic-x", "page-a"], {
+        lanes,
+        ...prefix,
+      });
+      expect(lastPool).toEqual(["topic-x", "page-b", "page-a"]);
+      expect(t1.lanes.core).toEqual(["topic-x"]);
+      expect(t1.lanes.hot).toEqual(["page-b"]);
+      expect(loggedSources(1)).toEqual([
+        { slug: "topic-x", source: "core" },
+        { slug: "page-a", source: "needle" },
+      ]);
+
+      // Turn 2: a different query — the stable prefix is unchanged, the finder
+      // tail differs, and turn 1's un-re-selected page-a does NOT reappear in
+      // the result (no carry in orchestration).
+      const t2 = await runTurn(2, "durian", ["page-b"], { lanes, ...prefix });
+      expect(lastPool.slice(0, 2)).toEqual(["topic-x", "page-b"]);
+      expect(t2.selections.map((s) => s.slug)).toEqual(["page-b"]);
+      expect(loggedSources(2)).toEqual([{ slug: "page-b", source: "hot" }]);
+    });
+
+    test("a finder hit on a core page logs core, not the finder lane", async () => {
+      const lanes = await buildLanes();
+      // "apple" hits page-a via the needle, but page-a is CORE — the pool lists
+      // it twice (stable-prefix card + finder snippet line, by design), the
+      // selection dedupes to one slug, and the row attributes to core.
+      const result = await runTurn(1, "apple", ["page-a"], {
+        lanes,
+        core: ["page-a"],
+      });
+      expect(lastPool.filter((s) => s === "page-a")).toHaveLength(2);
+      // ...merged into one selection carrying the finder line's section.
+      expect(result.selections.map((s) => s.slug)).toEqual(["page-a"]);
+      expect(result.selections[0]!.sections).toHaveLength(1);
+      expect(result.lanes.finder.map((c) => c.slug)).toContain("page-a");
+      expect(loggedSources(1)).toEqual([{ slug: "page-a", source: "core" }]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Lane-source attribution: a synthetic capability page now carries a section
+  // (its rendered content), so when the needle ranks it the selection has a
+  // matched section and is attributed `needle` — exactly like a concept page.
+  // ---------------------------------------------------------------------------
+
+  describe("memory-v3 integration — lane-source attribution", () => {
+    test("a needle-ranked capability selection is logged with the needle source", async () => {
+      const lanes = await buildLanes();
+      // "durian" matches the capability page's content section, so its finder
+      // line carries that section and the lane mapping attributes the selection
+      // `needle` (capabilities are indexed pages, not sectionless add-ins).
+      const result = await runTurn(1, "durian", [CAPABILITY_SLUG], { lanes });
+      expect(result.selections.map((s) => s.slug)).toEqual([CAPABILITY_SLUG]);
+      expect(loggedSources(1)).toEqual([
+        { slug: CAPABILITY_SLUG, source: "needle" },
+      ]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // A/B readout: summarizeSelections aggregates the logged run by lane
+  // source, and reports turn count + distinct-slug selection footprint.
+  // ---------------------------------------------------------------------------
+
+  describe("memory-v3 integration — selection-log readout", () => {
+    test("summarizeSelections aggregates a multi-turn run by source", async () => {
+      const lanes = await buildLanes();
+      const prefix = { hot: ["topic-x"] };
+
+      // Turn 1: needle selects page-a (matched "apple"), plus the hot topic-x.
+      await runTurn(1, "apple", ["page-a", "topic-x"], { lanes, ...prefix });
+      // Turn 2: needle selects page-b (matched "banana"); dense also surfaces it
+      // (denseK enables the lane), but needle precedence wins the attribution.
+      denseHits = [{ article: "page-b", section: 0 }];
+      await runTurn(2, "banana", ["page-b"], {
+        lanes,
+        ...prefix,
+        denseK: 100,
+      });
+      // Turn 3: needle selects the capability page (matched "durian" in its
+      // content).
+      queries.length = 0;
+      denseHits = [];
+      await runTurn(3, "durian", [CAPABILITY_SLUG], { lanes, ...prefix });
+
+      const summary = summarizeSelections(CONV);
+      // needle: page-a (t1) + page-b (t2) + capability page (t3) = 3.
+      expect(summary.bySource.needle).toBe(3);
+      // hot: topic-x (t1).
+      expect(summary.bySource.hot).toBe(1);
+      // No selection was attributed to the core or edge lanes in this run.
+      expect(summary.bySource.core).toBe(0);
+      expect(summary.bySource.edge).toBe(0);
+      // dense lane surfaced candidates but none were selected.
+      expect(summary.bySource.dense).toBe(0);
+      // Three turns logged selections.
+      expect(summary.turns).toBe(3);
+      // Distinct slugs across the run: page-a, topic-x, page-b, the capability
+      // page.
+      expect(summary.distinctSlugs).toBe(4);
+    });
+
+    test("summarizeSelections reports zeros for a conversation with no rows", () => {
+      const summary = summarizeSelections("conv-empty");
+      expect(summary).toEqual({
+        bySource: {
+          core: 0,
+          hot: 0,
+          fresh: 0,
+          needle: 0,
+          dense: 0,
+          edge: 0,
+          reply: 0,
+          span: 0,
+          learned: 0,
+          entity: 0,
+          rare: 0,
+        },
+        turns: 0,
+        distinctSlugs: 0,
+      });
+    });
   });
 });

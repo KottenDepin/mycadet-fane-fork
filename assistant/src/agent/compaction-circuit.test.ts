@@ -15,26 +15,18 @@
  *   (g) open→closed transition emits `compaction_circuit_closed` exactly once
  *   (h) closed→closed transition emits nothing
  */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-} from "bun:test";
-import { mock } from "bun:test";
-
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
 import { setConfig } from "../__tests__/helpers/set-config.js";
 import type { ConfirmationStateChangedEvent } from "../api/events/confirmation-state-changed.js";
 import type { AssistantEvent } from "../api/index.js";
 import { Conversation } from "../daemon/conversation.js";
 import { computeSummaryQualitySignals } from "../daemon/conversation-agent-loop.js";
+import { initializeDb } from "../persistence/db-init.js";
 import type { ContextWindowResult } from "../plugins/defaults/compaction/window-manager.js";
 import type { CompactionCircuitEvent } from "../plugins/types.js";
-import type { Message, ProviderResponse } from "../providers/types.js";
+import type { ProviderResponse } from "../providers/types.js";
 import type { ConfirmationDetails } from "../runtime/pending-interactions.js";
 import * as pendingInteractions from "../runtime/pending-interactions.js";
 import {
@@ -42,7 +34,8 @@ import {
   COMPACTION_CIRCUIT_FAILURE_THRESHOLD,
   CompactionCircuit,
 } from "./compaction-circuit.js";
-import type { AgentEvent } from "./loop.js";
+
+await initializeDb();
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -57,13 +50,6 @@ function collectEvents(): {
 }
 
 describe("CompactionCircuit", () => {
-  beforeAll(() => {
-    persistenceMocksActive = true;
-  });
-
-  afterAll(() => {
-    persistenceMocksActive = false;
-  });
   let originalDateNow: () => number;
 
   beforeEach(() => {
@@ -299,11 +285,6 @@ describe("CompactionCircuit", () => {
  */
 
 // ---------------------------------------------------------------------------
-// Mocks — must precede Conversation import
-// ---------------------------------------------------------------------------
-
-// Seed the real workspace config with the non-default values these tests
-// depend on instead of mocking the loader.
 setConfig("llm", {
   profiles: {
     // Disable the catalog default so resolution lands on llm.default.
@@ -311,10 +292,6 @@ setConfig("llm", {
     "cost-optimized": { source: "cloud", status: "disabled" },
   },
   callSites: {
-    // This file's blanket assistant-feature-flags mock forces the
-    // override-or-default resolution flag ON, so the windows the
-    // gate-sizing tests depend on live in call-site tweaks (which apply
-    // under both resolution semantics) rather than llm.default.
     mainAgent: {
       contextWindow: { maxInputTokens: 100000 },
     },
@@ -345,19 +322,6 @@ let mockCompactResult: ContextWindowResult = {
   summaryText: "",
 };
 
-// Config payloads handed to the manager's updateConfig — runCompaction calls
-// it with the (possibly sizing-threaded) resolved context-window config
-// before delegating to the manager.
-const updateConfigCalls: Array<{ maxInputTokens?: number }> = [];
-
-// ---------------------------------------------------------------------------
-// Import Conversation AFTER mocks
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 function makeProvider(counts?: number[]) {
   const pending = counts ? [...counts] : null;
   return {
@@ -381,7 +345,8 @@ function makeConversation(
   id = "conv-compact-events",
   counts?: number[],
 ): Conversation {
-  return new Conversation(
+  seedHistory(id, []);
+  const conversation = new Conversation(
     id,
     makeProvider(counts),
     "system prompt",
@@ -391,6 +356,9 @@ function makeConversation(
     "/tmp",
     { maxTokens: 4096 },
   );
+  conversation.contextWindowManager.maybeCompact = async () =>
+    mockCompactResult;
+  return conversation;
 }
 
 // ---------------------------------------------------------------------------
@@ -661,25 +629,20 @@ describe("maybeCompact gate sizing", () => {
     };
     const conversation = makeConversation([], "conv-compact-sizing");
 
-    updateConfigCalls.length = 0;
     await conversation.maybeCompact();
+    expect(conversation.contextWindowManager.maxInputTokens).toBe(100000);
     await conversation.maybeCompact({ callSite: "memoryRetrospective" });
 
-    expect(updateConfigCalls.map((cfg) => cfg.maxInputTokens)).toEqual([
-      100000, 50000,
-    ]);
+    expect(conversation.contextWindowManager.maxInputTokens).toBe(50000);
   });
 
   test("forceCompact keeps mainAgent sizing", async () => {
     mockCompactResult = { ...mockCompactResult, compacted: false };
     const conversation = makeConversation([], "conv-compact-force-sizing");
 
-    updateConfigCalls.length = 0;
     await conversation.forceCompact();
 
-    expect(updateConfigCalls.map((cfg) => cfg.maxInputTokens)).toEqual([
-      100000,
-    ]);
+    expect(conversation.contextWindowManager.maxInputTokens).toBe(100000);
   });
 });
 
@@ -739,201 +702,6 @@ describe("computeSummaryQualitySignals", () => {
     expect(computeSummaryQualitySignals(clean).hadMemoryEcho).toBe(false);
   });
 });
-
-mock.module("../providers/registry.js", () => ({
-  getProvider: () => ({ name: "mock-provider" }),
-  initializeProviders: async () => {},
-}));
-mock.module("../prompts/system-prompt.js", () => ({
-  buildSystemPrompt: () => "system prompt",
-}));
-mock.module("../config/skills.js", () => ({
-  loadSkillCatalog: () => [],
-  loadSkillBySelector: () => ({ skill: null }),
-  ensureSkillIcon: async () => null,
-}));
-mock.module("../config/skill-state.js", () => ({
-  resolveSkillStates: () => [],
-}));
-let persistenceMocksActive = false;
-// Capture the real functions as VALUES before mock.module swaps the module
-// records: bun rewrites already-imported namespaces in place, so a delegate
-// reading through the namespace would recurse into its own mock.
-const {
-  setConversationProcessingStartedAt: realSetProcessingStartedAt,
-  isConversationProcessing: realIsConversationProcessing,
-  setConversationOriginChannelIfUnset: realSetOriginChannelIfUnset,
-  updateConversationContextWindow: realUpdateContextWindow,
-  setConversationHistoryStrippedAt: realSetHistoryStrippedAt,
-  deleteMessageById: realDeleteMessageById,
-  provenanceFromTrustContext: realProvenanceFromTrustContext,
-  getConversationOriginInterface: realGetOriginInterface,
-  getConversationOriginChannel: realGetOriginChannel,
-  getMessages: realGetMessages,
-  getConversation: realGetConversation,
-  createConversation: realCreateConversation,
-  addMessage: realAddMessage,
-  updateConversationUsage: realUpdateUsage,
-  updateConversationTitle: realUpdateTitle,
-  reserveMessage: realReserveMessage,
-} = await import("../persistence/conversation-crud.js");
-const { listConversations: realListConversations } =
-  await import("../persistence/conversation-queries.js");
-const {
-  uploadAttachment: realUploadAttachment,
-  linkAttachmentToMessage: realLinkAttachment,
-} = await import("../persistence/attachments-store.js");
-const {
-  recordUsageEvent: realRecordUsageEvent,
-  listUsageEvents: realListUsageEvents,
-} = await import("../persistence/llm-usage-store.js");
-// Frozen spreads for the factories: everything this suite does not stub
-// stays the real function for later files in the same process.
-const realConversationCrud = {
-  ...(await import("../persistence/conversation-crud.js")),
-};
-const realConversationQueries = {
-  ...(await import("../persistence/conversation-queries.js")),
-};
-const realAttachmentsStore = {
-  ...(await import("../persistence/attachments-store.js")),
-};
-const realLlmUsageStore = {
-  ...(await import("../persistence/llm-usage-store.js")),
-};
-
-mock.module("../persistence/conversation-crud.js", () => ({
-  ...realConversationCrud,
-  setConversationProcessingStartedAt: (
-    ...args: Parameters<typeof realSetProcessingStartedAt>
-  ) => persistenceMocksActive && realSetProcessingStartedAt?.(...args),
-  isConversationProcessing: (
-    ...args: Parameters<typeof realIsConversationProcessing>
-  ) => (persistenceMocksActive ? false : realIsConversationProcessing(...args)),
-  setConversationOriginChannelIfUnset: (
-    ...args: Parameters<typeof realSetOriginChannelIfUnset>
-  ) => persistenceMocksActive && realSetOriginChannelIfUnset?.(...args),
-  updateConversationContextWindow: (
-    ...args: Parameters<typeof realUpdateContextWindow>
-  ) => persistenceMocksActive && realUpdateContextWindow?.(...args),
-  setConversationHistoryStrippedAt: (
-    ...args: Parameters<typeof realSetHistoryStrippedAt>
-  ) => persistenceMocksActive && realSetHistoryStrippedAt?.(...args),
-  deleteMessageById: (...args: Parameters<typeof realDeleteMessageById>) =>
-    persistenceMocksActive && realDeleteMessageById?.(...args),
-  provenanceFromTrustContext: (
-    ...args: Parameters<typeof realProvenanceFromTrustContext>
-  ) =>
-    persistenceMocksActive
-      ? { source: "user", trustContext: undefined }
-      : realProvenanceFromTrustContext(...args),
-  getConversationOriginInterface: (
-    ...args: Parameters<typeof realGetOriginInterface>
-  ) => (persistenceMocksActive ? null : realGetOriginInterface(...args)),
-  getConversationOriginChannel: (
-    ...args: Parameters<typeof realGetOriginChannel>
-  ) => (persistenceMocksActive ? null : realGetOriginChannel(...args)),
-  getMessages: (...args: Parameters<typeof realGetMessages>) =>
-    persistenceMocksActive ? [] : realGetMessages(...args),
-  getConversation: (...args: Parameters<typeof realGetConversation>) =>
-    persistenceMocksActive
-      ? {
-          id: "conv-1",
-          contextSummary: null,
-          contextCompactedMessageCount: 0,
-          totalInputTokens: 0,
-          totalOutputTokens: 0,
-          totalEstimatedCost: 0,
-        }
-      : realGetConversation(...args),
-  createConversation: (...args: Parameters<typeof realCreateConversation>) =>
-    persistenceMocksActive ? { id: "conv-1" } : realCreateConversation(...args),
-  addMessage: (...args: Parameters<typeof realAddMessage>) =>
-    persistenceMocksActive
-      ? { id: `msg-${Date.now()}` }
-      : realAddMessage(...args),
-  updateConversationUsage: (...args: Parameters<typeof realUpdateUsage>) =>
-    persistenceMocksActive && realUpdateUsage?.(...args),
-  updateConversationTitle: (...args: Parameters<typeof realUpdateTitle>) =>
-    persistenceMocksActive && realUpdateTitle?.(...args),
-  reserveMessage: mock(
-    async (...args: Parameters<typeof realReserveMessage>) =>
-      persistenceMocksActive
-        ? { id: "msg-reserve" }
-        : realReserveMessage(...args),
-  ),
-}));
-mock.module("../persistence/conversation-queries.js", () => ({
-  ...realConversationQueries,
-  listConversations: (...args: Parameters<typeof realListConversations>) =>
-    persistenceMocksActive ? [] : realListConversations(...args),
-}));
-mock.module("../persistence/attachments-store.js", () => ({
-  ...realAttachmentsStore,
-  uploadAttachment: (...args: Parameters<typeof realUploadAttachment>) =>
-    persistenceMocksActive
-      ? { id: `att-${Date.now()}` }
-      : realUploadAttachment(...args),
-  linkAttachmentToMessage: (...args: Parameters<typeof realLinkAttachment>) =>
-    persistenceMocksActive && realLinkAttachment?.(...args),
-}));
-mock.module("../plugins/defaults/compaction/window-manager.js", () => ({
-  ContextWindowManager: class {
-    estimateInputTokens() {
-      return 0;
-    }
-    get tokenCountInputs() {
-      return { systemPrompt: "", tools: undefined };
-    }
-    nonPersistedPrefixCount = 0;
-    constructor() {}
-    updateConfig(cfg: { maxInputTokens?: number }) {
-      updateConfigCalls.push(cfg);
-    }
-    shouldCompact() {
-      return { needed: false, estimatedTokens: 0 };
-    }
-    async maybeCompact(): Promise<ContextWindowResult> {
-      return mockCompactResult;
-    }
-    resetOverflowRecovery() {}
-  },
-  createContextSummaryMessage: () => ({
-    role: "user",
-    content: [{ type: "text", text: "summary" }],
-  }),
-  getSummaryFromContextMessage: () => null,
-}));
-mock.module("../persistence/llm-usage-store.js", () => ({
-  ...realLlmUsageStore,
-  recordUsageEvent: (...args: Parameters<typeof realRecordUsageEvent>) =>
-    persistenceMocksActive
-      ? { id: "mock-id", createdAt: Date.now() }
-      : realRecordUsageEvent(...args),
-  listUsageEvents: (...args: Parameters<typeof realListUsageEvents>) =>
-    persistenceMocksActive ? [] : realListUsageEvents(...args),
-}));
-mock.module("./loop.js", () => ({
-  AgentLoop: class {
-    compactionCircuit = new CompactionCircuit("test-conv");
-    constructor() {}
-    getToolTokenBudget() {
-      return 0;
-    }
-    getResolvedTools() {
-      return [];
-    }
-    getActiveModel() {
-      return undefined;
-    }
-    async run(_options: {
-      messages: Message[];
-      onEvent: (event: AgentEvent) => void;
-    }): Promise<Message[]> {
-      return [];
-    }
-  },
-}));
 
 /**
  * Tests for cascading approval decisions to matching pending confirmations.
@@ -1147,66 +915,6 @@ describe("approval cascading", () => {
     expect(confirmMsgs[0].requestId).toBe("req-primary");
   });
 });
-
-mock.module("../providers/registry.js", () => ({
-  getProvider: () => ({ name: "mock-provider" }),
-  initializeProviders: async () => {},
-}));
-mock.module("../prompts/system-prompt.js", () => ({
-  buildSystemPrompt: () => "system prompt",
-}));
-mock.module("../config/skills.js", () => ({
-  loadSkillCatalog: () => [],
-  loadSkillBySelector: () => ({ skill: null }),
-  ensureSkillIcon: async () => null,
-}));
-mock.module("../config/skill-state.js", () => ({
-  resolveSkillStates: () => [],
-}));
-mock.module("../persistence/conversation-queries.js", () => ({
-  ...realConversationQueries,
-  listConversations: (...args: Parameters<typeof realListConversations>) =>
-    persistenceMocksActive ? [] : realListConversations(...args),
-}));
-mock.module("../persistence/attachments-store.js", () => ({
-  ...realAttachmentsStore,
-  uploadAttachment: (...args: Parameters<typeof realUploadAttachment>) =>
-    persistenceMocksActive
-      ? { id: `att-${Date.now()}` }
-      : realUploadAttachment(...args),
-  linkAttachmentToMessage: (...args: Parameters<typeof realLinkAttachment>) =>
-    persistenceMocksActive && realLinkAttachment?.(...args),
-}));
-mock.module("../persistence/llm-usage-store.js", () => ({
-  ...realLlmUsageStore,
-  recordUsageEvent: (...args: Parameters<typeof realRecordUsageEvent>) =>
-    persistenceMocksActive
-      ? { id: "mock-id", createdAt: Date.now() }
-      : realRecordUsageEvent(...args),
-  listUsageEvents: (...args: Parameters<typeof realListUsageEvents>) =>
-    persistenceMocksActive ? [] : realListUsageEvents(...args),
-}));
-mock.module("./loop.js", () => ({
-  AgentLoop: class {
-    compactionCircuit = new CompactionCircuit("test-conv");
-    constructor() {}
-    getToolTokenBudget() {
-      return 0;
-    }
-    getResolvedTools() {
-      return [];
-    }
-    getActiveModel() {
-      return undefined;
-    }
-    async run(_options: {
-      messages: Message[];
-      onEvent: (event: AgentEvent) => void;
-    }): Promise<Message[]> {
-      return [];
-    }
-  },
-}));
 
 /**
  * Behavioral tests for centralized confirmation state emissions and

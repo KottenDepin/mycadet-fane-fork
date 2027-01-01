@@ -1,157 +1,84 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 
-import { CompactionCircuit } from "../agent/compaction-circuit.js";
-import type { AgentEvent } from "../agent/loop.js";
+import { eq } from "drizzle-orm";
+
+import { requireTextBlock } from "../__tests__/helpers/require-text-block.js";
 import { getConversationDirName } from "../persistence/conversation-directories.js";
+import { getDb } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import { conversations } from "../persistence/schema/conversations.js";
+import { resetPluginRegistryAndRegisterDefaults } from "../plugins/defaults/index.js";
 import type { Message, ProviderResponse } from "../providers/types.js";
-
-// ---------------------------------------------------------------------------
-// Mock dependencies — follows conversation-profile-injection.test.ts pattern
-// ---------------------------------------------------------------------------
-
-mock.module("../providers/registry.js", () => ({
-  getProvider: () => ({ name: "mock-provider" }),
-  initializeProviders: async () => {},
-}));
-
-mock.module("../prompts/system-prompt.js", () => ({
-  buildSystemPrompt: () => "system prompt",
-}));
-
-mock.module("../config/skills.js", () => ({
-  loadSkillCatalog: () => [],
-  loadSkillBySelector: () => ({ skill: null }),
-  ensureSkillIcon: async () => null,
-}));
-
-mock.module("../config/skill-state.js", () => ({
-  resolveSkillStates: () => [],
-}));
-
-mock.module("../persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  setConversationOriginChannelIfUnset: () => {},
-  setConversationHistoryStrippedAt: () => {},
-  provenanceFromTrustContext: () => ({
-    source: "user",
-    trustContext: undefined,
-  }),
-  getConversationOriginInterface: () => null,
-  getConversationOriginChannel: () => null,
-  getMessages: () => [],
-  getConversation: () => ({
-    id: "conv-1",
-    createdAt: Date.parse("2026-03-19T12:00:00.000Z"),
-    contextSummary: null,
-    contextCompactedMessageCount: 0,
-    contextCompactedAt: null,
-    totalInputTokens: 0,
-    totalOutputTokens: 0,
-    totalEstimatedCost: 0,
-  }),
-  addMessage: () => ({ id: "msg-1" }),
-  updateConversationUsage: () => {},
-  updateConversationTitle: () => {},
-  updateConversationContextWindow: () => {},
-  deleteMessageById: () => ({ segmentIds: [], deletedSummaryIds: [] }),
-  deleteLastExchange: () => 0,
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
-mock.module("../persistence/conversation-queries.js", () => ({
-  isLastUserMessageToolResult: () => false,
-}));
-
-mock.module("../persistence/attachments-store.js", () => ({
-  uploadAttachment: () => ({ id: "att-1" }),
-  linkAttachmentToMessage: () => {},
-}));
-
-mock.module("../memory/query-builder.js", () => ({
-  buildMemoryQuery: () => "",
-}));
-
-mock.module("../plugins/defaults/compaction/window-manager.js", () => ({
-  ContextWindowManager: class {
-    estimateInputTokens() {
-      return 0;
-    }
-    get tokenCountInputs() {
-      return { systemPrompt: "", tools: undefined };
-    }
-    constructor() {}
-    updateConfig() {}
-    shouldCompact() {
-      return { needed: false, estimatedTokens: 0 };
-    }
-    async maybeCompact() {
-      return { compacted: false };
-    }
-    resetOverflowRecovery() {}
-  },
-  createContextSummaryMessage: () => ({
-    role: "user",
-    content: [{ type: "text", text: "summary" }],
-  }),
-  getSummaryFromContextMessage: () => null,
-}));
-
-mock.module("../persistence/llm-usage-store.js", () => ({
-  recordUsageEvent: () => ({ id: "usage-1", createdAt: Date.now() }),
-}));
-
-mock.module("../agent/loop.js", () => ({
-  AgentLoop: class {
-    compactionCircuit = new CompactionCircuit("test-conv");
-    constructor() {}
-    getToolTokenBudget() {
-      return 0;
-    }
-    getResolvedTools() {
-      return [];
-    }
-    getActiveModel() {
-      return undefined;
-    }
-    async run(options: {
-      messages: Message[];
-      onEvent: (event: AgentEvent) => void;
-    }): Promise<Message[]> {
-      const { messages, onEvent } = options;
-      const assistantMessage: Message = {
-        role: "assistant",
-        content: [{ type: "text", text: "ok" }],
-      };
-      onEvent({
-        type: "usage",
-        inputTokens: 10,
-        outputTokens: 5,
-        model: "mock",
-        providerDurationMs: 10,
-      });
-      onEvent({ type: "message_complete", message: assistantMessage });
-      return [...messages, assistantMessage];
-    }
-  },
-}));
-
+import { getWorkspaceDir } from "../util/layout.js";
 import { Conversation } from "./conversation.js";
-import { refreshWorkspaceTopLevelContextIfNeeded } from "./conversation-workspace.js";
+import {
+  clearConversations,
+  findConversation,
+  removeSubagentConversation,
+  setConversation,
+  setSubagentConversation,
+} from "./conversation-registry.js";
+import {
+  refreshWorkspaceTopLevelContextIfNeeded,
+  resolveWorkspaceTopLevelContext,
+} from "./conversation-workspace.js";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+await initializeDb();
+const createdAt = Date.parse("2026-03-19T12:00:00.000Z");
+beforeEach(() => {
+  getDb().delete(conversations).where(eq(conversations.id, "conv-1")).run();
+  getDb()
+    .insert(conversations)
+    .values({ id: "conv-1", createdAt, updatedAt: createdAt })
+    .run();
+});
 
-function makeConversation(workingDir = "/tmp"): Conversation {
+let runCalls: Message[][] = [];
+let scanCallCount = 0;
+import { createHandlerDeps } from "../__tests__/helpers/native-web-search-harness.js";
+import {
+  createEventHandlerState,
+  handleToolResult,
+} from "./conversation-agent-loop-handlers.js";
+
+async function completeTool(
+  conversation: Conversation,
+  name: string,
+  isError: boolean,
+) {
+  const state = createEventHandlerState();
+  state.toolUseIdToName.set("tool-1", name);
+  const { deps } = createHandlerDeps();
+  await handleToolResult(
+    state,
+    { ...deps, ctx: conversation },
+    {
+      type: "tool_result",
+      toolUseId: "tool-1",
+      content: isError ? "failed" : "ok",
+      isError,
+    },
+  );
+}
+
+function makeConversation(workingDir = getWorkspaceDir()): Conversation {
   const provider = {
     name: "mock",
-    async sendMessage(): Promise<ProviderResponse> {
+    async sendMessage(messages: Message[]): Promise<ProviderResponse> {
+      runCalls.push(structuredClone(messages));
       return {
-        content: [],
+        content: [{ type: "text", text: "ok" }],
         model: "mock",
         usage: { inputTokens: 0, outputTokens: 0 },
         stopReason: "end_turn",
@@ -451,5 +378,353 @@ describe("Conversation workspace cache state", () => {
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+const scanner = await import("../workspace/top-level-scanner.js");
+function stubWorkspaceScan() {
+  return spyOn(scanner, "scanTopLevelDirectories").mockImplementation(
+    (rootPath) => {
+      scanCallCount++;
+      return {
+        rootPath,
+        directories: ["src", "tests", "docs"],
+        files: ["README.md", "package.json"],
+        truncated: false,
+      };
+    },
+  );
+}
+
+function makeRegisteredConversation(): Conversation {
+  const conversation = makeConversation();
+  // Mirror production: top-level conversations are registered in the store, so
+  // the workspace injector can resolve them by id via the conversation registry.
+  setConversation(conversation.conversationId, conversation);
+  return conversation;
+}
+
+function messageText(message: Message): string {
+  return message.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("Conversation workspace injection", () => {
+  afterEach(() => mock.restore());
+  beforeEach(() => {
+    runCalls = [];
+
+    scanCallCount = 0;
+    stubWorkspaceScan();
+    clearConversations();
+    resetPluginRegistryAndRegisterDefaults();
+  });
+
+  test("runtime messages include workspace top-level context", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+
+    expect(runCalls).toHaveLength(1);
+    const runtimeUser = runCalls[0][runCalls[0].length - 1];
+    expect(runtimeUser.role).toBe("user");
+    const text = messageText(runtimeUser);
+    expect(text).toContain("<workspace>");
+    expect(text).toContain("</workspace>");
+  });
+
+  test("workspace context includes root path and directories", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+
+    expect(runCalls).toHaveLength(1);
+    const runtimeUser = runCalls[0][runCalls[0].length - 1];
+    const text = messageText(runtimeUser);
+    expect(text).toContain(`Root: ${getWorkspaceDir()}`);
+    expect(text).toContain("Directories: src, tests, docs");
+    expect(text).toContain("Files: README.md, package.json");
+  });
+
+  test("workspace context is prepended before user text", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+
+    expect(runCalls).toHaveLength(1);
+    const runtimeUser = runCalls[0][runCalls[0].length - 1];
+    const firstBlock = runtimeUser.content[0];
+    expect(firstBlock.type).toBe("text");
+    const firstText = requireTextBlock(firstBlock).text;
+    expect(firstText).toContain("<workspace>");
+  });
+
+  test("workspace context persists in history (not stripped between turns)", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+
+    // Workspace blocks use <workspace> tag which is intentionally NOT stripped.
+    const persistedMessages = conversation.getMessages();
+    const userMsg = persistedMessages.find((m) => m.role === "user");
+    expect(userMsg).toBeDefined();
+    const text = messageText(userMsg!);
+    expect(text).toContain("<workspace>");
+  });
+
+  test("second message does NOT include workspace block", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    // First message — workspace is injected
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+    expect(runCalls).toHaveLength(1);
+    const firstCallUser = runCalls[0][runCalls[0].length - 1];
+    const firstText = messageText(firstCallUser);
+    expect(firstText).toContain("<workspace>");
+
+    // Second message — workspace is NOT injected (not first message, no compaction)
+    await conversation.processMessage({
+      content: "Follow up",
+      attachments: [],
+    });
+    expect(runCalls).toHaveLength(2);
+    const secondCallUser = runCalls[1][runCalls[1].length - 1];
+    const secondText = messageText(secondCallUser);
+    expect(secondText).not.toContain("<workspace>");
+  });
+});
+
+describe("Conversation workspace injection — subagents", () => {
+  afterEach(() => mock.restore());
+  beforeEach(() => {
+    scanCallCount = 0;
+    stubWorkspaceScan();
+    clearConversations();
+    resetPluginRegistryAndRegisterDefaults();
+  });
+
+  test("workspace context resolves for subagent conversations not in the store", () => {
+    const provider = {
+      name: "mock",
+      async sendMessage(): Promise<ProviderResponse> {
+        return {
+          content: [],
+          model: "mock",
+          usage: { inputTokens: 0, outputTokens: 0 },
+          stopReason: "end_turn",
+        };
+      },
+    };
+    const subagentId = "subagent-conv-1";
+    const conversation = new Conversation(
+      subagentId,
+      provider,
+      "system prompt",
+      () => {},
+      getWorkspaceDir(),
+      { maxTokens: 4096 },
+    );
+    setSubagentConversation(subagentId, conversation);
+
+    try {
+      // Subagents live only in the manager's index, never in the
+      // eviction-managed store, so the store lookup must not see them.
+      expect(findConversation(subagentId)).toBeUndefined();
+
+      // The per-conversation workspace lookup still resolves them, so subagent
+      // turns retain workspace grounding.
+      const context = resolveWorkspaceTopLevelContext(subagentId);
+      expect(context).not.toBeNull();
+      expect(context).toContain(`Root: ${getWorkspaceDir()}`);
+    } finally {
+      removeSubagentConversation(subagentId, conversation);
+    }
+  });
+});
+
+describe("Conversation workspace dirty-refresh E2E", () => {
+  afterEach(() => mock.restore());
+  beforeEach(() => {
+    runCalls = [];
+
+    scanCallCount = 0;
+    stubWorkspaceScan();
+    clearConversations();
+    resetPluginRegistryAndRegisterDefaults();
+  });
+
+  test("first turn computes snapshot", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+
+    expect(scanCallCount).toBe(1);
+    const text = messageText(runCalls[0][runCalls[0].length - 1]);
+    expect(text).toContain("src, tests, docs");
+  });
+
+  test("second turn without mutation reuses cache", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+    const afterFirst = scanCallCount;
+
+    await conversation.processMessage({ content: "Again", attachments: [] });
+
+    // Scanner should NOT have been called again
+    expect(scanCallCount).toBe(afterFirst);
+  });
+
+  test("successful file_edit causes refresh next turn", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+    const afterFirst = scanCallCount;
+
+    // Simulate a turn where the agent uses file_edit
+    await completeTool(conversation, "file_edit", false);
+
+    // No rescan should happen during the mutation turn itself
+    const afterMutation = scanCallCount;
+    expect(afterMutation).toBe(afterFirst);
+
+    // Next turn should trigger exactly one fresh scan
+
+    await conversation.processMessage({
+      content: "What happened?",
+      attachments: [],
+    });
+
+    expect(scanCallCount).toBe(afterMutation + 1);
+  });
+
+  test("successful bash causes refresh next turn", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+    const afterFirst = scanCallCount;
+
+    await completeTool(conversation, "bash", false);
+
+    // No rescan should happen during the mutation turn itself
+    const afterMutation = scanCallCount;
+    expect(afterMutation).toBe(afterFirst);
+
+    // Next turn should trigger exactly one fresh scan
+
+    await conversation.processMessage({
+      content: "What now?",
+      attachments: [],
+    });
+
+    expect(scanCallCount).toBe(afterMutation + 1);
+  });
+
+  test("failed tool results do not trigger refresh", async () => {
+    const conversation = makeRegisteredConversation();
+    await conversation.loadFromDb();
+
+    await conversation.processMessage({ content: "Hello", attachments: [] });
+    const afterFirst = scanCallCount;
+
+    await completeTool(conversation, "file_edit", true);
+
+    await conversation.processMessage({
+      content: "What happened?",
+      attachments: [],
+    });
+
+    // Scanner should NOT have been re-called since the tool failed
+    expect(scanCallCount).toBe(afterFirst);
+  });
+});
+
+describe("Conversation workspace dirty on file mutations", () => {
+  beforeEach(() => {
+    clearConversations();
+  });
+
+  test("successful file_write marks workspace dirty", async () => {
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    // Prime the cache so dirty=false
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "file_write", false);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(true);
+  });
+
+  test("successful file_edit marks workspace dirty", async () => {
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "file_edit", false);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(true);
+  });
+
+  test("file_write with isError still marks workspace dirty (secret-detection block)", async () => {
+    // ToolExecutor can physically write the file and then flip isError=true
+    // in secret-detection block mode — the filesystem has changed.
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "file_write", true);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(true);
+  });
+
+  test("successful bash marks workspace dirty", async () => {
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "bash", false);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(true);
+  });
+
+  test("failed bash still marks workspace dirty (commands can mutate before failing)", async () => {
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "bash", true);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(true);
+  });
+
+  test("non-mutation tools do NOT mark workspace dirty", async () => {
+    const conversation = makeConversation();
+    await conversation.loadFromDb();
+
+    refreshWorkspaceTopLevelContextIfNeeded(conversation);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
+
+    await completeTool(conversation, "file_read", false);
+    expect(conversation.isWorkspaceTopLevelDirty()).toBe(false);
   });
 });

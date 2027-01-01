@@ -8,13 +8,11 @@
 import { z } from "zod";
 
 import { HostTransferProxy } from "../../daemon/host-transfer-proxy.js";
-import { assistantEventHub } from "../assistant-event-hub.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
 import {
   enforceSameActorOrThrow,
   SAME_ACTOR_FORBIDDEN_DESCRIPTION,
 } from "../auth/same-actor.js";
-import { resolveActorPrincipalIdForLocalGuardian } from "../local-actor-identity.js";
 import { get } from "../pending-interactions.js";
 import {
   BadRequestError,
@@ -78,14 +76,12 @@ async function handleTransferContentGet({
     // the value persisted at registration time so a brief reconnect does
     // not 403 a legitimate fetch.
     enforceSameActorOrThrow({
-      sourceActorPrincipalId: await resolveActorPrincipalIdForLocalGuardian(
+      sourceActorPrincipalId:
         headerMap["x-cadet-actor-principal-id"]?.trim() || undefined,
-      ),
       targetActorPrincipalId:
         match.proxy.getTargetActorPrincipalIdForTransfer(transferId),
       targetClientId,
       op: "host_transfer",
-      hubForMissingTarget: assistantEventHub,
     });
   } else {
     const targetActorPrincipalId =
@@ -111,8 +107,8 @@ async function handleTransferContentGet({
 
 /**
  * Resolve Content-Length and X-Transfer-SHA256 response headers for the
- * GET transfer content endpoint. Called by the HTTP adapter AFTER the handler
- * runs (`http-adapter.ts:107-125`), so the entry has already been consumed by
+ * GET transfer content endpoint. Called by the router after the handler
+ * runs, so the entry has already been consumed by
  * `getTransferContent`. We read the size/sha256 from
  * `takeJustConsumedTransferMetadata`, which the proxy populates synchronously
  * during the handler's `getTransferContent` call.
@@ -176,14 +172,12 @@ async function handleTransferContentPut({
     }
 
     enforceSameActorOrThrow({
-      sourceActorPrincipalId: await resolveActorPrincipalIdForLocalGuardian(
+      sourceActorPrincipalId:
         headerMap["x-cadet-actor-principal-id"]?.trim() || undefined,
-      ),
       targetActorPrincipalId:
         match.proxy.getTargetActorPrincipalIdForTransfer(transferId),
       targetClientId,
       op: "host_transfer",
-      hubForMissingTarget: assistantEventHub,
     });
   } else {
     const targetActorPrincipalId =

@@ -28,10 +28,6 @@ function withPhoto(message: DisplayMessage, id: string): DisplayMessage {
   };
 }
 
-// ---------------------------------------------------------------------------
-// serverSnapshotHasNewContent — the structural "is there anything new?" half.
-// ---------------------------------------------------------------------------
-
 describe("serverSnapshotHasNewContent", () => {
   test("true when the server has a row absent from the local view", () => {
     expect(
@@ -74,7 +70,20 @@ describe("serverSnapshotHasNewContent", () => {
     // fetched row from the cached one.
     expect(
       serverSnapshotHasNewContent(
-        [{ ...assistantRow("a1", "hello"), deletedAt: 1725100001000 }],
+        [
+          {
+            ...assistantRow("a1", "hello"),
+            contentBlocks: [
+              {
+                type: "deleted",
+                messageId: "source",
+                timestamp: "2026-01-01T00:00:00Z",
+                deletedAt: 1725100001000,
+                text: "gone",
+              },
+            ],
+          },
+        ],
         [assistantRow("a1", "hello")],
       ),
     ).toBe(true);
@@ -89,10 +98,6 @@ describe("serverSnapshotHasNewContent", () => {
     ).toBe(false);
   });
 });
-
-// ---------------------------------------------------------------------------
-// serverHasAssistantProgress — the assistant-output half of the rescue gate.
-// ---------------------------------------------------------------------------
 
 describe("serverHasAssistantProgress", () => {
   test("true when the server has an assistant reply the local turn lacks", () => {

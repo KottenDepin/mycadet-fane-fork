@@ -1,40 +1,18 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
-import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 
 const inviteErrorResponseSchema = z.looseObject({
   ok: z.boolean(),
   error: z.string(),
 });
 
-useMemorySecureKeys();
-// Mock getTelegramBotUsername — the env var fallback was removed so we
-// control the return value directly via a mutable variable.
-let mockTelegramBotUsername: string | undefined;
-mock.module("../telegram/bot-username.js", () => ({
-  getTelegramBotId: () => undefined,
-  getTelegramBotUsername: () => mockTelegramBotUsername,
-}));
-
-// Mock startInviteCall from call-domain — test env lacks Twilio credentials.
-// Captures the last input so trigger-call tests can assert the gateway-supplied
-// fields flow through to the provider call.
-let mockStartInviteCallResult:
-  | { ok: true; callSid: string }
-  | { ok: false; error: string; status?: number } = {
-  ok: true,
-  callSid: "CA_test_sid_123",
-};
-let lastStartInviteCallInput: Record<string, unknown> | null = null;
-mock.module("../calls/call-domain.js", () => ({
-  startInviteCall: async (input: Record<string, unknown>) => {
-    lastStartInviteCallInput = input;
-    return mockStartInviteCallResult;
-  },
-}));
+import { useTwilioCalls } from "../__tests__/helpers/twilio-calls.js";
+const calls = useTwilioCalls();
 
 // Model the gateway `invites_redeem` IPC: the daemon redeem route is a thin
 // relay (the gateway redemption engine owns validation, the atomic claim,
@@ -42,26 +20,7 @@ mock.module("../calls/call-domain.js", () => ({
 // scripted gateway response or a scripted relay failure.
 import { IpcCallError } from "@mycadet/gateway-client/ipc-client";
 
-const redeemRelay: {
-  calls: Array<Record<string, unknown> | undefined>;
-  result: unknown;
-  error: Error | null;
-} = { calls: [], result: undefined, error: null };
-mock.module("../ipc/gateway-client.js", () => ({
-  ipcCallPersistent: async (
-    method: string,
-    params?: Record<string, unknown>,
-  ) => {
-    if (method === "invites_redeem") {
-      redeemRelay.calls.push(params);
-      if (redeemRelay.error) {
-        throw redeemRelay.error;
-      }
-      return redeemRelay.result;
-    }
-    return undefined;
-  },
-}));
+const gateway = useGatewayRequests();
 
 import {
   invalidateConfigCache,
@@ -150,12 +109,6 @@ function resetTables() {
   getSqlite().run("DELETE FROM contacts");
 }
 
-function resetRedeemRelay() {
-  redeemRelay.calls.length = 0;
-  redeemRelay.result = undefined;
-  redeemRelay.error = null;
-}
-
 // ---------------------------------------------------------------------------
 // Redeem relay (gateway-native redemption behind the daemon route)
 // ---------------------------------------------------------------------------
@@ -163,11 +116,10 @@ function resetRedeemRelay() {
 describe("invite redeem relay routes", () => {
   beforeEach(() => {
     resetTables();
-    resetRedeemRelay();
   });
 
   test("POST /v1/contacts/invites/redeem — token body relays to the gateway and returns its payload", async () => {
-    redeemRelay.result = {
+    gateway.on("invites_redeem", {
       ok: true,
       invite: {
         id: "inv-gw-1",
@@ -176,7 +128,7 @@ describe("invite redeem relay routes", () => {
         useCount: 1,
       },
       type: "redeemed",
-    };
+    });
 
     const req = new Request("http://localhost/v1/contacts/invites/redeem", {
       method: "POST",
@@ -202,25 +154,27 @@ describe("invite redeem relay routes", () => {
     // The relay forwards every shared-contract field — including the sender
     // identity fields (displayName/username) the gateway engine stamps onto
     // the new member — and nothing voice-shaped or off-contract.
-    expect(redeemRelay.calls).toEqual([
-      {
-        token: "raw-token-1",
-        sourceChannel: "telegram",
-        externalUserId: "redeemer-1",
-        externalChatId: "chat-9",
-        displayName: "Alice Example",
-        username: "alice",
-      },
-    ]);
+    expect(gateway.calls("invites_redeem").map(({ params }) => params)).toEqual(
+      [
+        {
+          token: "raw-token-1",
+          sourceChannel: "telegram",
+          externalUserId: "redeemer-1",
+          externalChatId: "chat-9",
+          displayName: "Alice Example",
+          username: "alice",
+        },
+      ],
+    );
   });
 
   test("POST /v1/contacts/invites/redeem — voice body relays code + caller and returns the voice shape", async () => {
-    redeemRelay.result = {
+    gateway.on("invites_redeem", {
       ok: true,
       type: "redeemed",
       memberId: "ct-target",
       inviteId: "inv-gw-2",
-    };
+    });
     const code = "123456";
 
     const req = new Request("http://localhost/v1/contacts/invites/redeem", {
@@ -243,16 +197,19 @@ describe("invite redeem relay routes", () => {
       memberId: "ct-target",
       inviteId: "inv-gw-2",
     });
-    expect(redeemRelay.calls).toEqual([
-      { code, callerExternalUserId: "+15551234567", assistantId: "asst-1" },
-    ]);
+    expect(gateway.calls("invites_redeem").map(({ params }) => params)).toEqual(
+      [{ code, callerExternalUserId: "+15551234567", assistantId: "asst-1" }],
+    );
   });
 
   test("POST /v1/contacts/invites/redeem — gateway 400 (engine reason) surfaces as 400", async () => {
-    redeemRelay.error = new IpcCallError("invalid_or_expired", {
-      statusCode: 400,
-      errorCode: "BAD_REQUEST",
-    });
+    gateway.on(
+      "invites_redeem",
+      new IpcCallError("invalid_or_expired", {
+        statusCode: 400,
+        errorCode: "BAD_REQUEST",
+      }),
+    );
 
     const req = new Request("http://localhost/v1/contacts/invites/redeem", {
       method: "POST",
@@ -274,7 +231,7 @@ describe("invite redeem relay routes", () => {
   test("POST /v1/contacts/invites/redeem — gateway unreachable fails CLOSED (500)", async () => {
     // The gateway is the single redemption authority; a relay failure must
     // surface as an error, never a locally-decided redemption.
-    redeemRelay.error = new IpcCallError("gateway unreachable");
+    gateway.on("invites_redeem", new IpcCallError("gateway unreachable"));
 
     const req = new Request("http://localhost/v1/contacts/invites/redeem", {
       method: "POST",
@@ -304,7 +261,7 @@ describe("invite redeem relay routes", () => {
     expect(res.status).toBe(400);
     expect(body.ok).toBe(false);
     expect(body.error).toContain("token");
-    expect(redeemRelay.calls.length).toBe(0);
+    expect(gateway.callCount("invites_redeem")).toBe(0);
   });
 
   test("POST /v1/contacts/invites/redeem — voice code without caller identity is rejected daemon-side", async () => {
@@ -321,7 +278,7 @@ describe("invite redeem relay routes", () => {
     expect(body.ok).toBe(false);
     expect(body.error).toContain("callerExternalUserId");
     // Rejected before any gateway round-trip.
-    expect(redeemRelay.calls.length).toBe(0);
+    expect(gateway.callCount("invites_redeem")).toBe(0);
   });
 });
 
@@ -364,7 +321,7 @@ describe("composeInvitePresentation", () => {
   });
 
   test("telegram invites gain share URL + guardianInstruction when bot username is configured", async () => {
-    mockTelegramBotUsername = "test_invite_bot";
+    setConfig("telegram", { botUsername: "test_invite_bot" });
 
     try {
       const rawToken = "raw-token-abc";
@@ -393,7 +350,7 @@ describe("composeInvitePresentation", () => {
       expect(invite.token).toBe(rawToken);
       expect(invite.inviteCode).toBe("654321");
     } finally {
-      mockTelegramBotUsername = undefined;
+      setConfig("telegram", {});
     }
   });
 
@@ -421,8 +378,6 @@ describe("composeInvitePresentation", () => {
 describe("POST /v1/contacts/invites/:id/call", () => {
   beforeEach(() => {
     resetTables();
-    mockStartInviteCallResult = { ok: true, callSid: "CA_test_sid_123" };
-    lastStartInviteCallInput = null;
   });
 
   test("places the call from the gateway-supplied fields", async () => {
@@ -435,12 +390,15 @@ describe("POST /v1/contacts/invites/:id/call", () => {
 
     expect(res.status).toBe(200);
     expect(body.ok).toBe(true);
-    expect(body.callSid).toBe("CA_test_sid_123");
-    expect(lastStartInviteCallInput).toEqual({
-      phoneNumber: "+15551234567",
-      friendName: "Alice",
-      guardianName: "Guardian Label",
-    });
+    expect(body.callSid).toMatch(/^CA_/);
+    expect(calls()).toMatchObject([
+      {
+        providerCallSid: body.callSid,
+        toNumber: "+15551234567",
+        inviteFriendName: "Alice",
+        inviteGuardianName: "Guardian Label",
+      },
+    ]);
   });
 
   test("returns 400 when phoneNumber is missing (no local invite fallback)", async () => {
@@ -452,7 +410,7 @@ describe("POST /v1/contacts/invites/:id/call", () => {
     expect(res.status).toBe(400);
     expect(body.ok).toBe(false);
     expect(body.error).toBe("phoneNumber is required");
-    expect(lastStartInviteCallInput).toBeNull();
+    expect(calls()).toHaveLength(0);
   });
 
   test("empty friendName falls through to the neutral-greeting contract", async () => {
@@ -463,7 +421,7 @@ describe("POST /v1/contacts/invites/:id/call", () => {
     });
 
     expect(res.status).toBe(200);
-    expect(lastStartInviteCallInput).toMatchObject({ friendName: "" });
+    expect(calls()[0].inviteFriendName).toBe("");
   });
 
   test("null guardianName falls back to the resolved guardian name", async () => {
@@ -476,16 +434,11 @@ describe("POST /v1/contacts/invites/:id/call", () => {
     expect(res.status).toBe(200);
     // resolveGuardianName() has no persona in this env, so the fallback
     // resolves to the empty-string default rather than the null passthrough.
-    expect(typeof lastStartInviteCallInput?.guardianName).toBe("string");
+    expect(typeof calls()[0].inviteGuardianName).toBe("string");
   });
 
-  test("surfaces a failed provider call as 400", async () => {
-    mockStartInviteCallResult = {
-      ok: false,
-      error: "phone_number must be in E.164 format",
-    };
-
-    const res = await handleTriggerInviteCall({ phoneNumber: "+15551234567" });
+  test("rejects an invalid destination as 400", async () => {
+    const res = await handleTriggerInviteCall({ phoneNumber: "invalid" });
     const body = jsonObjectSchema.parse(await res.json());
 
     expect(res.status).toBe(400);

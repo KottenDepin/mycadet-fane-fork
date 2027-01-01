@@ -9,6 +9,7 @@
  * while underlying SQL columns retain their original snake_case names
  * (provider_key, auth_url, token_url, display_name, extra_params).
  */
+
 import {
   deleteOAuthTokens,
   oauthAppClientSecretPath,
@@ -18,7 +19,6 @@ import {
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 
-import { invalidateAssistantSuggestedPromptsCache } from "../home/suggested-prompts-cache.js";
 import { getDb } from "../persistence/db-connection.js";
 import { rawChanges } from "../persistence/raw-query.js";
 import {
@@ -35,6 +35,10 @@ import { parseJsonRecord } from "../util/json.js";
 import { getLogger } from "../util/logger.js";
 import type { AvailableScopes } from "./connect-types.js";
 import { getConnectionAccessTokenResult } from "./credential-token-resolver.js";
+import {
+  BUILTIN_PROVIDERS,
+  type ProviderDefinition,
+} from "./provider-catalog.js";
 import { tryRevokeOAuthToken } from "./revoke.js";
 
 const log = getLogger("oauth-store");
@@ -51,314 +55,11 @@ export type OAuthConnectionRow = typeof oauthConnections.$inferSelect;
 // Provider operations
 // ---------------------------------------------------------------------------
 
-/**
- * Seed well-known provider profiles into the database. Uses INSERT … ON
- * CONFLICT DO UPDATE so that implementation fields (authorizeUrl, tokenExchangeUrl,
- * refreshUrl, tokenEndpointAuthMethod, userinfoUrl, authorizeParams,
- * pingUrl, pingMethod, pingHeaders, pingBody, revokeUrl, revokeBodyTemplate,
- * loopbackPort, injectionTemplates, appType, setupNotes,
- * identityUrl, identityMethod, identityHeaders, identityBody,
- * identityResponsePaths, identityFormat, identityOkField, responseOkField,
- * scopeSeparator, defaultScopes, availableScopes)
- * and display metadata (displayLabel, description, dashboardUrl,
- * clientIdPlaceholder, logoUrl, requiresClientSecret) propagate to existing
- * installations on every startup. baseUrl is backfilled from seed data when null
- * (e.g. legacy rows created before the column existed) but preserved
- * if the user has set a custom value.
- */
-export function seedProviders(
-  profiles: Array<{
-    provider: string;
-    authorizeUrl: string;
-    tokenExchangeUrl: string;
-    refreshUrl?: string;
-    tokenEndpointAuthMethod?: string;
-    tokenExchangeBodyFormat?: string;
-    userinfoUrl?: string;
-    pingUrl?: string;
-    pingMethod?: string;
-    pingHeaders?: Record<string, string>;
-    pingBody?: unknown;
-    revokeUrl?: string;
-    revokeBodyTemplate?: Record<string, string | number>;
-    baseUrl?: string;
-    defaultScopes: string[];
-    availableScopes?: AvailableScopes;
-    scopeSeparator?: string;
-    authorizeParams?: Record<string, string>;
-    displayLabel?: string;
-    description?: string;
-    dashboardUrl?: string | null;
-    clientIdPlaceholder?: string | null;
-    logoUrl?: string | null;
-    requiresClientSecret?: boolean;
-    loopbackPort?: number;
-    injectionTemplates?: Array<{
-      hostPattern: string;
-      injectionType: string;
-      headerName: string;
-      valuePrefix: string;
-    }>;
-    appType?: string;
-    setupNotes?: string[];
-    identityUrl?: string;
-    identityMethod?: string;
-    identityHeaders?: Record<string, string>;
-    identityBody?: unknown;
-    identityResponsePaths?: string[];
-    identityFormat?: string;
-    identityOkField?: string;
-    responseOkField?: string;
-  }>,
-): void {
-  const db = getDb();
-  const now = Date.now();
-  for (const p of profiles) {
-    const authorizeUrl = p.authorizeUrl;
-    const tokenExchangeUrl = p.tokenExchangeUrl;
-    const refreshUrl = p.refreshUrl ?? null;
-    // Coerce undefined and empty string to the default. The schema declares
-    // this column as NOT NULL with default "client_secret_post"; passing null
-    // here would be a type error, and an empty string is never a valid OAuth
-    // token endpoint auth method.
-    const tokenEndpointAuthMethod =
-      p.tokenEndpointAuthMethod || "client_secret_post";
-    const tokenExchangeBodyFormat = p.tokenExchangeBodyFormat || "form";
-    const userinfoUrl = p.userinfoUrl ?? null;
-    const pingUrl = p.pingUrl ?? null;
-    const pingMethod = p.pingMethod ?? null;
-    const pingHeaders = p.pingHeaders ? JSON.stringify(p.pingHeaders) : null;
-    const pingBody =
-      p.pingBody !== undefined ? JSON.stringify(p.pingBody) : null;
-    const revokeUrl = p.revokeUrl ?? null;
-    const revokeBodyTemplate = p.revokeBodyTemplate
-      ? JSON.stringify(p.revokeBodyTemplate)
-      : null;
-    const baseUrl = p.baseUrl ?? null;
-    const defaultScopes = JSON.stringify(p.defaultScopes);
-    const availableScopes = p.availableScopes
-      ? JSON.stringify(p.availableScopes)
-      : null;
-    // Coerce empty string to the default space separator. An empty separator
-    // would join scopes into a single concatenated token (e.g. "readwrite"),
-    // which is never a valid OAuth authorize URL value.
-    const scopeSeparator = p.scopeSeparator || " ";
-    const authorizeParams = p.authorizeParams
-      ? JSON.stringify(p.authorizeParams)
-      : null;
-    const displayLabel = p.displayLabel ?? null;
-    const description = p.description ?? null;
-    const dashboardUrl = p.dashboardUrl ?? null;
-    const clientIdPlaceholder = p.clientIdPlaceholder ?? null;
-    const logoUrl = p.logoUrl ?? null;
-    const requiresClientSecret = p.requiresClientSecret !== false ? 1 : 0;
-    const loopbackPort = p.loopbackPort ?? null;
-    const injectionTemplates = p.injectionTemplates
-      ? JSON.stringify(p.injectionTemplates)
-      : null;
-    const appType = p.appType ?? null;
-    const setupNotes = p.setupNotes ? JSON.stringify(p.setupNotes) : null;
-    const identityUrl = p.identityUrl ?? null;
-    const identityMethod = p.identityMethod ?? null;
-    const identityHeaders = p.identityHeaders
-      ? JSON.stringify(p.identityHeaders)
-      : null;
-    const identityBody =
-      p.identityBody !== undefined ? JSON.stringify(p.identityBody) : null;
-    const identityResponsePaths = p.identityResponsePaths
-      ? JSON.stringify(p.identityResponsePaths)
-      : null;
-    const identityFormat = p.identityFormat ?? null;
-    const identityOkField = p.identityOkField ?? null;
-    const responseOkField = p.responseOkField ?? null;
-
-    db.insert(oauthProviders)
-      .values({
-        provider: p.provider,
-        authorizeUrl,
-        tokenExchangeUrl,
-        refreshUrl,
-        tokenEndpointAuthMethod,
-        tokenExchangeBodyFormat,
-        userinfoUrl,
-        baseUrl,
-        defaultScopes,
-        availableScopes,
-        scopeSeparator,
-        authorizeParams,
-        pingUrl,
-        pingMethod,
-        pingHeaders,
-        pingBody,
-        revokeUrl,
-        revokeBodyTemplate,
-        displayLabel,
-        description,
-        dashboardUrl,
-        clientIdPlaceholder,
-        logoUrl,
-        requiresClientSecret,
-        loopbackPort,
-        injectionTemplates,
-        appType,
-        setupNotes,
-        identityUrl,
-        identityMethod,
-        identityHeaders,
-        identityBody,
-        identityResponsePaths,
-        identityFormat,
-        identityOkField,
-        responseOkField,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: oauthProviders.provider,
-        set: {
-          authorizeUrl,
-          tokenExchangeUrl,
-          refreshUrl,
-          tokenEndpointAuthMethod,
-          tokenExchangeBodyFormat,
-          userinfoUrl,
-          baseUrl: sql`COALESCE(${oauthProviders.baseUrl}, ${baseUrl})`,
-          defaultScopes,
-          availableScopes,
-          scopeSeparator,
-          authorizeParams,
-          pingUrl,
-          pingMethod,
-          pingHeaders,
-          pingBody,
-          revokeUrl,
-          revokeBodyTemplate,
-          displayLabel,
-          description,
-          dashboardUrl,
-          clientIdPlaceholder,
-          logoUrl,
-          requiresClientSecret,
-          loopbackPort,
-          injectionTemplates,
-          appType,
-          setupNotes,
-          identityUrl,
-          identityMethod,
-          identityHeaders,
-          identityBody,
-          identityResponsePaths,
-          identityFormat,
-          identityOkField,
-          responseOkField,
-          updatedAt: now,
-        },
-      })
-      .run();
-  }
-}
-
-/**
- * Rewrite a provider's stored base URL, but only when it still holds a known
- * stale default value. Existing installs are seeded with `COALESCE(baseUrl,
- * seedValue)`, so a corrected seed base URL never propagates on its own — a row
- * created with the old default keeps it forever. This targeted update advances
- * that specific stale value to the current default while leaving user-customized
- * base URLs (anything other than `staleBaseUrl`) untouched.
- *
- * Idempotent: once the row holds `nextBaseUrl` the WHERE clause matches nothing.
- * Returns the number of rows updated.
- */
-export function migrateProviderBaseUrl(params: {
-  provider: string;
-  staleBaseUrl: string;
-  nextBaseUrl: string;
-}): number {
-  const db = getDb();
-  db.update(oauthProviders)
-    .set({ baseUrl: params.nextBaseUrl, updatedAt: Date.now() })
-    .where(
-      and(
-        eq(oauthProviders.provider, params.provider),
-        eq(oauthProviders.baseUrl, params.staleBaseUrl),
-      ),
-    )
-    .run();
-  return rawChanges();
-}
-
-/** Look up a provider by its primary key. */
-export function getProvider(provider: string): OAuthProviderRow | undefined {
-  const db = getDb();
-  return db
-    .select()
-    .from(oauthProviders)
-    .where(eq(oauthProviders.provider, provider))
-    .get();
-}
-
-/** Return all registered providers. */
-export function listProviders(): OAuthProviderRow[] {
-  const db = getDb();
-  return db.select().from(oauthProviders).all();
-}
-
-/**
- * Register a new provider (for dynamic registration). Throws if the
- * provider_key already exists.
- */
-export function registerProvider(params: {
-  provider: string;
-  authorizeUrl: string;
-  tokenExchangeUrl: string;
-  refreshUrl?: string;
-  tokenEndpointAuthMethod?: string;
-  tokenExchangeBodyFormat?: string;
-  userinfoUrl?: string;
-  pingUrl?: string;
-  pingMethod?: string;
-  pingHeaders?: Record<string, string>;
-  pingBody?: unknown;
-  revokeUrl?: string;
-  revokeBodyTemplate?: Record<string, string>;
-  baseUrl?: string;
-  defaultScopes: string[];
-  availableScopes?: AvailableScopes;
-  scopeSeparator?: string;
-  authorizeParams?: Record<string, string>;
-  displayLabel?: string;
-  description?: string;
-  dashboardUrl?: string;
-  clientIdPlaceholder?: string;
-  logoUrl?: string | null;
-  requiresClientSecret?: number;
-  loopbackPort?: number;
-  injectionTemplates?: Array<{
-    hostPattern: string;
-    injectionType: string;
-    headerName: string;
-    valuePrefix: string;
-  }>;
-  appType?: string;
-  setupNotes?: string[];
-  identityUrl?: string;
-  identityMethod?: string;
-  identityHeaders?: Record<string, string>;
-  identityBody?: unknown;
-  identityResponsePaths?: string[];
-  identityFormat?: string;
-  identityOkField?: string;
-  responseOkField?: string;
-}): OAuthProviderRow {
-  const db = getDb();
-  const now = Date.now();
-
-  const existing = getProvider(params.provider);
-  if (existing) {
-    throw new Error(`OAuth provider already exists: ${params.provider}`);
-  }
-
-  const row = {
+function providerRow(
+  params: ProviderDefinition,
+  now: number,
+): OAuthProviderRow {
+  return {
     provider: params.provider,
     authorizeUrl: params.authorizeUrl,
     tokenExchangeUrl: params.tokenExchangeUrl,
@@ -372,7 +73,7 @@ export function registerProvider(params: {
     availableScopes: params.availableScopes
       ? JSON.stringify(params.availableScopes)
       : null,
-    // Coerce empty string to the default space separator (see seedProviders).
+    // Coerce empty string to the default space separator.
     scopeSeparator: params.scopeSeparator || " ",
     authorizeParams: params.authorizeParams
       ? JSON.stringify(params.authorizeParams)
@@ -391,7 +92,7 @@ export function registerProvider(params: {
     dashboardUrl: params.dashboardUrl ?? null,
     clientIdPlaceholder: params.clientIdPlaceholder ?? null,
     logoUrl: params.logoUrl ?? null,
-    requiresClientSecret: params.requiresClientSecret ?? 1,
+    requiresClientSecret: params.requiresClientSecret === false ? 0 : 1,
     loopbackPort: params.loopbackPort ?? null,
     injectionTemplates: params.injectionTemplates
       ? JSON.stringify(params.injectionTemplates)
@@ -416,7 +117,62 @@ export function registerProvider(params: {
     createdAt: now,
     updatedAt: now,
   };
+}
 
+// Match the store's serialized shape once. Built-ins have no database timestamps.
+const builtins = new Map(
+  Object.values(BUILTIN_PROVIDERS).map((definition) => [
+    definition.provider,
+    providerRow(definition, 0),
+  ]),
+);
+
+// A legacy row can override a built-in base URL, never the protocol or
+// credential injection settings.
+function withBaseUrl(
+  builtin: OAuthProviderRow,
+  stored?: Pick<OAuthProviderRow, "baseUrl">,
+): OAuthProviderRow {
+  return { ...builtin, baseUrl: stored?.baseUrl ?? builtin.baseUrl };
+}
+
+export function getProvider(provider: string): OAuthProviderRow | undefined {
+  const builtin = builtins.get(provider);
+  const match = eq(oauthProviders.provider, provider);
+  const db = getDb();
+  if (builtin) {
+    const override = db
+      .select({ baseUrl: oauthProviders.baseUrl })
+      .from(oauthProviders)
+      .where(match)
+      .get();
+    return withBaseUrl(builtin, override);
+  }
+  return db.select().from(oauthProviders).where(match).get();
+}
+
+export function listProviders(): OAuthProviderRow[] {
+  const stored = new Map(
+    getDb()
+      .select()
+      .from(oauthProviders)
+      .all()
+      .map((row) => [row.provider, row]),
+  );
+  const providers: OAuthProviderRow[] = [];
+  for (const [key, builtin] of builtins) {
+    providers.push(withBaseUrl(builtin, stored.get(key)));
+    stored.delete(key);
+  }
+  return [...providers, ...stored.values()];
+}
+
+export function registerProvider(params: ProviderDefinition): OAuthProviderRow {
+  if (getProvider(params.provider)) {
+    throw new Error(`OAuth provider already exists: ${params.provider}`);
+  }
+  const db = getDb();
+  const row = providerRow(params, Date.now());
   db.insert(oauthProviders).values(row).run();
 
   return row;
@@ -476,8 +232,7 @@ export function updateProvider(
     responseOkField: string;
   }>,
 ): OAuthProviderRow | undefined {
-  const existing = getProvider(provider);
-  if (!existing) {
+  if (builtins.has(provider) || !getProvider(provider)) {
     return undefined;
   }
 
@@ -538,7 +293,7 @@ export function updateProvider(
   }
   if (
     params.scopeSeparator !== undefined
-  ) // Coerce empty string to the default space separator (see seedProviders).
+  ) // Coerce empty string to the default space separator.
   {
     set.scopeSeparator = params.scopeSeparator || " ";
   }
@@ -611,17 +366,16 @@ export function updateProvider(
 /**
  * Delete a provider by its key. Returns `true` if a row was deleted,
  * `false` if no provider with that key existed.
- *
- * Note: SQLite enforces the foreign-key constraint from `oauth_apps.provider_key`,
- * so deleting a provider that has existing apps will throw.
  */
 export function deleteProvider(provider: string): boolean {
-  const existing = getProvider(provider);
-  if (!existing) {
+  if (builtins.has(provider) || !getProvider(provider)) {
     return false;
   }
 
   const db = getDb();
+  if (getMostRecentAppByProvider(provider)) {
+    throw new Error(`OAuth provider still has apps: ${provider}`);
+  }
   db.delete(oauthProviders).where(eq(oauthProviders.provider, provider)).run();
   return rawChanges() > 0;
 }
@@ -649,6 +403,10 @@ export async function upsertApp(
     throw new Error(
       "Cannot provide both clientSecretValue and clientSecretCredentialPath",
     );
+  }
+
+  if (!builtins.has(provider) && !getProvider(provider)) {
+    throw new Error(`Unknown OAuth provider: ${provider}`);
   }
 
   // Verify the credential path points to an existing secret.
@@ -1207,10 +965,6 @@ export async function disconnectOAuthProvider(
   }
 
   deleteConnection(conn.id);
-
-  // Best-effort cache invalidation so Home suggestions track the disconnect;
-  // the call swallows its own failures and never blocks disconnect.
-  invalidateAssistantSuggestedPromptsCache();
 
   return "disconnected";
 }

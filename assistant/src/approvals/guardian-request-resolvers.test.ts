@@ -1,3 +1,50 @@
+import { useApprovalCardRequests } from "../__tests__/helpers/approval-card-requests.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
+useWorkspaceDatabase();
+import { execSync } from "node:child_process";
+import { resolve } from "node:path";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+
+import { GuardianRequestWire } from "@mycadet/gateway-client";
+import { z } from "zod";
+
+import { useGuardianRequests } from "../__tests__/guardian-gateway-sim.js";
+import { useChannelDeliveries } from "../__tests__/helpers/channel-deliveries.js";
+import { handleChannelInbound } from "../__tests__/helpers/channel-test-adapter.js";
+import { createGuardianBinding } from "../__tests__/helpers/create-guardian-binding.js";
+import { resetGatewayAclStore } from "../__tests__/helpers/gateway-acl-store.js";
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { seedContactChannel } from "../__tests__/helpers/seed-contact-channel.js";
+import { useVerificationSessionRequests } from "../__tests__/helpers/verification-sessions-ipc-sim.js";
+import { resetVerificationSessionsSim } from "../__tests__/helpers/verification-sessions-ipc-sim.js";
+import { getDb } from "../persistence/db-connection.js";
+import { initializeDb } from "../persistence/db-init.js";
+import { serializeRequesterSignals } from "../runtime/introduction-policy.js";
+import * as pendingInteractions from "../runtime/pending-interactions.js";
+import { getObjectProperty } from "../util/object.js";
+import { applyGuardianDecision } from "./guardian-decision-primitive.js";
+import type {
+  ActorContext,
+  ResolverContext,
+  ResolverDecision,
+} from "./guardian-request-resolvers.js";
+import {
+  getResolver,
+  introductionOutcomeForAction,
+} from "./guardian-request-resolvers.js";
+
 /**
  * Nothing a Discord access-request decision sends may land in the guild
  * channel the request came from.
@@ -16,64 +63,18 @@
  * channel; a test that checks no delivery anywhere carries the guild channel
  * or the secret on a non-DM route does not.
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-
-process.env.DISABLE_HTTP_AUTH = "true";
-
-const emitSignalCalls: Array<Record<string, unknown>> = [];
-mock.module("../notifications/emit-signal.js", () => ({
-  emitNotificationSignal: async (params: Record<string, unknown>) => {
-    emitSignalCalls.push(params);
-    return {
-      signalId: "mock-signal-id",
-      deduplicated: false,
-      dispatched: true,
-      reason: "mock",
-      deliveryResults: [],
-    };
-  },
-}));
 
 const deliverReplyCalls: Array<{
   url: string;
   payload: Record<string, unknown>;
 }> = [];
-mock.module("../runtime/gateway-client.js", () => ({
-  deliverChannelReply: async (
-    url: string,
-    payload: Record<string, unknown>,
-  ) => {
-    deliverReplyCalls.push({ url, payload });
-  },
-}));
+useChannelDeliveries(async (url: string, payload: Record<string, unknown>) => {
+  deliverReplyCalls.push({ url, payload });
+});
 
-const withdrawCalls: Array<Record<string, unknown>> = [];
-mock.module("./guardian-card-withdrawal.js", () => ({
-  withdrawGuardianRequestCards: async (params: Record<string, unknown>) => {
-    withdrawCalls.push(params);
-  },
-}));
+const cardRequests = useApprovalCardRequests();
 
-import { createGuardianGatewaySim } from "../__tests__/guardian-gateway-sim.js";
-
-const sim = createGuardianGatewaySim();
-mock.module("../channels/gateway-guardian-requests.js", () => sim.module);
-
-import { afterEach } from "bun:test";
-
-import { GuardianRequestWire } from "@mycadet/gateway-client";
-
-import { initializeDb } from "../persistence/db-init.js";
-import { serializeRequesterSignals } from "../runtime/introduction-policy.js";
-import * as pendingInteractions from "../runtime/pending-interactions.js";
-import { getObjectProperty } from "../util/object.js";
-import { applyGuardianDecision } from "./guardian-decision-primitive.js";
-import type { ActorContext } from "./guardian-request-resolvers.js";
-import type {
-  ResolverContext,
-  ResolverDecision,
-} from "./guardian-request-resolvers.js";
-import { getResolver } from "./guardian-request-resolvers.js";
+const sim = useGuardianRequests();
 
 await initializeDb();
 
@@ -95,9 +96,8 @@ const GUILD_REPLY_CALLBACK =
 
 function resetState(): void {
   sim.reset();
-  emitSignalCalls.length = 0;
+  clearSignals();
   deliverReplyCalls.length = 0;
-  withdrawCalls.length = 0;
 }
 
 function desktopGuardian(): ActorContext {
@@ -341,7 +341,7 @@ describe("Discord access-request decisions stay out of the guild channel", () =>
       },
     });
 
-    const decisionSignals = emitSignalCalls.filter(
+    const decisionSignals = recordedSignals().filter(
       (c) => c.sourceEventName === "ingress.trusted_contact.guardian_decision",
     );
     expect(decisionSignals).toHaveLength(1);
@@ -562,5 +562,902 @@ describe("pending_question resolver — ask_question branch", () => {
 
     expect(result).toEqual({ ok: false, reason: "question_batch_not_single" });
     expect(pendingInteractions.get("req-q1")).toBeDefined();
+  });
+});
+
+function makeAccessRequest(params: {
+  sourceChannel?: string;
+  signals?: { isBot?: boolean; isStranger?: boolean; isRestricted?: boolean };
+}) {
+  return sim.seedRequest({
+    kind: "access_request",
+    sourceChannel: params.sourceChannel ?? "slack",
+    sourceConversationId: "access-req-conv",
+    requesterExternalUserId: "U-REQUESTER",
+    requesterChatId: "C-CHAT",
+    guardianPrincipalId: TEST_PRINCIPAL_ID,
+    toolName: "ingress_access_request",
+    requesterSignals: params.signals
+      ? serializeRequesterSignals(params.signals)
+      : undefined,
+    expiresAt: Date.now() + 60_000,
+  });
+}
+
+function outcomesOfType(type: string): Array<Record<string, unknown>> {
+  return sim.state.appliedOutcomes.filter((o) => o.type === type);
+}
+
+describe("introduction card decisions", () => {
+  beforeEach(() => resetState());
+
+  test("trust on a workspace member activates with verifiedVia manual", async () => {
+    // Explicit positive signals: users.info resolved a regular member.
+    const req = makeAccessRequest({
+      sourceChannel: "slack",
+      signals: { isStranger: false, isRestricted: false },
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "trust",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    expect(sim.getRequest(req.id)?.status).toBe("approved");
+    const activations = outcomesOfType("activate_member");
+    expect(activations).toHaveLength(1);
+    expect(activations[0].verifiedVia).toBe("manual");
+    expect(outcomesOfType("mint_outbound_session")).toHaveLength(0);
+  });
+
+  // Regression (ladder honesty): trust-anyway on an external must record
+  // inbound_channel_claim provenance — NOT the verified_handshake provenance
+  // a code-verified contact carries.
+  test("trust-anyway on an external records channel-claim provenance, not handshake", async () => {
+    const req = makeAccessRequest({
+      sourceChannel: "slack",
+      signals: { isStranger: true },
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "trust",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    const activations = outcomesOfType("activate_member");
+    expect(activations).toHaveLength(1);
+    expect(activations[0].verifiedVia).toBe("manual_channel_claim");
+    expect(activations[0].verifiedVia).not.toBe("challenge");
+    // No verification session — direct trust never mints a handshake.
+    expect(outcomesOfType("mint_outbound_session")).toHaveLength(0);
+  });
+
+  test("verify_code on an external mints a verification session atomically", async () => {
+    const req = makeAccessRequest({
+      sourceChannel: "slack",
+      signals: { isStranger: true },
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "verify_code",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    if (!result.applied) {
+      return;
+    }
+    const mints = outcomesOfType("mint_outbound_session");
+    expect(mints).toHaveLength(1);
+    expect(mints[0]).toMatchObject({
+      channel: "slack",
+      expectedExternalUserId: "U-REQUESTER",
+      expectedChatId: "C-CHAT",
+      identityBindingStatus: "bound",
+      // The person, not the room. Slack delivers to a user id, and the room
+      // may hold an audience the code was never meant for. `expectedChatId`
+      // still carries the room because that is where the conversation is;
+      // with both identity fields set the consume path requires the user
+      // match, so the room is not a credential.
+      destinationAddress: "U-REQUESTER",
+      verificationPurpose: "trusted_contact",
+    });
+    expect(outcomesOfType("activate_member")).toHaveLength(0);
+    // The desktop guardian receives the minted secret inline.
+    expect(result.resolverReplyText).toContain(sim.state.mintedSecret);
+  });
+
+  test("handshake approval on a bot is coerced to direct trust (JARVIS-774)", async () => {
+    for (const action of ["approve_once", "verify_code"] as const) {
+      resetState();
+      const req = makeAccessRequest({
+        sourceChannel: "slack",
+        signals: { isBot: true, isStranger: false, isRestricted: false },
+      });
+
+      const result = await applyGuardianDecision({
+        requestId: req.id,
+        action,
+        actorContext: desktopGuardian(),
+      });
+
+      expect(result.applied).toBe(true);
+      expect(outcomesOfType("mint_outbound_session")).toHaveLength(0);
+      const activations = outcomesOfType("activate_member");
+      expect(activations).toHaveLength(1);
+      // A Slack workspace bot is workspace-vouched → manual provenance.
+      expect(activations[0].verifiedVia).toBe("manual");
+    }
+  });
+
+  test("handshake approval on an email sender is coerced to direct trust", async () => {
+    for (const action of ["approve_once", "verify_code"] as const) {
+      resetState();
+      const req = makeAccessRequest({ sourceChannel: "email" });
+
+      const result = await applyGuardianDecision({
+        requestId: req.id,
+        action,
+        actorContext: desktopGuardian(),
+      });
+
+      expect(result.applied).toBe(true);
+      // No code is minted: email has no route to deliver one to the sender.
+      expect(outcomesOfType("mint_outbound_session")).toHaveLength(0);
+      const activations = outcomesOfType("activate_member");
+      expect(activations).toHaveLength(1);
+      expect(activations[0].sourceChannel).toBe("email");
+      expect(activations[0].verifiedVia).toBe("manual_channel_claim");
+      // The reported and projected outcome is the trust that was applied.
+      expect(result.applied && result.decidedAction).toBe("trust");
+    }
+  });
+
+  test("leave_unverified persists the sender as unverified and is silent (legacy reject path)", async () => {
+    for (const action of ["leave_unverified", "reject"] as const) {
+      resetState();
+      const req = makeAccessRequest({ sourceChannel: "slack" });
+      const before = cardRequests("/chat.update").length;
+      const delivery = sim.seedDelivery({
+        requestId: req.id,
+        destinationChannel: "slack",
+        destinationChatId: "C123",
+        destinationMessageId: "1700000000.0001",
+      });
+
+      const result = await applyGuardianDecision({
+        requestId: req.id,
+        action,
+        actorContext: desktopGuardian(),
+      });
+
+      expect(result.applied).toBe(true);
+      if (!result.applied) {
+        continue;
+      }
+      // The primitive returns the resolved outcome so a caller completing the
+      // card optimistically (the in-app path) renders the park, not a denial.
+      expect(result.decidedAction).toBe("leave_unverified");
+      expect(sim.getRequest(req.id)?.status).toBe("denied");
+      expect(outcomesOfType("seed_unverified")).toHaveLength(1);
+      expect(outcomesOfType("block")).toHaveLength(0);
+      expect(outcomesOfType("activate_member")).toHaveLength(0);
+      // Silent park: leave-unverified never
+      // sends the requester a notice — they only learn if they message again.
+      expect(deliverReplyCalls).toHaveLength(0);
+      // The card projection reflects the resolved OUTCOME, not the raw button:
+      // a generic `reject` parks the contact just like `leave_unverified`, so
+      // the resolved card must read the neutral park — never "Denied".
+      await waitFor(() => delivery.status === "withdrawn");
+      expect(cardRequests("/chat.update")).toHaveLength(before + 1);
+      expect(cardRequests("/chat.update").at(-1)?.body).toMatchObject({
+        text: expect.stringMatching(/unverified/i),
+      });
+    }
+  });
+
+  test("block revokes the sender's channel and resolves to denied", async () => {
+    const req = makeAccessRequest({ sourceChannel: "slack" });
+    const before = cardRequests("/chat.update").length;
+    const delivery = sim.seedDelivery({
+      requestId: req.id,
+      destinationChannel: "slack",
+      destinationChatId: "C123",
+      destinationMessageId: "1700000000.0001",
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "block",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    if (!result.applied) {
+      return;
+    }
+    // Block stays an active denial in the returned outcome too.
+    expect(result.decidedAction).toBe("block");
+    expect(sim.getRequest(req.id)?.status).toBe("denied");
+    const blocks = outcomesOfType("block");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].externalUserId).toBe("U-REQUESTER");
+    expect(blocks[0].reason).toBe("introduction_block");
+    expect(outcomesOfType("seed_unverified")).toHaveLength(0);
+    // Unlike leave-unverified, block DOES notify the requester with the decline
+    // notice (the block itself is not revealed).
+    const declineNotices = deliverReplyCalls.filter(
+      (c) =>
+        typeof c.payload.text === "string" &&
+        c.payload.text.includes("Your access request was declined."),
+    );
+    expect(declineNotices).toHaveLength(1);
+    // The terminal decision projects onto the delivered cards, and block stays
+    // an active denial on the card — never normalized to a park.
+    await waitFor(() => delivery.status === "withdrawn");
+    expect(cardRequests("/chat.update")).toHaveLength(before + 1);
+    expect(cardRequests("/chat.update").at(-1)?.body).toMatchObject({
+      text: expect.stringMatching(/denied/i),
+    });
+  });
+
+  test("block persist failure leaves the request pending and retryable (fail closed)", async () => {
+    sim.state.outcomeError = new Error("gateway block write failed");
+    const req = makeAccessRequest({ sourceChannel: "slack" });
+    const before = cardRequests("/chat.update").length;
+    const delivery = sim.seedDelivery({
+      requestId: req.id,
+      destinationChannel: "slack",
+      destinationChatId: "C123",
+      destinationMessageId: "1700000000.0001",
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "block",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    if (!result.applied) {
+      return;
+    }
+    expect(result.resolverFailed).toBe(true);
+    expect(result.resolverFailureReason).toBe("block_persist_failed");
+    // The gateway transaction rolled back: no `denied` row ever existed to
+    // suppress re-prompts without the revoke landing.
+    expect(sim.getRequest(req.id)?.status).toBe("pending");
+    // The pending request keeps its cards — withdrawing them would strip
+    // the guardian's only button path to retry.
+    expect(delivery.status).toBe("pending");
+    expect(cardRequests("/chat.update")).toHaveLength(before);
+  });
+
+  test("trust activation failure leaves the request pending and retryable (fail closed)", async () => {
+    sim.state.outcomeError = new Error("gateway refused the activation");
+    const req = makeAccessRequest({ sourceChannel: "slack" });
+    const before = cardRequests("/chat.update").length;
+    const delivery = sim.seedDelivery({
+      requestId: req.id,
+      destinationChannel: "slack",
+      destinationChatId: "C123",
+      destinationMessageId: "1700000000.0001",
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "trust",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    if (!result.applied) {
+      return;
+    }
+    expect(result.resolverFailed).toBe(true);
+    expect(result.resolverFailureReason).toBe("trust_activation_failed");
+    // Nothing committed: the sender is not trusted and the request stays
+    // decidable.
+    expect(sim.getRequest(req.id)?.status).toBe("pending");
+    expect(delivery.status).toBe("pending");
+    expect(cardRequests("/chat.update")).toHaveLength(before);
+  });
+
+  test("block without a channel identity aborts before any status write", async () => {
+    const req = sim.seedRequest({
+      kind: "access_request",
+      sourceChannel: "cadet",
+      sourceConversationId: "access-req-conv",
+      guardianPrincipalId: TEST_PRINCIPAL_ID,
+      expiresAt: Date.now() + 60_000,
+    });
+
+    const result = await applyGuardianDecision({
+      requestId: req.id,
+      action: "block",
+      actorContext: desktopGuardian(),
+    });
+
+    expect(result.applied).toBe(true);
+    if (!result.applied) {
+      return;
+    }
+    expect(result.resolverFailed).toBe(true);
+    expect(result.resolverFailureReason).toBe("block_missing_channel_identity");
+    // No decide was ever attempted.
+    expect(sim.state.decideCalls).toHaveLength(0);
+    expect(sim.getRequest(req.id)?.status).toBe("pending");
+  });
+
+  test("introduction actions are rejected for non-access-request kinds", async () => {
+    const req = sim.seedRequest({
+      kind: "tool_approval",
+      sourceChannel: "telegram",
+      sourceConversationId: "conv-1",
+      guardianPrincipalId: TEST_PRINCIPAL_ID,
+      toolName: "shell",
+      inputDigest: "sha256:abc",
+      expiresAt: Date.now() + 60_000,
+    });
+
+    for (const action of [
+      "trust",
+      "verify_code",
+      "leave_unverified",
+      "block",
+    ] as const) {
+      const result = await applyGuardianDecision({
+        requestId: req.id,
+        action,
+        actorContext: desktopGuardian(),
+      });
+      expect(result.applied).toBe(false);
+      if (result.applied) {
+        continue;
+      }
+      expect(result.reason).toBe("invalid_action");
+    }
+    // The request is untouched by the rejected actions.
+    expect(sim.getRequest(req.id)?.status).toBe("pending");
+  });
+});
+
+describe("introductionOutcomeForAction", () => {
+  const slackStranger = {
+    sourceChannel: "slack",
+    requesterSignals: serializeRequesterSignals({ isStranger: true }) ?? null,
+  };
+
+  test("folds the generic decision pair onto the introduction outcomes", () => {
+    // `reject` and `leave_unverified` both park the contact at `unverified`;
+    // `approve_once` starts the handshake. Introduction actions map to
+    // themselves. Callers that must present the resolved outcome (the card
+    // projection) rely on this so a `reject` park never reads as "Denied".
+    const outcome = (
+      action: Parameters<typeof introductionOutcomeForAction>[1],
+    ) => introductionOutcomeForAction(slackStranger, action);
+    expect(outcome("reject")).toBe("leave_unverified");
+    expect(outcome("leave_unverified")).toBe("leave_unverified");
+    expect(outcome("approve_once")).toBe("verify_code");
+    expect(outcome("verify_code")).toBe("verify_code");
+    expect(outcome("trust")).toBe("trust");
+    expect(outcome("block")).toBe("block");
+  });
+
+  test("a handshake approval resolves to trust where the handshake cannot complete", () => {
+    const email = { sourceChannel: "email", requesterSignals: null };
+    const bot = {
+      sourceChannel: "slack",
+      requesterSignals: serializeRequesterSignals({ isBot: true }) ?? null,
+    };
+    for (const request of [email, bot]) {
+      expect(introductionOutcomeForAction(request, "approve_once")).toBe(
+        "trust",
+      );
+      expect(introductionOutcomeForAction(request, "verify_code")).toBe(
+        "trust",
+      );
+    }
+  });
+});
+
+/**
+ * Guard test: `isTrusted` must not appear in production code.
+ *
+ * The authorization model was migrated from a boolean `isTrusted` flag to
+ * principal-based authorization (`guardianPrincipalId` matching). This guard
+ * ensures the legacy pattern is never reintroduced in production source files.
+ *
+ * The invariant: `actor.guardianPrincipalId === request.guardianPrincipalId`
+ * (with cross-channel fallback via the cadet canonical principal).
+ *
+ * Allowed exceptions:
+ *   - Variable names like `isTrustedActor` or `isTrustedContact` that refer
+ *     to trust-class checks (e.g. `trustClass === 'guardian'`), NOT to a
+ *     boolean `isTrusted` property on ActorContext.
+ *   - Test files (__tests__/) — may reference `isTrusted` in test descriptions
+ *     or comments about the migration.
+ */
+
+const repoRoot = resolve(__dirname, "..", "..", "..");
+
+describe("isTrusted guard", () => {
+  test("isTrusted property must not exist in production ActorContext usage", () => {
+    // Search for `isTrusted` used as a property (e.g., `.isTrusted`, `isTrusted:`,
+    // `isTrusted =`) in production TypeScript files, excluding tests, node_modules,
+    // and the allowed trust-class variable pattern.
+    const raw = execSync(
+      [
+        'grep -rn "isTrusted" assistant/src/ --include="*.ts"',
+        'grep -v "__tests__"',
+        'grep -v "node_modules"',
+        'grep -v "guardian-request-resolvers.test.ts"',
+      ].join(" | ") + " || true",
+      { encoding: "utf-8", cwd: repoRoot },
+    );
+
+    // Filter in JS: strip allowed token names from each line, then check if
+    // `isTrusted` still appears. This avoids the grep -v approach which could
+    // mask forbidden usage on lines that also contain allowed tokens.
+    const ALLOWED_TOKENS = [
+      "isTrustedActor",
+      "isTrustedContact",
+      "isTrustedTrustClass",
+    ];
+    const offending = raw
+      .trim()
+      .split("\n")
+      .filter((line) => {
+        if (!line) {
+          return false;
+        }
+        let stripped = line;
+        for (const token of ALLOWED_TOKENS) {
+          stripped = stripped.replaceAll(token, "");
+        }
+        return stripped.includes("isTrusted");
+      });
+
+    if (offending.length > 0) {
+      throw new Error(
+        "Found `isTrusted` references in production code. Authorization must use " +
+          "`guardianPrincipalId` matching instead. Offending lines:\n" +
+          offending.join("\n"),
+      );
+    }
+  });
+
+  test("ActorContext interface must not declare isTrusted field", () => {
+    // Verify the ActorContext type definition does not include isTrusted
+    const result = execSync(
+      [
+        'grep -n "isTrusted" assistant/src/approvals/guardian-request-resolvers.ts',
+        "true",
+      ].join(" || "),
+      { encoding: "utf-8", cwd: repoRoot },
+    );
+
+    expect(result.trim()).toBe("");
+  });
+});
+
+describe("Trusted contact lifecycle", () => {
+  useVerificationSessionRequests();
+  beforeAll(() => {});
+  const TEST_BEARER_TOKEN = "test-token";
+  const GUARDIAN_APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+  function resetState(): void {
+    resetVerificationSessionsSim();
+    const db = getDb();
+    db.run("DELETE FROM channel_inbound_events");
+    db.run("DELETE FROM conversations");
+    db.run("DELETE FROM notification_events");
+    db.run("DELETE FROM contact_channels");
+    db.run("DELETE FROM contacts");
+    resetGatewayAclStore();
+    sim.reset();
+    clearSignals();
+    deliverReplyCalls.length = 0;
+  }
+
+  function buildInboundRequest(
+    overrides: Record<string, unknown> = {},
+  ): Request {
+    const body: Record<string, unknown> = {
+      sourceChannel: "telegram",
+      interface: "telegram",
+      conversationExternalId: "chat-123",
+      externalMessageId: `msg-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`,
+      content: "Hello",
+      actorExternalId: "requester-user-456",
+      actorDisplayName: "Alice Requester",
+      actorUsername: "alice_req",
+      replyCallbackUrl: "http://localhost:7830/deliver/telegram",
+      ...overrides,
+    };
+
+    return new Request("http://localhost:8080/channels/inbound", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Gateway-Origin": TEST_BEARER_TOKEN,
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tests: Guardian decision signals (approve/deny)
+  // ---------------------------------------------------------------------------
+
+  describe("trusted contact lifecycle notification signals", () => {
+    beforeEach(() => {
+      resetState();
+    });
+
+    test("guardian deny emits guardian_decision and denied signals with display names", async () => {
+      // Set up guardian binding and member record (guardians must pass ACL)
+      createGuardianBinding({
+        channel: "telegram",
+        guardianExternalUserId: "guardian-user-789",
+        guardianDeliveryChatId: "guardian-chat-789",
+        guardianPrincipalId: "guardian-user-789",
+        verifiedVia: "test",
+      });
+      seedContactChannel({
+        sourceChannel: "telegram",
+        externalUserId: "guardian-user-789",
+        externalChatId: "guardian-chat-789",
+        status: "active",
+        policy: "allow",
+        displayName: "Guardian Bob",
+      });
+
+      // Set up requester contact with a display name so payloads are enriched
+      seedContactChannel({
+        sourceChannel: "telegram",
+        externalUserId: "requester-user-456",
+        externalChatId: "requester-chat-456",
+        status: "pending",
+        policy: "ask",
+        displayName: "Alice Requester",
+      });
+
+      const testRequestId = `req-deny-${Date.now()}`;
+
+      // Create a pending canonical access request
+      sim.seedRequest({
+        id: testRequestId,
+        kind: "access_request",
+        sourceType: "channel",
+        sourceChannel: "telegram",
+        sourceConversationId: "access-req-telegram-requester-user-456",
+        requesterExternalUserId: "requester-user-456",
+        requesterChatId: "requester-chat-456",
+        guardianExternalUserId: "guardian-user-789",
+        guardianPrincipalId: "guardian-user-789",
+        toolName: "ingress_access_request",
+        questionText: "Alice is requesting access",
+        expiresAt: Date.now() + GUARDIAN_APPROVAL_TTL_MS,
+      });
+
+      // Guardian denies via callback button
+      const guardianReq = buildInboundRequest({
+        conversationExternalId: "guardian-chat-789",
+        actorExternalId: "guardian-user-789",
+        actorDisplayName: "Guardian",
+        content: "",
+        callbackData: `apr:${testRequestId}:reject`,
+      });
+
+      await handleChannelInbound(guardianReq);
+
+      // A denial emits exactly one lifecycle signal — guardian_decision with
+      // decision: "denied". A second event for the same verdict would escape
+      // dedupe (distinct keys) and duplicate the guardian-facing notification.
+      const guardianDecisionSignals = recordedSignals().filter(
+        (c) =>
+          c.sourceEventName === "ingress.trusted_contact.guardian_decision",
+      );
+      const deniedSignals = recordedSignals().filter(
+        (c) => c.sourceEventName === "ingress.trusted_contact.denied",
+      );
+
+      expect(guardianDecisionSignals.length).toBe(1);
+      expect(deniedSignals.length).toBe(0);
+
+      // Verify guardian_decision payload
+      const gdPayload = z
+        .record(z.string(), z.unknown())
+        .parse(guardianDecisionSignals[0].contextPayload);
+      expect(gdPayload.decision).toBe("denied");
+      expect(gdPayload.requesterExternalUserId).toBe("requester-user-456");
+      expect(gdPayload.decidedByExternalUserId).toBe("guardian-user-789");
+      expect(gdPayload.requesterDisplayName).toBe("Alice Requester");
+      expect(gdPayload.decidedByDisplayName).toBe("Guardian Bob");
+
+      expect(guardianDecisionSignals[0].dedupeKey).toContain(
+        "trusted-contact:guardian-decision:",
+      );
+    });
+
+    test("guardian approve emits guardian_decision and verification_sent signals with display names", async () => {
+      // Set up guardian binding and member record (guardians must pass ACL)
+      createGuardianBinding({
+        channel: "telegram",
+        guardianExternalUserId: "guardian-user-789",
+        guardianDeliveryChatId: "guardian-chat-789",
+        guardianPrincipalId: "guardian-user-789",
+        verifiedVia: "test",
+      });
+      seedContactChannel({
+        sourceChannel: "telegram",
+        externalUserId: "guardian-user-789",
+        externalChatId: "guardian-chat-789",
+        status: "active",
+        policy: "allow",
+        displayName: "Guardian Bob",
+      });
+
+      // Set up requester contact with a display name
+      seedContactChannel({
+        sourceChannel: "telegram",
+        externalUserId: "requester-user-456",
+        externalChatId: "requester-chat-456",
+        status: "pending",
+        policy: "ask",
+        displayName: "Alice Requester",
+      });
+
+      const testRequestId = `req-approve-${Date.now()}`;
+
+      // Create a pending canonical access request
+      sim.seedRequest({
+        id: testRequestId,
+        kind: "access_request",
+        sourceType: "channel",
+        sourceChannel: "telegram",
+        sourceConversationId: "access-req-telegram-requester-user-456",
+        requesterExternalUserId: "requester-user-456",
+        requesterChatId: "requester-chat-456",
+        guardianExternalUserId: "guardian-user-789",
+        guardianPrincipalId: "guardian-user-789",
+        toolName: "ingress_access_request",
+        questionText: "Alice is requesting access",
+        expiresAt: Date.now() + GUARDIAN_APPROVAL_TTL_MS,
+      });
+
+      // Guardian approves via callback button
+      const guardianReq = buildInboundRequest({
+        conversationExternalId: "guardian-chat-789",
+        actorExternalId: "guardian-user-789",
+        actorDisplayName: "Guardian",
+        content: "",
+        callbackData: `apr:${testRequestId}:approve_once`,
+      });
+
+      await handleChannelInbound(guardianReq);
+
+      // guardian_decision should NOT fire at approval time when verification
+      // is still pending — it would cause the notification pipeline to send a
+      // premature "approved" message to the guardian's chat.
+      const guardianDecisionSignals = recordedSignals().filter(
+        (c) =>
+          c.sourceEventName === "ingress.trusted_contact.guardian_decision",
+      );
+      const verificationSentSignals = recordedSignals().filter(
+        (c) =>
+          c.sourceEventName === "ingress.trusted_contact.verification_sent",
+      );
+
+      expect(guardianDecisionSignals.length).toBe(0);
+      expect(verificationSentSignals.length).toBe(1);
+
+      // Verify verification_sent payload and that it's suppressed from delivery
+      const vsSignal = verificationSentSignals[0];
+      const vsPayload = jsonObjectSchema.parse(vsSignal.contextPayload);
+      expect(vsPayload.requesterExternalUserId).toBe("requester-user-456");
+      expect(vsPayload.verificationSessionId).toBeDefined();
+      expect(vsPayload.requesterDisplayName).toBe("Alice Requester");
+      expect(vsPayload.decidedByDisplayName).toBe("Guardian Bob");
+      expect(vsSignal.attentionHints).toHaveProperty(
+        "visibleInSourceNow",
+        true,
+      );
+
+      // Should NOT emit denied signal
+      const deniedSignals = recordedSignals().filter(
+        (c) => c.sourceEventName === "ingress.trusted_contact.denied",
+      );
+      expect(deniedSignals.length).toBe(0);
+    });
+
+    test("deduplication keys prevent duplicate signals", async () => {
+      // Set up guardian binding and member record (guardians must pass ACL)
+      createGuardianBinding({
+        channel: "telegram",
+        guardianExternalUserId: "guardian-user-789",
+        guardianDeliveryChatId: "guardian-chat-789",
+        guardianPrincipalId: "guardian-user-789",
+        verifiedVia: "test",
+      });
+      seedContactChannel({
+        sourceChannel: "telegram",
+        externalUserId: "guardian-user-789",
+        externalChatId: "guardian-chat-789",
+        status: "active",
+        policy: "allow",
+      });
+
+      const testRequestId = `req-dedup-${Date.now()}`;
+
+      const approval = sim.seedRequest({
+        id: testRequestId,
+        kind: "access_request",
+        sourceType: "channel",
+        sourceChannel: "telegram",
+        sourceConversationId: "access-req-telegram-requester-user-456",
+        requesterExternalUserId: "requester-user-456",
+        requesterChatId: "requester-chat-456",
+        guardianExternalUserId: "guardian-user-789",
+        guardianPrincipalId: "guardian-user-789",
+        toolName: "ingress_access_request",
+        questionText: "Alice is requesting access",
+        expiresAt: Date.now() + GUARDIAN_APPROVAL_TTL_MS,
+      });
+
+      // All guardian_decision signals include the approval ID in the dedupe key
+      const guardianReq = buildInboundRequest({
+        conversationExternalId: "guardian-chat-789",
+        actorExternalId: "guardian-user-789",
+        actorDisplayName: "Guardian",
+        content: "",
+        callbackData: `apr:${testRequestId}:reject`,
+      });
+
+      await handleChannelInbound(guardianReq);
+
+      const signals = recordedSignals().filter(
+        (c) =>
+          typeof c.dedupeKey === "string" && c.dedupeKey.includes(approval.id),
+      );
+      // Exactly one lifecycle signal per denial, keyed on the request id.
+      expect(signals.length).toBe(1);
+      expect(signals[0].sourceEventName).toBe(
+        "ingress.trusted_contact.guardian_decision",
+      );
+    });
+
+    test("display name fields fall back to null when contacts have no display name", async () => {
+      // Set up guardian binding — createGuardianBinding creates a contact with
+      // displayName defaulting to the externalUserId. We need to verify the
+      // null-fallback path for display name resolution, so we use a guardian
+      // whose external user ID does NOT have a matching contact_channels row.
+      //
+      // Strategy: create the guardian binding normally (so the sender is
+      // classified as trustClass="guardian"), then use a DIFFERENT external
+      // user ID in the approval request's guardianExternalUserId field. The
+      // decidedByExternalUserId comes from actorExternalId (the real guardian),
+      // which DOES have a contact. To truly get null, we clear the guardian
+      // contact's displayName to empty string after creation — the signal
+      // enrichment code treats empty string the same as null for display
+      // purposes.
+      createGuardianBinding({
+        channel: "telegram",
+        guardianExternalUserId: "guardian-noname-111",
+        guardianDeliveryChatId: "guardian-chat-111",
+        guardianPrincipalId: "guardian-noname-111",
+        verifiedVia: "test",
+      });
+
+      // Clear the guardian contact's displayName to empty string so the
+      // display name resolution returns a falsy value. createGuardianBinding
+      // defaults displayName to the externalUserId, which would be a non-empty
+      // string and defeat the purpose of this test. The role column is
+      // gateway-owned now, so target the guardian contact by its seeded
+      // (externalUserId-derived) display name instead.
+      const db = getDb();
+      db.run(
+        "UPDATE contacts SET display_name = '' WHERE display_name = 'guardian-noname-111'",
+      );
+
+      // Do NOT create a requester contact — display name should resolve to null
+
+      const testRequestId = `req-noname-${Date.now()}`;
+
+      sim.seedRequest({
+        id: testRequestId,
+        kind: "access_request",
+        sourceType: "channel",
+        sourceChannel: "telegram",
+        sourceConversationId: "access-req-telegram-requester-noname-222",
+        requesterExternalUserId: "requester-noname-222",
+        requesterChatId: "requester-chat-222",
+        guardianExternalUserId: "guardian-noname-111",
+        guardianPrincipalId: "guardian-noname-111",
+        toolName: "ingress_access_request",
+        questionText: "Unknown user requesting access",
+        expiresAt: Date.now() + GUARDIAN_APPROVAL_TTL_MS,
+      });
+
+      // Guardian denies via callback button
+      const guardianReq = buildInboundRequest({
+        conversationExternalId: "guardian-chat-111",
+        actorExternalId: "guardian-noname-111",
+        actorDisplayName: "Guardian",
+        content: "",
+        callbackData: `apr:${testRequestId}:reject`,
+      });
+
+      await handleChannelInbound(guardianReq);
+
+      const guardianDecisionSignals = recordedSignals().filter(
+        (c) =>
+          c.sourceEventName === "ingress.trusted_contact.guardian_decision",
+      );
+
+      expect(guardianDecisionSignals.length).toBe(1);
+
+      // Verify display names fall back to null/empty when contacts have no
+      // display name set.
+      const gdPayload = z
+        .record(z.string(), z.unknown())
+        .parse(guardianDecisionSignals[0].contextPayload);
+      expect(gdPayload.requesterDisplayName).toBeNull();
+      // Guardian contact exists but displayName was cleared to empty string.
+      // The signal enrichment resolves displayName from the contact record,
+      // so decidedByDisplayName will be "" (empty string) rather than null.
+      expect(gdPayload.decidedByDisplayName).toBe("");
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tests: Activated signal (trusted contact verification success)
+  // ---------------------------------------------------------------------------
+
+  describe("trusted contact activated notification signal", () => {
+    beforeEach(() => {
+      resetState();
+    });
+
+    test("guardian verification does NOT emit activated signal", async () => {
+      // Create an inbound challenge (guardian flow, not trusted contact)
+      const { createInboundVerificationSession } =
+        await import("../__tests__/helpers/verification-sessions-ipc-sim.js");
+      const { secret } = createInboundVerificationSession("telegram");
+
+      // "Guardian" enters the verification code
+      const verifyReq = buildInboundRequest({
+        content: secret,
+        conversationExternalId: "guardian-chat-new",
+        actorExternalId: "guardian-user-new",
+      });
+
+      await handleChannelInbound(verifyReq);
+
+      // Should NOT emit the trusted_contact.activated signal
+      const activatedSignals = recordedSignals().filter(
+        (c) => c.sourceEventName === "ingress.trusted_contact.activated",
+      );
+      expect(activatedSignals.length).toBe(0);
+    });
+
+    test("voice access_request resolver has registered handler for access_request kind", () => {
+      // The access_request resolver is registered during module load. When the
+      // source channel is 'voice', it should directly activate the member via
+      // upsertContactChannel (no verification session). This test validates the resolver
+      // is registered and accessible.
+      const resolver = getResolver("access_request");
+      expect(resolver).toBeDefined();
+      expect(resolver!.kind).toBe("access_request");
+    });
   });
 });

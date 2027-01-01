@@ -12,10 +12,10 @@
  * `./schedule-store.ts`). Rows with a null `source_key` are imperative
  * schedules and are never touched.
  *
- * Triggers: daemon startup (`daemon/lifecycle.ts`), plugin-set convergence
+ * Triggers: daemon startup (`schedule/worker.ts`), plugin-set convergence
  * (`plugins/mtime-cache.ts` after an imperative source reconcile), the plugin
  * enable/disable routes (`runtime/routes/plugins-routes.ts`), and a periodic
- * backstop sweep (`runtime/http-server.ts`) that covers the sentinel writers
+ * backstop sweep (`main.ts`) that covers the sentinel writers
  * outside the daemon, notably the CLI's own enable/disable.
  *
  * Rows this pass has not caught up with are still safe to leave armed: the
@@ -27,7 +27,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+import type { StopTask } from "@mycadet/shared/lifecycle";
+
 import { getDbMigrationReadiness } from "../daemon/daemon-readiness.js";
+import { startPeriodicSweep } from "../daemon/periodic-sweep.js";
 import { emitNotificationSignal } from "../notifications/emit-signal.js";
 import type { AttentionHints } from "../notifications/signal.js";
 import { isPluginDisabled } from "../plugins/disabled-state.js";
@@ -59,7 +62,6 @@ let reconcileInFlight: Promise<void> | null = null;
  * Single-flight: concurrent triggers serialize through the in-flight latch,
  * so two passes never interleave their list/diff/write sequences. Never
  * throws: a failed pass is logged and the next trigger retries from disk.
- * No-ops while DB migrations are unready.
  */
 export async function reconcilePluginSchedules(): Promise<void> {
   while (reconcileInFlight !== null) {
@@ -89,12 +91,6 @@ interface CollectedDeclarations {
 }
 
 async function runReconcilePass(): Promise<void> {
-  // The pass is pure DB reads/writes over cron_jobs; refuse to touch a
-  // partially-migrated schema. A skipped pass is retried by the periodic sweep.
-  if (!getDbMigrationReadiness().ready) {
-    return;
-  }
-
   const { desired, errors, manifestFailures }: CollectedDeclarations =
     await collectDesiredDeclarations();
 
@@ -337,12 +333,13 @@ function toDefinition(
     quiet: config.quiet ?? undefined,
     inferenceProfile: config.inferenceProfile,
     timeoutMs: config.timeoutMs,
+    maxRunCostUsd: config.maxRunCostUsd,
     enabled: config.enabled,
     definitionHash: declaration.definitionHash,
   };
 }
 
-// Same shape as the background-job failure notification: passive home-feed
+// Same shape as the background-job failure notification: passive notification-inbox
 // surfacing, no action required.
 const DEFINITION_NOTIFICATION_HINTS: AttentionHints = {
   requiresAction: false,
@@ -571,36 +568,9 @@ function emitScheduleDeclared(
  */
 const SWEEP_INTERVAL_MS = 60_000;
 
-let sweepTimer: ReturnType<typeof setInterval> | null = null;
-
-/** Guard against a slow pass stacking further passes behind the latch. */
-let sweepInProgress = false;
-
-/**
- * Start the periodic reconcile sweep. Idempotent: repeat calls reuse the
- * timer. The DB-readiness guard lives inside {@link reconcilePluginSchedules},
- * which no-ops while migrations are unready.
- */
-export function startPluginScheduleReconcileSweep(): void {
-  if (sweepTimer) {
+export function startPluginScheduleReconcileSweep(): StopTask | void {
+  if (getDbMigrationReadiness().state !== "ready") {
     return;
   }
-  sweepTimer = setInterval(() => {
-    if (sweepInProgress) {
-      return;
-    }
-    sweepInProgress = true;
-    void reconcilePluginSchedules().finally(() => {
-      sweepInProgress = false;
-    });
-  }, SWEEP_INTERVAL_MS);
-}
-
-/** Stop the periodic reconcile sweep. Used in tests and shutdown. */
-export function stopPluginScheduleReconcileSweep(): void {
-  if (sweepTimer) {
-    clearInterval(sweepTimer);
-    sweepTimer = null;
-  }
-  sweepInProgress = false;
+  return startPeriodicSweep(SWEEP_INTERVAL_MS, reconcilePluginSchedules);
 }

@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -9,13 +10,27 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { beforeEach, describe } from "bun:test";
-import { afterAll, mock } from "bun:test";
 
+import { z } from "zod";
+
+import { assertNotLiveDb } from "../__tests__/assert-not-live-db.js";
 import { resetDbForTesting } from "../__tests__/db-test-helpers.js";
+import { useMemorySecureKeys } from "../__tests__/helpers/secure-keys.js";
 import { setConfig } from "../__tests__/helpers/set-config.js";
+import { waitFor } from "../__tests__/helpers/wait-for.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import { setCloudAssistantId } from "../config/env.js";
+import { credentialKey } from "../security/credential-key.js";
+import { getLogsDbPath } from "../util/logs-db-path.js";
+import {
+  getLogsSqlite,
+  getSqlite,
+  SQLITE_BUSY_TIMEOUT_MS,
+} from "./db-connection.js";
 import { getDb } from "./db-connection.js";
 import { getLogsDb } from "./db-connection.js";
 import { initializeDb } from "./db-init.js";
+import { resetClickHouseLlmRequestLogSinkForTests } from "./llm-request-log-sink-clickhouse.js";
 import {
   getRequestLogById,
   getRequestLogsByConversationId,
@@ -305,37 +320,32 @@ describe("SQLite mutators skip when ClickHouse owns writes", () => {
 /**
  * Tests that the store's write path routes to ClickHouse instead of local
  * SQLite when a ClickHouse sink is configured — and stays on SQLite
- * otherwise. The sink module is mocked so the routing decision is observable
- * without a live ClickHouse.
+ * otherwise. Inspect the outgoing JSONEachRow inserts.
  */
-
-// Logging stays enabled and writes stay on local SQLite — both are the
-// schema defaults, so no config seeding is needed (the sink factory itself
-// is mocked below).
-
-// Mutable fake sink: when non-null, the store must route to it. Mirrors the
-// `LlmRequestLogWriter` surface the store dispatches through.
-interface CapturedRow {
-  id: string;
-  conversationId: string;
-  callSite: string | null;
-}
-let capturedRows: CapturedRow[] = [];
-let sinkActive = false;
-
-afterAll(() => {
-  sinkActive = false;
-});
-
-await initializeDb();
-
+const capturedRows: unknown[] = [];
 describe("write routing between SQLite and ClickHouse", () => {
   beforeEach(() => {
+    resetClickHouseLlmRequestLogSinkForTests();
+    setReadSource("local");
     resetLogs();
-    capturedRows = [];
-    sinkActive = false;
+    capturedRows.length = 0;
+    setCloudAssistantId("test");
+    useMemorySecureKeys({
+      [credentialKey("clickhouse", "url")]: "https://logs.test",
+      [credentialKey("clickhouse", "password")]: "password",
+    });
+    mockHttp().on("logs.test", ({ url, body }) => {
+      if (new URL(url).searchParams.get("query")?.startsWith("INSERT")) {
+        capturedRows.push(body);
+      }
+      return new Response("");
+    });
   });
-
+  afterEach(() => {
+    setCloudAssistantId(undefined);
+    setReadSource("local");
+    resetClickHouseLlmRequestLogSinkForTests();
+  });
   test("writes to local SQLite when no ClickHouse sink is configured", () => {
     const id = recordRequestLog(
       "conv-local",
@@ -352,8 +362,8 @@ describe("write routing between SQLite and ClickHouse", () => {
     expect(rows[0]!.provider).toBe("anthropic");
   });
 
-  test("routes to ClickHouse and skips SQLite when a sink is configured", () => {
-    sinkActive = true;
+  test("routes to ClickHouse and skips SQLite when a sink is configured", async () => {
+    setReadSource("clickhouse");
     const id = recordRequestLog(
       "conv-ch",
       '{"req":1}',
@@ -366,14 +376,17 @@ describe("write routing between SQLite and ClickHouse", () => {
     // Nothing landed in the local table.
     expect(getRequestLogsByConversationId("conv-ch")).toEqual([]);
     // The row went to the sink, carrying the same id and call site.
+    await waitFor(() => capturedRows.length > 0);
     expect(capturedRows).toHaveLength(1);
-    expect(capturedRows[0]!.id).toBe(id!);
-    expect(capturedRows[0]!.conversationId).toBe("conv-ch");
-    expect(capturedRows[0]!.callSite).toBe("mainAgent");
+    expect(capturedRows[0]).toMatchObject({
+      id,
+      conversation_id: "conv-ch",
+      call_site: "mainAgent",
+    });
   });
 
-  test("routes synthetic error rows to ClickHouse too", () => {
-    sinkActive = true;
+  test("routes synthetic error rows to ClickHouse too", async () => {
+    setReadSource("clickhouse");
     const id = recordSyntheticAgentErrorMessageLog({
       conversationId: "conv-ch-2",
       messageId: "msg-ch-2",
@@ -384,25 +397,100 @@ describe("write routing between SQLite and ClickHouse", () => {
     });
     expect(id).not.toBeNull();
     expect(getRequestLogsByConversationId("conv-ch-2")).toEqual([]);
+    await waitFor(() => capturedRows.length > 0);
     expect(capturedRows).toHaveLength(1);
-    expect(capturedRows[0]!.callSite).toBe("syntheticAgentErrorMessage");
+    expect(capturedRows[0]).toMatchObject({
+      call_site: "syntheticAgentErrorMessage",
+    });
   });
 });
 
-const { getClickHouseLlmRequestLogSink: getRealClickHouseLlmRequestLogSink } =
-  await import("./llm-request-log-sink-clickhouse.js");
+/**
+ * Tests the main DB's read-only connection mode — the resource monitor
+ * process's posture — via a spawned subprocess (`main-db-readonly-probe.ts`)
+ * with its own temp workspace. Read-only mode and the connection singletons
+ * are process-global, so exercising them in the shared test-runner process
+ * would poison every later test file in the same invocation.
+ */
+describe("main DB read-only mode (resource monitor posture)", () => {
+  test("probe subprocess: reads work, main writes fail, telemetry stays writable", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "readonly-probe-"));
+    try {
+      const probePath = join(
+        import.meta.dir,
+        "__tests__",
+        "main-db-readonly-probe.ts",
+      );
+      const result = Bun.spawnSync({
+        cmd: ["bun", probePath],
+        env: { ...process.env, CADET_WORKSPACE_DIR: workspaceDir },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = result.stdout.toString();
+      const stderr = result.stderr.toString();
+      expect(`${stdout}\n${stderr}`).toContain("READONLY_PROBE_OK");
+      expect(result.exitCode).toBe(0);
+    } finally {
+      assertNotLiveDb(join(workspaceDir, "data", "db", "assistant.db"));
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
 
-mock.module("./llm-request-log-sink-clickhouse.js", () => ({
-  getClickHouseLlmRequestLogSink: () =>
-    sinkActive
-      ? {
-          insertRequestLog: (row: CapturedRow) => {
-            capturedRows.push(row);
-          },
-          setAgentLoopExitReasonOnLatestLog: () => {},
-          backfillMessageIdOnLogs: () => {},
-          relinkLlmRequestLogs: () => {},
-          backfillMessageIdOnRecoveredLogs: () => {},
-        }
-      : getRealClickHouseLlmRequestLogSink(),
-}));
+/**
+ * Locks in that every assistant SQLite connection shares one busy_timeout.
+ *
+ * `runAsyncSqlite` can open an out-of-process (sqlite3 CLI) or transient
+ * in-process connection that writes the same database file as the live
+ * daemon connection. If those connections don't wait the same amount of
+ * time for a lock, a concurrent writer fails immediately with SQLITE_BUSY
+ * instead of waiting its turn. The shared `SQLITE_BUSY_TIMEOUT_MS` constant
+ * is the single source of truth; this test guards against the live daemon
+ * connection drifting away from it.
+ */
+test("the daemon connection runs with the shared busy_timeout", () => {
+  const sqlite = getSqlite();
+  const value = z
+    .looseObject({ timeout: z.number() })
+    .parse(sqlite.query("PRAGMA busy_timeout").get()).timeout;
+  expect(value).toBe(SQLITE_BUSY_TIMEOUT_MS);
+});
+
+describe("logs database connection", () => {
+  test("opens the logs file and creates it on disk in WAL mode", () => {
+    const logs = getLogsSqlite();
+    expect(logs).not.toBeNull();
+    expect(existsSync(getLogsDbPath())).toBe(true);
+
+    const mode = logs!
+      .query<{ journal_mode: string }, []>("PRAGMA journal_mode")
+      .get();
+    expect(mode?.journal_mode).toBe("wal");
+  });
+
+  test("the main connection does not attach the logs file", () => {
+    const attached = getSqlite()
+      .query<{ name: string }, []>("PRAGMA database_list")
+      .all();
+    expect(attached.some((e) => e.name === "logs")).toBe(false);
+  });
+
+  test("llm_request_logs lives in the logs connection, not main", () => {
+    const inLogs = getLogsSqlite()!
+      .query<
+        { name: string },
+        []
+      >(`SELECT name FROM sqlite_master WHERE type='table' AND name='llm_request_logs'`)
+      .get();
+    expect(inLogs?.name).toBe("llm_request_logs");
+
+    const inMain = getSqlite()
+      .query<
+        { name: string },
+        []
+      >(`SELECT name FROM main.sqlite_master WHERE name='llm_request_logs'`)
+      .get();
+    expect(inMain).toBeNull();
+  });
+});

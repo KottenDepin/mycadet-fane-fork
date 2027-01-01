@@ -1,6 +1,14 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
+
+import { useMemoryCollection } from "../../../../../__tests__/helpers/qdrant-requests.js";
+import { setConfig } from "../../../../../__tests__/helpers/set-config.js";
+import {
+  _resetQdrantBreaker,
+  isQdrantBreakerOpen,
+  withQdrantBreaker,
+} from "../../../../../persistence/embeddings/qdrant-circuit-breaker.js";
 
 const filterClauseSchema = z.object({
   key: z.string(),
@@ -16,24 +24,36 @@ const filterSchema = z
 // This test exercises the v1 PKB search path. `config.memory.v2.enabled`
 // (default `true`) makes pkb-search short-circuit to keep traffic off the
 // legacy collection — force it off so the v1 path stays under test.
-mock.module("../../config.js", () => ({
-  getMemoryConfig: () => ({ v2: { enabled: false } }),
-}));
+setConfig("memory", { v2: { enabled: false } });
 
-// Mutable breaker state + capture buffers for assertions.
-let breakerOpen = false;
 const hybridSearchCalls: Array<{
-  denseVector: number[];
-  sparseVector: { indices: number[]; values: number[] };
   filter?: unknown;
-  limit: number;
-  prefetchLimit?: number;
+  prefetch?: Array<{ limit: number }>;
 }> = [];
-const searchCalls: Array<{
-  vector: number[];
-  limit: number;
-  filter?: unknown;
-}> = [];
+const searchCalls: Array<{ filter?: unknown }> = [];
+useMemoryCollection({
+  query(_name, body) {
+    hybridSearchCalls.push(
+      z
+        .object({
+          filter: z.unknown(),
+          prefetch: z.array(z.object({ limit: z.number() })),
+        })
+        .parse(body),
+    );
+    if (hybridThrows) {
+      throw hybridThrows;
+    }
+    return { points: points(hybridResults) };
+  },
+  search(_name, body) {
+    searchCalls.push(z.object({ filter: z.unknown() }).parse(body));
+    if (denseThrows) {
+      throw denseThrows;
+    }
+    return points(denseResults);
+  },
+});
 
 type Payload = {
   target_type: string;
@@ -48,49 +68,11 @@ let denseResults: ScoredPoint[] = [];
 let hybridThrows: Error | null = null;
 let denseThrows: Error | null = null;
 
-mock.module(
-  "../../../../../persistence/embeddings/qdrant-circuit-breaker.js",
-  () => ({
-    isQdrantBreakerOpen: () => breakerOpen,
-    withQdrantBreaker: async <T>(fn: () => Promise<T>): Promise<T> => fn(),
-  }),
-);
-
-mock.module("../../../../../persistence/embeddings/qdrant-client.js", () => ({
-  getQdrantClient: () => ({
-    hybridSearch: async (params: {
-      denseVector: number[];
-      sparseVector: { indices: number[]; values: number[] };
-      filter?: unknown;
-      limit: number;
-      prefetchLimit?: number;
-    }) => {
-      hybridSearchCalls.push(params);
-      if (hybridThrows) {
-        throw hybridThrows;
-      }
-      return hybridResults;
-    },
-    search: async (
-      vector: number[],
-      limit: number,
-      filter?: Record<string, unknown>,
-    ) => {
-      searchCalls.push({ vector, limit, filter });
-      if (denseThrows) {
-        throw denseThrows;
-      }
-      return denseResults;
-    },
-  }),
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
 const { searchPkbFiles } = await import("./pkb-search.js");
 
 describe("searchPkbFiles", () => {
   beforeEach(() => {
-    breakerOpen = false;
+    _resetQdrantBreaker();
     hybridSearchCalls.length = 0;
     searchCalls.length = 0;
     hybridResults = [];
@@ -447,7 +429,14 @@ describe("searchPkbFiles", () => {
   });
 
   test("returns [] when Qdrant circuit breaker is open", async () => {
-    breakerOpen = true;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await expect(
+        withQdrantBreaker(async () => {
+          throw new Error("Qdrant offline");
+        }),
+      ).rejects.toThrow("Qdrant offline");
+    }
+    expect(isQdrantBreakerOpen()).toBe(true);
     hybridResults = [
       {
         id: "a",
@@ -574,3 +563,10 @@ describe("searchPkbFiles", () => {
     }
   });
 });
+
+function points(rows: ScoredPoint[]) {
+  return rows.map((row) => ({
+    ...row,
+    payload: { text: "", created_at: 1, ...row.payload },
+  }));
+}

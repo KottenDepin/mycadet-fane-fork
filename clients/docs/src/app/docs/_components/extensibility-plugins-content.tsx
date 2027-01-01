@@ -51,6 +51,33 @@ type ApiGroup = {
 
 const API_GROUPS: ApiGroup[] = [
     {
+      id: "interactions",
+      title: "Guardian interactions",
+      summary: "Ask the Guardian to review an editable draft in a conversation.",
+      exports: [
+        {
+          name: "requestInteraction",
+          kind: "value",
+          desc: "Queue a draft from a plugin hook, tool or bin entry point. Supply one textarea, distinct button labels and an acceptance command. A dismissal command is optional. The conversation comes from the environment or the conversationId option.",
+        },
+        {
+          name: "InteractionRequest",
+          kind: "type",
+          desc: "Each button has a plain-text label. Its command is an argument array such as [\"gym\", \"lessons\", \"accept\"]. The host runs the named executable from the plugin’s bin directory without a shell. The host records the plugin as owner.",
+        },
+        {
+          name: "InteractionResult",
+          kind: "type",
+          desc: "The request ID identifies the pending draft and becomes the tool call ID on resolution. The caller can exit immediately. The request survives subsequent turns and restarts.",
+        },
+        {
+          name: "InteractionResponseContext",
+          kind: "type",
+          desc: "The command receives requestId, conversationId, messageId and accepted as JSON on standard input. At registration the host assigns a distinct messageId for the response in history and reuses it on retries. Only acceptance includes edited values. Exit zero to complete. Failures and 30-second timeouts allow retry, so deduplicate writes by requestId.",
+        },
+      ],
+    },
+    {
       id: "logging",
       title: "Logging",
       summary:
@@ -463,6 +490,7 @@ export function ExtensibilityPluginsContent() {
 ├── hooks/                     # Lifecycle hooks, one per file
 │   ├── init.ts
 │   └── pre-model-call.ts
+├── bin/                       # Executables available to Bash
 ├── tools/                     # Model-visible tools, one per file
 │   └── example.ts
 ├── routes/                    # HTTP routes, served under /x/plugins/<name>/

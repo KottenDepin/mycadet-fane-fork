@@ -9,16 +9,10 @@
  */
 import { z } from "zod";
 
-import { isHttpAuthDisabled } from "../../config/env.js";
-import type { TrustContext } from "../../daemon/trust-context-types.js";
 import { getLogger } from "../../util/logger.js";
 import { isPlainObject } from "../../util/object.js";
 import { ACTOR_PRINCIPALS } from "../auth/route-policy.js";
 import { processGuardianDecision } from "../guardian-action-service.js";
-import {
-  findLocalGuardianPrincipalId,
-  resolveActorPrincipalIdForLocalGuardian,
-} from "../local-actor-identity.js";
 import { resolveCadetActorTrustContext } from "./cadet-actor-trust.js";
 import { parseCallbackData } from "./channel-route-shared.js";
 import {
@@ -31,37 +25,6 @@ import { resolveSurfaceConversation } from "./surface-conversation-resolver.js";
 import type { RouteDefinition, RouteHandlerArgs } from "./types.js";
 
 const log = getLogger("surface-action-routes");
-
-// ---------------------------------------------------------------------------
-// Trust resolution
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve trust context for the actor principal from the gateway guardian
- * binding, and return it for the caller to attribute this action with. A cadet
- * principal is the guardian or nobody, so the mapper yields guardian or
- * unknown. Resolution (including the dev-bypass principal translation and the
- * mutating reset-drift repair) lives in the shared
- * {@link resolveCadetActorTrustContext} so the surface content route's
- * read-only requester scoping cannot drift from it.
- *
- * Resolution only: the requester travels to `handleSurfaceAction` as an
- * argument, and the conversation's slot is stamped there, at the point the
- * click is committed to starting a turn. Stamping here instead would repoint
- * the actor of a turn already in flight, or of a turn that starts between this
- * call and the dispatch.
- */
-async function resolveRequesterTrustContext(
-  actorPrincipalId: string | undefined,
-): Promise<TrustContext> {
-  return resolveCadetActorTrustContext(actorPrincipalId, {
-    healResetDrift: true,
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
 
 async function handleSurfaceAction({
   body,
@@ -98,17 +61,7 @@ async function handleSurfaceAction({
   // that route through the guardian decision primitive.
   const aprDecision = parseCallbackData(actionId, "cadet");
   if (aprDecision) {
-    // Resolve the actor's guardian principal ID. In dev mode the synthetic
-    // "dev-bypass" principal won't match the real guardian binding, so resolve
-    // the local guardian principal — mirrors guardian-action-routes.ts.
-    let guardianPrincipalId: string | undefined =
-      headers?.["x-cadet-actor-principal-id"] ?? undefined;
-    if (
-      isHttpAuthDisabled() &&
-      headers?.["x-cadet-actor-principal-id"] === "dev-bypass"
-    ) {
-      guardianPrincipalId = (await findLocalGuardianPrincipalId()) ?? undefined;
-    }
+    const guardianPrincipalId = headers?.["x-cadet-actor-principal-id"];
 
     const result = await processGuardianDecision({
       requestId: aprDecision.requestId!,
@@ -159,22 +112,14 @@ async function handleSurfaceAction({
 
   const actorPrincipalId = headers?.["x-cadet-actor-principal-id"];
   const requesterTrustContext =
-    await resolveRequesterTrustContext(actorPrincipalId);
-
-  // Translate dev-bypass → real guardian so the surface turn's principal matches
-  // the SSE host-proxy client's registered principal; otherwise CU
-  // same-actor checks reject the turn. Real principals pass through unchanged.
-  const resolvedActorPrincipalId =
-    await resolveActorPrincipalIdForLocalGuardian(
-      actorPrincipalId ?? undefined,
-    );
+    await resolveCadetActorTrustContext(actorPrincipalId);
 
   try {
     const result = await conversation.handleSurfaceAction(
       surfaceId,
       actionId,
       data,
-      resolvedActorPrincipalId,
+      actorPrincipalId,
       requesterTrustContext,
     );
     if (result && result.accepted === false) {

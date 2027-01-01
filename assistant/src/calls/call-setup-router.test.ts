@@ -2,13 +2,9 @@
  * Tests for `routeSetup` — inbound admission-floor enforcement and the
  * fail-closed gateway-verdict trust source.
  *
- * `routeSetup` reads several module-level singletons (config, pending
- * verification session, gateway voice-invite reader). Those I/O collaborators
- * are mocked so the tables below can drive trust class, member status,
- * pending challenge, and the gateway's active-voice-invite view directly —
- * no database is touched. Caller trust is driven entirely through gateway
- * verdicts; `resolveActorTrust` is mocked to throw so any regression back to
- * local resolution fails loudly.
+ * Gateway request handlers supply verification sessions, active voice
+ * invites and trust verdicts to the real readers without touching the DB.
+
  *
  * The admission floor is exercised through the REAL, pure `enforceAdmissionPolicy`:
  * `phone` is an enforced (non-exempt) channel, so the real function applies the
@@ -16,58 +12,21 @@
  * here — a test-local copy of production logic would silently drift from it.
  */
 
-import {
-  afterAll,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  test,
-} from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import type { AdmissionPolicy, TrustVerdict } from "@mycadet/gateway-client";
 import { TrustClass } from "@mycadet/gateway-client";
 
+import {
+  createInboundVerificationSession,
+  resetVerificationSessionsSim,
+  useVerificationSessionRequests,
+} from "../__tests__/helpers/verification-sessions-ipc-sim.js";
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
 import type { SetupOutcome } from "./call-setup-router.js";
 
-// `resolveActorTrust` must never be consulted by the router — the gateway
-// verdict is the sole trust source. The mock throws so a regression back to
-// local resolution fails loudly, and call counts are asserted per test.
-const resolveActorTrustMock = mock(() => {
-  throw new Error("routeSetup must not call resolveActorTrust");
-});
-// Override only `resolveActorTrust`; the real `trust-verdict-consumer` imports
-// `toTrustContext` from this module, so the rest must pass through untouched.
-const actorTrustResolverModule =
-  await import("../runtime/actor-trust-resolver.js");
-mock.module("../runtime/actor-trust-resolver.js", () => ({
-  ...actorTrustResolverModule,
-  resolveActorTrust: resolveActorTrustMock,
-}));
-
-// Controllable pending verification challenge (gateway-backed read). The
-// registered mock is process-global and leaks into sibling test files, so it
-// spreads the real module and delegates to the real wrapper unless this
-// file's tests are active (toggled in beforeAll/afterAll). Calls are counted
-// so the verdict session-stamp gating can assert the IPC was skipped.
-let pendingChallenge: unknown = null;
-let pendingSessionMockActive = false;
-let getPendingSessionCalls = 0;
-const realGatewaySessionsModule = {
-  ...(await import("../channels/gateway-verification-sessions.js")),
-};
-mock.module("../channels/gateway-verification-sessions.js", () => ({
-  ...realGatewaySessionsModule,
-  getPendingSession: async (channel: string) => {
-    if (!pendingSessionMockActive) {
-      return realGatewaySessionsModule.getPendingSession(channel);
-    }
-    getPendingSessionCalls += 1;
-    return pendingChallenge;
-  },
-}));
-
+const gateway = useGatewayRequests();
+useVerificationSessionRequests();
 // Controllable gateway active-voice-invite view. The real reader fails soft
 // to `null` on ANY gateway failure by contract, so `null` covers both "no
 // invite" and "gateway unreachable / IPC error".
@@ -77,13 +36,6 @@ let activeVoiceInvite: {
   guardianName: string | null;
   codeDigits: number;
 } | null = null;
-let getActiveVoiceInviteCalls = 0;
-mock.module("./gateway-invite-reader.js", () => ({
-  getActiveVoiceInvite: async () => {
-    getActiveVoiceInviteCalls += 1;
-    return activeVoiceInvite;
-  },
-}));
 
 const { routeSetup } = await import("./call-setup-router.js");
 
@@ -163,20 +115,10 @@ function routeOutbound(
   });
 }
 
-beforeAll(() => {
-  pendingSessionMockActive = true;
-});
-
-afterAll(() => {
-  pendingSessionMockActive = false;
-});
-
 beforeEach(() => {
-  pendingChallenge = null;
+  resetVerificationSessionsSim();
   activeVoiceInvite = null;
-  getPendingSessionCalls = 0;
-  getActiveVoiceInviteCalls = 0;
-  resolveActorTrustMock.mockClear();
+  gateway.on("get_active_voice_invite", () => ({ invite: activeVoiceInvite }));
 });
 
 // ---------------------------------------------------------------------------
@@ -251,9 +193,9 @@ describe("routeSetup — unusable verdict fails closed", () => {
         expect(outcome.logReason).toContain("trust verdict unavailable");
       }
       expect(resolved.actorTrust.trustClass).toBe("unknown");
-      expect(resolveActorTrustMock).not.toHaveBeenCalled();
-      expect(getPendingSessionCalls).toBe(0);
-      expect(getActiveVoiceInviteCalls).toBe(0);
+      expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
+      expect(gateway.callCount("verification_sessions_get_pending")).toBe(0);
+      expect(gateway.callCount("get_active_voice_invite")).toBe(0);
     });
   }
 
@@ -261,14 +203,14 @@ describe("routeSetup — unusable verdict fails closed", () => {
     const { outcome } = await route(null);
 
     expect(outcome.action).toBe("deny");
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
   });
 
   test("outbound missing verdict aborts setup loudly", async () => {
     await expect(routeOutbound(null)).rejects.toThrow(
       /trust verdict unavailable.*aborting outbound setup/,
     );
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
   });
 
   test("outbound resolutionFailed verdict aborts setup loudly", async () => {
@@ -283,7 +225,7 @@ describe("routeSetup — unusable verdict fails closed", () => {
     );
 
     expect(outcome).toEqual({ action: "normal_call", isInbound: false });
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
   });
 
   test("real stranger verdict (no member identity) is usable — takes the verdict path", async () => {
@@ -292,7 +234,7 @@ describe("routeSetup — unusable verdict fails closed", () => {
       makeVerdict({ trustClass: "unknown" }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(resolved.actorTrust.trustClass).toBe("unknown");
     expect(outcome.action).toBe("name_capture");
   });
@@ -316,7 +258,7 @@ describe("routeSetup — verdict session stamp gates getPendingSession", () => {
       ),
     );
 
-    expect(getPendingSessionCalls).toBe(0);
+    expect(gateway.callCount("verification_sessions_get_pending")).toBe(0);
     expect(outcome.action).toBe("normal_call");
   });
 
@@ -333,11 +275,11 @@ describe("routeSetup — verdict session stamp gates getPendingSession", () => {
     );
 
     expect(outcome.action).toBe("deny");
-    expect(getPendingSessionCalls).toBe(0);
+    expect(gateway.callCount("verification_sessions_get_pending")).toBe(0);
   });
 
   test("stamp false wins even when the (skipped) read would report a challenge", async () => {
-    pendingChallenge = { id: "vs_1" };
+    createInboundVerificationSession("phone");
     const { outcome } = await route(
       null,
       makeMemberVerdict(
@@ -349,12 +291,12 @@ describe("routeSetup — verdict session stamp gates getPendingSession", () => {
       ),
     );
 
-    expect(getPendingSessionCalls).toBe(0);
+    expect(gateway.callCount("verification_sessions_get_pending")).toBe(0);
     expect(outcome.action).toBe("normal_call");
   });
 
   test("stamp true still reads the pending session", async () => {
-    pendingChallenge = { id: "vs_1" };
+    createInboundVerificationSession("phone");
     const { outcome } = await route(
       null,
       makeMemberVerdict(
@@ -366,7 +308,7 @@ describe("routeSetup — verdict session stamp gates getPendingSession", () => {
       ),
     );
 
-    expect(getPendingSessionCalls).toBe(1);
+    expect(gateway.callCount("verification_sessions_get_pending")).toBe(1);
     expect(outcome.action).toBe("verification");
   });
 
@@ -376,7 +318,7 @@ describe("routeSetup — verdict session stamp gates getPendingSession", () => {
       makeMemberVerdict("trusted_contact", { status: "active" }),
     );
 
-    expect(getPendingSessionCalls).toBe(1);
+    expect(gateway.callCount("verification_sessions_get_pending")).toBe(1);
     expect(outcome.action).toBe("normal_call");
   });
 });
@@ -714,7 +656,7 @@ describe("routeSetup — floor bypasses", () => {
   test("pending verification challenge bypasses the floor (no_one policy)", async () => {
     // A pending challenge for a known member routes to verification regardless
     // of the floor.
-    pendingChallenge = { id: "vs_1" };
+    createInboundVerificationSession("phone");
     const { outcome } = await route("no_one", verdictFor("trusted_contact"));
     expect(outcome.action).toBe("verification");
   });
@@ -767,7 +709,7 @@ describe("routeSetup — verdict path enforces member ACL", () => {
       makeMemberVerdict("unknown", { status: "blocked" }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(outcome.action).toBe("deny");
   });
 
@@ -777,7 +719,7 @@ describe("routeSetup — verdict path enforces member ACL", () => {
       makeMemberVerdict("unknown", { status: "revoked" }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(outcome.action).toBe("deny");
   });
 
@@ -790,7 +732,7 @@ describe("routeSetup — verdict path enforces member ACL", () => {
       }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(outcome.action).toBe("deny");
   });
 
@@ -803,7 +745,7 @@ describe("routeSetup — verdict path enforces member ACL", () => {
       }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(outcome.action).toBe("normal_call");
   });
 
@@ -813,7 +755,7 @@ describe("routeSetup — verdict path enforces member ACL", () => {
       makeMemberVerdict("guardian", { status: "active" }),
     );
 
-    expect(resolveActorTrustMock).not.toHaveBeenCalled();
+    expect(gateway.callCount("resolve_inbound_trust")).toBe(0);
     expect(outcome.action).toBe("normal_call");
   });
 });

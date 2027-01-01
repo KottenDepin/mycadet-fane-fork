@@ -3,63 +3,27 @@
  *
  * Verifies:
  * - Runtime does not expose any Telegram webhook ingress routes
- * - Direct Twilio webhook routes return 410
+ * - Direct Twilio callbacks have no runtime routes
  * - Internal forwarding routes (gateway→runtime) still work
  * - Relay WebSocket upgrade blocked for non-private-network origins (isPrivateNetworkOrigin)
  * - Relay WebSocket upgrade allowed from private network peers/origins
- * - Startup warning when RUNTIME_HTTP_HOST is not loopback
  */
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
-// Mock Twilio provider
-class MockTwilioVoiceProvider {
-  static getAuthToken() {
-    return "mock-auth-token";
-  }
-  static verifyWebhookSignature() {
-    return true;
-  }
-  async initiateCall() {
-    return { callSid: "CA_mock_sid" };
-  }
-  async endCall() {
-    return;
-  }
-}
-mock.module("../../calls/twilio-provider.js", () => ({
-  TwilioVoiceProvider: MockTwilioVoiceProvider,
-}));
-
+import { useCompletedMigrations } from "../../__tests__/helpers/completed-migrations.js";
 import { useMemorySecureKeyMap } from "../../__tests__/helpers/secure-keys.js";
+import { initializeDb } from "../../persistence/db-init.js";
 
 // The REAL secure-keys module pinned to an empty memory backend: no provider
 // keys configured, no keychain access.
 useMemorySecureKeyMap();
 
-// NOTE: Do NOT mock '../inbound/public-ingress-urls.js' here.
-// Those are pure functions that derive URLs from the config object returned by
-// getConfig(). Mocking them at the module level leaks into other test files
-// (e.g. ingress-url-consistency.test.ts) that need the real implementations,
-// causing cross-test contamination.
-
-// Mock the oauth callback registry
-mock.module("../../security/oauth-callback-registry.js", () => ({
-  consumeCallback: () => true,
-  consumeCallbackError: () => true,
-}));
-
-// Mock call-store so WebSocket close handlers don't hit the real DB
-mock.module("../../calls/call-store.js", () => ({
-  getCallSession: () => null,
-  getCallSessionByCallSid: () => null,
-  updateCallSession: () => {},
-  recordCallEvent: () => {},
-  expirePendingQuestions: () => {},
-}));
-
-import { RuntimeHttpServer } from "../http-server.js";
+import {
+  requestRuntime,
+  startTestRuntime,
+} from "../__tests__/runtime-request.js";
 import { isPrivateAddress } from "./auth.js";
 
 // ---------------------------------------------------------------------------
@@ -82,10 +46,6 @@ const GATEWAY_AUTH_HEADERS = {
   "x-cadet-scope-profile": "gateway_ingress_v1",
 };
 
-function makeFormBody(params: Record<string, string>): string {
-  return new URLSearchParams(params).toString();
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -94,20 +54,18 @@ const errorResponseSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 });
 
+useCompletedMigrations();
+
 describe("gateway-only ingress enforcement", () => {
-  let server: RuntimeHttpServer;
+  let server: Awaited<ReturnType<typeof startTestRuntime>>;
   let port: number;
 
   // Share a single server across all tests to avoid EADDRINUSE flakes from
   // rapid port allocation/deallocation when creating a server per test.
   // All tests are read-only (HTTP requests checking status codes) so sharing is safe.
   beforeAll(async () => {
-    server = new RuntimeHttpServer({
-      port: 0,
-      hostname: "127.0.0.1",
-    });
-    await server.start();
-    port = server.actualPort;
+    server = await startTestRuntime();
+    port = server.port;
   });
 
   afterAll(async () => {
@@ -172,124 +130,76 @@ describe("gateway-only ingress enforcement", () => {
     });
   });
 
-  // ── Direct Twilio webhook routes blocked in gateway_only mode ──────
-
-  describe("direct webhook routes are blocked", () => {
-    test("POST /webhooks/twilio/voice returns 410", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/webhooks/twilio/voice`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: makeFormBody({ CallSid: "CA123", AccountSid: "AC_test" }),
-        },
-      );
-      expect(res.status).toBe(410);
-      const body = errorResponseSchema.parse(await res.json());
-      expect(body.error.code).toBe("GONE");
-      expect(body.error.message).toContain("Direct webhook access disabled");
+  describe("Twilio webhook ingress", () => {
+    test.each([
+      "/webhooks/twilio/voice",
+      "/webhooks/twilio/status",
+      "/v1/calls/twilio/voice-webhook",
+      "/v1/calls/twilio/status",
+    ])("POST %s follows ordinary authentication and routing", async (path) => {
+      expect((await requestRuntime(path, { method: "POST" })).status).toBe(401);
+      expect(
+        (await requestRuntime(path, { method: "POST", headers: AUTH_HEADERS }))
+          .status,
+      ).toBe(404);
     });
 
-    test("POST /webhooks/twilio/status returns 410", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/webhooks/twilio/status`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: makeFormBody({ CallSid: "CA123", CallStatus: "completed" }),
-        },
-      );
-      expect(res.status).toBe(410);
-      const body = errorResponseSchema.parse(await res.json());
-      expect(body.error.code).toBe("GONE");
-    });
-
-    test("POST /v1/calls/twilio/voice-webhook returns 410", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/v1/calls/twilio/voice-webhook`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: makeFormBody({ CallSid: "CA123" }),
-        },
-      );
-      expect(res.status).toBe(410);
-      const body = errorResponseSchema.parse(await res.json());
-      expect(body.error.code).toBe("GONE");
-    });
-
-    test("POST /v1/calls/twilio/status returns 410", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/v1/calls/twilio/status`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: makeFormBody({ CallSid: "CA123", CallStatus: "completed" }),
-        },
-      );
-      expect(res.status).toBe(410);
-      const body = errorResponseSchema.parse(await res.json());
-      expect(body.error.code).toBe("GONE");
-    });
+    test.each(["voice-webhook", "status"])(
+      "internal %s requires the gateway identity",
+      async (endpoint) => {
+        const path = `/v1/internal/twilio/${endpoint}`;
+        expect((await requestRuntime(path, { method: "POST" })).status).toBe(
+          401,
+        );
+        expect(
+          (
+            await requestRuntime(path, {
+              method: "POST",
+              headers: AUTH_HEADERS,
+            })
+          ).status,
+        ).toBe(403);
+      },
+    );
   });
 
-  // ── Internal forwarding routes still work ─────
-
-  describe("internal forwarding routes are not blocked", () => {
-    test("POST /v1/internal/twilio/voice-webhook is NOT blocked", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/v1/internal/twilio/voice-webhook`,
-        {
-          method: "POST",
-          headers: {
-            ...GATEWAY_AUTH_HEADERS,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            params: { CallSid: "CA123", AccountSid: "AC_test" },
-            originalUrl: `http://127.0.0.1:${port}/v1/internal/twilio/voice-webhook?callSessionId=sess-123`,
-          }),
+  describe("gateway forwarding", () => {
+    function forward(endpoint: string, body: Record<string, unknown>) {
+      return requestRuntime(`/v1/internal/${endpoint}`, {
+        method: "POST",
+        headers: {
+          ...GATEWAY_AUTH_HEADERS,
+          "Content-Type": "application/json",
         },
-      );
-      // Should NOT be 410 — it may 404 or 400 because the call session
-      // doesn't exist, but the gateway-only guard should NOT block it.
-      expect(res.status).not.toBe(410);
+        body: JSON.stringify(body),
+      });
+    }
+
+    test("the voice handler validates forwarded calls", async () => {
+      const res = await forward("twilio/voice-webhook", { params: {} });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({
+        error: { message: "Missing CallSid" },
+      });
     });
 
-    test("POST /v1/internal/twilio/status is NOT blocked", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/v1/internal/twilio/status`,
-        {
-          method: "POST",
-          headers: {
-            ...GATEWAY_AUTH_HEADERS,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            params: { CallSid: "CA123", CallStatus: "completed" },
-          }),
-        },
-      );
-      expect(res.status).not.toBe(410);
+    test("the status handler acknowledges callbacks for unknown calls", async () => {
+      await initializeDb();
+      const res = await forward("twilio/status", {
+        params: { CallSid: "CA123", CallStatus: "completed" },
+      });
+      expect(res.status).toBe(200);
     });
 
-    test("POST /v1/internal/oauth/callback is NOT blocked", async () => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/v1/internal/oauth/callback`,
-        {
-          method: "POST",
-          headers: {
-            ...GATEWAY_AUTH_HEADERS,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            state: "test-state",
-            code: "test-code",
-          }),
-        },
-      );
-      // Should succeed or return a non-410 status
-      expect(res.status).not.toBe(410);
+    test("the OAuth handler rejects unknown state", async () => {
+      const res = await forward("oauth/callback", {
+        state: "test-state",
+        code: "test-code",
+      });
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({
+        error: { message: "Unknown state" },
+      });
     });
   });
 
@@ -715,30 +625,6 @@ describe("gateway-only ingress enforcement", () => {
         },
       });
       expect(res.status).toBe(400);
-    });
-  });
-
-  // ── Startup warning for non-loopback host ──────────────────────────
-
-  describe("startup guard — non-loopback host", () => {
-    test("server starts successfully when hostname is not loopback", async () => {
-      const warnServer = new RuntimeHttpServer({
-        port: 0,
-        hostname: "0.0.0.0",
-      });
-      await warnServer.start();
-      expect(warnServer.actualPort).toBeGreaterThan(0);
-      await warnServer.stop();
-    });
-
-    test("server starts successfully when hostname is loopback", async () => {
-      const loopbackServer = new RuntimeHttpServer({
-        port: 0,
-        hostname: "127.0.0.1",
-      });
-      await loopbackServer.start();
-      expect(loopbackServer.actualPort).toBeGreaterThan(0);
-      await loopbackServer.stop();
     });
   });
 });

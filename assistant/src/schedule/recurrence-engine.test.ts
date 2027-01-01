@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { beforeEach } from "bun:test";
 
+import { useAnthropicRequests } from "../__tests__/helpers/anthropic-requests.js";
+import { useCompletedMigrations } from "../__tests__/helpers/completed-migrations.js";
+import { useDiskPressure } from "../__tests__/helpers/disk-pressure.js";
+import { setConfig } from "../__tests__/helpers/set-config.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
 import {
   computeNextRunAt,
   describeRRuleExpression,
@@ -160,5 +166,76 @@ describe("recurrence engine — rrule display helpers", () => {
       ),
     ).toBe("Custom recurrence");
     expect(describeRRuleExpression("garbage")).toBe("Custom recurrence");
+  });
+});
+
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import {
+  clearSignals,
+  recordedSignals,
+} from "../__tests__/helpers/notifications.js";
+import { insertPendingHeartbeatRun } from "../heartbeat/heartbeat-run-store.js";
+import { getDb } from "../persistence/db-connection.js";
+import { conversations } from "../persistence/schema/conversations.js";
+import { heartbeatRuns } from "../persistence/schema/infrastructure.js";
+useCompletedMigrations();
+useWorkspaceDatabase();
+const serve = useAnthropicRequests("mainAgent");
+let requests = 0;
+
+const { HeartbeatService } = await import("../heartbeat/heartbeat-service.js");
+describe("HeartbeatService disk pressure gate", () => {
+  const lockDisk = useDiskPressure();
+  const runs = () => getDb().select().from(heartbeatRuns).all();
+  const chats = () => getDb().select().from(conversations).all();
+  beforeEach(async () => {
+    await lockDisk();
+    setConfig("heartbeat", {
+      intervalMs: 60000,
+      activeHoursStart: null,
+      activeHoursEnd: null,
+    });
+    getDb().delete(heartbeatRuns).run();
+    seedHistory("standard", [{ id: "first", role: "user", content: "hello" }]);
+    clearSignals();
+    requests = 0;
+    serve(() => {
+      requests++;
+      return [{ type: "text", text: "HEARTBEAT_OK" }];
+    });
+  });
+  test("skips without creating heartbeat rows, conversations, or notifications", async () => {
+    const before = chats();
+    expect(await new HeartbeatService().runOnce()).toBe(false);
+    expect(runs()).toEqual([]);
+    expect(chats()).toEqual(before);
+    expect(requests).toBe(0);
+    expect(recordedSignals()).toEqual([]);
+  });
+  test("a forced heartbeat starts but the agent disk guard blocks inference", async () => {
+    expect(await new HeartbeatService().runOnce({ force: true })).toBe(true);
+    expect(runs()).toContainEqual(
+      expect.objectContaining({
+        status: "error",
+        error: expect.stringContaining("DISK_SPACE_CRITICAL"),
+      }),
+    );
+    expect(chats()).toContainEqual(
+      expect.objectContaining({
+        id: runs().find((r) => r.status === "error")?.conversationId,
+        conversationType: "background",
+      }),
+    );
+    expect(requests).toBe(0);
+  });
+  test("start recovery skips missed-run notifications while locked", async () => {
+    const id = insertPendingHeartbeatRun(Date.now() - 86400000);
+    const service = new HeartbeatService();
+    service.start();
+    await service.stop();
+    expect(runs()).toContainEqual(
+      expect.objectContaining({ id, status: "missed" }),
+    );
+    expect(recordedSignals()).toEqual([]);
   });
 });

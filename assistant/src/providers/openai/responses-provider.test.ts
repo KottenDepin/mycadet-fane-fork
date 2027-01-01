@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
+import { PROVIDER_CATALOG } from "@mycadet/shared/providers/llm-catalog";
+import { OpenAI } from "openai/client";
 import { z } from "zod";
 
 import { jsonObjectSchema } from "../../__tests__/helpers/json-object-schema.js";
@@ -8,6 +10,11 @@ import { ToolDefinition } from "../../tools/tool-types.js";
 import { createAbortReason } from "../../util/abort-reasons.js";
 import { ProviderError } from "../../util/errors.js";
 import type { Message, ProviderEvent } from "../types.js";
+import {
+  mapNeutralToolChoiceForResponses,
+  OpenAIResponsesProvider,
+  OpenAIResponsesProvider as ReExportedResponsesProvider,
+} from "./responses-provider.js";
 
 // ---------------------------------------------------------------------------
 // Mock openai module — must be before importing the provider
@@ -28,6 +35,36 @@ let lastStreamParams: CapturedStreamParams | null = null;
 const responseInputSchema = z.object({ content: z.array(jsonObjectSchema) });
 
 let lastStreamOptions: Record<string, unknown> | null = null;
+function recordRequests<T extends OpenAIResponsesProvider>(provider: T): T {
+  const client = provider["client"];
+  lastConstructorOptions = {
+    apiKey: client.apiKey,
+    baseURL: client.baseURL,
+    timeout: client.timeout,
+    fetch: client["fetch"],
+  };
+  Object.assign(client.responses, {
+    create: async (
+      params: CapturedStreamParams,
+      options?: Record<string, unknown>,
+    ) => {
+      lastStreamParams = params;
+      lastStreamOptions = options ?? null;
+      if (shouldThrow) {
+        throw shouldThrow;
+      }
+
+      return {
+        [Symbol.asyncIterator]: async function* () {
+          for (const event of fakeStreamEvents) {
+            yield event;
+          }
+        },
+      };
+    },
+  });
+  return provider;
+}
 let lastConstructorOptions: Record<string, unknown> | null = null;
 let shouldThrow: Error | null = null;
 const DEFAULT_SDK_TIMEOUT_MS = 1_860_000;
@@ -41,73 +78,6 @@ function expectOpenAIConstructorOptions(
   expect(lastConstructorOptions).toEqual(expect.objectContaining(expected));
   expect(typeof lastConstructorOptions?.fetch).toBe("function");
 }
-
-// Simulate OpenAI.APIError
-class FakeAPIError extends Error {
-  status: number | undefined;
-  headers: Record<string, string>;
-  constructor(
-    status: number | undefined,
-    message: string,
-    headers?: Record<string, string>,
-  ) {
-    super(message);
-    this.status = status;
-    this.headers = headers ?? {};
-    this.name = "APIError";
-  }
-}
-
-// Simulate the SDK's transport-failure and caller-abort subclasses; the
-// error normalizer distinguishes them by class, so the mock must define both
-// for suites that share this process.
-class FakeAPIConnectionError extends FakeAPIError {
-  constructor() {
-    super(undefined, "Connection error.");
-    this.name = "APIConnectionError";
-  }
-}
-class FakeAPIUserAbortError extends FakeAPIError {
-  constructor() {
-    super(undefined, "Request was aborted.");
-    this.name = "APIUserAbortError";
-  }
-}
-
-mock.module("openai", () => ({
-  default: class MockOpenAI {
-    static APIError = FakeAPIError;
-    static APIConnectionError = FakeAPIConnectionError;
-    static APIUserAbortError = FakeAPIUserAbortError;
-    constructor(opts: Record<string, unknown>) {
-      lastConstructorOptions = opts;
-    }
-    responses = {
-      create: async (
-        params: CapturedStreamParams,
-        options?: Record<string, unknown>,
-      ) => {
-        lastStreamParams = params;
-        lastStreamOptions = options ?? null;
-        if (shouldThrow) {
-          throw shouldThrow;
-        }
-
-        return {
-          [Symbol.asyncIterator]: async function* () {
-            for (const event of fakeStreamEvents) {
-              yield event;
-            }
-          },
-        };
-      },
-    };
-  },
-}));
-
-// Import after mocking
-import { OpenAIResponsesProvider as ReExportedResponsesProvider } from "./responses-provider.js";
-import { OpenAIResponsesProvider } from "./responses-provider.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -250,7 +220,9 @@ describe("OpenAIResponsesProvider", () => {
     lastStreamOptions = null;
     lastConstructorOptions = null;
     shouldThrow = null;
-    provider = new OpenAIResponsesProvider("sk-test-key", "gpt-5.2");
+    provider = recordRequests(
+      new OpenAIResponsesProvider("sk-test-key", "gpt-5.2"),
+    );
   });
 
   // -----------------------------------------------------------------------
@@ -264,11 +236,13 @@ describe("OpenAIResponsesProvider", () => {
   // Constructor
   // -----------------------------------------------------------------------
   test("passes apiKey and baseURL to OpenAI client", () => {
-    new OpenAIResponsesProvider("sk-custom", "gpt-5.4", {
-      baseURL: "https://proxy.example.com/v1",
-      providerName: "openai-managed",
-      providerLabel: "Cloud OpenAI",
-    });
+    recordRequests(
+      new OpenAIResponsesProvider("sk-custom", "gpt-5.4", {
+        baseURL: "https://proxy.example.com/v1",
+        providerName: "openai-managed",
+        providerLabel: "Cloud OpenAI",
+      }),
+    );
 
     expectOpenAIConstructorOptions({
       apiKey: "sk-custom",
@@ -278,19 +252,21 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("passes configured stream timeout plus buffer to OpenAI client", () => {
-    new OpenAIResponsesProvider("sk-custom", "gpt-5.4", {
-      streamTimeoutMs: 300_000,
-    });
+    recordRequests(
+      new OpenAIResponsesProvider("sk-custom", "gpt-5.4", {
+        streamTimeoutMs: 300_000,
+      }),
+    );
 
     expectOpenAIConstructorOptions({
       apiKey: "sk-custom",
-      baseURL: undefined,
+      baseURL: "https://api.openai.com/v1",
       timeout: 360_000,
     });
   });
 
   test("defaults providerName to openai", () => {
-    const p = new OpenAIResponsesProvider("sk-key", "gpt-5.2");
+    const p = recordRequests(new OpenAIResponsesProvider("sk-key", "gpt-5.2"));
     expect(p.name).toBe("openai");
   });
 
@@ -709,7 +685,9 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test('GPT-6 Astra effort: "max" is sent as reasoning.effort "max"', async () => {
-    const astraProvider = new OpenAIResponsesProvider("sk-test", "gpt-6-astra");
+    const astraProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-6-astra"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await astraProvider.sendMessage(
@@ -724,7 +702,9 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test('GPT-6 Astra effort: "none" snaps to the lowest accepted value', async () => {
-    const astraProvider = new OpenAIResponsesProvider("sk-test", "gpt-6-astra");
+    const astraProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-6-astra"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await astraProvider.sendMessage(
@@ -858,7 +838,9 @@ describe("OpenAIResponsesProvider", () => {
   test("verbosity is suppressed for non-GPT-5 models", async () => {
     // `text.verbosity` is a GPT-5-series-only parameter; forwarding it to
     // older Responses-API models (o-series, etc.) risks HTTP 400 rejections.
-    const oSeriesProvider = new OpenAIResponsesProvider("sk-test", "o3");
+    const oSeriesProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "o3"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await oSeriesProvider.sendMessage(
@@ -870,7 +852,9 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("verbosity is forwarded when model override is GPT-5", async () => {
-    const oSeriesProvider = new OpenAIResponsesProvider("sk-test", "o3");
+    const oSeriesProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "o3"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await oSeriesProvider.sendMessage(
@@ -882,7 +866,9 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("verbosity is forwarded for GPT-6 Astra", async () => {
-    const astraProvider = new OpenAIResponsesProvider("sk-test", "gpt-6-astra");
+    const astraProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-6-astra"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await astraProvider.sendMessage(
@@ -894,9 +880,8 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("verbosity is forwarded for GPT-5 fine-tune IDs", async () => {
-    const ftProvider = new OpenAIResponsesProvider(
-      "sk-test",
-      "ft:gpt-5.2:acme::abc123",
+    const ftProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "ft:gpt-5.2:acme::abc123"),
     );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
@@ -1189,7 +1174,12 @@ describe("OpenAIResponsesProvider", () => {
   // API error handling
   // -----------------------------------------------------------------------
   test("wraps API errors in ProviderError", async () => {
-    shouldThrow = new FakeAPIError(429, "Rate limit exceeded");
+    shouldThrow = new OpenAI.APIError(
+      429,
+      undefined,
+      "Rate limit exceeded",
+      new Headers(),
+    );
 
     try {
       await provider.sendMessage([
@@ -1205,9 +1195,12 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("extracts retry-after from API error headers", async () => {
-    shouldThrow = new FakeAPIError(429, "Rate limit exceeded", {
-      "retry-after": "30",
-    });
+    shouldThrow = new OpenAI.APIError(
+      429,
+      undefined,
+      "Rate limit exceeded",
+      new Headers({ "retry-after": "30" }),
+    );
 
     try {
       await provider.sendMessage([
@@ -1243,7 +1236,12 @@ describe("OpenAIResponsesProvider", () => {
   // Tagged AbortReason propagation
   // -----------------------------------------------------------------------
   test("attaches tagged abortReason to ProviderError wrapping an APIError", async () => {
-    shouldThrow = new FakeAPIError(0, "Request was aborted.");
+    shouldThrow = new OpenAI.APIError(
+      0,
+      undefined,
+      "Request was aborted.",
+      new Headers(),
+    );
     const controller = new AbortController();
     const reason = createAbortReason("user_cancel", "test:responses");
     controller.abort(reason);
@@ -1282,7 +1280,12 @@ describe("OpenAIResponsesProvider", () => {
   });
 
   test("does not attach abortReason when signal has non-tagged reason", async () => {
-    shouldThrow = new FakeAPIError(0, "Request was aborted.");
+    shouldThrow = new OpenAI.APIError(
+      0,
+      undefined,
+      "Request was aborted.",
+      new Headers(),
+    );
     const controller = new AbortController();
     controller.abort(new Error("plain abort"));
 
@@ -1525,9 +1528,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("maps web_search to native web_search_preview tool when useNativeWebSearch is enabled", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await nativeProvider.sendMessage(
@@ -1541,7 +1546,9 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("keeps web_search as function tool when useNativeWebSearch is disabled", async () => {
-    const nonNativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2");
+    const nonNativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2"),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await nonNativeProvider.sendMessage(
@@ -1564,9 +1571,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("mixes native web_search_preview with regular function tools", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await nativeProvider.sendMessage(
@@ -1593,9 +1602,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("sends all tools as function tools when no web_search is present and native mode is on", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await nativeProvider.sendMessage(
@@ -1623,9 +1634,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   // -----------------------------------------------------------------------
 
   test("emits server_tool_start when web_search_call output item is added", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       webSearchCallAddedEvent("ws_call_1"),
       textDeltaEvent("Search results here."),
@@ -1649,9 +1662,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("emits server_tool_complete on response.completed for tracked web search calls", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       webSearchCallAddedEvent("ws_call_1"),
       textDeltaEvent("Answer with citations."),
@@ -1676,9 +1691,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("emits server_tool_complete for multiple web search calls", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       webSearchCallAddedEvent("ws_call_1"),
       webSearchCallAddedEvent("ws_call_2"),
@@ -1724,9 +1741,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("does not emit server_tool events for non-web-search output items", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       functionCallAddedEvent("call_1", "file_read"),
       functionCallArgsDeltaEvent('{"path":"/tmp/a"}', "call_1"),
@@ -1752,9 +1771,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   // -----------------------------------------------------------------------
 
   test("includes paired server_tool_use + web_search_tool_result content blocks for web search calls", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       webSearchCallAddedEvent("ws_call_1"),
       textDeltaEvent("Here are the results."),
@@ -1786,9 +1807,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("includes paired server_tool_use + web_search_tool_result for multiple web search calls", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       webSearchCallAddedEvent("ws_call_1"),
       webSearchCallAddedEvent("ws_call_2"),
@@ -1836,9 +1859,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("does not include server_tool_use blocks when no web search calls occur", async () => {
-    const nativeProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
-      useNativeWebSearch: true,
-    });
+    const nativeProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.2", {
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [
       textDeltaEvent("No search needed."),
       completedEvent(10, 5),
@@ -1860,9 +1885,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   // codexSubscription — parameter stripping
   // -----------------------------------------------------------------------
   test("codexSubscription: strips max_output_tokens from params", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await codexProvider.sendMessage(
@@ -1874,9 +1901,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: forwards reasoning param when effort is set", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await codexProvider.sendMessage(
@@ -1888,9 +1917,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: forwards text.verbosity param", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await codexProvider.sendMessage(
@@ -1902,9 +1933,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: uses Codex baseURL", async () => {
-    new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
 
     expect(lastConstructorOptions!.baseURL).toBe(
       "https://chatgpt.com/backend-api/codex",
@@ -1912,9 +1945,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: forwards tools param", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     const sampleTool: ToolDefinition = {
@@ -1939,10 +1974,12 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: maps web_search to the Codex native web_search tool", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-      useNativeWebSearch: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+        useNativeWebSearch: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await codexProvider.sendMessage(
@@ -1956,9 +1993,11 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
   });
 
   test("codexSubscription: still sends model, input, and instructions", async () => {
-    const codexProvider = new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
-      codexSubscription: true,
-    });
+    const codexProvider = recordRequests(
+      new OpenAIResponsesProvider("sk-test", "gpt-5.4", {
+        codexSubscription: true,
+      }),
+    );
     fakeStreamEvents = [textDeltaEvent("OK"), completedEvent(10, 2)];
 
     await codexProvider.sendMessage(
@@ -1974,5 +2013,540 @@ describe("OpenAIResponsesProvider — Native Web Search", () => {
     expect(lastStreamParams!.max_output_tokens).toBeUndefined();
     expect(lastStreamParams!.reasoning).toEqual({ effort: "xhigh" });
     expect(lastStreamParams!.text).toEqual({ verbosity: "high" });
+  });
+});
+
+/** A user turn whose only content is an image — no text part. */
+function imageUserMsg(): Message {
+  return {
+    role: "user",
+    content: [
+      {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: "image/png",
+          data: "iVBORw0KGgo=",
+        },
+      },
+    ],
+  };
+}
+
+function assistantMsg(text: string): Message {
+  return { role: "assistant", content: [{ type: "text", text }] };
+}
+
+function toolUseMsg(id: string, name: string): Message {
+  return {
+    role: "assistant",
+    content: [{ type: "tool_use", id, name, input: {} }],
+  };
+}
+
+function toolResultMsg(toolUseId: string, content: string): Message {
+  return {
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: toolUseId, content }],
+  };
+}
+
+const wireItemsSchema = z.array(
+  z.looseObject({
+    type: z.string().optional(),
+    role: z.string().optional(),
+    content: z.array(jsonObjectSchema).optional(),
+  }),
+);
+
+/** Indexes of wire input items carrying a `prompt_cache_breakpoint` marker. */
+function breakpointedItemIndexes(): number[] {
+  const input = wireItemsSchema.parse(lastStreamParams?.input ?? []);
+  const marked: number[] = [];
+  input.forEach((item, idx) => {
+    if (item.content?.some((p) => p.prompt_cache_breakpoint !== undefined)) {
+      marked.push(idx);
+    }
+  });
+  return marked;
+}
+
+function makeProvider(model: string, codexSubscription = false) {
+  return recordRequests(
+    new OpenAIResponsesProvider("sk-test", model, { codexSubscription }),
+  );
+}
+
+function sentHeaders(): Record<string, string> | undefined {
+  return z
+    .record(z.string(), z.string())
+    .optional()
+    .parse(lastStreamOptions?.headers);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("OpenAIResponsesProvider explicit prompt caching (GPT-5.6+)", () => {
+  beforeEach(() => {
+    shouldThrow = null;
+    fakeStreamEvents = [
+      textDeltaEvent("ok"),
+      completedEvent(10, 5, { model: "gpt-5.6-sol" }),
+    ];
+    lastStreamParams = null;
+    lastStreamOptions = null;
+  });
+
+  test("first turn: explicit mode, key, and a turn-start anchor", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage([userMsg("hi")], {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv-1");
+    expect(breakpointedItemIndexes()).toEqual([0]);
+    // Direct API routing uses the body key. Codex sticky-routing headers
+    // stay off this transport.
+    expect(sentHeaders()?.["session-id"]).toBeUndefined();
+    expect(sentHeaders()?.["thread-id"]).toBeUndefined();
+  });
+
+  test("multi-turn: every user message is marked (the anchor ladder)", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [userMsg("t1"), assistantMsg("r1"), userMsg("t2")],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    // Wire items: [user t1, assistant r1, user t2]. Reads only consider
+    // markers in the current request, so historical boundaries must be
+    // re-marked every turn for their cached prefixes to stay reachable.
+    expect(breakpointedItemIndexes()).toEqual([0, 2]);
+  });
+
+  test("longer history: the ladder marks all user messages", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [
+        userMsg("t1"),
+        assistantMsg("r1"),
+        userMsg("t2"),
+        assistantMsg("r2"),
+        userMsg("t3"),
+      ],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    expect(breakpointedItemIndexes()).toEqual([0, 2, 4]);
+  });
+
+  test("image-only user turn is anchored on its trailing image part", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage([imageUserMsg()], {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    // No text part, but the trailing input_image is stampable — so the turn
+    // anchors the ladder instead of dropping off it entirely.
+    expect(breakpointedItemIndexes()).toEqual([0]);
+    const input = wireItemsSchema.parse(lastStreamParams?.input ?? []);
+    const parts = input[0].content ?? [];
+    const last = parts[parts.length - 1];
+    expect(last?.type).toBe("input_image");
+    expect(last?.prompt_cache_breakpoint).toEqual({ mode: "explicit" });
+  });
+
+  test("multi-turn with an image-only turn: every user item is marked", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [imageUserMsg(), assistantMsg("r1"), userMsg("t2")],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    // Wire items: [user image, assistant r1, user t2]. Both user items anchor
+    // the ladder even though the first carries no text.
+    expect(breakpointedItemIndexes()).toEqual([0, 2]);
+  });
+
+  test("marker ladder caps at 50 boundaries, dropping the oldest", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    const messages: Message[] = [];
+    for (let i = 0; i < 55; i++) {
+      messages.push(userMsg(`t${i}`));
+      messages.push(assistantMsg(`r${i}`));
+    }
+    await provider.sendMessage(messages, {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    const marked = breakpointedItemIndexes();
+    expect(marked).toHaveLength(50);
+    // User items sit at even indexes; the 5 oldest (0..8) fall off the ladder.
+    expect(marked[0]).toBe(10);
+    expect(marked[marked.length - 1]).toBe(108);
+  });
+
+  test("volatile latest message: the previous stable user message stays reachable, the latest is prepaid", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [userMsg("t1"), assistantMsg("r1"), userMsg("t2 + <memory>")],
+      { config: { mutableLatestUserMessage: true, promptCacheKey: "conv-1" } },
+    );
+
+    // Item 0 is the durable cross-turn boundary (next turn re-marks it and
+    // reads its prefix); marking the volatile latest item prepays its write
+    // so in-turn tool iterations read it.
+    expect(breakpointedItemIndexes()).toEqual([0, 2]);
+  });
+
+  test("volatile single-message first turn: the sole item is still marked", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage([userMsg("hi")], {
+      config: { mutableLatestUserMessage: true, promptCacheKey: "conv-1" },
+    });
+
+    // A volatile message is fixed within its own turn, so marking it prepays
+    // one write that the turn's tool-loop iterations read back, covering the
+    // instructions and tools that precede it in the cached prefix.
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(breakpointedItemIndexes()).toEqual([0]);
+  });
+
+  test("tool loop: single fixed anchor on the turn-start user item, none on function_call_output", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [
+        userMsg("read the file"),
+        toolUseMsg("call_1", "read"),
+        toolResultMsg("call_1", "contents"),
+      ],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    // Wire items: [user message, function_call, function_call_output]. Tool
+    // outputs cannot carry markers, so the only user-text item is the sole
+    // rung on the ladder.
+    const input = wireItemsSchema.parse(lastStreamParams?.input ?? []);
+    expect(input.map((i) => i.type)).toEqual([
+      "message",
+      "function_call",
+      "function_call_output",
+    ]);
+    expect(breakpointedItemIndexes()).toEqual([0]);
+    expect(JSON.stringify(input[2])).not.toContain("prompt_cache_breakpoint");
+  });
+
+  test("tool loop with trailing user text: the reminder item joins the ladder", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    const reminderTurn: Message = {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "call_1", content: "contents" },
+        { type: "text", text: "[System reminder]" },
+      ],
+    };
+    await provider.sendMessage(
+      [userMsg("read the file"), toolUseMsg("call_1", "read"), reminderTurn],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    // Wire items: [message, function_call, function_call_output,
+    // message(reminder)] — both user-text items are marked.
+    expect(breakpointedItemIndexes()).toEqual([0, 3]);
+  });
+
+  test("disableCache: explicit mode with zero markers", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [userMsg("t1"), assistantMsg("r1"), userMsg("t2")],
+      { config: { disableCache: true, promptCacheKey: "conv-1" } },
+    );
+
+    // Explicit mode with no breakpoints = no cache use and no write charges.
+    // Omitting prompt_cache_options would re-enable implicit mode instead.
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(breakpointedItemIndexes()).toEqual([]);
+  });
+
+  test("disableTurnStartCache multi-turn: suppresses only the newest marker", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage(
+      [userMsg("t1"), assistantMsg("r1"), userMsg("t2")],
+      { config: { disableTurnStartCache: true, promptCacheKey: "conv-1" } },
+    );
+
+    expect(breakpointedItemIndexes()).toEqual([0]);
+  });
+
+  test("disableTurnStartCache one-shot: no markers", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage([userMsg("one-shot")], {
+      config: { disableTurnStartCache: true, promptCacheKey: "conv-1" },
+    });
+
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(breakpointedItemIndexes()).toEqual([]);
+  });
+
+  test("prompt_cache_key omitted when absent; markers still stamped", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(lastStreamParams?.prompt_cache_key).toBeUndefined();
+    expect(breakpointedItemIndexes()).toEqual([0]);
+  });
+
+  test("unflagged model sends the cache key for routing affinity but no explicit mode or breakpoints", async () => {
+    const provider = makeProvider("gpt-5.5");
+    await provider.sendMessage(
+      [userMsg("t1"), assistantMsg("r1"), userMsg("t2")],
+      { config: { mutableLatestUserMessage: true, promptCacheKey: "conv-1" } },
+    );
+
+    // Implicit-caching models still get a stable prompt_cache_key so OpenAI's
+    // cache router keeps a conversation on the same shard, but they never opt
+    // into explicit mode or carry block-level breakpoints.
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv-1");
+    expect(lastStreamParams?.prompt_cache_options).toBeUndefined();
+    expect(JSON.stringify(lastStreamParams?.input)).not.toContain(
+      "prompt_cache_breakpoint",
+    );
+  });
+
+  test("unflagged model with no key sends no cache params at all", async () => {
+    const provider = makeProvider("gpt-5.5");
+    await provider.sendMessage([
+      userMsg("t1"),
+      assistantMsg("r1"),
+      userMsg("t2"),
+    ]);
+
+    expect(lastStreamParams?.prompt_cache_key).toBeUndefined();
+    expect(lastStreamParams?.prompt_cache_options).toBeUndefined();
+    expect(JSON.stringify(lastStreamParams?.input)).not.toContain(
+      "prompt_cache_breakpoint",
+    );
+  });
+
+  test("model override gates on the effective model, not the constructor model", async () => {
+    const provider = makeProvider("gpt-5.5");
+    await provider.sendMessage([userMsg("hi")], {
+      config: { model: "gpt-5.6-terra", promptCacheKey: "conv-1" },
+    });
+
+    expect(lastStreamParams?.model).toBe("gpt-5.6-terra");
+    expect(lastStreamParams?.prompt_cache_options).toEqual({
+      mode: "explicit",
+    });
+    expect(breakpointedItemIndexes()).toEqual([0]);
+  });
+
+  test("codex subscription endpoint sends prompt_cache_key but no explicit-mode params", async () => {
+    const provider = makeProvider("gpt-5.6-sol", true);
+    await provider.sendMessage([userMsg("hi")], {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    // Codex uses implicit prefix caching. The body key is a supported
+    // routing field; the endpoint pins the cache replica from session-id
+    // and thread-id, both set to that same key. prompt_cache_options,
+    // breakpoints, and prompt_cache_retention are not sent.
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv-1");
+    expect(lastStreamParams?.prompt_cache_options).toBeUndefined();
+    expect(lastStreamParams?.prompt_cache_retention).toBeUndefined();
+    expect(lastStreamParams).not.toHaveProperty("session-id");
+    expect(lastStreamParams).not.toHaveProperty("thread-id");
+    expect(sentHeaders()).toEqual({
+      "session-id": "conv-1",
+      "thread-id": "conv-1",
+    });
+    expect(JSON.stringify(lastStreamParams?.input)).not.toContain(
+      "prompt_cache_breakpoint",
+    );
+  });
+
+  test("codex subscription endpoint keeps prompt_cache_key stable across append-only turns", async () => {
+    const provider = makeProvider("gpt-5.6-sol", true);
+    await provider.sendMessage([userMsg("hi")], {
+      config: { promptCacheKey: "conv-1" },
+    });
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv-1");
+    expect(sentHeaders()?.["session-id"]).toBe("conv-1");
+    expect(sentHeaders()?.["thread-id"]).toBe("conv-1");
+
+    await provider.sendMessage(
+      [userMsg("hi"), assistantMsg("ok"), userMsg("again")],
+      { config: { promptCacheKey: "conv-1" } },
+    );
+
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv-1");
+    expect(sentHeaders()?.["session-id"]).toBe("conv-1");
+    expect(sentHeaders()?.["thread-id"]).toBe("conv-1");
+    expect(lastStreamParams?.prompt_cache_options).toBeUndefined();
+    expect(lastStreamParams?.prompt_cache_retention).toBeUndefined();
+    expect(JSON.stringify(lastStreamParams?.input)).not.toContain(
+      "prompt_cache_breakpoint",
+    );
+  });
+
+  test("codex subscription endpoint omits prompt_cache_key when absent", async () => {
+    const provider = makeProvider("gpt-5.6-sol", true);
+    await provider.sendMessage([userMsg("hi")]);
+
+    expect(lastStreamParams?.prompt_cache_key).toBeUndefined();
+    expect(lastStreamParams?.prompt_cache_options).toBeUndefined();
+    expect(lastStreamParams?.prompt_cache_retention).toBeUndefined();
+    expect(sentHeaders()?.["session-id"]).toBeUndefined();
+    expect(sentHeaders()?.["thread-id"]).toBeUndefined();
+  });
+
+  test("codex sticky-routing headers match the cache key and win over caller headers", async () => {
+    const provider = makeProvider("gpt-5.6-sol", true);
+    await provider.sendMessage([userMsg("hi")], {
+      config: {
+        promptCacheKey: "conv-1",
+        requestHeaders: {
+          "session-id": "other-session",
+          "thread-id": "other-thread",
+          "x-extra": "kept",
+        },
+      },
+    });
+
+    expect(sentHeaders()).toEqual({
+      "session-id": "conv-1",
+      "thread-id": "conv-1",
+      "x-extra": "kept",
+    });
+  });
+
+  test("codex omits sticky-routing headers when the cache key is not a header value", async () => {
+    const provider = makeProvider("gpt-5.6-sol", true);
+    await provider.sendMessage([userMsg("hi")], {
+      config: { promptCacheKey: "conv 1\n" },
+    });
+
+    expect(lastStreamParams?.prompt_cache_key).toBe("conv 1\n");
+    expect(sentHeaders()?.["session-id"]).toBeUndefined();
+    expect(sentHeaders()?.["thread-id"]).toBeUndefined();
+  });
+
+  test("never mutates the caller's messages", async () => {
+    const provider = makeProvider("gpt-5.6-sol");
+    const messages = [userMsg("t1"), assistantMsg("r1"), userMsg("t2")];
+    await provider.sendMessage(messages, {
+      config: { promptCacheKey: "conv-1" },
+    });
+
+    expect(JSON.stringify(messages)).not.toContain("prompt_cache_breakpoint");
+  });
+
+  test("catalog flags GPT-5.6 and GPT-6 direct-openai rows", () => {
+    const openai = PROVIDER_CATALOG.find((p) => p.id === "openai");
+    const flagged = (openai?.models ?? [])
+      .filter((m) => m.supportsPromptCacheBreakpoints)
+      .map((m) => m.id)
+      .sort();
+    expect(flagged).toEqual([
+      "gpt-5.6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-6-astra",
+      "gpt-6-luna",
+      "gpt-6-sol",
+    ]);
+  });
+});
+
+type ResponsesEvent =
+  | { type: "response.output_text.delta"; delta: string }
+  | {
+      type: "response.completed";
+      response: {
+        model: string;
+        usage: { input_tokens: number; output_tokens: number };
+      };
+    };
+
+const OK_RESPONSES_EVENTS: ResponsesEvent[] = [
+  { type: "response.output_text.delta", delta: "ok" },
+  {
+    type: "response.completed",
+    response: {
+      model: "test-model",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+  },
+];
+
+function makeResponsesStream(
+  events: ResponsesEvent[],
+): AsyncIterable<ResponsesEvent> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const e of events) {
+        yield e;
+      }
+    },
+  };
+}
+
+describe("OpenAIResponsesProvider resolvedEndpoint", () => {
+  test("reports the base URL observed from the live SDK client", async () => {
+    // GIVEN a Responses-API provider configured with an explicit base URL
+    // (the transport used for managed OpenAI routing)
+    const provider = recordRequests(
+      new OpenAIResponsesProvider("test-key", "test-model", {
+        baseURL: "https://responses.example.test/v1",
+      }),
+    );
+
+    // AND a stubbed response stream that leaves the real client instance intact
+
+    const observedBaseUrl = provider["client"].baseURL;
+    Object.assign(provider["client"].responses, {
+      create: async () => makeResponsesStream(OK_RESPONSES_EVENTS),
+    });
+
+    // WHEN a message is sent through the provider
+    const response = await provider.sendMessage([
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+    ]);
+
+    // THEN the response carries the endpoint read off the live client
+    expect(response.resolvedEndpoint).toBe(observedBaseUrl);
+
+    // AND that endpoint reflects the configured host
+    expect(response.resolvedEndpoint).toContain("responses.example.test");
+  });
+});
+
+describe("mapNeutralToolChoiceForResponses (Responses API wire format)", () => {
+  // The Responses API named shape omits the chat-completions function wrapper.
+  test("uses the un-nested named-function shape", () => {
+    // GIVEN the neutral tool_choice union
+    // WHEN mapped to the Responses API format
+    // THEN string variants match and the named shape has no `function` wrapper
+    expect(mapNeutralToolChoiceForResponses({ type: "auto" })).toBe("auto");
+    expect(mapNeutralToolChoiceForResponses({ type: "any" })).toBe("required");
+    expect(mapNeutralToolChoiceForResponses({ type: "none" })).toBe("none");
+    expect(
+      mapNeutralToolChoiceForResponses({ type: "tool", name: "bash" }),
+    ).toEqual({ type: "function", name: "bash" });
+    expect(mapNeutralToolChoiceForResponses({ type: "bogus" })).toBeUndefined();
   });
 });

@@ -1,12 +1,25 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../../../__tests__/helpers/embedding-requests.js";
+import { useQdrantRequests } from "../../../../__tests__/helpers/qdrant-requests.js";
+import {
+  AssistantConfig,
+  AssistantConfigSchema,
+} from "../../../../config/schema.js";
+import { generateBm25QueryEmbedding } from "./sparse-bm25.js";
+
+const embedCalls = useEmbeddingRequests({
+  dimension: () => (state.dimensionAvailable ? 3 : 1),
+});
 /**
  * Tests for `substrate/sim.ts` — hybrid dense + sparse similarity over the
  * v2 concept-page collection.
  *
- * The embedding backend and the underlying `@qdrant/js-client-rest` are both
- * mocked so the test is hermetic and fast. We mock at the Qdrant client
- * level (not at `../qdrant.js`) so the real `hybridQueryConceptPages`
- * implementation runs end-to-end — that way nothing about the v2 qdrant
- * module's exports leaks into other test files in the same Bun process.
+ * Serve embedding and Qdrant HTTP responses while exercising the
+ * real SDK and hybrid query implementation.
  *
  * Coverage:
  *   - clamp01 boundaries.
@@ -15,31 +28,8 @@
  *   - The Qdrant query is filtered to the candidate slugs.
  *   - Empty candidate list short-circuits without backend calls.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-
-import {
-  AssistantConfig,
-  AssistantConfigSchema,
-} from "../../../../config/schema.js";
-
-// ---------------------------------------------------------------------------
-// Module-level mocks (registered before `await import("../sim.js")`).
-// ---------------------------------------------------------------------------
-
-// Same partial-mock pattern as for the embedding backend: re-export the
-// real symbols and override only `resolveQdrantUrl` so the v2 qdrant
-// client picks up our test URL.
-const realQdrantClient =
-  await import("../../../../persistence/embeddings/qdrant-client.js");
-mock.module("../../../../persistence/embeddings/qdrant-client.js", () => ({
-  ...realQdrantClient,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
 
 const state: {
-  embedCalls: Array<{ inputs: unknown[] }>;
-  sparseCalls: string[];
-  embedReturn: number[][];
   dimensionAvailable: boolean;
   queryResponses: {
     dense: Array<{
@@ -53,12 +43,10 @@ const state: {
     collection: string;
     using: string;
     limit: number;
+    query: unknown;
     filter: unknown;
   }>;
 } = {
-  embedCalls: [],
-  sparseCalls: [],
-  embedReturn: [[0.1, 0.2, 0.3]],
   dimensionAvailable: true,
   // Programmable Qdrant query response — one entry per `using` channel,
   // shifted in order so each test can stage dense + sparse results.
@@ -69,45 +57,7 @@ const state: {
   queryCalls: [],
 };
 
-// Re-export every real symbol from the embedding-backend module, overriding
-// only the one we control. Bun's `mock.module` replacement is process-wide,
-// so a partial mock here would break sibling test files that import other
-// exports from the same module (`selectEmbeddingBackend`, etc.).
-const realEmbeddingBackend =
-  await import("../../../../persistence/embeddings/embedding-backend.js");
-mock.module("../../../../persistence/embeddings/embedding-backend.js", () => ({
-  ...realEmbeddingBackend,
-  isEmbeddingDimensionAvailable: async () => state.dimensionAvailable,
-  embedWithBackend: async (_config: AssistantConfig, inputs: unknown[]) => {
-    state.embedCalls.push({ inputs });
-    return {
-      provider: "local",
-      model: "test-model",
-      vectors: state.embedReturn,
-    };
-  },
-}));
-
-// `sim.ts` builds the query-side sparse vector via BM25's
-// `generateBm25QueryEmbedding`. Wrap it to record the call text, then
-// delegate to the real implementation so the resulting sparse vector is
-// well-formed. Capture the function reference *before* registering the
-// mock — ESM live bindings resolve through the namespace at call time, so
-// `realSparseBm25.fn(...)` after `mock.module` would route into the
-// mocked version and recurse.
-const realSparseBm25 = await import("./sparse-bm25.js");
-const realGenerateBm25QueryEmbedding =
-  realSparseBm25.generateBm25QueryEmbedding;
-mock.module("./sparse-bm25.js", () => ({
-  ...realSparseBm25,
-  generateBm25QueryEmbedding: (text: string) => {
-    state.sparseCalls.push(text);
-    return realGenerateBm25QueryEmbedding(text);
-  },
-}));
-
-class MockQdrantClient {
-  constructor(_opts: unknown) {}
+class QdrantResponses {
   async collectionExists(_name: string) {
     // The v2 qdrant module's readiness cache latches on the first call,
     // so reporting "exists: true" once is enough for every test.
@@ -121,12 +71,13 @@ class MockQdrantClient {
   }
   async query(
     name: string,
-    params: { using: string; limit: number; filter?: unknown },
+    params: { using: string; limit: number; query: unknown; filter?: unknown },
   ) {
     state.queryCalls.push({
       collection: name,
       using: params.using,
       limit: params.limit,
+      query: params.query,
       filter: params.filter,
     });
     // Both `dense` and `summary_dense` consume from the dense queue (and
@@ -138,9 +89,7 @@ class MockQdrantClient {
   }
 }
 
-mock.module("@qdrant/js-client-rest", () => ({
-  QdrantClient: MockQdrantClient,
-}));
+useQdrantRequests(new QdrantResponses());
 
 const { simBatch, clamp01, effectiveWeights } = await import("./sim.js");
 const { _resetMemoryV2QdrantForTests } = await import("./qdrant.js");
@@ -150,17 +99,10 @@ const { _resetMemoryV2QdrantForTests } = await import("./qdrant.js");
 // ---------------------------------------------------------------------------
 
 function resetState(): void {
-  state.embedCalls.length = 0;
-  state.sparseCalls.length = 0;
-  state.embedReturn = [[0.1, 0.2, 0.3]];
   state.dimensionAvailable = true;
   state.queryResponses.dense.length = 0;
   state.queryResponses.sparse.length = 0;
   state.queryCalls.length = 0;
-  // Bun's `mock.module` persists across files in the same process, so the
-  // qdrant module's singleton may already hold a MockQdrantClient instance
-  // from a sibling test file. Reset readiness so each test in this file
-  // gets a fresh `new QdrantClient()` resolved against our mock.
   _resetMemoryV2QdrantForTests();
 }
 
@@ -168,7 +110,7 @@ function configWithWeights(
   denseWeight: number,
   sparseWeight: number,
 ): AssistantConfig {
-  const config = AssistantConfigSchema.parse({});
+  const config = AssistantConfigSchema.parse({ memory: embeddingConfig });
   // The overshoot case deliberately exercises weights a config file rejects.
   config.memory.substrate.dense_weight = denseWeight;
   config.memory.substrate.sparse_weight = sparseWeight;
@@ -237,7 +179,7 @@ describe("effectiveWeights", () => {
     min?: number,
     full?: number,
   ): AssistantConfig {
-    const config = AssistantConfigSchema.parse({});
+    const config = AssistantConfigSchema.parse({ memory: embeddingConfig });
     config.memory.substrate.min_sparse_spread = min;
     config.memory.substrate.full_sparse_spread = full;
     return config;
@@ -365,8 +307,7 @@ describe("simBatch", () => {
     const out = await simBatch("anything", [], config);
 
     expect(out.size).toBe(0);
-    expect(state.embedCalls).toHaveLength(0);
-    expect(state.sparseCalls).toHaveLength(0);
+    expect(embedCalls).toHaveLength(0);
     expect(state.queryCalls).toHaveLength(0);
   });
 
@@ -377,13 +318,11 @@ describe("simBatch", () => {
     const config = configWithWeights(0.7, 0.3);
 
     for (const text of ["", "   ", "\n\n"]) {
-      state.embedCalls.length = 0;
-      state.sparseCalls.length = 0;
+      embedCalls.length = 0;
       state.queryCalls.length = 0;
       const out = await simBatch(text, ["alice-vscode"], config);
       expect(out.size).toBe(0);
-      expect(state.embedCalls).toHaveLength(0);
-      expect(state.sparseCalls).toHaveLength(0);
+      expect(embedCalls).toHaveLength(0);
       expect(state.queryCalls).toHaveLength(0);
     }
   });
@@ -517,7 +456,7 @@ describe("simBatch", () => {
     const out = await simBatch("query", ["sparse-only-page"], config);
 
     // No dense embed round-trip was paid.
-    expect(state.embedCalls).toHaveLength(0);
+    expect(embedCalls).toHaveLength(0);
     // Sparse channels still ran; the dense channels were skipped (empty dense
     // vector), so only the two sparse `using` channels hit Qdrant.
     expect(state.queryCalls.map((c) => c.using).sort()).toEqual([
@@ -529,15 +468,21 @@ describe("simBatch", () => {
     expect(out.get("sparse-only-page")).toBeCloseTo(1.0, 6);
   });
 
-  test("embeds the query text exactly once via dense + sparse backends", async () => {
+  test("sends the query to the dense backend once and both sparse channels", async () => {
     const config = configWithWeights(0.7, 0.3);
     stageHybridResponse([]);
 
     await simBatch("hello world", ["alice"], config);
 
-    expect(state.embedCalls).toHaveLength(1);
-    expect(state.embedCalls[0].inputs).toEqual(["hello world"]);
-    expect(state.sparseCalls).toEqual(["hello world"]);
+    expect(embedCalls).toHaveLength(1);
+    expect(embedCalls[0]).toEqual(["hello world"]);
+    const sparse = state.queryCalls.filter((call) =>
+      call.using.endsWith("sparse"),
+    );
+    expect(sparse.map((call) => call.query)).toEqual([
+      generateBm25QueryEmbedding("hello world"),
+      generateBm25QueryEmbedding("hello world"),
+    ]);
   });
 
   test("takes max(body, summary) per slug — summary higher than body wins", async () => {

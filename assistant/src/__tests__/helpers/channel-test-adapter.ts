@@ -1,89 +1,13 @@
-/**
- * Backward-compatible test adapter for channel route handlers.
- *
- * The production handlers now accept {@link RouteHandlerArgs} and resolve
- * deps via direct module imports. This adapter preserves the old
- * `(Request, processMessage?, assistantId?)` call convention so existing
- * tests don't need 200+ mechanical call-site changes.
- *
- * ## processMessage mocking
- *
- * The inbound handler imports `processMessage` directly from
- * `daemon/process-message.js`. Tests that need to intercept or spy on
- * processMessage should call `setAdapterProcessMessage(fn)` before
- * invoking `handleChannelInbound`. The mock.module below routes all
- * processMessage calls through the adapter's override when set; when
- * unset it returns a safe no-op result.
- *
- * Tests should reset the override in `beforeEach` via
- * `setAdapterProcessMessage(undefined)`.
- */
-import { mock } from "bun:test";
-
+/** Adapt HTTP requests to the channel handlers and stamp the local gateway verdict. */
 import { isPlainObject } from "../../util/object.js";
-
-// ---------------------------------------------------------------------------
-// Module-level processMessage + approval-generators mock.
-//
-// Declared here (in the adapter) rather than in each test file so that
-// the mock is registered BEFORE any transitive import of the handler
-// module (which statically imports process-message.js). Because this
-// file is imported by test files, the mock.module calls execute when
-// the adapter module is first loaded — before the handler's own import
-// of process-message.js resolves.
-// ---------------------------------------------------------------------------
-
-let _adapterProcessMessage: ((...args: any[]) => any) | undefined;
-
-/**
- * Set or clear the processMessage override used by the adapter's mock.
- * Pass `undefined` to reset to the default no-op stub.
- */
-export function setAdapterProcessMessage(
-  fn: ((...args: any[]) => any) | undefined,
-): void {
-  _adapterProcessMessage = fn;
-}
-
-mock.module("../../daemon/process-message.js", () => ({
-  resolveTurnChannel: () => "telegram",
-  resolveTurnInterface: () => "telegram",
-
-  prepareConversationForMessage: async () => ({}),
-  processMessage: (...args: unknown[]) => {
-    if (_adapterProcessMessage) {
-      return _adapterProcessMessage(...args);
-    }
-    return Promise.resolve({ messageId: `mock-msg-adapter-${Date.now()}` });
-  },
-  processMessageInBackground: async () => ({ messageId: "mock-bg" }),
-}));
-
-mock.module("../../daemon/approval-generators.js", () => ({
-  createApprovalCopyGenerator: () => undefined,
-  createApprovalConversationGenerator: () => undefined,
-}));
-
-// The inbound pipeline creates guardian requests and delivery rows through
-// the gateway client; tests here have no live gateway, so serve that surface
-// from the in-memory bridge fake (seed/inspect/reset via its `bridgeState`).
-import { gatewayGuardianRequestsStoreBridge } from "./gateway-guardian-requests-store-bridge.js";
-
-mock.module(
-  "../../channels/gateway-guardian-requests.js",
-  () => gatewayGuardianRequestsStoreBridge,
-);
+import { useGuardianRequestStore } from "./gateway-guardian-requests-store-bridge.js";
+useGuardianRequestStore();
 
 import type { TrustClass, TrustVerdict } from "@mycadet/gateway-client";
 import { isChannelId } from "@mycadet/service-contracts/channels";
 
 import { findContactChannel } from "../../contacts/contact-store.js";
-import type {
-  ApprovalConversationGenerator,
-  MessageProcessor,
-} from "../../runtime/http-types.js";
 import { getCachedMemberAcl } from "../../runtime/member-verdict-cache.js";
-import { ApprovalCopyGenerator } from "../../runtime/message-composer-types.js";
 import {
   handleChannelDeliveryAck as _handleChannelDeliveryAck,
   handleListDeadLetters as _handleListDeadLetters,
@@ -121,13 +45,7 @@ async function wrapHandler<T>(fn: () => T | Promise<T>): Promise<Response> {
 // handleChannelInbound adapter
 // ---------------------------------------------------------------------------
 
-export async function handleChannelInbound(
-  req: Request,
-  _processMessage?: MessageProcessor,
-  _assistantId?: string,
-  _approvalCopyGenerator?: ApprovalCopyGenerator,
-  _approvalConversationGenerator?: ApprovalConversationGenerator,
-): Promise<Response> {
+export async function handleChannelInbound(req: Request): Promise<Response> {
   const body = await req.json();
   stampTrustVerdict(body);
   return wrapHandler(() => _handleChannelInbound({ body }));

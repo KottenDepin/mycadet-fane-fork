@@ -17,20 +17,11 @@ import { NoResponseRow } from "@/domains/chat/transcript/no-response-row";
 import { ReactionLineRow } from "@/domains/chat/transcript/reaction-line-row";
 import { SystemCardRow } from "@/domains/chat/transcript/system-card-row";
 import { TranscriptMessageBody } from "@/domains/chat/transcript/transcript-message-body";
-import { getMessageRenderKind } from "@/domains/chat/transcript/message-render-kind";
 import type { ConfirmationDecision } from "@/types/event-types";
 import type { ChatMessageToolCall } from "@/domains/chat/api/event-types";
 import type { DisplayMessage } from "@/domains/chat/types/types";
 import { useTranslation } from "@/i18n";
 
-/**
- * Thin dispatcher: render one `TranscriptItem` using the matching existing
- * component for its `kind`.
- *
- * Interaction prompt items (`pendingSecret`, `pendingConfirmation`,
- * `pendingContactRequest`) render focused row components that read
- * interaction-store directly — no render-prop relay from the parent.
- */
 export interface TranscriptRowProps {
   item: TranscriptItem;
   /** Conversation id, forwarded to message bodies for the bookmark toggle. */
@@ -178,11 +169,15 @@ export const TranscriptRow = memo(function TranscriptRow({
   const { t } = useTranslation("chat");
   switch (item.kind) {
     case "message": {
-      const renderKind = getMessageRenderKind(item.message);
+      const { message } = item;
+      const only =
+        !item.cameraFrames?.length && message.contentBlocks?.length === 1
+          ? message.contentBlocks[0]
+          : undefined;
       // A row deleted on its channel renders as a tombstone whatever else it
       // is: the channel no longer shows it, so neither does the transcript.
       // The shell keeps the row addressable and its content behind Inspect.
-      if (renderKind === "deleted") {
+      if (only?.type === "deleted") {
         return (
           <SubstitutedMessageShell
             message={item.message}
@@ -195,10 +190,8 @@ export const TranscriptRow = memo(function TranscriptRow({
       }
       // Daemon-authored status cards render as standalone system notices,
       // outside the persona bubble/avatar/hover-action machinery.
-      if (renderKind === "systemCard") {
-        return (
-          <SystemCardRow message={item.message} assistantId={assistantId} />
-        );
+      if (only?.type === "system_card") {
+        return <SystemCardRow text={only.text} assistantId={assistantId} />;
       }
       // A deliberate-silence turn renders as a quiet marker with fixed copy
       // inside the standard message shell, so deep links, scrolling, and
@@ -206,18 +199,18 @@ export const TranscriptRow = memo(function TranscriptRow({
       // A reaction row renders as a quiet line from its projected fact,
       // never the stored sentinel text. Slack-shaped rows keep their richer
       // Slack transcript line inside the ordinary body path.
-      if (renderKind === "reaction") {
+      if (only?.type === "reaction" && !message.slackMessage) {
         return (
           <SubstitutedMessageShell
             message={item.message}
             conversationId={conversationId}
             onInspectMessage={onInspectMessage}
           >
-            <ReactionLineRow message={item.message} />
+            <ReactionLineRow reaction={only.reaction} />
           </SubstitutedMessageShell>
         );
       }
-      if (renderKind === "noResponse") {
+      if (only?.type === "no_response") {
         return (
           <SubstitutedMessageShell
             message={item.message}
@@ -270,17 +263,6 @@ export const TranscriptRow = memo(function TranscriptRow({
       );
 
     case "thinking":
-      // The turn-status slot. Mounted for the WHOLE in-flight turn; `item.active`
-      // brings the shimmering label in only during the gaps where no other
-      // affordance owns the progress signal — it hides while assistant text
-      // streams, while an inline `SingleActivity` thinking link shimmers, and
-      // while a prompt is pending (see `shouldShowThinkingIndicator`). While
-      // inactive the slot animates closed (h-0) instead of holding a blank
-      // fixed-height band above the avatar; the height transition keeps the
-      // show/hide handoff a smooth slide rather than a reflow jump. Same bare
-      // avatar-tinted shimmer treatment as the inline link so the handoff
-      // reads as one continuous "Thinking" state; the three-dot typing pill it
-      // replaces read as a competing third loading affordance.
       return (
         <div
           data-testid="transcript-thinking-row"
@@ -341,7 +323,6 @@ export const TranscriptRow = memo(function TranscriptRow({
       return null;
 
     default: {
-      // Exhaustiveness guard — TypeScript narrows `item` to `never` here.
       const _exhaustive: never = item;
       void _exhaustive;
       return null;

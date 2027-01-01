@@ -3,6 +3,7 @@ import type { StopTask } from "@mycadet/shared/lifecycle";
 import { resolveSingleRouteProfileKey } from "../config/llm-resolver.js";
 import { getConfig } from "../config/loader.js";
 import { findConversationOrSubagent } from "../daemon/conversation-registry.js";
+import { getDbMigrationReadiness } from "../daemon/daemon-readiness.js";
 import {
   checkDiskPressureBackgroundGate,
   diskPressureBackgroundSkipLogFields,
@@ -31,10 +32,7 @@ import {
 } from "../tools/background-tool-registry.js";
 import { getLogger } from "../util/logger.js";
 import { describeScheduleSource } from "../util/schedule-source-key.js";
-import {
-  createWorkerSupervisor,
-  type WorkerSupervisor,
-} from "../util/worker-process.js";
+import { createWorkerSupervisor } from "../util/worker-process.js";
 import { runWatchersOnce } from "../watcher/engine.js";
 import { normalizeCapabilityManifest } from "../workflows/capabilities.js";
 import { getWorkflowRunManager } from "../workflows/run-manager.js";
@@ -507,12 +505,6 @@ function resolveScheduleProviderScope(job: ScheduleJob): string | undefined {
   }
 }
 
-/** The running scheduler, retained so shutdown can stop it. */
-let instance: SchedulerHandle | null = null;
-
-/** The schedule worker liveness watchdog, disposed by {@link stopScheduler}. */
-let scheduleWorkerSupervisor: WorkerSupervisor | null = null;
-
 /**
  * Notify the user once per outage when the worker cannot be respawned after
  * repeated attempts, so schedules being paused is not silent. A stable
@@ -546,7 +538,10 @@ function emitScheduleWorkerDownNotification(consecutiveFailures: number): void {
   });
 }
 
-export function startScheduler(): StopTask {
+export function startScheduler(): StopTask | void {
+  if (getDbMigrationReadiness().state !== "ready") {
+    return;
+  }
   // Schedule execution is owned by the schedule worker process; spawn it now as
   // a child of the daemon so it is running immediately. Fire-and-forget — a
   // worker failure must never block boot. The daemon's own tick below runs only
@@ -557,7 +552,7 @@ export function startScheduler(): StopTask {
   // and nothing respawned it, so schedules could stop for days silently. Probe
   // and respawn off the existing tick — recovery latency drops from days to
   // ~one tick. Detects process death, not a wedged-but-alive worker.
-  scheduleWorkerSupervisor = createWorkerSupervisor({
+  const scheduleWorkerSupervisor = createWorkerSupervisor({
     label: "Schedule worker",
     probe: probeScheduleWorker,
     respawn: spawnScheduleWorkerProcess,
@@ -595,7 +590,7 @@ export function startScheduler(): StopTask {
     try {
       // Respawn the schedule worker if it has died (fire-and-forget; never
       // throws). Idempotent — a live PID file short-circuits to alreadyRunning.
-      void scheduleWorkerSupervisor?.ensureAlive();
+      void scheduleWorkerSupervisor.ensureAlive();
       await runScheduleOnce();
     } catch (err) {
       log.error({ err }, "Schedule tick failed");
@@ -610,39 +605,13 @@ export function startScheduler(): StopTask {
   timer.unref();
   void tick();
 
-  instance = {
-    async runOnce(): Promise<number> {
-      return runScheduleOnce();
-    },
-    async runDueWorkOnce(
-      options?: SchedulerRunDueWorkOptions,
-    ): Promise<SchedulerDueWorkResult> {
-      return runScheduleDueWorkOnce(options);
-    },
-    stop(): void {
-      stopped = true;
-      clearInterval(timer);
-    },
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+    // Disarm respawns before signalling the worker, including in-flight ones.
+    scheduleWorkerSupervisor.dispose();
+    stopScheduleWorker();
   };
-
-  return instance.stop;
-}
-
-/**
- * Stop the running scheduler if one was started, and SIGTERM the schedule
- * worker process if one is running.
- */
-export function stopScheduler(): void {
-  // Stop the tick FIRST so no tick can respawn the worker we are about to kill.
-  if (instance) {
-    instance.stop();
-    instance = null;
-  }
-  // No further respawns; a respawn already in flight kills its child on resolve.
-  scheduleWorkerSupervisor?.dispose();
-  scheduleWorkerSupervisor = null;
-  // Then SIGTERM the running worker via its PID file.
-  stopScheduleWorker();
 }
 
 export async function runScheduleOnce(): Promise<number> {
@@ -725,6 +694,7 @@ const QUIESCE_DEFER_MS = 30_000;
 
 export async function runDueSchedulesOnce(
   now: number = Date.now(),
+  runJob = runBackgroundJob,
 ): Promise<SchedulerDueWorkResult> {
   const result: SchedulerDueWorkResult = {
     claimed: 0,
@@ -1292,7 +1262,7 @@ export async function runDueSchedulesOnce(
       // The runner fires `onConversationCreated` synchronously after bootstrap
       // (before `processMessage` starts) so the macOS sidebar gets the new
       // conversation immediately rather than after the up-to-30-min job ends.
-      const result = await runBackgroundJob({
+      const result = await runJob({
         jobName: `schedule:${job.id}`,
         source: "schedule",
         prompt: job.message,

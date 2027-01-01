@@ -1,16 +1,29 @@
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
+import {
+  embeddingConfig,
+  useEmbeddingRequests,
+} from "../../__tests__/helpers/embedding-requests.js";
+import {
+  qdrantFilterValues,
+  useQdrantRequests,
+} from "../../__tests__/helpers/qdrant-requests.js";
+import { setConfig } from "../../__tests__/helpers/set-config.js";
 import { AssistantConfigSchema } from "../../config/schema.js";
-import type { SparseEmbedding } from "./embedding-types.js";
+import { runInPluginContext } from "../../plugins/plugin-execution-context.js";
+import * as facade from "./plugin-facade.js";
+import { _resetQdrantBreaker } from "./qdrant-circuit-breaker.js";
 
-// ---------------------------------------------------------------------------
-// Boundary mocks. This file runs in its own Bun process (see scripts/test.ts),
-// so mock.module here cannot leak into other test files. The fake Qdrant
-// honors the same (target_type, target_id, plugin) scoping the real client
-// enforces, so cross-plugin isolation is actually exercised.
-// ---------------------------------------------------------------------------
+useEmbeddingRequests({
+  vectors: (inputs) =>
+    inputs.map(() =>
+      liveConfig.memory.qdrant.vectorSize === 4
+        ? [0.1, 0.2, 0.3, 0.4]
+        : [0.1, 0.2, 0.3],
+    ),
+});
 
 interface StoredPoint {
   target_type: string;
@@ -22,7 +35,6 @@ interface UpsertCall {
   targetType: string;
   targetId: string;
   payload: Record<string, unknown>;
-  sparse?: SparseEmbedding;
 }
 
 const calls: {
@@ -70,125 +82,119 @@ function pointsMatchingFilter(filter: unknown): StoredPoint[] {
   );
 }
 
-const fakeQdrant = {
-  async upsert(
-    targetType: string,
-    targetId: string,
-    _vector: number[],
-    payload: Record<string, unknown>,
-    sparse?: SparseEmbedding,
-  ) {
-    calls.upserts.push({ targetType, targetId, payload, sparse });
-    store.set(targetId, {
-      target_type: targetType,
-      target_id: targetId,
-      ...payload,
-    });
-    return targetId;
+const collections: unknown[] = [];
+const models: string[] = [];
+const request = z.object({ filter: z.unknown(), limit: z.number() });
+const batch = z.object({
+  points: z.array(
+    z.object({
+      payload: z.looseObject({
+        target_type: z.string(),
+        target_id: z.string(),
+        plugin: z.string().optional(),
+      }),
+    }),
+  ),
+});
+function results(filter: unknown) {
+  return pointsMatchingFilter(filter).map((payload) => ({
+    payload,
+    score: 0.9,
+    id: payload.target_id,
+  }));
+}
+useQdrantRequests({
+  collectionExists: () => ({ exists: false }),
+  createCollection(name, body) {
+    collections.push({ name, body });
   },
-  async hybridSearch(params: { filter?: unknown }) {
-    calls.hybrid.push({ filter: params.filter });
-    return pointsMatchingFilter(params.filter).map((p) => ({
-      id: p.target_id,
-      score: 0.9,
-      payload: p,
-    }));
+  createPayloadIndex: () => true,
+  updateCollection: () => true,
+  retrieve: () => [],
+  upsert(_name, body) {
+    const sentinel = z
+      .object({
+        points: z.array(
+          z.object({ payload: z.object({ embedding_model: z.string() }) }),
+        ),
+      })
+      .safeParse(body);
+    if (sentinel.success) {
+      models.push(sentinel.data.points[0].payload.embedding_model);
+      return;
+    }
+    for (const { payload } of batch.parse(body).points) {
+      store.set(payload.target_id, payload);
+      calls.upserts.push({
+        targetType: payload.target_type,
+        targetId: payload.target_id,
+        payload,
+      });
+    }
   },
-  async search(_vector: number[], limit: number, filter: unknown) {
+  query(_name, body) {
+    const { filter } = request.parse(body);
+    calls.hybrid.push({ filter });
+    return { points: results(filter) };
+  },
+  search(_name, body) {
+    const { limit, filter } = request.parse(body);
     calls.search.push({ limit, filter });
-    return pointsMatchingFilter(filter).map((p) => ({
-      id: p.target_id,
-      score: 0.5,
-      payload: p,
-    }));
+    return results(filter);
   },
-  async getByTarget(
-    targetType: string,
-    targetId: string,
-    opts?: { plugin?: string },
-  ) {
-    calls.get.push({ targetId, plugin: opts?.plugin });
-    const p = store.get(targetId);
-    if (!p || p.target_type !== targetType) {
-      return null;
-    }
-    if (opts?.plugin !== undefined && p.plugin !== opts.plugin) {
-      return null;
-    }
-    return { id: targetId, payload: p };
+  scroll(_name, body) {
+    const {
+      target_id: targetId,
+      plugin,
+      target_type,
+    } = qdrantFilterValues(body);
+    calls.get.push({ targetId, plugin });
+    const payload = store.get(targetId);
+    return {
+      points:
+        payload?.plugin === plugin && payload?.target_type === target_type
+          ? [{ id: targetId, payload }]
+          : [],
+    };
   },
-  async deleteByTargetAndPlugin(
-    targetType: string,
-    targetId: string,
-    plugin: string,
-  ) {
-    calls.deleteScoped.push({ targetId, plugin });
-    const p = store.get(targetId);
-    if (p && p.target_type === targetType && p.plugin === plugin) {
-      store.delete(targetId);
+  delete(_name, body) {
+    const {
+      target_id: targetId,
+      plugin,
+      target_type,
+    } = qdrantFilterValues(body);
+    if (targetId) {
+      calls.deleteScoped.push({ targetId, plugin });
+    } else {
+      calls.deletePlugin.push(plugin);
     }
-  },
-  async deleteByPlugin(plugin: string) {
-    calls.deletePlugin.push(plugin);
-    for (const [k, p] of [...store.entries()]) {
-      if (p.plugin === plugin) {
-        store.delete(k);
+    for (const [key, p] of store) {
+      if (
+        p.plugin === plugin &&
+        (!targetId || (key === targetId && p.target_type === target_type))
+      ) {
+        store.delete(key);
       }
     }
   },
-};
-
-// The client is already initialized in this process, so the ops resolve it
-// straight from the singleton. `plugin-index-qdrant-init.test.ts` covers the
-// other side: a process where it is not.
-mock.module("./qdrant-client.js", () => ({
-  getQdrantClient: () => fakeQdrant,
-  initQdrantClient: () => fakeQdrant,
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-mock.module("../../config/loader.js", () => ({
-  getConfig: () => ({
-    memory: {
-      qdrant: {
-        collection: "cadet_memory",
-        vectorSize: 3,
-        onDisk: true,
-        quantization: "none",
-      },
-      embeddings: { provider: "gemini" },
+});
+/** The workspace config `getConfig()` returns; mutated to simulate a reload. */
+const baseConfig = AssistantConfigSchema.parse({
+  memory: {
+    qdrant: {
+      collection: "cadet_memory",
+      vectorSize: 3,
+      onDisk: true,
+      quantization: "scalar",
     },
-  }),
-}));
-mock.module("./qdrant-circuit-breaker.js", () => ({
-  withQdrantBreaker: <T>(fn: () => Promise<T>) => fn(),
-}));
-mock.module("./embed.js", () => ({
-  embedWithRetry: async () => ({
-    provider: "gemini",
-    model: "test-embed-model",
-    vectors: [[0.1, 0.2, 0.3]],
-  }),
-}));
-mock.module("./embedding-backend.js", () => ({
-  selectEmbeddingBackend: async () => ({
-    backend: { provider: "gemini", model: "test-embed-model" },
-    reason: null,
-  }),
-  getMemoryBackendStatus: async () => ({
-    enabled: true,
-    degraded: false,
-    provider: "gemini",
-    model: "test-embed-model",
-    reason: null,
-  }),
-  // Mirror the real encoder: text with word chars yields a non-empty sparse
-  // vector; a whitespace/punctuation-only string yields an empty one (which
-  // drives the dense-only query fallback).
-  generateSparseEmbedding: (text: string): SparseEmbedding =>
-    /[\p{L}\p{N}]/u.test(text)
-      ? { indices: [1, 2], values: [0.5, 0.5] }
-      : { indices: [], values: [] },
-}));
+    embeddings: {
+      ...embeddingConfig.embeddings,
+      customModel: "test-embed-model",
+    },
+  },
+});
+
+let liveConfig = baseConfig;
 
 const {
   computeEmbedding,
@@ -199,11 +205,25 @@ const {
   purgeEmbeddingsForPlugin,
 } = await import("./plugin-index.js");
 
-// A stand-in config; every host boundary that reads it is mocked above.
-const CONFIG = AssistantConfigSchema.parse({});
+const CONFIG = baseConfig;
+let collectionNumber = 0;
 
 beforeEach(() => {
+  _resetQdrantBreaker();
   store.clear();
+
+  collections.length = 0;
+  models.length = 0;
+  liveConfig = AssistantConfigSchema.parse({
+    memory: {
+      ...baseConfig.memory,
+      qdrant: {
+        ...baseConfig.memory.qdrant,
+        collection: "cadet_memory_" + ++collectionNumber,
+      },
+    },
+  });
+  setConfig("memory", liveConfig.memory);
   calls.upserts.length = 0;
   calls.hybrid.length = 0;
   calls.search.length = 0;
@@ -212,15 +232,11 @@ beforeEach(() => {
   calls.deletePlugin.length = 0;
 });
 
-afterAll(() => {
-  mock.restore();
-});
-
 describe("compute-only", () => {
   test("computeEmbedding returns the dense vector with provenance", async () => {
     const result = await computeEmbedding(CONFIG, "hello world");
     expect(result.vector).toEqual([0.1, 0.2, 0.3]);
-    expect(result.provider).toBe("gemini");
+    expect(result.provider).toBe("custom");
     expect(result.model).toBe("test-embed-model");
     expect(result.dimensions).toBe(3);
     // Compute-only: nothing is persisted.
@@ -323,4 +339,106 @@ describe("compute-only", () => {
     // The other plugin's document survives.
     expect([...store.values()].map((p) => p.plugin)).toEqual(["other"]);
   });
+});
+
+describe("plugin index without a pre-initialized Qdrant client", () => {
+  test("indexDocument initializes the client from config instead of throwing", async () => {
+    const res = await indexDocument(liveConfig, "ledger", "Morning coffee");
+
+    expect(res.documentId).toBeTruthy();
+    expect(calls.upserts).toMatchObject([
+      { targetType: "plugin_index", targetId: `ledger:${res.documentId}` },
+    ]);
+    // Same shared collection, same dimension, and the dense model identity so
+    // the collection keeps its create/migrate semantics.
+    expect(models).toEqual(["custom:test-embed-model"]);
+    expect(collections).toMatchObject([
+      {
+        name: liveConfig.memory.qdrant.collection,
+        body: { vectors: { dense: { size: 3 } } },
+      },
+    ]);
+  });
+
+  test("query/get/remove also work without a pre-initialized client", async () => {
+    await expect(queryIndex(liveConfig, "ledger", "coffee")).resolves.toEqual(
+      [],
+    );
+    await expect(getDocument("ledger", "doc-1")).resolves.toBeNull();
+    await expect(removeDocument("ledger", "doc-1")).resolves.toBeUndefined();
+
+    expect(calls.get).toMatchObject([{ targetId: "ledger:doc-1" }]);
+    expect(calls.deleteScoped).toMatchObject([{ targetId: "ledger:doc-1" }]);
+  });
+
+  test("an unchanged config reuses the client instead of rebuilding it", async () => {
+    await indexDocument(liveConfig, "ledger", "one");
+    await indexDocument(liveConfig, "ledger", "two");
+    await getDocument("ledger", "doc-1");
+
+    expect(calls.upserts).toHaveLength(2);
+    expect(collections).toHaveLength(1);
+  });
+
+  test("a live embedding-config change rebuilds the client", async () => {
+    await indexDocument(liveConfig, "ledger", "before");
+    expect(collections).toHaveLength(1);
+    collections.length = 0;
+    models.length = 0;
+
+    // A model swap at the same dimension: the client's captured model identity
+    // is now wrong, so reusing it would mix two models' vectors in one
+    // collection without tripping the sentinel migration.
+    liveConfig = {
+      ...liveConfig,
+      memory: {
+        ...liveConfig.memory,
+        embeddings: {
+          ...liveConfig.memory.embeddings,
+          customModel: "swapped-embed-model",
+        },
+      },
+    };
+    setConfig("memory", liveConfig.memory);
+    await indexDocument(liveConfig, "ledger", "after");
+
+    expect(models).toEqual(["custom:swapped-embed-model"]);
+    expect(collections).toMatchObject([
+      {
+        name: liveConfig.memory.qdrant.collection,
+        body: { vectors: { dense: { size: 3 } } },
+      },
+    ]);
+  });
+
+  test("a dimension change rebuilds the client", async () => {
+    await indexDocument(liveConfig, "ledger", "before");
+    collections.length = 0;
+    models.length = 0;
+    liveConfig = {
+      ...liveConfig,
+      memory: {
+        ...liveConfig.memory,
+        qdrant: { ...liveConfig.memory.qdrant, vectorSize: 4 },
+      },
+    };
+    setConfig("memory", liveConfig.memory);
+    await indexDocument(liveConfig, "ledger", "resized");
+
+    expect(collections).toHaveLength(1);
+    expect(collections[0]).toMatchObject({
+      body: { vectors: { dense: { size: 4 } } },
+    });
+  });
+});
+test("the facade scopes documents to the active plugin", async () => {
+  const { documentId } = await runInPluginContext("alice", () =>
+    facade.indexDocument("note"),
+  );
+  expect(
+    await runInPluginContext("bob", () => facade.getDocument(documentId)),
+  ).toBeNull();
+  expect(
+    await runInPluginContext("alice", () => facade.getDocument(documentId)),
+  ).toMatchObject({ text: "note" });
 });

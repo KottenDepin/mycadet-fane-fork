@@ -1,16 +1,30 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
 import { asConversation } from "../__tests__/helpers/mock-conversation.js";
+import { requireTextBlock } from "../__tests__/helpers/require-text-block.js";
 import { useMemorySecureKeyMap } from "../__tests__/helpers/secure-keys.js";
+import type {
+  TurnChannelContext,
+  TurnInterfaceContext,
+} from "../channels/types.js";
 import type { ProviderMessageMetadata } from "../messaging/provider-message-metadata.js";
+import {
+  readSlackMetadata,
+  type SlackMessageMetadata,
+} from "../messaging/providers/slack/message-metadata.js";
 import { readProviderMetadata } from "../messaging/read-provider-metadata.js";
 import { SecretPrompter } from "../permissions/secret-prompter.js";
-import { createConversation } from "../persistence/conversation-crud.js";
+import {
+  createConversation,
+  ensureConversationExists,
+  getMessages,
+} from "../persistence/conversation-crud.js";
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
 import {
@@ -21,76 +35,50 @@ import {
 } from "../persistence/schema/conversations.js";
 import { contentBlockArraySchema } from "../providers/content-block-schema.js";
 import type { ContentBlock } from "../providers/types.js";
+import { cesRecordBackend } from "../security/ces-rpc-record-backend.js";
 import { credentialKey } from "../security/credential-key.js";
 import * as secureKeysModule from "../security/secure-keys.js";
-import { reinjectAttachmentPathAnnotations } from "./conversation-lifecycle.js";
+import * as metadataStore from "../tools/credentials/metadata-store.js";
+import { INTERRUPTED_TURN_NOTE_TEXT } from "../util/abort-reasons.js";
+import {
+  reinjectAttachmentPathAnnotations,
+  reinjectInterruptTurnNote,
+} from "./conversation-lifecycle.js";
 import type { MessagingConversationContext } from "./conversation-messaging.js";
 import {
+  buildProviderMetaForPersistence,
+  CONVERSATION_BUSY_MESSAGE,
+  persistQueuedMessageBody,
+  persistUserMessage,
   type RedirectedSecretRecord,
   redirectToSecurePrompt,
 } from "./conversation-messaging.js";
-import { persistQueuedMessageBody } from "./conversation-messaging.js";
-import { buildProviderMetaForPersistence } from "./conversation-messaging.js";
-import {
-  CONVERSATION_BUSY_MESSAGE,
-  persistUserMessage,
-} from "./conversation-messaging.js";
 import { MessageQueue } from "./conversation-queue-manager.js";
+import type { TrustContext } from "./trust-context-types.js";
 
 // The REAL secure-keys module pinned to a live memory backend; the set spy
 // is pass-through so the redirect assertions observe real calls.
 const secureKeys = useMemorySecureKeyMap();
 const setSpy = spyOn(secureKeysModule, "setSecureKeyAsync");
-const upsertCredentialMetadataMock = mock(
-  (_service?: string, _field?: string, _metadata?: unknown) => {},
-);
-const metadataByKey = new Map<
-  string,
-  {
-    credentialId: string;
-    service: string;
-    field: string;
-    allowedTools: string[];
-    allowedDomains: string[];
-    createdAt: number;
-    updatedAt: number;
-  }
->();
+// Exercise the real metadata cache and keep its RPC reads and writes local.
+const listRecords = spyOn(cesRecordBackend, "list").mockResolvedValue([]);
+const writeRecord = spyOn(cesRecordBackend, "set").mockResolvedValue(true);
+const upsertSpy = spyOn(metadataStore, "upsertCredentialMetadata");
 
-mock.module("../tools/credentials/metadata-store.js", () => ({
-  assertMetadataWritable: () => {},
-  upsertCredentialMetadata: (service: string, field: string) => {
-    upsertCredentialMetadataMock(service, field, {});
-    const key = `${service}:${field}`;
-    const now = Date.now();
-    metadataByKey.set(key, {
-      credentialId: `cred-${service}-${field}`,
-      service,
-      field,
-      allowedTools: [],
-      allowedDomains: [],
-      createdAt: now,
-      updatedAt: now,
-    });
-  },
-  getCredentialMetadata: (service: string, field: string) =>
-    metadataByKey.get(`${service}:${field}`),
-  getCredentialMetadataById: (credentialId: string) =>
-    Array.from(metadataByKey.values()).find(
-      (m) => m.credentialId === credentialId,
-    ),
-  listCredentialMetadata: () => Array.from(metadataByKey.values()),
-  deleteCredentialMetadata: (service: string, field: string) => {
-    metadataByKey.delete(`${service}:${field}`);
-  },
-}));
+afterAll(() => {
+  setSpy.mockRestore();
+  upsertSpy.mockRestore();
+  listRecords.mockRestore();
+  writeRecord.mockRestore();
+  metadataStore._resetCredentialMetadataCacheForTests();
+});
 
 describe("session-messaging secret redirect", () => {
   beforeEach(() => {
     secureKeys.clear();
     setSpy.mockClear();
-    upsertCredentialMetadataMock.mockReset();
-    metadataByKey.clear();
+    upsertSpy.mockClear();
+    metadataStore._resetCredentialMetadataCacheForTests();
   });
 
   test("maps Telegram Bot Token to canonical credential key and emits stored callback", async () => {
@@ -129,11 +117,7 @@ describe("session-messaging secret redirect", () => {
       credentialKey("telegram", "bot_token"),
       "123456789:ABCDefGHIJklmnopQRSTuvwxyz012345678",
     );
-    expect(upsertCredentialMetadataMock).toHaveBeenCalledWith(
-      "telegram",
-      "bot_token",
-      {},
-    );
+    expect(upsertSpy).toHaveBeenCalledWith("telegram", "bot_token", {});
     expect(callbackRecord).toEqual({
       service: "telegram",
       field: "bot_token",
@@ -249,7 +233,7 @@ describe("session-messaging secret redirect", () => {
       credentialKey("detected", "Some Unknown Secret"),
       "opaque-secret",
     );
-    expect(upsertCredentialMetadataMock).toHaveBeenCalledWith(
+    expect(upsertSpy).toHaveBeenCalledWith(
       "detected",
       "Some Unknown Secret",
       {},
@@ -279,6 +263,7 @@ function resetTables() {
 
 function makeCtx(conversationId: string): MessagingConversationContext {
   return asConversation({
+    pendingInterruptNote: false,
     conversationId,
     messages: [],
     abortController: null,
@@ -635,4 +620,844 @@ describe("persistUserMessage processing ownership", () => {
     expect(ctx.currentRequestId).toBeUndefined();
     expect(ctx.abortController).toBeNull();
   });
+});
+
+// Real rows persist across tests in a file — give every test its own
+// conversation so "the last persisted row" is unambiguous.
+let convSeq = 0;
+let conversationId: string;
+
+function createSlackTurnContext(): MessagingConversationContext {
+  // DMs and channel messages both resolve to userMessageChannel === "slack"
+  // — the chatType ("im" vs "channel") is carried on ChannelCapabilities,
+  // not on the channel string itself. So the same context shape covers
+  // both surfaces.
+  const channel: TurnChannelContext = {
+    userMessageChannel: "slack",
+    assistantMessageChannel: "slack",
+  };
+  const iface: TurnInterfaceContext = {
+    userMessageInterface: "slack",
+    assistantMessageInterface: "slack",
+  };
+  const queueStub = new MessageQueue();
+  queueStub.push = () => true;
+  let processing = false;
+  let owner = 0;
+  return {
+    conversationId,
+    messages: [],
+    isProcessing: () => processing,
+    setProcessing: (value: boolean) => {
+      processing = value;
+    },
+    acquireProcessingFenced: async () => {
+      if (processing) {
+        return null;
+      }
+      processing = true;
+      owner += 1;
+      return owner;
+    },
+    releaseProcessing: (claim: number) => {
+      if (claim !== owner) {
+        return false;
+      }
+      processing = false;
+      return true;
+    },
+    abortController: null,
+    queue: queueStub,
+    getTurnChannelContext: () => channel,
+    getTurnInterfaceContext: () => iface,
+  };
+}
+
+function lastPersistedSlackMeta(): SlackMessageMetadata | null {
+  const rows = getMessages(conversationId);
+  expect(rows.length).toBeGreaterThan(0);
+  const metadata = jsonObjectSchema.parse(JSON.parse(rows.at(-1)!.metadata!));
+  const raw = metadata.slackMeta;
+  if (raw === undefined) {
+    return null;
+  }
+  expect(typeof raw).toBe("string");
+  if (typeof raw !== "string") {
+    throw new Error("Expected serialized Slack message metadata");
+  }
+  return readSlackMetadata(raw);
+}
+
+describe("Slack DM persistence parity", () => {
+  beforeEach(() => {
+    conversationId = `conv-dm-${++convSeq}`;
+    ensureConversationExists(conversationId, "cadet");
+  });
+
+  test("DM inbound persists slackMeta with channelId/channelTs and no threadTs", async () => {
+    // Simulate a Slack DM: gateway forwards `sourceMetadata.chatType: "im"`
+    // and never populates `threadId` because DMs don't have threads. The
+    // ingress handler builds a `slackInbound` with no `threadTs` and threads
+    // it through to persistence.
+    const ctx = createSlackTurnContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "hello from DM",
+      requestId: "req-dm",
+      metadata: {
+        slackInbound: {
+          channelId: "D0123DM",
+          channelTs: "1700000000.123456",
+          displayName: "Alice",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.source).toBe("slack");
+    expect(slackMeta!.eventKind).toBe("message");
+    expect(slackMeta!.channelId).toBe("D0123DM");
+    expect(slackMeta!.channelTs).toBe("1700000000.123456");
+    expect(slackMeta!.displayName).toBe("Alice");
+    // DMs have no threads — `threadTs` must be absent rather than empty.
+    expect(slackMeta!.threadTs).toBeUndefined();
+
+    // The transient `slackInbound` carrier key must not leak into the stored
+    // metadata column — it's an in-memory plumbing field only.
+    const persistedMeta = jsonObjectSchema.parse(
+      JSON.parse(getMessages(conversationId).at(-1)!.metadata!),
+    );
+    expect(persistedMeta.slackInbound).toBeUndefined();
+  });
+
+  test("DM persists slackMeta even when displayName is omitted", async () => {
+    // Some DM events arrive with no displayable sender label (e.g. when the
+    // gateway can't resolve the user). The envelope should still be written;
+    // only the optional displayName field is omitted.
+    const ctx = createSlackTurnContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "anonymous DM",
+      requestId: "req-dm-anon",
+      metadata: {
+        slackInbound: {
+          channelId: "D9999DM",
+          channelTs: "1700000000.555555",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.channelId).toBe("D9999DM");
+    expect(slackMeta!.channelTs).toBe("1700000000.555555");
+    expect(slackMeta!.threadTs).toBeUndefined();
+    expect(slackMeta!.displayName).toBeUndefined();
+  });
+
+  test("DM inbound persists Slack actor timezone metadata", async () => {
+    const ctx = createSlackTurnContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "hello across timezones",
+      requestId: "req-dm-timezone",
+      metadata: {
+        slackInbound: {
+          channelId: "D0123DM",
+          channelTs: "1700000000.777777",
+          displayName: "Alice",
+          actorTimezone: "America/New_York",
+          actorTimezoneLabel: "ET",
+          actorTimezoneOffsetSeconds: -18000,
+          timestampTimezone: "America/New_York",
+          timestampTimezoneLabel: "ET",
+          speakerTimezoneLabel: "ET",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.actorTimezone).toBe("America/New_York");
+    expect(slackMeta!.actorTimezoneLabel).toBe("ET");
+    expect(slackMeta!.actorTimezoneOffsetSeconds).toBe(-18000);
+    expect(slackMeta!.timestampTimezone).toBe("America/New_York");
+    expect(slackMeta!.timestampTimezoneLabel).toBe("ET");
+    expect(slackMeta!.speakerTimezoneLabel).toBe("ET");
+  });
+
+  test("DM and channel-message envelopes differ only by threadTs", async () => {
+    // Capture the channel-thread case first.
+    const ctx = createSlackTurnContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "channel thread reply",
+      requestId: "req-channel",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHAN",
+          channelTs: "1700000000.999999",
+          threadTs: "1700000000.111111",
+          displayName: "Bob",
+        },
+      },
+    });
+    const channelMeta = lastPersistedSlackMeta();
+    expect(channelMeta).not.toBeNull();
+    expect(channelMeta!.threadTs).toBe("1700000000.111111");
+
+    // Now dispatch a DM and assert that every shared field has the same
+    // shape — only `threadTs` (and the inputs themselves) differ.
+    await persistQueuedMessageBody(ctx, {
+      content: "DM reply",
+      requestId: "req-dm-2",
+      metadata: {
+        slackInbound: {
+          channelId: "D9999DM",
+          channelTs: "1700000000.222222",
+          displayName: "Carol",
+        },
+      },
+    });
+    const dmMeta = lastPersistedSlackMeta();
+    expect(dmMeta).not.toBeNull();
+    expect(dmMeta!.source).toBe(channelMeta!.source);
+    expect(dmMeta!.eventKind).toBe(channelMeta!.eventKind);
+    expect(dmMeta!.threadTs).toBeUndefined();
+  });
+});
+
+function createTestContext(
+  turnChannel: TurnChannelContext | null,
+): MessagingConversationContext {
+  const queueStub = new MessageQueue();
+  queueStub.push = () => true;
+
+  const turnIfCtx: TurnInterfaceContext | null = turnChannel
+    ? {
+        userMessageInterface: "slack",
+        assistantMessageInterface: "slack",
+      }
+    : null;
+
+  let processing = false;
+  let owner = 0;
+  return {
+    conversationId,
+    messages: [],
+    isProcessing: () => processing,
+    setProcessing: (value: boolean) => {
+      processing = value;
+    },
+    acquireProcessingFenced: async () => {
+      if (processing) {
+        return null;
+      }
+      processing = true;
+      owner += 1;
+      return owner;
+    },
+    releaseProcessing: (claim: number) => {
+      if (claim !== owner) {
+        return false;
+      }
+      processing = false;
+      return true;
+    },
+    abortController: null,
+    queue: queueStub,
+    getTurnChannelContext: () => turnChannel,
+    getTurnInterfaceContext: () => turnIfCtx,
+  };
+}
+
+function lastPersistedMetadata(): Record<string, unknown> {
+  const rows = getMessages(conversationId);
+  expect(rows.length).toBeGreaterThan(0);
+  const metadata = rows.at(-1)!.metadata;
+  expect(metadata).not.toBeNull();
+  return jsonObjectSchema.parse(JSON.parse(metadata!));
+}
+
+describe("inbound Slack message metadata persistence", () => {
+  beforeEach(() => {
+    conversationId = `conv-slack-in-${++convSeq}`;
+    ensureConversationExists(conversationId, "cadet");
+  });
+
+  test("Slack thread reply: slackMeta.threadTs reflects sourceMetadata.threadId", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Reply inside a thread",
+      requestId: "req-thread",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHANNEL",
+          channelName: "engineering",
+          channelTs: "1700000001.111111",
+          threadTs: "1700000000.000001",
+          displayName: "Alice",
+          actorExternalUserId: "U_ALICE",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.source).toBe("slack");
+    expect(slackMeta!.eventKind).toBe("message");
+    expect(slackMeta!.channelId).toBe("C0123CHANNEL");
+    expect(slackMeta!.channelName).toBe("engineering");
+    expect(slackMeta!.channelTs).toBe("1700000001.111111");
+    expect(slackMeta!.threadTs).toBe("1700000000.000001");
+    expect(slackMeta!.displayName).toBe("Alice");
+    expect(slackMeta!.actorExternalUserId).toBe("U_ALICE");
+  });
+
+  test("Slack top-level message: slackMeta has no threadTs", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Top-level channel post",
+      requestId: "req-top",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHANNEL",
+          channelTs: "1700000010.222222",
+          displayName: "Bob",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.channelTs).toBe("1700000010.222222");
+    expect(slackMeta!.threadTs).toBeUndefined();
+    expect(slackMeta!.displayName).toBe("Bob");
+    expect(slackMeta!.channelName).toBeUndefined();
+  });
+
+  test("Slack normalized content is persisted with raw channelTs in slackMeta", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "@leo can you check this?",
+      requestId: "req-normalized-content",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHANNEL",
+          channelTs: "1700000015.123456",
+          displayName: "Alice",
+        },
+      },
+    });
+
+    expect(getMessages(conversationId).at(-1)!.content).toEqual([
+      { type: "text", text: "@leo can you check this?" },
+    ]);
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.channelTs).toBe("1700000015.123456");
+    expect(slackMeta!.displayName).toBe("Alice");
+  });
+
+  test("Slack message without displayName omits the field", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Anonymous channel post",
+      requestId: "req-anon",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHANNEL",
+          channelTs: "1700000020.333333",
+        },
+      },
+    });
+
+    const slackMeta = lastPersistedSlackMeta();
+    expect(slackMeta).not.toBeNull();
+    expect(slackMeta!.displayName).toBeUndefined();
+  });
+
+  test("non-Slack channel (telegram): no slackMeta key in persisted metadata", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "telegram",
+      assistantMessageChannel: "telegram",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Telegram message",
+      requestId: "req-tg",
+    });
+
+    const metadata = lastPersistedMetadata();
+    expect("slackMeta" in metadata).toBe(false);
+    expect(metadata.userMessageChannel).toBe("telegram");
+  });
+
+  test("non-Slack channel (telegram) ignores stale slackInbound carrier", async () => {
+    // Defense-in-depth: even if a caller mistakenly forwards `slackInbound`
+    // alongside a non-Slack channel, persistence must not emit `slackMeta`.
+    // The carrier field itself is stripped from the persisted metadata.
+    const ctx = createTestContext({
+      userMessageChannel: "telegram",
+      assistantMessageChannel: "telegram",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Telegram message with stray slackInbound",
+      requestId: "req-tg-stray",
+      metadata: {
+        slackInbound: {
+          channelId: "C0_DOES_NOT_APPLY",
+          channelTs: "1700000030.444444",
+        },
+      },
+    });
+
+    const metadata = lastPersistedMetadata();
+    expect("slackMeta" in metadata).toBe(false);
+    expect("slackInbound" in metadata).toBe(false);
+  });
+
+  test("Slack channel without slackInbound: no slackMeta key", async () => {
+    // A Slack-originated turn that lacked the inbound metadata (e.g. a
+    // signal-injected wake) must not emit a `slackMeta` field — readers
+    // already tolerate its absence (the renderer's legacy fallback).
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Slack wake without inbound metadata",
+      requestId: "req-no-slack-inbound",
+    });
+
+    const metadata = lastPersistedMetadata();
+    expect("slackMeta" in metadata).toBe(false);
+  });
+
+  test("Slack channel with malformed slackInbound (missing channelTs): no slackMeta", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Malformed inbound payload",
+      requestId: "req-malformed",
+      metadata: {
+        slackInbound: {
+          // channelTs intentionally missing — simulates a bug upstream.
+          channelId: "C0123CHANNEL",
+        },
+      },
+    });
+
+    const metadata = lastPersistedMetadata();
+    expect("slackMeta" in metadata).toBe(false);
+  });
+
+  test("transient slackInbound carrier never appears in persisted metadata", async () => {
+    const ctx = createTestContext({
+      userMessageChannel: "slack",
+      assistantMessageChannel: "slack",
+    });
+
+    await persistQueuedMessageBody(ctx, {
+      content: "Verify carrier is stripped",
+      requestId: "req-strip",
+      metadata: {
+        slackInbound: {
+          channelId: "C0123CHANNEL",
+          channelTs: "1700000040.555555",
+        },
+      },
+    });
+
+    const metadata = lastPersistedMetadata();
+    expect("slackInbound" in metadata).toBe(false);
+    expect("slackMeta" in metadata).toBe(true);
+  });
+});
+
+describe("interrupted-turn note on the interrupting message", () => {
+  beforeEach(resetTables);
+
+  test("rides on the LLM-facing content while the persisted row stays clean", async () => {
+    const conv = createConversation();
+    const ctx = makeCtx(conv.id);
+    ctx.pendingInterruptNote = true;
+
+    const persisted = await persistQueuedMessageBody(ctx, {
+      content: "wait, quick one first: what is 31 times 12?",
+    });
+
+    const llmContent = ctx.messages[0].content;
+    expect(llmContent.at(-1)).toEqual({
+      type: "text",
+      text: INTERRUPTED_TURN_NOTE_TEXT,
+    });
+    expect(llmContent[0]).toEqual({
+      type: "text",
+      text: "wait, quick one first: what is 31 times 12?",
+    });
+
+    const row = readMessage(persisted.id);
+    expect(row.content).not.toContain("interrupted_turn");
+    expect(JSON.parse(row.content)).toEqual([
+      { type: "text", text: "wait, quick one first: what is 31 times 12?" },
+    ]);
+    expect(JSON.parse(row.metadata!).interruptedPriorTurn).toBe(true);
+  });
+
+  test("history reload rebuilds the identical block", async () => {
+    const conv = createConversation();
+    const ctx = makeCtx(conv.id);
+    ctx.pendingInterruptNote = true;
+
+    const persisted = await persistQueuedMessageBody(ctx, {
+      content: "hold on",
+    });
+    const live = ctx.messages[0].content.at(-1);
+
+    const row = readMessage(persisted.id);
+    const rebuilt = reinjectInterruptTurnNote(
+      contentBlockArraySchema.parse(JSON.parse(row.content)),
+      "user",
+      row.metadata,
+    );
+
+    expect(rebuilt.at(-1)).toEqual(live);
+    expect(rebuilt).toHaveLength(2);
+  });
+
+  test("an ordinary send carries no note", async () => {
+    const conv = createConversation();
+    const ctx = makeCtx(conv.id);
+
+    const persisted = await persistQueuedMessageBody(ctx, {
+      content: "just a message",
+    });
+
+    const llmContent = ctx.messages[0].content;
+    expect(llmContent).toHaveLength(1);
+
+    const row = readMessage(persisted.id);
+    expect(
+      JSON.parse(row.metadata ?? "{}").interruptedPriorTurn,
+    ).toBeUndefined();
+    expect(
+      reinjectInterruptTurnNote(
+        contentBlockArraySchema.parse(JSON.parse(row.content)),
+        "user",
+        row.metadata,
+      ),
+    ).toHaveLength(1);
+  });
+
+  test("the flag is consumed once, so the next message is untouched", async () => {
+    const conv = createConversation();
+    const ctx = makeCtx(conv.id);
+    ctx.pendingInterruptNote = true;
+
+    await persistQueuedMessageBody(ctx, { content: "first" });
+    await persistQueuedMessageBody(ctx, { content: "second" });
+
+    expect(ctx.pendingInterruptNote).toBe(false);
+    expect(ctx.messages[0].content).toHaveLength(2);
+    expect(ctx.messages[1].content).toHaveLength(1);
+  });
+
+  test("the note sits after the attachment annotations, live and reloaded", async () => {
+    const conv = createConversation();
+    const ctx = makeCtx(conv.id);
+    ctx.pendingInterruptNote = true;
+
+    // "aGVsbG8=" = "hello"
+    const persisted = await persistQueuedMessageBody(ctx, {
+      content: "look at this instead",
+      attachments: [
+        { filename: "report.csv", mimeType: "text/csv", data: "aGVsbG8=" },
+      ],
+    });
+
+    const llmContent = ctx.messages[0].content;
+    const note = requireTextBlock(llmContent.at(-1));
+    const annotation = requireTextBlock(llmContent.at(-2));
+    expect(note).toHaveProperty("text", INTERRUPTED_TURN_NOTE_TEXT);
+    expect(annotation).toHaveProperty(
+      "text",
+      expect.stringContaining("is stored at:"),
+    );
+
+    const row = readMessage(persisted.id);
+    expect(row.content).not.toContain("interrupted_turn");
+    expect(JSON.parse(row.metadata!).interruptedPriorTurn).toBe(true);
+  });
+
+  test("an assistant row is never annotated", () => {
+    expect(
+      reinjectInterruptTurnNote(
+        [{ type: "text", text: "on it." }],
+        "assistant",
+        JSON.stringify({ interruptedPriorTurn: true }),
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+/**
+ * Verifies how `persistQueuedMessageBody` resolves the `scripted` marker onto
+ * `messages.metadata.scripted`, which `turn-events-store` forwards to
+ * `TurnTelemetryEvent.scripted`.
+ *
+ * `scripted` is what lets activation metrics exclude auto-sent onboarding
+ * turns for EVERY owner, rather than only those who opted into diagnostics
+ * (ANT-10). Its contract is three-state and the states are not
+ * interchangeable:
+ *
+ *   true    - auto-sent on the user's behalf
+ *   false   - a genuine typed user message
+ *   absent  - UNKNOWN
+ *
+ * The absent case is the one worth protecting: downstream falls back to the
+ * legacy trace-text classifier when the flag is missing, but TRUSTS an
+ * explicit `false`. So a spurious `false` is strictly worse than no value:
+ * it re-inflates activation past the point where the fallback can catch it.
+ */
+
+function createContext(): MessagingConversationContext {
+  const channel: TurnChannelContext = {
+    userMessageChannel: "cadet",
+    assistantMessageChannel: "cadet",
+  };
+  const iface: TurnInterfaceContext = {
+    userMessageInterface: "web",
+    assistantMessageInterface: "web",
+  };
+  const queueStub = new MessageQueue();
+  queueStub.push = () => true;
+  let processing = false;
+  let owner = 0;
+  return {
+    conversationId,
+    messages: [],
+    isProcessing: () => processing,
+    setProcessing: (value: boolean) => {
+      processing = value;
+    },
+    acquireProcessingFenced: async () => {
+      if (processing) {
+        return null;
+      }
+      processing = true;
+      owner += 1;
+      return owner;
+    },
+    releaseProcessing: (claim: number) => {
+      if (claim !== owner) {
+        return false;
+      }
+      processing = false;
+      return true;
+    },
+    abortController: null,
+    queue: queueStub,
+    clientOs: undefined,
+    getTurnChannelContext: () => channel,
+    getTurnInterfaceContext: () => iface,
+  };
+}
+
+function lastUserMetadata(): Record<string, unknown> {
+  const rows = getMessages(conversationId);
+  expect(rows.length).toBeGreaterThan(0);
+  const metadata = rows.at(-1)!.metadata;
+  expect(metadata).not.toBeNull();
+  return jsonObjectSchema.parse(JSON.parse(metadata!));
+}
+
+describe("scripted-turn metadata persistence", () => {
+  beforeEach(() => {
+    conversationId = `conv-scripted-${++convSeq}`;
+    ensureConversationExists(conversationId, "cadet");
+  });
+
+  test("stamps the typed option", async () => {
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "[User action on choice surface: Work]",
+      requestId: "req-option-true",
+      scripted: true,
+    });
+
+    expect(lastUserMetadata().scripted).toBe(true);
+  });
+
+  test("carries the flag through the metadata bag for queued sends", async () => {
+    // The queue round-trips `metadata` but not `PersistMessageOptions`, so a
+    // surface action that was enqueued while a turn was in flight can only
+    // deliver its marker this way. If this regresses, queued surface actions
+    // silently become "unknown" while direct ones stay marked.
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "[User action on app: Answer Selected]",
+      requestId: "req-metadata-true",
+      metadata: { scripted: true },
+    });
+
+    expect(lastUserMetadata().scripted).toBe(true);
+  });
+
+  test("treats `automated` as implying scripted", async () => {
+    // Machine-authored by definition, so it is not a turn the user typed.
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "automated skill message",
+      requestId: "req-automated",
+      metadata: { automated: true },
+    });
+
+    expect(lastUserMetadata().scripted).toBe(true);
+  });
+
+  test("lets an explicit option override the automated default", async () => {
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "automated but counts as a real turn",
+      requestId: "req-automated-override",
+      metadata: { automated: true },
+      scripted: false,
+    });
+
+    expect(lastUserMetadata().scripted).toBe(false);
+  });
+
+  test("defaults an ordinary send to false, asserting a typed turn", async () => {
+    // The default is what makes activation MEASURABLE: absent would mean
+    // "unknown", which is strictly worse information than a truthful false.
+    // Safe only because every auto-send path is marked at its source (web
+    // onboarding flows, surface synthetics, `automated`).
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "a message the user actually typed",
+      requestId: "req-ordinary",
+    });
+
+    expect(lastUserMetadata().scripted).toBe(false);
+  });
+
+  test("falls back to the default for a non-boolean `scripted` in the bag", async () => {
+    // Guards against a truthy string ("true", "1") from an untyped caller
+    // being read as a scripted assertion. It must not survive the metadata
+    // spread either: sqlite would store the string verbatim and the store's
+    // narrowing turns anything that isn't 1 into `false`, so a leaked "true"
+    // would invert into "the user typed this".
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "hello",
+      requestId: "req-bogus",
+      metadata: { scripted: "true" },
+    });
+
+    expect(lastUserMetadata().scripted).toBe(false);
+  });
+
+  test("stamps false when the caller explicitly asserts a typed turn", async () => {
+    const ctx = createContext();
+    await persistQueuedMessageBody(ctx, {
+      content: "hello",
+      requestId: "req-explicit-false",
+      scripted: false,
+    });
+
+    expect(lastUserMetadata().scripted).toBe(false);
+  });
+});
+
+describe("author contact id on a persisted user message", () => {
+  const sender: TrustContext = {
+    sourceChannel: "slack",
+    trustClass: "trusted_contact",
+    requesterContactId: "contact-alice",
+  };
+
+  beforeEach(() => {
+    conversationId = `conv-scripted-${++convSeq}`;
+    ensureConversationExists(conversationId, "cadet");
+  });
+
+  test("a message relayed from the sender names them as its author", async () => {
+    await persistQueuedMessageBody(createContext(), {
+      content: "the export endpoint needs a scoped token",
+      requestId: "req-author-typed",
+      trustContext: sender,
+      author: sender,
+    });
+
+    expect(lastUserMetadata().provenanceContactId).toBe("contact-alice");
+  });
+
+  test("a row persisted under the sender's trust but not relayed from them names no author", async () => {
+    // Machine-authored rows (ACP and subagent notifications, pointer turns)
+    // share this writer and the conversation's trust; only an explicit
+    // author names one.
+    await persistQueuedMessageBody(createContext(), {
+      content: "the delegated task finished",
+      requestId: "req-author-machine",
+      trustContext: sender,
+      metadata: { acpNotification: { acpSessionId: "acp-session-1" } },
+    });
+
+    expect(lastUserMetadata().provenanceContactId).toBeUndefined();
+  });
+
+  test.each([
+    ["scripted", { scripted: true }],
+    ["automated", { metadata: { automated: true } }],
+    ["hidden", { metadata: { hidden: true } }],
+    [
+      "ACP notification",
+      { metadata: { acpNotification: { acpSessionId: "acp-session-1" } } },
+    ],
+    [
+      "subagent notification",
+      {
+        metadata: {
+          subagentNotification: {
+            subagentId: "subagent-1",
+            label: "Research",
+            status: "completed",
+          },
+        },
+      },
+    ],
+  ] as const)(
+    "a %s row speaks in their voice without naming them",
+    async (kind, extra) => {
+      await persistQueuedMessageBody(createContext(), {
+        content: "sent on the sender's behalf",
+        requestId: `req-author-${kind}`,
+        trustContext: sender,
+        author: sender,
+        ...extra,
+      });
+
+      expect(lastUserMetadata().provenanceContactId).toBeUndefined();
+    },
+  );
 });

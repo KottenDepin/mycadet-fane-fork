@@ -1,26 +1,4 @@
-/**
- * Browser live-voice channel client (WebSocket transport).
- *
- * One instance drives
- * one live-voice session: it resolves the transport URL (cloud tunnel token or
- * self-hosted gateway + actor token, via {@link resolveLiveVoiceWsUrl}), opens
- * the WebSocket, sends the `start` frame on open, streams microphone PCM as
- * binary frames, and dispatches parsed server frames as typed events.
- *
- * Wire contract (see `protocol.ts`, ported from
- * `assistant/src/live-voice/protocol.ts`):
- * - `start` / `ptt_release` / `interrupt` / `end` go out as JSON **text** frames.
- * - Audio chunks go out as raw **binary** frames (PCM bytes) — there is no
- *   `audio` client frame on the web side.
- * - Every inbound server frame is JSON text and is parsed via
- *   {@link parseServerFrame}.
- *
- * Connection handshake mirrors the macOS client: a ~10s connect timeout fails
- * the session if no `ready` frame arrives, and a server `busy` frame is handled
- * distinctly from `error`.
- */
-
-import { resolveLiveVoiceWsUrl } from "@/domains/chat/voice/live-voice/connection";
+import { openDesktopVoiceSocket, type VoiceSocket } from "./desktop-voice-socket";
 import {
   type LiveVoiceArchivedServerFrame,
   type LiveVoiceAssistantTextDeltaServerFrame,
@@ -81,24 +59,9 @@ export interface LiveVoiceClientError {
   /** Protocol error code from the server `error` frame, when applicable. */
   readonly code?: string;
   readonly message: string;
-  /**
-   * True when the server marked the error recoverable and the transport was
-   * kept open — the session is still live. Absent means the client tore down.
-   */
   readonly recoverable?: boolean;
 }
 
-/**
- * Payload of the `closed` event. `code` is the WebSocket close code from the
- * far side (tunnel/gateway/runtime) when the socket was closed remotely, or
- * `null` when this client initiated the close (`close()`/`end()`/`fail()`).
- *
- * The distinction matters for reconnect: tunnel closes a proxied session with
- * code 1013 ("Try Again Later") when its tunnel to the assistant drops — a
- * transient, retryable condition the session controller should reconnect
- * through rather than tear down. A local `null` close is deliberate and never
- * reconnects.
- */
 export interface LiveVoiceClientClosed {
   readonly code: number | null;
   readonly reason: string;
@@ -189,11 +152,9 @@ export interface LiveVoiceSightFrameRejected {
  */
 export interface LiveVoiceClientEventMap {
   ready: LiveVoiceReadyServerFrame;
-  /** Server VAD detected user speech — stop local TTS playback immediately. */
   speechStarted: LiveVoiceSpeechStartedServerFrame;
   /** Server VAD closed the utterance; transcription begins. */
   utteranceEnd: LiveVoiceUtteranceEndServerFrame;
-  /** The closed utterance had no usable speech — return to listening. */
   utteranceDiscarded: LiveVoiceUtteranceDiscardedServerFrame;
   sttPartial: LiveVoiceSttPartialServerFrame;
   sttFinal: LiveVoiceSttFinalServerFrame;
@@ -203,7 +164,6 @@ export interface LiveVoiceClientEventMap {
   assistantTextDelta: LiveVoiceAssistantTextDeltaServerFrame;
   ttsAudio: LiveVoiceTtsAudioServerFrame;
   ttsDone: LiveVoiceTtsDoneServerFrame;
-  /** Barge-in aborted the turn — drop buffered tts_audio; no tts_done follows. */
   turnCancelled: LiveVoiceTurnCancelledServerFrame;
   /** The completed turn asked the client to dismiss the full-screen room. */
   minimizeRoom: LiveVoiceMinimizeRoomServerFrame;
@@ -283,11 +243,11 @@ const DEFAULT_SESSION_CONTROLS: readonly LiveVoiceSessionControl[] = [
   "mute",
 ];
 
-/** Factory so tests can inject a mock WebSocket. Defaults to the global. */
-export type WebSocketFactory = (url: string) => WebSocket;
+/** Opens a Voice Mode transport for a path on the serving origin. */
+export type WebSocketFactory = (path: string) => VoiceSocket;
 
 export interface LiveVoiceChannelClientOptions {
-  /** Override the WebSocket constructor (tests). */
+  /** Override the voice transport factory (tests). */
   webSocketFactory?: WebSocketFactory;
   /** Override the connect timeout (tests). */
   connectTimeoutMs?: number;
@@ -304,7 +264,7 @@ export class LiveVoiceChannelClient {
   private readonly connectTimeoutMs: number;
 
   private state: SessionState = "idle";
-  private ws: WebSocket | null = null;
+  private ws: VoiceSocket | null = null;
   private connectTimeout: ReturnType<typeof setTimeout> | null = null;
   private conversationId: string | undefined;
   private turnDetection: LiveVoiceTurnDetectionMode | undefined;
@@ -356,7 +316,11 @@ export class LiveVoiceChannelClient {
 
   constructor(options: LiveVoiceChannelClientOptions = {}) {
     this.webSocketFactory =
-      options.webSocketFactory ?? ((url) => new WebSocket(url));
+      options.webSocketFactory ??
+      ((path) =>
+        window.location.protocol === "app:"
+          ? openDesktopVoiceSocket(path)
+          : new WebSocket(path));
     this.connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
   }
 
@@ -383,8 +347,7 @@ export class LiveVoiceChannelClient {
   }
 
   /**
-   * Resolve the transport URL (cloud tunnel token or self-hosted gateway +
-   * actor token), open the WebSocket, and send the `start` frame on open.
+   * Open the serving host’s voice socket and send the `start` frame on open.
    * Resolves once the socket is opening; session readiness is signalled via the
    * `ready` event (or `error` / `busy` if it never arrives).
    */
@@ -408,24 +371,11 @@ export class LiveVoiceChannelClient {
     this.entry = entry;
     this.sessionControls = sessionControls ?? DEFAULT_SESSION_CONTROLS;
 
-    let url: string;
+    let ws: VoiceSocket;
     try {
-      url = await resolveLiveVoiceWsUrl({ assistantId, conversationId });
-    } catch (err) {
-      this.fail(
-        "connection-failed",
-        messageOf(err, "Failed to start live-voice session"),
-      );
-      return;
-    }
-    // A late close()/end() during the await must abort the connect.
-    if (this.state !== "connecting") {
-      return;
-    }
-
-    let ws: WebSocket;
-    try {
-      ws = this.webSocketFactory(url);
+      const path = `/v1/assistants/${encodeURIComponent(assistantId)}/live-voice`;
+      const query = conversationId ? `?${new URLSearchParams({ conversationId })}` : "";
+      ws = this.webSocketFactory(path + query);
     } catch (err) {
       this.fail(
         "connection-failed",
@@ -867,12 +817,6 @@ export class LiveVoiceChannelClient {
     if (this.state === "closed") {
       return;
     }
-    // An unexpected close before `ready` is normally a connection failure — but
-    // a *retryable* close (tunnel's 1012/1013) can land pre-`ready` when a
-    // reconnect races the tunnel's re-registration. Forward those as a normal
-    // close carrying the code so the controller can spend its remaining
-    // reconnect budget instead of failing the session on the first blip;
-    // genuine pre-ready closes still fail.
     if (
       this.state === "connecting" &&
       !RETRYABLE_LIVE_VOICE_CLOSE_CODES.has(event.code)

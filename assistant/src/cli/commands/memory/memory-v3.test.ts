@@ -9,12 +9,17 @@
  *     embed easily outlasts the default 60s).
  *   - Error paths return a non-zero exit code without throwing.
  */
+import { beforeEach, describe, expect, test } from "bun:test";
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { useCliRequests } from "../../../__tests__/requests-mock.js";
+const ipc = useCliRequests();
+import { captureTimeoutDelays } from "../../../__tests__/helpers/timeout-delays.js";
+const delays = captureTimeoutDelays();
 
 import { Command } from "commander";
 
 import { applyCommandHelp } from "../../lib/cli-command-help.js";
+import { runCliCommand } from "../__tests__/cli-test-harness.js";
 import { memoryHelp } from "./index.help.js";
 
 // ---------------------------------------------------------------------------
@@ -26,7 +31,6 @@ let lastIpcCall: {
   method: string;
 
   params?: any;
-  options?: { timeoutMs?: number; signal?: AbortSignal };
 } | null = null;
 
 /** The result that cliIpcCall will return. */
@@ -36,99 +40,24 @@ let mockIpcResult: {
   error?: string;
 } = { ok: true, result: { articles: 3, sections: 12, failures: 0 } };
 
-/** Captured log output for assertion. */
-let logOutput: string[] = [];
-
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-
-mock.module("../../../ipc/cli-client.js", () => ({
-  cliIpcCall: async (
-    method: string,
-    params?: any,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
-  ) => {
-    lastIpcCall = { method, params, options };
-    return mockIpcResult;
-  },
-}));
-
-const capture = (...args: unknown[]) => {
-  logOutput.push(args.map(String).join(" "));
-};
-const fakeLogger = {
-  info: capture,
-  warn: capture,
-  error: capture,
-  debug: () => {},
-};
-mock.module("../../../util/logger.js", () => ({
-  getLogger: () => fakeLogger,
-  getCliLogger: () => fakeLogger,
-}));
-
-// ---------------------------------------------------------------------------
-
-mock.module("../../../persistence/db-connection.js", () => ({
-  getTelemetrySqlite: () => ({}),
-}));
-
-// ---------------------------------------------------------------------------
-// Import modules under test (after mocks)
-// ---------------------------------------------------------------------------
-
 const { registerMemoryV3Command } = await import("./memory-v3.js");
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
-function buildProgram(): Command {
-  const program = new Command();
-  program.exitOverride();
-  program.configureOutput({
-    writeErr: () => {},
-    writeOut: () => {},
-  });
+function register(program: Command) {
   const memory = program.command("memory");
   applyCommandHelp(memory, memoryHelp);
   registerMemoryV3Command(memory);
+}
+function buildProgram() {
+  const program = new Command();
+  register(program);
   return program;
 }
-
-async function runCommand(
-  args: string[],
-): Promise<{ stdout: string; exitCode: number }> {
-  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-  const originalStderrWrite = process.stderr.write.bind(process.stderr);
-  const stdoutChunks: string[] = [];
-
-  process.stdout.write = (chunk: unknown) => {
-    stdoutChunks.push(typeof chunk === "string" ? chunk : String(chunk));
-    return true;
-  };
-
-  process.stderr.write = () => true;
-
-  process.exitCode = 0;
-
-  try {
-    const program = buildProgram();
-    await program.parseAsync(["node", "assistant", ...args]);
-  } catch {
-    if (process.exitCode === 0) {
-      process.exitCode = 1;
-    }
-  } finally {
-    process.stdout.write = originalStdoutWrite;
-    process.stderr.write = originalStderrWrite;
-  }
-
-  const exitCode = process.exitCode ?? 0;
-  process.exitCode = 0;
-
-  return { exitCode, stdout: stdoutChunks.join("") };
+function runCommand(args: string[]) {
+  return runCliCommand(register, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -137,11 +66,14 @@ async function runCommand(
 
 beforeEach(() => {
   lastIpcCall = null;
+  ipc.on(/.*/, ({ method, params }) => {
+    lastIpcCall = { method, params };
+    return mockIpcResult;
+  });
   mockIpcResult = {
     ok: true,
     result: { articles: 3, sections: 12, failures: 0 },
   };
-  logOutput = [];
   process.exitCode = 0;
 });
 
@@ -180,7 +112,7 @@ describe("memory v3 rebuild-index", () => {
     expect(lastIpcCall!.method).toBe("memory_v3_rebuild_index");
     expect(lastIpcCall!.params!.body).toEqual({});
     // rebuild-index is fast; it relies on the default call timeout.
-    expect(lastIpcCall!.options).toBeUndefined();
+    expect(delays).toContain(60_000);
   });
 
   test("exits with code 1 on IPC failure", async () => {
@@ -214,7 +146,7 @@ describe("memory v3 backfill-sections", () => {
     expect(lastIpcCall!.params!.body).toEqual({});
     // The one-time full-corpus embed is long-running, so the CLI must override
     // the default 60s timeout with a generous ceiling (30 min).
-    expect(lastIpcCall!.options!.timeoutMs).toBe(30 * 60 * 1000);
+    expect(delays).toContain(30 * 60 * 1000);
   });
 
   test("summarizes embedded sections on success", async () => {
@@ -223,10 +155,12 @@ describe("memory v3 backfill-sections", () => {
       result: { articles: 7, sections: 42, failures: 0 },
     };
 
-    await runCommand(["memory", "v3", "backfill-sections"]);
+    const { stdout } = await runCommand(["memory", "v3", "backfill-sections"]);
 
     expect(
-      logOutput.some((line) => line.includes("42") && line.includes("7")),
+      stdout
+        .split("\n")
+        .some((line) => line.includes("42") && line.includes("7")),
     ).toBe(true);
   });
 

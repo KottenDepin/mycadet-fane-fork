@@ -17,58 +17,43 @@
  *   - source/section mapping and the rendered `<memory>` block;
  *   - `live` reflects the config gate.
  *
- * `mock.module` is process-global and leaks into sibling files in a
- * `bun test <dir>` run, so every stub DELEGATES to the real implementation
- * unless this test is actively running (`storeMockActive`, toggled in
- * beforeEach/afterAll). Mirrors `shadow-plugin.test.ts`.
- */
-import { Database } from "bun:sqlite";
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
-import { drizzle } from "drizzle-orm/bun-sqlite";
+ */
+import type { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, test } from "bun:test";
+
 import { z } from "zod";
 
+import { seedConceptPage } from "../../../../__tests__/helpers/concept-pages.js";
 import { setConfig } from "../../../../__tests__/helpers/set-config.js";
+import { useTestDatabases } from "../../../../__tests__/helpers/test-database.js";
+import { setDbUnavailableForTesting } from "../../../../persistence/db-singleton.js";
 import { ensureMemoryV3SelectionsSchema } from "../../../../persistence/migrations/338-move-memory-v3-selections-to-memory-db.js";
-import { schema } from "../../../../persistence/schema/index.js";
-import { ConceptPageSchema } from "../substrate/types.js";
 import {
   ensureMemoryV3PoolsSchema,
   ensureMemoryV3SelectionsSectionKeyOnce,
 } from "./plugin-schema.js";
 import type { PoolCandidateRecord, PoolLane } from "./pool-log-store.js";
-import { type Section, sectionKey } from "./types.js";
-
-const realDb = {
-  ...(await import("../../../../persistence/db-connection.js")),
-};
-const realPageContent = { ...(await import("./page-content.js")) };
-const realPageStore = { ...(await import("../substrate/page-store.js")) };
-
-let storeMockActive = false;
-// When false, the stubbed `getMemorySqlite` resolves to null — the contract
-// the store sees when the dedicated memory database cannot be opened.
-let memoryDbAvailable = true;
 
 let testSqlite: Database;
 // Selection rows live on the dedicated memory connection, resolved via
-// `getMemorySqlite` — stubbed to a second in-memory DB carrying the relocated
+// `getMemorySqlite` — backed by a second in-memory DB carrying the relocated
 // table's schema. The fork-source fallback still reads `messages` from main.
 let memorySqlite: Database;
-let testDb = makeDb();
+
+const openTestDatabase = useTestDatabases();
 function makeDb() {
-  testSqlite = new Database(":memory:");
+  testSqlite = openTestDatabase("main");
   testSqlite.exec("PRAGMA journal_mode=WAL");
-  const db = drizzle(testSqlite, { schema });
+
   // The fork-source fallback reads `messages.metadata.forkSourceMessageId`; the
   // inspector store touches only these two columns, so a minimal table suffices.
   testSqlite.exec(`CREATE TABLE messages (id TEXT PRIMARY KEY, metadata TEXT)`);
-  memorySqlite = new Database(":memory:");
+  memorySqlite = openTestDatabase("memory");
   ensureMemoryV3SelectionsSchema(memorySqlite);
   // The plugin's own column on the relocated table, so `seed` can write keys.
   ensureMemoryV3SelectionsSectionKeyOnce(memorySqlite);
   ensureMemoryV3PoolsSchema(memorySqlite);
-  return db;
 }
 
 /** One pooled candidate in the persisted shape `writePool` stores. */
@@ -144,69 +129,23 @@ function stampPool(
     .run(messageId, conversationId, turn);
 }
 
-mock.module("../../../../persistence/db-connection.js", () => ({
-  ...realDb,
-  getDb: () => (storeMockActive ? testDb : realDb.getDb()),
-  getSqliteFrom: (db: Parameters<typeof realDb.getSqliteFrom>[0]) =>
-    storeMockActive ? testSqlite : realDb.getSqliteFrom(db),
-  getMemorySqlite: () =>
-    storeMockActive
-      ? memoryDbAvailable
-        ? memorySqlite
-        : null
-      : realDb.getMemorySqlite(),
-}));
-
-// Bodies of the pages the inspector reconstructs matched sections from; a
-// slug with no entry reads from disk, where this unit's pages do not exist.
-const pageBodies = new Map<string, string>();
-mock.module("../substrate/page-store.js", () => ({
-  ...realPageStore,
-  readPage: async (workspaceDir: string, slug: string) =>
-    storeMockActive && pageBodies.has(slug)
-      ? ConceptPageSchema.parse({
-          slug,
-          frontmatter: {},
-          body: pageBodies.get(slug),
-        })
-      : realPageStore.readPage(workspaceDir, slug),
-}));
-
-mock.module("./page-content.js", () => ({
-  ...realPageContent,
-  // The inspector store reconstructs each selection's matched section from
-  // the current page and renders that section, or the lead when the row
-  // resolved to none. The mock stands in for that render and names the
-  // section it was handed by key, so a repeat or chunk is told apart.
-  renderV3InjectionEntry: async (slug: string, section?: Section) =>
-    storeMockActive
-      ? section
-        ? `# memory/concepts/${slug}.md § ${sectionKey(section)}\nsection[${sectionKey(section)}] for ${slug}`
-        : `# memory/concepts/${slug}.md\nbody for ${slug}`
-      : realPageContent.renderV3InjectionEntry(slug, undefined),
-}));
-
 const {
   getMemoryV3SelectionForInspector,
   getMemoryV3SelectionForInspectorByMessageIds,
   summarizeSelections,
 } = await import("./selection-log-store.js");
-// The pool writer resolves the same stubbed memory connection, so tests seed
+// The pool writer resolves the same memory connection, so tests seed
 // pool rows through it and read them back through the inspector store.
 const { writePool } = await import("./pool-log-store.js");
 
 beforeEach(() => {
-  storeMockActive = true;
-  memoryDbAvailable = true;
   // The inspector's `live` flag comes from `isMemoryV3Live(getConfig())`,
   // which reads `memory.v3.live` — seed it for real.
   setConfig("memory", { v3: { live: false } });
-  pageBodies.clear();
-  testDb = makeDb();
-});
-
-afterAll(() => {
-  storeMockActive = false;
+  for (const slug of ["domain-a/page-1", "domain-b/page-2"]) {
+    seedConceptPage(slug, "body for " + slug);
+  }
+  makeDb();
 });
 
 describe("getMemoryV3SelectionForInspector", () => {
@@ -616,7 +555,7 @@ describe("getMemoryV3SelectionForInspectorByMessageIds", () => {
       [{ slug: "domain-a/page-1", source: "needle" }],
       "msg-deg",
     );
-    memoryDbAvailable = false;
+    setDbUnavailableForTesting("memory");
     expect(await getMemoryV3SelectionForInspector("conv-deg", 1)).toBeNull();
     expect(
       await getMemoryV3SelectionForInspectorByMessageIds(["msg-deg"]),
@@ -682,7 +621,7 @@ describe("summarizeSelections", () => {
     // Rows exist, but with the memory connection down the summary must
     // degrade to zeroes rather than throw.
     seed("conv-deg", 1, [{ slug: "domain-a/page-1", source: "needle" }]);
-    memoryDbAvailable = false;
+    setDbUnavailableForTesting("memory");
     expect(summarizeSelections("conv-deg")).toEqual({
       bySource: {
         core: 0,
@@ -749,7 +688,7 @@ describe("matched-section reconstruction", () => {
     // The page now: lead (0), "Notes" (1), "Notes" again (2). Both rows were
     // recorded before a section above the headings was removed, so each
     // recorded ordinal now sits on the OTHER occurrence of the title.
-    pageBodies.set("domain-a/page-1", repeated);
+    seedConceptPage("domain-a/page-1", repeated);
     seed(
       "conv-k",
       0,
@@ -782,14 +721,12 @@ describe("matched-section reconstruction", () => {
     const first = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-k-1",
     ]);
-    expect(first?.injectedText).toContain("section[Notes] for domain-a/page-1");
-    expect(first?.injectedText).not.toContain("Notes#1");
+    expect(first?.injectedText).toContain("First.");
+    expect(first?.injectedText).not.toContain("Second.");
     const second = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-k-2",
     ]);
-    expect(second?.injectedText).toContain(
-      "section[Notes#1] for domain-a/page-1",
-    );
+    expect(second?.injectedText).toContain("Second.");
     // The wire shape still carries the recorded title and ordinal as logged.
     expect(second?.selections).toEqual([
       {
@@ -804,7 +741,7 @@ describe("matched-section reconstruction", () => {
   test("a keyed row whose key is no longer on the page renders the lead rather than another section of that title", async () => {
     // The page kept a single "Notes"; the row names the repeat that was
     // removed. The surviving occurrence is not what was injected.
-    pageBodies.set(
+    seedConceptPage(
       "domain-a/page-1",
       ["Lead.", "", "## Notes", "", "Only."].join("\n"),
     );
@@ -824,12 +761,12 @@ describe("matched-section reconstruction", () => {
     );
 
     const log = await getMemoryV3SelectionForInspectorByMessageIds(["msg-k-3"]);
-    expect(log?.injectedText).toContain("body for domain-a/page-1");
-    expect(log?.injectedText).not.toContain("section[");
+    expect(log?.injectedText).toContain("Lead.");
+    expect(log?.injectedText).not.toContain("## ");
   });
 
   test("a selections table created without section_key (as migration 338 leaves it) gains the column on the first read", async () => {
-    memorySqlite = new Database(":memory:");
+    memorySqlite = openTestDatabase("memory");
     ensureMemoryV3SelectionsSchema(memorySqlite);
     ensureMemoryV3PoolsSchema(memorySqlite);
     memorySqlite
@@ -841,12 +778,10 @@ describe("matched-section reconstruction", () => {
                  'Heading A')`,
       )
       .run();
-    pageBodies.set("domain-a/page-1", page);
+    seedConceptPage("domain-a/page-1", page);
 
     const log = await getMemoryV3SelectionForInspectorByMessageIds(["msg-l"]);
-    expect(log?.injectedText).toContain(
-      "section[Heading A] for domain-a/page-1",
-    );
+    expect(log?.injectedText).toContain("Body A.");
     expect(
       z
         .array(z.looseObject({ name: z.string() }))
@@ -860,7 +795,7 @@ describe("matched-section reconstruction", () => {
   test("a row recorded without a key resolves by its title first, so a page re-chunked since the turn still renders the section that was injected", async () => {
     // At the turn, "Heading A" sat at ordinal 2; the page has since been
     // edited and "Heading B" holds that ordinal.
-    pageBodies.set("domain-a/page-1", page);
+    seedConceptPage("domain-a/page-1", page);
     seed(
       "conv-r",
       0,
@@ -876,14 +811,12 @@ describe("matched-section reconstruction", () => {
     );
 
     const log = await getMemoryV3SelectionForInspectorByMessageIds(["msg-r-1"]);
-    expect(log?.injectedText).toContain(
-      "section[Heading A] for domain-a/page-1",
-    );
+    expect(log?.injectedText).toContain("Body A.");
     expect(log?.injectedText).not.toContain("Heading B");
   });
 
   test("for a row recorded without a key, the ordinal picks among repeats of the title while it still points at one; otherwise the first occurrence", async () => {
-    pageBodies.set("domain-a/page-1", repeated);
+    seedConceptPage("domain-a/page-1", repeated);
     seed(
       "conv-r",
       0,
@@ -914,20 +847,16 @@ describe("matched-section reconstruction", () => {
     const pointed = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-r-2",
     ]);
-    expect(pointed?.injectedText).toContain(
-      "section[Notes#1] for domain-a/page-1",
-    );
+    expect(pointed?.injectedText).toContain("Second.");
     const drifted = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-r-3",
     ]);
-    expect(drifted?.injectedText).toContain(
-      "section[Notes] for domain-a/page-1",
-    );
-    expect(drifted?.injectedText).not.toContain("Notes#1");
+    expect(drifted?.injectedText).toContain("First.");
+    expect(drifted?.injectedText).not.toContain("Second.");
   });
 
   test("a title no longer on the page renders the lead; a row recorded without a title falls back to its ordinal", async () => {
-    pageBodies.set("domain-a/page-1", page);
+    seedConceptPage("domain-a/page-1", page);
     seed(
       "conv-r",
       0,
@@ -951,14 +880,12 @@ describe("matched-section reconstruction", () => {
     const gone = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-r-4",
     ]);
-    expect(gone?.injectedText).toContain("body for domain-a/page-1");
-    expect(gone?.injectedText).not.toContain("section[");
+    expect(gone?.injectedText).toContain("Lead.");
+    expect(gone?.injectedText).not.toContain("## ");
     const untitled = await getMemoryV3SelectionForInspectorByMessageIds([
       "msg-r-5",
     ]);
-    expect(untitled?.injectedText).toContain(
-      "section[Heading A] for domain-a/page-1",
-    );
+    expect(untitled?.injectedText).toContain("Body A.");
   });
 });
 
@@ -968,7 +895,7 @@ describe("selection reads after a failed section_key ensure", () => {
     // ALTER cannot reach: the ensure fails open, so every read that names
     // `section_key` throws, and the inspector must see no v3 diagnostic
     // instead of a failed route.
-    memorySqlite = new Database(":memory:");
+    memorySqlite = openTestDatabase("memory");
     ensureMemoryV3SelectionsSchema(memorySqlite);
     memorySqlite
       .query(

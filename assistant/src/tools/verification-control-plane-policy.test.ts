@@ -1,204 +1,23 @@
+import { useGatewayRequests } from "../__tests__/requests-mock.js";
+import { initializeTools } from "./registry.js";
+const gateway = useGatewayRequests();
 import {
   afterAll,
   beforeAll,
   beforeEach,
   describe,
   expect,
-  mock,
   test,
 } from "bun:test";
 
-import type { ToolExecutionResult } from "./types.js";
-
-// -- Module mocks (must precede real imports) --
-
-let fakeToolResult: ToolExecutionResult = { content: "ok", isError: false };
-
-mock.module("../permissions/checker.js", () => ({
-  isDynamicSkillLoadInvocation: () => false,
-  classifyRisk: async () => ({ level: "low" }),
-  check: async () => ({ decision: "allow", reason: "allowed" }),
-  generateScopeOptions: () => [],
-}));
-
-// Mock every export so downstream test files that dynamically import modules
-// with a static `from "../../persistence/tool-usage-store.js"` still see all symbols.
-mock.module("../persistence/tool-usage-store.js", () => ({
-  recordToolInvocation: () => {},
-  getRecentInvocations: () => [],
-  rotateToolInvocations: async () => 0,
-}));
-
-// Capture tool-audit terminal calls so the policy-block test can assert on the
-// recorded denial the way it previously asserted on an emitted lifecycle event.
-const auditCalls: {
-  denied: Array<
-    Parameters<
-      typeof import("../persistence/tool-audit.js").recordToolDenied
-    >[0]
-  >;
-  error: Array<
-    Parameters<typeof import("../persistence/tool-audit.js").recordToolError>[0]
-  >;
-  executed: Array<
-    Parameters<
-      typeof import("../persistence/tool-audit.js").recordToolExecuted
-    >[0]
-  >;
-} = {
-  denied: [],
-  error: [],
-  executed: [],
-};
-mock.module("../persistence/tool-audit.js", () => ({
-  recordToolDenied: (e: any) => auditCalls.denied.push(e),
-  recordToolError: (e: any) => auditCalls.error.push(e),
-  recordToolExecuted: (e: any) => auditCalls.executed.push(e),
-}));
-
-function resetAuditCalls(): void {
-  auditCalls.denied.length = 0;
-  auditCalls.error.length = 0;
-  auditCalls.executed.length = 0;
-}
-
-mock.module("./registry.js", () => ({
-  getTool: (name: string) => {
-    if (name === "unknown_tool") {
-      return undefined;
-    }
-    return {
-      name,
-      description: "test tool",
-      category: "test",
-      defaultRiskLevel: "low",
-      input_schema: {},
-      execute: async () => fakeToolResult,
-    };
-  },
-  resolveTool: (name: string) => {
-    if (name === "unknown_tool") {
-      return undefined;
-    }
-    return {
-      name,
-      description: "test tool",
-      category: "test",
-      defaultRiskLevel: "low",
-      input_schema: {},
-      execute: async () => fakeToolResult,
-    };
-  },
-  getAllTools: () => [],
-}));
-
-mock.module("./shared/filesystem/path-policy.js", () => ({
-  sandboxPolicy: () => ({ ok: false }),
-  hostPolicy: () => ({ ok: false }),
-}));
-
-// Re-assert the real verification-control-plane-policy implementation.
-// This overrides any mock that an earlier test file may have installed for
-// this module (e.g. tool-approval-handler.test.ts mocks it with denied:false).
-// The real functions are pure and have no external dependencies so they can
-// be inlined here without importing from the original source.
-mock.module("./verification-control-plane-policy.js", () => {
-  const VERIFICATION_PATH_REGEX = /\/v1\/channel-verification-sessions/;
-  const COMMAND_TOOLS = new Set(["bash", "host_bash"]);
-  const URL_TOOLS = new Set(["network_request", "web_fetch"]);
-
-  function normalizeForMatching(value: string): string {
-    let normalized = value;
-    let prev = "";
-    while (prev !== normalized) {
-      prev = normalized;
-      normalized = normalized.replace(/%[0-9a-fA-F]{2}/g, (match) => {
-        try {
-          return decodeURIComponent(match);
-        } catch {
-          return match;
-        }
-      });
-    }
-    normalized = normalized.replace(/(?<!:)\/{2,}/g, "/");
-    return normalized.toLowerCase();
-  }
-
-  function containsVerificationEndpointPath(value: string): boolean {
-    const normalized = normalizeForMatching(value);
-    const VERIFICATION_ENDPOINT_PATHS = [
-      "/v1/channel-verification-sessions",
-      "/v1/channel-verification-sessions/resend",
-      "/v1/channel-verification-sessions/status",
-      "/v1/channel-verification-sessions/revoke",
-    ];
-    for (const path of VERIFICATION_ENDPOINT_PATHS) {
-      if (normalized.includes(path)) {
-        return true;
-      }
-    }
-    if (VERIFICATION_PATH_REGEX.test(normalized)) {
-      return true;
-    }
-    return false;
-  }
-
-  function containsVerificationFragments(command: string): boolean {
-    return command.toLowerCase().includes("channel-verification-sessions");
-  }
-
-  function isVerificationControlPlaneInvocation(
-    toolName: string,
-    input: Record<string, unknown>,
-  ): boolean {
-    if (COMMAND_TOOLS.has(toolName)) {
-      const command = input.command;
-      if (typeof command === "string") {
-        if (containsVerificationEndpointPath(command)) {
-          return true;
-        }
-        if (containsVerificationFragments(command)) {
-          return true;
-        }
-      }
-    }
-    if (URL_TOOLS.has(toolName)) {
-      const url = input.url;
-      if (typeof url === "string" && containsVerificationEndpointPath(url)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function enforceVerificationControlPlanePolicy(
-    toolName: string,
-    input: Record<string, unknown>,
-    trustClass: string,
-  ): { denied: boolean; reason?: string } {
-    if (!isVerificationControlPlaneInvocation(toolName, input)) {
-      return { denied: false };
-    }
-    if (trustClass === "guardian") {
-      return { denied: false };
-    }
-    return {
-      denied: true,
-      reason:
-        "Guardian verification control-plane actions are restricted to guardian users. This is a security restriction — please wait for the designated guardian to perform this action.",
-    };
-  }
-
-  return {
-    isVerificationControlPlaneInvocation,
-    enforceVerificationControlPlanePolicy,
-  };
-});
-
-// -- Real imports --
-
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { useWorkspaceDatabase } from "../__tests__/helpers/workspace-database.js";
 import { PermissionPrompter } from "../permissions/prompter.js";
+import { getDb } from "../persistence/db-connection.js";
+import { toolInvocations } from "../persistence/schema/conversations.js";
 import { ToolExecutor } from "./executor.js";
+import { __resetRegistryForTesting, registerTool } from "./registry.js";
+import { RiskLevel } from "./tool-types.js";
 import type { ToolContext } from "./types.js";
 import {
   enforceVerificationControlPlanePolicy,
@@ -220,13 +39,27 @@ function makePrompter(): PermissionPrompter {
   return prompter;
 }
 
-import { initializeDb } from "../persistence/db-init.js";
-
 beforeAll(async () => {
-  await initializeDb();
+  await initializeTools();
+  for (const name of [
+    "file_read",
+    "bash",
+    "network_request",
+    "schedule_create",
+  ]) {
+    registerTool({
+      name,
+      description: name,
+      category: "test",
+      executionTarget: "sandbox",
+      defaultRiskLevel: RiskLevel.Low,
+      input_schema: { type: "object", properties: {}, required: [] },
+      execute: async () => ({ content: "ok", isError: false }),
+    });
+  }
 });
 afterAll(() => {
-  mock.restore();
+  __resetRegistryForTesting();
 });
 
 // =====================================================================
@@ -641,9 +474,15 @@ describe("enforceVerificationControlPlanePolicy", () => {
 // =====================================================================
 
 describe("ToolExecutor verification control-plane policy gate", () => {
+  useWorkspaceDatabase();
   beforeEach(() => {
-    fakeToolResult = { content: "ok", isError: false };
-    resetAuditCalls();
+    seedHistory("conversation-1", []);
+    gateway.on("classify_risk", {
+      risk: "low",
+      reason: "test",
+      matchType: "registry",
+      scopeOptions: [],
+    });
   });
 
   test("non-guardian actor blocked from bash curl to verification sessions", async () => {
@@ -681,7 +520,7 @@ describe("ToolExecutor verification control-plane policy gate", () => {
       },
       makeContext({ trustClass: "guardian" }),
     );
-    expect(result.isError).toBe(false);
+    expect(result.isError, result.content).toBe(false);
     expect(result.content).toBe("ok");
   });
 
@@ -695,7 +534,7 @@ describe("ToolExecutor verification control-plane policy gate", () => {
       },
       makeContext(), // defaults to trustClass: 'guardian'
     );
-    expect(result.isError).toBe(false);
+    expect(result.isError, result.content).toBe(false);
     expect(result.content).toBe("ok");
   });
 
@@ -716,13 +555,13 @@ describe("ToolExecutor verification control-plane policy gate", () => {
       { path: "README.md" },
       makeContext({ trustClass: "trusted_contact" }),
     );
-    expect(result.isError).toBe(false);
+    expect(result.isError, result.content).toBe(false);
     expect(result.content).toBe("ok");
   });
 
   test("denial is recorded on verification policy block", async () => {
     const executor = new ToolExecutor(makePrompter());
-    await executor.execute(
+    const result = await executor.execute(
       "bash",
       {
         command:
@@ -730,11 +569,14 @@ describe("ToolExecutor verification control-plane policy gate", () => {
       },
       makeContext({ trustClass: "trusted_contact" }),
     );
-    const denied = auditCalls.denied.find((e) =>
-      e.reason?.includes("restricted to guardian users"),
+    expect(result.content).toContain("restricted to guardian users");
+    expect(getDb().select().from(toolInvocations).all()).toContainEqual(
+      expect.objectContaining({
+        decision: "denied",
+        toolName: "bash",
+        result: "denied",
+      }),
     );
-    expect(denied).toBeDefined();
-    expect(denied?.toolName).toBe("bash");
   });
 
   test("non-guardian blocked from web_fetch to verification endpoint", async () => {
@@ -800,7 +642,7 @@ describe("ToolExecutor verification control-plane policy gate", () => {
       { name: "test", fire_at: "2026-02-27T12:00:00-05:00", message: "hello" },
       makeContext({ trustClass: "guardian" }),
     );
-    expect(result.isError).toBe(false);
+    expect(result.isError, result.content).toBe(false);
     expect(result.content).toBe("ok");
   });
 });

@@ -7,83 +7,26 @@
  * block.type === "tool_result" and misses the distinct
  * "web_search_tool_result" type.
  *
- * Expected: tests 1-4 FAIL before the fix is applied (PR 2).
  */
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { z } from "zod";
 
-import { contentBlockArraySchema } from "../providers/content-block-schema.js";
-
+import { anthropicStream } from "../__tests__/helpers/anthropic-stream.js";
+import { seedHistory } from "../__tests__/helpers/conversation-history.js";
+import { jsonObjectSchema } from "../__tests__/helpers/json-object-schema.js";
+import { mockHttp } from "../__tests__/requests-mock.js";
+import { getMessages } from "../persistence/conversation-crud.js";
 // ── Module mocks (must precede imports of the module under test) ─────
-
-// ── DB layer mocks for session-history ───────────────────────────────
-
-/** In-memory message store for the fake DB layer. */
-let dbMessages: Array<{
-  id: string;
-  conversationId: string;
-  role: string;
-  content: ContentBlock[];
-  createdAt: number;
-  metadata: string | null;
-}> = [];
-
-let deletedMessageIds: string[] = [];
-let updatedMessages: Array<{ id: string; content: string }> = [];
-
-mock.module("../persistence/conversation-crud.js", () => ({
-  setConversationProcessingStartedAt: () => {},
-  isConversationProcessing: () => false,
-  getMessages: (conversationId: string) =>
-    dbMessages.filter((m) => m.conversationId === conversationId),
-  deleteMessageById: (messageId: string) => {
-    deletedMessageIds.push(messageId);
-    dbMessages = dbMessages.filter((m) => m.id !== messageId);
-    return { segmentIds: [], deletedSummaryIds: [] };
-  },
-  updateMessageContent: (messageId: string, content: string) => {
-    updatedMessages.push({ id: messageId, content });
-    const msg = dbMessages.find((m) => m.id === messageId);
-    if (msg) {
-      msg.content = contentBlockArraySchema.parse(JSON.parse(content));
-    }
-  },
-  relinkAttachments: () => 0,
-  deleteLastExchange: () => 0,
-  reserveMessage: mock(async () => ({ id: "msg-reserve" })),
-}));
-
-mock.module("../persistence/conversation-queries.js", () => ({
-  isLastUserMessageToolResult: () => false,
-}));
-
-mock.module("../persistence/jobs-store.js", () => ({
-  enqueueMemoryJob: () => {},
-}));
-
-mock.module("../persistence/llm-request-log-store.js", () => ({
-  relinkLlmRequestLogs: () => {},
-}));
-
-mock.module("../persistence/embeddings/qdrant-circuit-breaker.js", () => ({
-  withQdrantBreaker: async (fn: () => Promise<unknown>) => fn(),
-}));
-
-mock.module("../persistence/embeddings/qdrant-client.js", () => ({
-  getQdrantClient: () => {
-    throw new Error("Qdrant not initialized");
-  },
-  resolveQdrantUrl: () => "http://127.0.0.1:6333",
-}));
-
 // Import after mocking
 import { getDb } from "../persistence/db-connection.js";
 import { initializeDb } from "../persistence/db-init.js";
+import { _resetQdrantBreaker } from "../persistence/embeddings/qdrant-circuit-breaker.js";
 import {
   conversations,
   messages,
 } from "../persistence/schema/conversations.js";
+import { AnthropicProvider } from "../providers/anthropic/client.js";
 import type { ContentBlock, Message } from "../providers/types.js";
 import {
   consolidateAssistantMessages,
@@ -99,7 +42,7 @@ function makeDbMessage(
   role: string,
   content: ContentBlock[],
   createdAt: number,
-): (typeof dbMessages)[0] {
+) {
   return {
     id,
     conversationId,
@@ -110,16 +53,12 @@ function makeDbMessage(
   };
 }
 
+beforeEach(_resetQdrantBreaker);
+
 // ── Test 1: consolidateAssistantMessages preserves web_search_tool_result ─
 
 describe("consolidateAssistantMessages with web_search_tool_result", () => {
-  beforeEach(() => {
-    dbMessages = [];
-    deletedMessageIds = [];
-    updatedMessages = [];
-  });
-
-  test("preserves web_search_tool_result blocks in user messages — does not merge into consolidated assistant", () => {
+  test("preserves web_search_tool_result blocks in user messages — merges into consolidated assistant", () => {
     // Conversation:
     //   [0] user: "search for X"
     //   [1] assistant: server_tool_use (web_search)
@@ -127,7 +66,7 @@ describe("consolidateAssistantMessages with web_search_tool_result", () => {
     //   [3] assistant: "Here are the results..."
     const conversationId = "conv-ws-1";
 
-    dbMessages = [
+    const rows = [
       makeDbMessage(
         "msg-u1",
         conversationId,
@@ -179,6 +118,7 @@ describe("consolidateAssistantMessages with web_search_tool_result", () => {
     ];
 
     // Trigger consolidation starting from the first user message
+    seedHistory(conversationId, rows);
     consolidateAssistantMessages(conversationId, "msg-u1");
 
     // The web_search_tool_result message (msg-u2) should be treated as an
@@ -187,18 +127,16 @@ describe("consolidateAssistantMessages with web_search_tool_result", () => {
     //   - server_tool_use from msg-a1
     //   - web_search_tool_result from msg-u2 (merged in)
     //   - text from msg-a2
-    // BUG: Currently msg-u2 is NOT recognized as a tool-result-only message
-    // because the check only looks for block.type === "tool_result", not
-    // "web_search_tool_result". This causes consolidation to stop at msg-u2,
-    // treating it as a real user message.
-
     // After consolidation, the web_search_tool_result message should be deleted
-    expect(deletedMessageIds).toContain("msg-u2");
+    expect(getMessages(conversationId).map((row) => row.id)).not.toContain(
+      "msg-u2",
+    );
 
     // The consolidated message should contain content from both assistant
     // messages AND the web_search_tool_result blocks
-    expect(updatedMessages.length).toBeGreaterThanOrEqual(1);
-    const consolidatedContent = JSON.parse(updatedMessages[0].content);
+    const consolidatedContent = getMessages(conversationId).find(
+      (row) => row.id === "msg-a1",
+    )!.content;
 
     // Should have server_tool_use + web_search_tool_result + text
     const blockTypes = consolidatedContent.map((b: { type: string }) => b.type);
@@ -211,19 +149,13 @@ describe("consolidateAssistantMessages with web_search_tool_result", () => {
 // ── Test 2: web_search_tool_result-only messages identified as internal ──
 
 describe("consolidateAssistantMessages identifies web_search_tool_result-only messages as internal", () => {
-  beforeEach(() => {
-    dbMessages = [];
-    deletedMessageIds = [];
-    updatedMessages = [];
-  });
-
   test("web_search_tool_result-only user message is treated the same as tool_result-only", () => {
     const conversationId = "conv-ws-2";
 
     // Scenario: assistant with server_tool_use, then web_search_tool_result-only
     // user message, then another assistant message. The consolidation should
     // recognize the web_search_tool_result user message as internal (like tool_result).
-    dbMessages = [
+    const rows = [
       makeDbMessage(
         "msg-u1",
         conversationId,
@@ -267,14 +199,19 @@ describe("consolidateAssistantMessages identifies web_search_tool_result-only me
       ),
     ];
 
+    seedHistory(conversationId, rows);
     consolidateAssistantMessages(conversationId, "msg-u1");
 
     // The web_search_tool_result user message should be deleted as internal
-    expect(deletedMessageIds).toContain("msg-ws");
+    expect(getMessages(conversationId).map((row) => row.id)).not.toContain(
+      "msg-ws",
+    );
 
     // Both assistant messages should be consolidated
     // (msg-a2 should be deleted, msg-a1 updated)
-    expect(deletedMessageIds).toContain("msg-a2");
+    expect(getMessages(conversationId).map((row) => row.id)).not.toContain(
+      "msg-a2",
+    );
   });
 });
 
@@ -360,60 +297,12 @@ describe("ensureToolPairing with server_tool_use / web_search_tool_result", () =
 
   let lastStreamParams: Record<string, unknown> | null = null;
 
-  const fakeResponse = {
-    content: [{ type: "text", text: "Done" }],
-    model: "claude-sonnet-4-6",
-    usage: {
-      input_tokens: 100,
-      output_tokens: 20,
-      cache_creation_input_tokens: 0,
-      cache_read_input_tokens: 0,
-    },
-    stop_reason: "end_turn",
-  };
-
-  class FakeAPIError extends Error {
-    status: number;
-    constructor(status: number, message: string) {
-      super(message);
-      this.status = status;
-      this.name = "APIError";
-    }
-  }
-
-  // We need to mock the Anthropic SDK for this test
-  mock.module("@anthropic-ai/sdk", () => ({
-    default: class MockAnthropic {
-      static APIError = FakeAPIError;
-      constructor(_args: Record<string, unknown>) {}
-      beta = {
-        messages: {
-          stream: (
-            params: Record<string, unknown>,
-            _options?: Record<string, unknown>,
-          ) => {
-            lastStreamParams = JSON.parse(JSON.stringify(params));
-            const handlers: Record<string, ((...args: unknown[]) => void)[]> =
-              {};
-            return {
-              on(event: string, cb: (...args: unknown[]) => void) {
-                (handlers[event] ??= []).push(cb);
-                return this;
-              },
-              async finalMessage() {
-                return fakeResponse;
-              },
-            };
-          },
-        },
-      };
-    },
-  }));
-
-  // Import after mocking
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { AnthropicProvider } = require("../providers/anthropic/client.js");
-
+  beforeEach(() => {
+    mockHttp().on("/messages", ({ body }) => {
+      lastStreamParams = jsonObjectSchema.parse(body);
+      return anthropicStream([{ type: "text", text: "Done" }]);
+    });
+  });
   test("matched server_tool_use + web_search_tool_result pairs pass through ensureToolPairing", async () => {
     const provider = new AnthropicProvider("sk-ant-test", "claude-sonnet-4-6");
 
